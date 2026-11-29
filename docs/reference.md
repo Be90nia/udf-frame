@@ -2668,6 +2668,48 @@ store.close();
 
 实测锚（2026-10-16 批 C）：组合税个位数 ns——combine! 装配 vs 等义手装单 Feature 的 dispatch 全含差值五轮交错中位 ~0-2ns（闭包全 ZST 逐字内联、子 EffectBuf 空态零分配）。
 
+### 融合写入迁移（`FragmentInto` / `combine_into!` / `Buffered`，issue#235 二段）
+
+**opt-in**：旧 `combine!` + `Fragment` 的代码零改动，也**不会自动**获得融合收益——融合路径的产物只实现 `FragmentInto`（效果直接写进泛型 sink，嵌套层只叠加静态映射，不建中间缓冲）。
+
+**旧写法**（效果经子 `EffectBuf` 暂存后转交父缓冲）：
+
+```rust
+// 父 Feature 的 reduce 里：
+child_fragment().reduce(s, a, out)            // Fragment
+
+fn child_fragment() -> impl Fragment<State = Parent, Action = PAct, Op = Infallible> {
+    combine!(Child, Parent.child, PAct::Child)
+}
+```
+
+**新写法**（只改 reduce 里那一行）：
+
+```rust
+child_fragment().reduce_into(s, a, out)       // FragmentInto；out 是根 sink（EffectBuf: EffectSink）
+
+fn child_fragment() -> impl FragmentInto<State = Parent, Action = PAct, Op = Infallible> {
+    combine_into!(
+        ChildInto,                             // 子件原生实现 FragmentInto
+        Parent.child,
+        wrap: PAct::Child,
+        unwrap: |p: &PAct| match p { PAct::Child(c) => Some(*c), PAct::Touch => None },
+        lift: |_e: Effect<u32, Infallible>| core::iter::empty()  // Emit 由 wrap 自动上浮
+    )
+}
+```
+
+**兼容桥**：子件只有 `Fragment`（不适合改写）时用 `combine_into!(Buffered::new(Child), …)`——`Buffered<F>` 保留旧 `reduce` 的语义与时点（内部仍走一次有界子缓冲转交），是过渡而非融合。
+
+**代价与边界**
+
+- **尺寸不变**：融合用的还是同一个 `EffectBuf`；当前 `size_of::<EffectBuf<u64, Infallible>>()` = **56 B**（win32 x64 / release / commit `faec3b0d`）。cap 表示是 `Option<usize>`（`None` = 不限）；`usize::MAX` 哨兵**未采用**——它与公开 `set_effect_cap(usize::MAX)` 的合法表示碰撞。
+- 融合的代价在**编译期**（多一个 `FragmentInto` 实现 / 泛型单态化），不是运行期字节。
+- **不是所有 workload 都提速**：实测范围限于组合链 dispatch（本机 Windows）；维护者在 #239 记录约 −16.6%～−34.8%（本轮未独立复测）。单层/空链/小状态时收益可能落进噪声（本机同机交错配对噪声约 ±10%）。
+- **回退**：保留旧 `combine!` / `Fragment`（两套并存，旧路径语义与性能不变），或把 `combine_into!` 改回 `combine!` + `reduce`。
+
+可编译校验：`skeleton-infra/tests/migration_guide_examples.rs`（旧/新/桥三形态等义断言）。
+
 ---
 
 ## view — 语言无关视图桥
