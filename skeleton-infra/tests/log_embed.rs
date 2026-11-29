@@ -132,12 +132,18 @@ fn shutdown_registry_run_outcome_report_events() {
     let _guard = tracing::subscriber::set_default(cap.clone());
 
     // 注册：成功 info（名/注册后计数；显式超时入 timeout_ms 字段）。
-    c.register_with_timeout("db", || {}, Duration::from_secs(1))
+    //
+    // 超时给 1h（#239）：本用例验证的是「正常停止」事件流，不是超时语义；
+    // 1s 曾在高负载下被 watchdog 上报延迟（`recv_timeout(1s)` 到点 ⇒ `TimedOut`
+    // ⇒ 缺 `kind=stopped` 事件，确定性复现见 #239 的 1300ms 注入）。
+    // 超时行为由下方 `shutdown_timed_out_outcome_warns`（30ms + 400ms sleep）
+    // 专门覆盖——不在本用例里塞一个会随时序漂移的边界。
+    c.register_with_timeout("db", || {}, Duration::from_secs(3600))
         .unwrap();
     cap.assert_event(
         "skeleton::shutdown::registry",
         Level::INFO,
-        &["name=db", "count=1", "timeout_ms=1000"],
+        &["name=db", "count=1", "timeout_ms=3600000"],
     );
     c.register("boom", || panic!("仓库炸了")).unwrap();
     cap.assert_event(
@@ -152,7 +158,7 @@ fn shutdown_registry_run_outcome_report_events() {
     cap.assert_event(
         "skeleton::shutdown::run",
         Level::INFO,
-        &["name=db", "timeout_ms=1000"],
+        &["name=db", "timeout_ms=3600000"],
     );
     cap.assert_event("skeleton::shutdown::run", Level::INFO, &["name=boom"]);
     // 终态：Stopped=info，Failed=warn（reason 原文入字段）。
