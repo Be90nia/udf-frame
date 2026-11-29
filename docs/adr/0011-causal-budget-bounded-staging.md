@@ -143,6 +143,19 @@
 
 **已知限制（票② 实现轮发现，2026-11-27）**：交接等待用 condvar 等入口账本终局、**无超时**。若排空者在 reduce 内 panic 且此后无人继续排空，等待者会一直等——与既有的「排空者 panic ⇒ 队列搁浅」同类（等待型根的 `wait()` 一直如此），本票只是让 `try_dispatch` / `ActionSender::dispatch` 的调用方也进入该路径。
 
+### 外部依据复核（#239 §2，2026-11-29）
+
+来源清单出自 #235「外部设计依据（用于取舍，不是照搬实现）」。逐条核：**它承重什么断言 / 是否成立 / 是否要改正文**。
+
+| 来源 | 承重的断言 | 成立性 | 处置 |
+|---|---|---|---|
+| Kiselyov, Biboudis, Palladinos, Smaragdakis, *Stream Fusion, to Completeness*, POPL 2017（arXiv:1612.06668） | 融合 producer-consumer 链可消除中间抽象开销——**方向借鉴** | 成立（论文以 staging/融合消除中间 stream 抽象、达到手写循环量级）；但它承重的是方向，**不承重本项目任何量化收益** | 无需改；正文已有「不照搬其语言运行时，也不放宽 panic/预算契约」 |
+| Rust `VecDeque` 文档（`reserve_exact`） | 分配器可给多于请求的容量 ⇒ 不能证明字节级硬界，本 ADR 以**条数**为界 | 成立（std 文档明示） | 无需改 |
+| `bumpalo` 文档 | arena 适合 phase allocation，但普通 alloc 不运行值的 `Drop`、空间按 chunk 增长 ⇒ 泛型 `Effect`/`Op` 未经 Drop 审计不得塞进裸 arena | 成立（bumpalo：值不随 arena 重置运行 Drop） | 无需改 |
+| Milman-Sela, Kogan, Lev, Luchangco, Petrank, *BQ: A Lock-Free Queue with Batching*, SPAA 2018 | 「批量提交降低每操作开销/争用」的概念借鉴；本处 staging 是**单写者** ⇒ 不引入 lock-free queue | 成立（论文解决并发队列的争点争用，前提与本处不同） | 无需改 |
+
+**结论**：四条都只作方向/边界借鉴，没有一条被用来承重量化收益或正确性断言；§6 的性能数字全部来自本仓同夹具实测。
+
 ---
 
 ## 7. 授权边界（依 #231 裁决）
