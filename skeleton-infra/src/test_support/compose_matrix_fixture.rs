@@ -848,20 +848,16 @@ macro_rules! with_root_at {
                 $body
             }
             (2, Path::CompatHoisted) => {
-                let $root = hoisted_compat::<_, _, $p>(
-                    $cfg,
-                    0,
-                    || hoisted_compat::<_, _, $p>($cfg, 1, || LeafFx::new($cfg.o)),
-                );
+                let $root = hoisted_compat::<_, _, $p>($cfg, 0, || {
+                    hoisted_compat::<_, _, $p>($cfg, 1, || LeafFx::new($cfg.o))
+                });
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
             }
             (2, Path::FusedHoisted) => {
-                let $root = hoisted_fused::<_, _, $p>(
-                    $cfg,
-                    0,
-                    || hoisted_fused::<_, _, $p>($cfg, 1, || LeafFx::new($cfg.o)),
-                );
+                let $root = hoisted_fused::<_, _, $p>($cfg, 0, || {
+                    hoisted_fused::<_, _, $p>($cfg, 1, || LeafFx::new($cfg.o))
+                });
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
             }
