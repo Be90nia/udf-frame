@@ -584,13 +584,13 @@ pub fn make_leaf_fx(cfg: Config) -> LeafFx {
 
 pub fn make_hoisted_compat_depth1<const P: usize>(
     cfg: Config,
-) -> impl Reducer<Action = Act, Op = Op> {
+) -> impl Reducer<State = Node<Leaf, P>, Action = Act, Op = Op> {
     hoisted_compat::<_, P>(cfg, 1, make_leaf_fx)
 }
 
 pub fn make_hoisted_fused_depth1<const P: usize>(
     cfg: Config,
-) -> impl FragmentInto<Action = Act, Op = Op> {
+) -> impl FragmentInto<State = Node<Leaf, P>, Action = Act, Op = Op> {
     hoisted_fused::<_, P>(cfg, 1, make_leaf_fx)
 }
 
@@ -870,7 +870,7 @@ macro_rules! with_root_at {
                 $body
             }
             (2, Path::CompatHoisted) => {
-                let $root = hoisted_compat::<_, $p>($cfg, 0, hc1::<$p>);
+                let $root = hoisted_compat::<_, $p>($cfg, 0, make_hoisted_compat_depth1::<$p>);
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
             }
