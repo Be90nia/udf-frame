@@ -187,10 +187,15 @@ fn parse_configs(spec: &str) -> Vec<Config> {
     if spec == "all" {
         return Config::SCREENING.to_vec();
     }
-    let all: Vec<String> = Config::SCREENING.iter().map(|c| c.name()).collect();
+    let available: Vec<Config> = Config::SCREENING
+        .iter()
+        .chain(Config::HOISTED_RECHECK.iter())
+        .copied()
+        .collect();
+    let all: Vec<String> = available.iter().map(|c| c.name()).collect();
     spec.split(',')
         .map(|name| {
-            Config::SCREENING
+            available
                 .iter()
                 .copied()
                 .find(|c| c.name() == name)
@@ -481,7 +486,7 @@ fn run_clones(opts: &Opts) {
     println!("\n## clones（reduce_only，预热 10 拍后 K={STEADY} 拍均值；克隆计数为线程局部）");
     println!("| 配置 | 路径 | First | Last | miss=Last−First |");
     println!("|---|---|---|---|---|");
-    let mut rows = Vec::with_capacity(opts.configs.len() * 3);
+    let mut rows = Vec::with_capacity(opts.configs.len() * PATHS.len());
     for cfg in &opts.configs {
         for path in PATHS {
             let first = clones_per_beat(*cfg, path, Target::First);
