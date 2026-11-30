@@ -870,7 +870,7 @@ macro_rules! with_root_at {
                 $body
             }
             (2, Path::CompatHoisted) => {
-                let $root = hoisted_compat::<_, $p>($cfg, 0, make_hoisted_compat_depth1::<$p>);
+                let $root = hoisted_compat::<_, $p>($cfg, 0, hc1::<$p>);
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
             }
