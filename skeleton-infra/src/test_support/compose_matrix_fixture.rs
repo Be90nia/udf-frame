@@ -593,7 +593,7 @@ where
 }
 
 /// 单个预构造 compat 分片。闭包捕获 sibling/layer/fan-out 参数，
-/// 但组合器本身只在 HoistedCompat::<_>::new 中创建一次。
+/// 但组合器本身只在 hoisted_compat 中创建一次。
 fn make_compat_fragment<C, const P: usize>(
     cfg: Config,
     k: usize,
@@ -627,24 +627,22 @@ pub struct HoistedCompat<F> {
     k: usize,
 }
 
-impl<F> HoistedCompat<F> {
-    pub fn new<C, const P: usize>(
-        cfg: Config,
-        k: usize,
-        child: C,
-    ) -> HoistedCompat<impl Fragment<State = Node<C::State, P>, Action = Act, Op = Op>>
-    where
-        C: Fragment<Action = Act, Op = Op> + Clone + 'static,
-        C::State: TreeState,
-    {
-        let fragments = (0..cfg.w)
-            .map(|i| make_compat_fragment::<C, P>(cfg, k, i, child.clone()))
-            .collect();
-        HoistedCompat {
-            fragments,
-            w: cfg.w,
-            k,
-        }
+pub fn hoisted_compat<C, const P: usize>(
+    cfg: Config,
+    k: usize,
+    child: C,
+) -> HoistedCompat<impl Fragment<State = Node<C::State, P>, Action = Act, Op = Op>>
+where
+    C: Fragment<Action = Act, Op = Op> + Clone + 'static,
+    C::State: TreeState,
+{
+    let fragments = (0..cfg.w)
+        .map(|i| make_compat_fragment::<C, P>(cfg, k, i, child.clone()))
+        .collect();
+    HoistedCompat {
+        fragments,
+        w: cfg.w,
+        k,
     }
 }
 
@@ -719,24 +717,22 @@ pub struct HoistedFused<F> {
     k: usize,
 }
 
-impl<F> HoistedFused<F> {
-    pub fn new<C, const P: usize>(
-        cfg: Config,
-        k: usize,
-        child: C,
-    ) -> HoistedFused<impl FragmentInto<State = Node<C::State, P>, Action = Act, Op = Op>>
-    where
-        C: FragmentInto<Action = Act, Op = Op> + Clone + 'static,
-        C::State: TreeState,
-    {
-        let fragments = (0..cfg.w)
-            .map(|i| make_fused_fragment::<C, P>(cfg, k, i, child.clone()))
-            .collect();
-        HoistedFused {
-            fragments,
-            w: cfg.w,
-            k,
-        }
+pub fn hoisted_fused<C, const P: usize>(
+    cfg: Config,
+    k: usize,
+    child: C,
+) -> HoistedFused<impl FragmentInto<State = Node<C::State, P>, Action = Act, Op = Op>>
+where
+    C: FragmentInto<Action = Act, Op = Op> + Clone + 'static,
+    C::State: TreeState,
+{
+    let fragments = (0..cfg.w)
+        .map(|i| make_fused_fragment::<C, P>(cfg, k, i, child.clone()))
+        .collect();
+    HoistedFused {
+        fragments,
+        w: cfg.w,
+        k,
     }
 }
 
@@ -864,12 +860,12 @@ macro_rules! with_root_at {
                 $body
             }
             (1, Path::CompatHoisted) => {
-                let $root = HoistedCompat::<_>::new::<_, $p>($cfg, 0, LeafFx::new($cfg.o));
+                let $root = hoisted_compat::<_, $p>($cfg, 0, LeafFx::new($cfg.o));
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
             }
             (1, Path::FusedHoisted) => {
-                let $root = HoistedFused::<_>::new::<_, $p>($cfg, 0, LeafFx::new($cfg.o));
+                let $root = hoisted_fused::<_, $p>($cfg, 0, LeafFx::new($cfg.o));
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
             }
@@ -900,10 +896,10 @@ macro_rules! with_root_at {
                 $body
             }
             (2, Path::CompatHoisted) => {
-                let $root = HoistedCompat::<_>::new::<_, $p>(
+                let $root = hoisted_compat::<_, $p>(
                     $cfg,
                     0,
-                    SharedFragment::new(HoistedCompat::<_>::new::<_, $p>(
+                    SharedFragment::new(hoisted_compat::<_, $p>(
                         $cfg,
                         1,
                         LeafFx::new($cfg.o),
@@ -913,10 +909,10 @@ macro_rules! with_root_at {
                 $body
             }
             (2, Path::FusedHoisted) => {
-                let $root = HoistedFused::<_>::new::<_, $p>(
+                let $root = hoisted_fused::<_, $p>(
                     $cfg,
                     0,
-                    SharedFragment::new(HoistedFused::<_>::new::<_, $p>(
+                    SharedFragment::new(hoisted_fused::<_, $p>(
                         $cfg,
                         1,
                         LeafFx::new($cfg.o),
@@ -976,16 +972,16 @@ macro_rules! with_root_at {
                 $body
             }
             (4, Path::CompatHoisted) => {
-                let $root = HoistedCompat::<_>::new::<_, $p>(
+                let $root = hoisted_compat::<_, $p>(
                     $cfg,
                     0,
-                    SharedFragment::new(HoistedCompat::<_>::new::<_, $p>(
+                    SharedFragment::new(hoisted_compat::<_, $p>(
                         $cfg,
                         1,
-                        SharedFragment::new(HoistedCompat::<_>::new::<_, $p>(
+                        SharedFragment::new(hoisted_compat::<_, $p>(
                             $cfg,
                             2,
-                            SharedFragment::new(HoistedCompat::<_>::new::<_, $p>(
+                            SharedFragment::new(hoisted_compat::<_, $p>(
                                 $cfg,
                                 3,
                                 LeafFx::new($cfg.o),
@@ -997,16 +993,16 @@ macro_rules! with_root_at {
                 $body
             }
             (4, Path::FusedHoisted) => {
-                let $root = HoistedFused::<_>::new::<_, $p>(
+                let $root = hoisted_fused::<_, $p>(
                     $cfg,
                     0,
-                    SharedFragment::new(HoistedFused::<_>::new::<_, $p>(
+                    SharedFragment::new(hoisted_fused::<_, $p>(
                         $cfg,
                         1,
-                        SharedFragment::new(HoistedFused::<_>::new::<_, $p>(
+                        SharedFragment::new(hoisted_fused::<_, $p>(
                             $cfg,
                             2,
-                            SharedFragment::new(HoistedFused::<_>::new::<_, $p>(
+                            SharedFragment::new(hoisted_fused::<_, $p>(
                                 $cfg,
                                 3,
                                 LeafFx::new($cfg.o),
