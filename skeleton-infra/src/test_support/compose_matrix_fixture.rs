@@ -584,12 +584,7 @@ where
     type Action = T::Action;
     type Op = T::Op;
 
-    fn reduce_into<S>(
-        &self,
-        state: &Self::State,
-        action: Self::Action,
-        out: &mut S,
-    ) -> Self::State
+    fn reduce_into<S>(&self, state: &Self::State, action: Self::Action, out: &mut S) -> Self::State
     where
         S: EffectSink<Effect<Self::Action, Self::Op>>,
     {
@@ -912,11 +907,7 @@ macro_rules! with_root_at {
                 let $root = HoistedCompat::new::<_, $p>(
                     $cfg,
                     0,
-                    SharedFragment::new(HoistedCompat::new::<_, $p>(
-                        $cfg,
-                        1,
-                        LeafFx::new($cfg.o),
-                    )),
+                    SharedFragment::new(HoistedCompat::new::<_, $p>($cfg, 1, LeafFx::new($cfg.o))),
                 );
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
@@ -925,11 +916,7 @@ macro_rules! with_root_at {
                 let $root = HoistedFused::new::<_, $p>(
                     $cfg,
                     0,
-                    SharedFragment::new(HoistedFused::new::<_, $p>(
-                        $cfg,
-                        1,
-                        LeafFx::new($cfg.o),
-                    )),
+                    SharedFragment::new(HoistedFused::new::<_, $p>($cfg, 1, LeafFx::new($cfg.o))),
                 );
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
