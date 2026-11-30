@@ -2338,11 +2338,20 @@ mod tests {
             "每次准入尝试要么成功要么 typed 拒绝（结果守恒）"
         );
         assert!(admitted > 0, "至少有一次准入成功");
-        // 先等任务体全部终局：`report_terminal`（completed_unreaped += 1）**先于**
-        // JoinSet 条目可收割 ⇒ 只等「收割返回空」会与在途终局记账竞速（满载下偶发
-        // 1 ≠ 0）。in_flight 归零 ⇒ 所有终局记账已落，断言才是确定性的。
+        // 观测点两段（bd udf-frame-ofih）：
+        // ① `report_terminal`（completed_unreaped += 1）落账于任务体收尾之前，故先等
+        //    `in_flight` 归零——此刻所有终局记账已落。
+        // ② 但条目「可收割」要等 runtime 在任务收尾**之后**唤醒 JoinSet 的 join
+        //    waker（tokio `Harness::complete` → `wake_join`，晚于 FlightGuard drop）
+        //    ⇒ 归零判据只能挂在计数轴上，收割在谓词内推进。**不能**拿 `try_reap()`
+        //    的返回值当判据：它只装**错误**载荷（正常完成不入 Vec），返回空 ≠ 集合已净。
+        //    真泄漏 ⇒ 计数不归零 ⇒ `WAIT_LIMIT` 到期红（有界等待，断言强度不变）。
         wait_until("托管任务体全部终局", || scope.in_flight() == 0).await;
-        wait_until("集合收割净", || scope.try_reap().is_empty()).await;
+        wait_until("集合收割净且未收割数归零", || {
+            let _ = scope.try_reap();
+            scope.counts().completed_unreaped == 0
+        })
+        .await;
         assert_eq!(
             scope.counts().completed_unreaped,
             0,
