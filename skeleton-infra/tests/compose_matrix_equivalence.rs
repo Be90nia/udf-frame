@@ -4,11 +4,16 @@
 //! 序列逐条相等、终态叶子计数相等，且与解析期望一致（每拍 o·f^d 条、id 1..=o、
 //! op = n；仅目标叶子计数 = K）；根 `deep_size` ≤ 16 MiB 且等于闭式。
 //! 单线程、零 sleep、确定性。
+//!
+//! 原地 reduce（mut）的等义检查在独立二进制 `compose_matrix_mut_equivalence.rs`：
+//! 4 路径的深嵌套泛型实例化会触发 macOS 的 Apple ld 符号名长度断言
+//! （`makeSymbolStringInPlace`，`SymbolString.cpp:74`）而链接失败，拆开后每个二进制的
+//! 符号体量约为原来一半。
 
 #[path = "../src/test_support/compose_matrix_fixture.rs"]
-mod compose_matrix_fixture;
+mod fx;
 
-use compose_matrix_fixture::*;
+use fx::*;
 use skeleton::{EffectBuf, EffectId, Reducer};
 use std::iter::repeat_n;
 use std::mem::{size_of, size_of_val};
@@ -45,34 +50,48 @@ struct Trace {
     deep_size: usize,
 }
 
-fn trace(cfg: Config, path: Path, target: Target) -> Trace {
-    with_root!(cfg, path, target, |root, initial| {
-        let size_of_state = size_of_val(&initial);
-        let deep_size = initial.deep_size();
-        let mut state = initial;
-        let mut out: EffectBuf<Act, Op> = EffectBuf::new();
-        let mut effects = Vec::new();
-        for n in 0..K {
-            let act = Act {
-                n,
-                ..Act::leaf(cfg, target)
-            };
-            out.clear();
-            state = Reducer::reduce(&root, &state, act, &mut out);
-            assert!(
-                !out.overflowed(),
-                "{} {path:?} {target:?}: 第 {n} 拍根缓冲溢出",
-                cfg.name()
-            );
-            effects.extend(drain(&mut out));
+/// 每路径一份轨迹收集器：`with_root_<path>!` 只展开该路径的根类型——未被本文件用到的
+/// 路径不产生单态化（macOS 的 Apple ld 对符号名长度有断言，未用路径的深嵌套泛型实例
+/// 会把链接打崩）。
+macro_rules! trace_fns {
+    ($($name:ident => $with_root:ident => $label:literal),* $(,)?) => {$(
+        fn $name(cfg: Config, target: Target) -> Trace {
+            $with_root!(cfg, |root, initial| {
+                let size_of_state = size_of_val(&initial);
+                let deep_size = initial.deep_size();
+                let mut state = initial;
+                let mut out: EffectBuf<Act, Op> = EffectBuf::new();
+                let mut effects = Vec::new();
+                for n in 0..K {
+                    let act = Act {
+                        n,
+                        ..Act::leaf(cfg, target)
+                    };
+                    out.clear();
+                    state = Reducer::reduce(&root, &state, act, &mut out);
+                    assert!(
+                        !out.overflowed(),
+                        "{} {} {target:?}: 第 {n} 拍根缓冲溢出",
+                        cfg.name(),
+                        $label
+                    );
+                    effects.extend(drain(&mut out));
+                }
+                Trace {
+                    effects,
+                    leaf_counts: state.leaf_counts(),
+                    size_of_state,
+                    deep_size,
+                }
+            })
         }
-        Trace {
-            effects,
-            leaf_counts: state.leaf_counts(),
-            size_of_state,
-            deep_size,
-        }
-    })
+    )*};
+}
+
+trace_fns! {
+    trace_legacy => with_root_legacy => "Legacy",
+    trace_compat => with_root_compat => "Compat",
+    trace_fused => with_root_fused => "Fused",
 }
 
 /// 深尺寸闭式：Σ_{L<d} w^L · size_of::<Node<_, P>>() + w^d · size_of::<Leaf>()。
@@ -87,16 +106,11 @@ fn expected_deep_size(cfg: Config) -> usize {
 
 fn assert_equivalent(cfg: Config, target: Target, name: &str) {
     assert_eq!(cfg.name(), name, "SCREENING 表序与用例名不一致");
-    let legacy = trace(cfg, Path::Legacy, target);
-    let compat = trace(cfg, Path::Compat, target);
-    let fused = trace(cfg, Path::Fused, target);
-    let mut_path = trace(cfg, Path::Mut, target);
+    let legacy = trace_legacy(cfg, target);
+    let compat = trace_compat(cfg, target);
+    let fused = trace_fused(cfg, target);
     assert_eq!(legacy, compat, "{name} {target:?}: legacy ≠ compat");
     assert_eq!(legacy, fused, "{name} {target:?}: legacy ≠ fused");
-    assert_eq!(
-        legacy, mut_path,
-        "{name} {target:?}: legacy ≠ mut（原地 reduce 等义）"
-    );
 
     let fan_out = cfg.f.pow(cfg.d as u32);
     let expected: Vec<(EffectId, Op)> = (0..K)

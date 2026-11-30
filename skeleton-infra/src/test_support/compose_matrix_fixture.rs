@@ -4,7 +4,8 @@
 //! `#[path = "../src/test_support/compose_matrix_fixture.rs"] mod compose_matrix_fixture;`
 //! 引入，并 `use compose_matrix_fixture::*;`——[`with_root!`] 展开体内的名字
 //! （`Config`/`Path`/`LegacyNode`…）在调用点解析，`macro_rules!` 对非局部名不做定义点
-//! 卫生。每个目标独立编译一份本文件，未用面按目标各异，故整文件 allow(dead_code)。
+//! 卫生。每个目标独立编译一份本文件，未用面按目标各异，故整文件 allow(dead_code,
+//! unused_macros, unused_imports)：`with_root_<path>!` 只让调用方展开自己那条路径。
 //!
 //! 三路径形态照 `benches/infra.rs` 的 `effect_compose_forms`，只换组合机制；叶子、
 //! 状态、动作三路径共用：
@@ -30,7 +31,8 @@
 //! 为什么叶子 [`LeafFx`] 同时实现 `Reducer` 与 `FragmentInto`：legacy/compat 链的子件
 //! 走 `EffectBuf` 出参，fused 链的子件直写 sink；一份叶子让三路径只差组合机制。
 
-#![allow(dead_code)]
+// 每个目标用的宏/再导出子集不同（未用面按目标各异）⇒ 未用宏与再导出在此允许。
+#![allow(dead_code, unused_macros, unused_imports)]
 
 use std::cell::Cell;
 use std::mem::size_of;
@@ -371,6 +373,39 @@ fn run_parts(effect: Effect<Act, Op>) -> (EffectId, Op) {
     }
 }
 
+/// `f` 份 `Run` 的具名迭代器（替代 `(0..f).map(closure)`）：`Effect` 既非 `Copy` 也非
+/// `Clone`，逐份重建只能靠闭包，而闭包类型会作为 `CombineMut` 的 `I` 类型参数把整条
+/// mut 泛型链再嵌一遍 ⇒ mangled 名每层翻倍。具名类型的名字只引用自身，不随链深增长
+/// （macOS 的 Apple ld 对符号名长度有断言）。
+pub struct RunRepeats {
+    left: usize,
+    id: EffectId,
+    op: Op,
+}
+
+impl RunRepeats {
+    /// `times` 份 `Run { id, op }`。
+    pub fn new(times: usize, id: EffectId, op: Op) -> Self {
+        Self {
+            left: times,
+            id,
+            op,
+        }
+    }
+}
+
+impl Iterator for RunRepeats {
+    type Item = Effect<Act, Op>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.left = self.left.checked_sub(1)?;
+        Some(Effect::Run {
+            id: self.id,
+            op: self.op,
+        })
+    }
+}
+
 /// 叶子：每拍产 `o` 条 `Run { id: 1..=o, op: Op(a.n) }`，`count += 1`。
 #[derive(Clone, Copy)]
 pub struct LeafFx {
@@ -652,7 +687,8 @@ where
                 child,
                 move |effect: Effect<Act, Op>| {
                     let (id, op) = run_parts(effect);
-                    (0..f).map(move |_| Effect::Run { id, op })
+                    // 具名迭代器（而非 `(0..f).map(closure)`）：见 `RunRepeats` 的注释。
+                    RunRepeats::new(f, id, op)
                 },
             );
             let misses_before = frag.route_misses();
@@ -709,56 +745,90 @@ pub fn drain(out: &mut EffectBuf<Act, Op>) -> Vec<(EffectId, Op)> {
     drained
 }
 
-/// 统一入口：按 `(d, s, path)` 单态展开到具体根类型，`body` 以 `root`
-/// （`impl Reducer<State = _, Action = Act, Op = Op>`）与 `initial`（`root.initial()`）
-/// 展开为块（`return`/`?` 语义不变）。`target` 不参与单态化（只决定 `Act::leaf`
-/// 的路径），留在签名里与采集器 `(cfg, path, target)` 的调用口径一致；动作由 body 内
-/// `Act::leaf(cfg, target)` 构造。越界的 d/s 在入口 panic（不静默退化成别的配置）。
+/// 统一入口（运行时分派）：按 `(d, s)` 展开**四条** path 的根类型。只有要遍历多条路径
+/// 的调用方（采集器 example、bench）用它；测试若要缩小单态化体量（macOS 的 Apple ld
+/// 对符号名长度有断言），改用下面的 `with_root_<path>!` 只展开自己那条。
 ///
-/// 用法：`with_root!(cfg, path, target, |root, initial| { ... })`。
+/// 用法：`with_root!(cfg, path, target, |root, initial| { ... })`。`target` 不参与单态化
+/// （只决定 `Act::leaf` 的路径），留在签名里与采集器的调用口径一致。
 macro_rules! with_root {
     ($cfg:expr, $path:expr, $target:expr, |$root:ident, $initial:ident| $body:block) => {{
         let cfg: Config = $cfg;
-        assert!(cfg.w > 0, "with_root!: 宽度须为正（w = {}）", cfg.w);
-        match cfg.s {
-            8 => with_root_at!(cfg, $path, 8, |$root, $initial| $body),
-            4096 => with_root_at!(cfg, $path, 4096, |$root, $initial| $body),
-            65536 => with_root_at!(cfg, $path, 65536, |$root, $initial| $body),
-            other => panic!("with_root!: s 只支持 8/4096/65536，得 {other}"),
+        match $path {
+            Path::Legacy => with_root_legacy!(cfg, |$root, $initial| $body),
+            Path::Compat => with_root_compat!(cfg, |$root, $initial| $body),
+            Path::Fused => with_root_fused!(cfg, |$root, $initial| $body),
+            Path::Mut => with_root_mut!(cfg, |$root, $initial| $body),
         }
     }};
 }
 pub(crate) use with_root;
 
-/// [`with_root!`] 的内部件（payload 尺寸已具体）：按 `(d, path)` 展开到根类型。
-/// 随 glob 引入即可，不直接调用。
-macro_rules! with_root_at {
-    ($cfg:expr, $path:expr, $p:literal, |$root:ident, $initial:ident| $body:block) => {{
-        match ($cfg.d, $path) {
-            (1, Path::Legacy) => {
+/// 单 path 入口：只展开 `Path::Legacy` 的臂——其余路径的单态化在本调用点不存在。
+/// `$cfg` 须是 `Config` 的 place 表达式（体内按 `$cfg.d` / `$cfg.o` 多次读取）；
+/// `w > 0` 与 `d`/`s` 的界与 [`with_root!`] 一致。
+macro_rules! with_root_legacy {
+    ($cfg:expr, |$root:ident, $initial:ident| $body:block) => {
+        with_root_by_size!(with_root_at_legacy, $cfg, |$root, $initial| $body)
+    };
+}
+pub(crate) use with_root_legacy;
+
+/// 单 path 入口：只展开 `Path::Compat` 的臂——其余路径的单态化在本调用点不存在。
+/// `$cfg` 须是 `Config` 的 place 表达式（体内按 `$cfg.d` / `$cfg.o` 多次读取）；
+/// `w > 0` 与 `d`/`s` 的界与 [`with_root!`] 一致。
+macro_rules! with_root_compat {
+    ($cfg:expr, |$root:ident, $initial:ident| $body:block) => {
+        with_root_by_size!(with_root_at_compat, $cfg, |$root, $initial| $body)
+    };
+}
+pub(crate) use with_root_compat;
+
+/// 单 path 入口：只展开 `Path::Fused` 的臂——其余路径的单态化在本调用点不存在。
+/// `$cfg` 须是 `Config` 的 place 表达式（体内按 `$cfg.d` / `$cfg.o` 多次读取）；
+/// `w > 0` 与 `d`/`s` 的界与 [`with_root!`] 一致。
+macro_rules! with_root_fused {
+    ($cfg:expr, |$root:ident, $initial:ident| $body:block) => {
+        with_root_by_size!(with_root_at_fused, $cfg, |$root, $initial| $body)
+    };
+}
+pub(crate) use with_root_fused;
+
+/// 单 path 入口：只展开 `Path::Mut` 的臂——其余路径的单态化在本调用点不存在。
+/// `$cfg` 须是 `Config` 的 place 表达式（体内按 `$cfg.d` / `$cfg.o` 多次读取）；
+/// `w > 0` 与 `d`/`s` 的界与 [`with_root!`] 一致。
+macro_rules! with_root_mut {
+    ($cfg:expr, |$root:ident, $initial:ident| $body:block) => {
+        with_root_by_size!(with_root_at_mut, $cfg, |$root, $initial| $body)
+    };
+}
+pub(crate) use with_root_mut;
+
+/// [`with_root!`] 族的 `s` 分发件（payload 尺寸在类型里，必须是字面量）。
+macro_rules! with_root_by_size {
+    ($at:ident, $cfg:expr, |$root:ident, $initial:ident| $body:block) => {{
+        let cfg: Config = $cfg;
+        assert!(cfg.w > 0, "with_root!: 宽度须为正（w = {}）", cfg.w);
+        match cfg.s {
+            8 => $at!(cfg, 8, |$root, $initial| $body),
+            4096 => $at!(cfg, 4096, |$root, $initial| $body),
+            65536 => $at!(cfg, 65536, |$root, $initial| $body),
+            other => panic!("with_root!: s 只支持 8/4096/65536，得 {other}"),
+        }
+    }};
+}
+pub(crate) use with_root_by_size;
+
+/// `Path::Legacy` 的 `(d, payload)` 臂（`d` 只 1/2/4；越界在入口 panic）。
+macro_rules! with_root_at_legacy {
+    ($cfg:expr, $p:literal, |$root:ident, $initial:ident| $body:block) => {{
+        match $cfg.d {
+            1 => {
                 let $root = LegacyNode::<_, $p>::new($cfg, 0, LeafFx::new($cfg.o));
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
             }
-            (1, Path::Compat) => {
-                let $root = CompatNode::<_, $p>::new($cfg, 0, LeafFx::new($cfg.o));
-                let $initial = ::skeleton::Reducer::initial(&$root);
-                $body
-            }
-            (1, Path::Fused) => {
-                let $root = FusedRoot::<_, $p>::new($cfg, LeafFx::new($cfg.o));
-                let $initial = ::skeleton::Reducer::initial(&$root);
-                $body
-            }
-            (1, Path::Mut) => {
-                let $root = MutRoot::<_, $p>::new(
-                    $cfg,
-                    ::skeleton_infra::compose_mut::BufferedMut::new(LeafFx::new($cfg.o)),
-                );
-                let $initial = ::skeleton::Reducer::initial(&$root);
-                $body
-            }
-            (2, Path::Legacy) => {
+            2 => {
                 let $root = LegacyNode::<_, $p>::new(
                     $cfg,
                     0,
@@ -767,36 +837,7 @@ macro_rules! with_root_at {
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
             }
-            (2, Path::Compat) => {
-                let $root = CompatNode::<_, $p>::new(
-                    $cfg,
-                    0,
-                    CompatNode::<_, $p>::new($cfg, 1, LeafFx::new($cfg.o)),
-                );
-                let $initial = ::skeleton::Reducer::initial(&$root);
-                $body
-            }
-            (2, Path::Fused) => {
-                let $root = FusedRoot::<_, $p>::new(
-                    $cfg,
-                    FusedNode::<_, $p>::new($cfg, 1, LeafFx::new($cfg.o)),
-                );
-                let $initial = ::skeleton::Reducer::initial(&$root);
-                $body
-            }
-            (2, Path::Mut) => {
-                let $root = MutRoot::<_, $p>::new(
-                    $cfg,
-                    MutNode::<_, $p>::new(
-                        $cfg,
-                        1,
-                        ::skeleton_infra::compose_mut::BufferedMut::new(LeafFx::new($cfg.o)),
-                    ),
-                );
-                let $initial = ::skeleton::Reducer::initial(&$root);
-                $body
-            }
-            (4, Path::Legacy) => {
+            4 => {
                 let $root = LegacyNode::<_, $p>::new(
                     $cfg,
                     0,
@@ -813,7 +854,31 @@ macro_rules! with_root_at {
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
             }
-            (4, Path::Compat) => {
+            d => panic!("with_root!: d 只支持 1/2/4，得 {d}"),
+        }
+    }};
+}
+pub(crate) use with_root_at_legacy;
+
+/// `Path::Compat` 的 `(d, payload)` 臂（`d` 只 1/2/4；越界在入口 panic）。
+macro_rules! with_root_at_compat {
+    ($cfg:expr, $p:literal, |$root:ident, $initial:ident| $body:block) => {{
+        match $cfg.d {
+            1 => {
+                let $root = CompatNode::<_, $p>::new($cfg, 0, LeafFx::new($cfg.o));
+                let $initial = ::skeleton::Reducer::initial(&$root);
+                $body
+            }
+            2 => {
+                let $root = CompatNode::<_, $p>::new(
+                    $cfg,
+                    0,
+                    CompatNode::<_, $p>::new($cfg, 1, LeafFx::new($cfg.o)),
+                );
+                let $initial = ::skeleton::Reducer::initial(&$root);
+                $body
+            }
+            4 => {
                 let $root = CompatNode::<_, $p>::new(
                     $cfg,
                     0,
@@ -830,7 +895,30 @@ macro_rules! with_root_at {
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
             }
-            (4, Path::Fused) => {
+            d => panic!("with_root!: d 只支持 1/2/4，得 {d}"),
+        }
+    }};
+}
+pub(crate) use with_root_at_compat;
+
+/// `Path::Fused` 的 `(d, payload)` 臂（`d` 只 1/2/4；越界在入口 panic）。
+macro_rules! with_root_at_fused {
+    ($cfg:expr, $p:literal, |$root:ident, $initial:ident| $body:block) => {{
+        match $cfg.d {
+            1 => {
+                let $root = FusedRoot::<_, $p>::new($cfg, LeafFx::new($cfg.o));
+                let $initial = ::skeleton::Reducer::initial(&$root);
+                $body
+            }
+            2 => {
+                let $root = FusedRoot::<_, $p>::new(
+                    $cfg,
+                    FusedNode::<_, $p>::new($cfg, 1, LeafFx::new($cfg.o)),
+                );
+                let $initial = ::skeleton::Reducer::initial(&$root);
+                $body
+            }
+            4 => {
                 let $root = FusedRoot::<_, $p>::new(
                     $cfg,
                     FusedNode::<_, $p>::new(
@@ -846,7 +934,37 @@ macro_rules! with_root_at {
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
             }
-            (4, Path::Mut) => {
+            d => panic!("with_root!: d 只支持 1/2/4，得 {d}"),
+        }
+    }};
+}
+pub(crate) use with_root_at_fused;
+
+/// `Path::Mut` 的 `(d, payload)` 臂（`d` 只 1/2/4；越界在入口 panic）。
+macro_rules! with_root_at_mut {
+    ($cfg:expr, $p:literal, |$root:ident, $initial:ident| $body:block) => {{
+        match $cfg.d {
+            1 => {
+                let $root = MutRoot::<_, $p>::new(
+                    $cfg,
+                    ::skeleton_infra::compose_mut::BufferedMut::new(LeafFx::new($cfg.o)),
+                );
+                let $initial = ::skeleton::Reducer::initial(&$root);
+                $body
+            }
+            2 => {
+                let $root = MutRoot::<_, $p>::new(
+                    $cfg,
+                    MutNode::<_, $p>::new(
+                        $cfg,
+                        1,
+                        ::skeleton_infra::compose_mut::BufferedMut::new(LeafFx::new($cfg.o)),
+                    ),
+                );
+                let $initial = ::skeleton::Reducer::initial(&$root);
+                $body
+            }
+            4 => {
                 let $root = MutRoot::<_, $p>::new(
                     $cfg,
                     MutNode::<_, $p>::new(
@@ -868,11 +986,11 @@ macro_rules! with_root_at {
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
             }
-            (d, _) => panic!("with_root!: d 只支持 1/2/4，得 {d}"),
+            d => panic!("with_root!: d 只支持 1/2/4，得 {d}"),
         }
     }};
 }
-pub(crate) use with_root_at;
+pub(crate) use with_root_at_mut;
 
 // ── staging 三计数器（判据#2：条数级高水位 / reserve 触发次数 / 字节数）────────────
 //
@@ -984,24 +1102,70 @@ pub mod staging {
         })
     }
 
-    /// 一拍后在途效果条数（不走账本 ⇒ 可与并行测试共存）。
+    /// 一拍后在途效果条数（不走账本 ⇒ 可与并行测试共存）。运行时分派版给采集器 example
+    /// 用（它按路径遍历）；测试改用 `staged_items_<path>`——未用路径不产生单态化
+    /// （macOS 的 Apple ld 对符号名长度有断言）。
     pub fn staged_items(cfg: Config, path: Path, target: Target) -> usize {
-        with_root!(cfg, path, target, |root, initial| {
-            let mut out: EffectBuf<Act, Op> = EffectBuf::new();
-            let _next = Reducer::reduce(&root, &initial, Act::leaf(cfg, target), &mut out);
-            out.len()
-        })
+        match path {
+            Path::Legacy => staged_items_legacy(cfg, target),
+            Path::Compat => staged_items_compat(cfg, target),
+            Path::Fused => staged_items_fused(cfg, target),
+            Path::Mut => staged_items_mut(cfg, target),
+        }
     }
 
-    /// 跑一拍并取三计数器（拍首清零 → reduce → 拍末取账；建树动作不在账内）。
+    /// 跑一拍并取三计数器（拍首清零 → reduce → 拍末取账；建树动作不在账内）。运行时分派版。
     pub fn staging_profile(cfg: Config, path: Path, target: Target) -> Staging {
-        reset();
-        with_root!(cfg, path, target, |root, initial| {
-            let mut out: EffectBuf<Act, Op> = EffectBuf::new();
-            let _next = Reducer::reduce(&root, &initial, Act::leaf(cfg, target), &mut out);
-            note_live(out.len());
-            take()
-        })
+        match path {
+            Path::Legacy => staging_profile_legacy(cfg, target),
+            Path::Compat => staging_profile_compat(cfg, target),
+            Path::Fused => staging_profile_fused(cfg, target),
+            Path::Mut => staging_profile_mut(cfg, target),
+        }
+    }
+
+    fn staged_items_body<R>(cfg: Config, target: Target, root: &R, initial: R::State) -> usize
+    where
+        R: Reducer<Action = Act, Op = Op>,
+    {
+        let mut out: EffectBuf<Act, Op> = EffectBuf::new();
+        let _next = Reducer::reduce(root, &initial, Act::leaf(cfg, target), &mut out);
+        out.len()
+    }
+
+    fn staging_profile_body<R>(cfg: Config, target: Target, root: &R, initial: R::State)
+    where
+        R: Reducer<Action = Act, Op = Op>,
+    {
+        let mut out: EffectBuf<Act, Op> = EffectBuf::new();
+        let _next = Reducer::reduce(root, &initial, Act::leaf(cfg, target), &mut out);
+        note_live(out.len());
+    }
+
+    /// 单 path 版（测试用）：只展开该 path 的根类型。
+    macro_rules! staging_per_path {
+        ($(($items:ident, $profile:ident, $with_root:ident)),* $(,)?) => {$(
+            pub fn $items(cfg: Config, target: Target) -> usize {
+                $with_root!(cfg, |root, initial| {
+                    staged_items_body(cfg, target, &root, initial)
+                })
+            }
+
+            pub fn $profile(cfg: Config, target: Target) -> Staging {
+                reset();
+                $with_root!(cfg, |root, initial| {
+                    staging_profile_body(cfg, target, &root, initial)
+                });
+                take()
+            }
+        )*};
+    }
+
+    staging_per_path! {
+        (staged_items_legacy, staging_profile_legacy, with_root_legacy),
+        (staged_items_compat, staging_profile_compat, with_root_compat),
+        (staged_items_fused, staging_profile_fused, with_root_fused),
+        (staged_items_mut, staging_profile_mut, with_root_mut),
     }
 }
 
@@ -1010,11 +1174,33 @@ pub mod staging {
 #[cfg(all(test, feature = "testing"))]
 #[allow(unused_imports)]
 mod staging_tests {
-    use super::staging::{Staging, set_tracking, staged_items, staging_profile};
+    use super::staging::{
+        Staging, set_tracking, staged_items_compat, staged_items_fused, staged_items_legacy,
+        staging_profile_compat, staging_profile_fused, staging_profile_legacy,
+    };
     use super::*;
     use std::collections::BTreeSet;
 
     const PATHS: [Path; 3] = [Path::Legacy, Path::Compat, Path::Fused];
+
+    /// 三路径取样口（`PATHS` 不含 Mut）：逐 path 调单态版，未用路径不展开。
+    fn staged_items(cfg: Config, path: Path, target: Target) -> usize {
+        match path {
+            Path::Legacy => staged_items_legacy(cfg, target),
+            Path::Compat => staged_items_compat(cfg, target),
+            Path::Fused => staged_items_fused(cfg, target),
+            Path::Mut => unreachable!("`PATHS` 只有三路径"),
+        }
+    }
+
+    fn staging_profile(cfg: Config, path: Path, target: Target) -> Staging {
+        match path {
+            Path::Legacy => staging_profile_legacy(cfg, target),
+            Path::Compat => staging_profile_compat(cfg, target),
+            Path::Fused => staging_profile_fused(cfg, target),
+            Path::Mut => unreachable!("`PATHS` 只有三路径"),
+        }
+    }
 
     /// 全格覆盖：135 格名唯一、9 个 (d,w) 组合齐全，且每格三路径的在途条数都等于
     /// 闭式 `o·f^d`（宏臂对 (d,w) 全覆盖的证据：没有 w 维度上的分支）。
