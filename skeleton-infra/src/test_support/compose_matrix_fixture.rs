@@ -711,16 +711,12 @@ impl<F> HoistedFused<F> {
     }
 }
 
-impl<F> Reducer for HoistedFused<F>
+impl<F> HoistedFused<F>
 where
     F: FragmentInto<Action = Act, Op = Op> + RouteMissCounter,
     F::State: TreeState,
 {
-    type State = F::State;
-    type Action = Act;
-    type Op = Op;
-
-    fn initial(&self) -> Self::State {
+    fn initial_state(&self) -> F::State {
         let state = F::State::empty(self.w);
         assert!(
             state.deep_size() <= MAX_DEEP_SIZE,
@@ -731,12 +727,10 @@ where
         state
     }
 
-    fn reduce(
-        &self,
-        state: &Self::State,
-        action: Act,
-        out: &mut EffectBuf<Act, Op>,
-    ) -> Self::State {
+    fn reduce_to<S>(&self, state: &F::State, action: Act, out: &mut S) -> F::State
+    where
+        S: EffectSink<Effect<Act, Op>>,
+    {
         for fragment in &self.fragments {
             let misses_before = fragment.route_misses();
             let next = FragmentInto::reduce_into(fragment, state, action, out);
@@ -748,6 +742,46 @@ where
             "hoisted fused path[{}] = {} 越界（w = {}）",
             self.k, action.path[self.k], self.w
         )
+    }
+}
+
+impl<F> FragmentInto for HoistedFused<F>
+where
+    F: FragmentInto<Action = Act, Op = Op> + RouteMissCounter,
+    F::State: TreeState,
+{
+    type State = F::State;
+    type Action = Act;
+    type Op = Op;
+
+    fn reduce_into<S>(&self, state: &Self::State, action: Act, out: &mut S) -> Self::State
+    where
+        S: EffectSink<Effect<Act, Op>>,
+    {
+        self.reduce_to(state, action, out)
+    }
+}
+
+impl<F> Reducer for HoistedFused<F>
+where
+    F: FragmentInto<Action = Act, Op = Op> + RouteMissCounter,
+    F::State: TreeState,
+{
+    type State = F::State;
+    type Action = Act;
+    type Op = Op;
+
+    fn initial(&self) -> Self::State {
+        self.initial_state()
+    }
+
+    fn reduce(
+        &self,
+        state: &Self::State,
+        action: Act,
+        out: &mut EffectBuf<Act, Op>,
+    ) -> Self::State {
+        self.reduce_to(state, action, out)
     }
 }
 
