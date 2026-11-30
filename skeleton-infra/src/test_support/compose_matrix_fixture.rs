@@ -662,11 +662,11 @@ impl<F> HoistedCompat<F> {
         impl Fragment<State = Node<C::State, P>, Action = Act, Op = Op> + RouteMissCounter,
     >
     where
-        C: Reducer<Action = Act, Op = Op> + Copy + 'static,
+        C: Fragment<Action = Act, Op = Op> + Clone + 'static,
         C::State: TreeState,
     {
         let fragments = (0..cfg.w)
-            .map(|i| make_compat_fragment::<C, P>(cfg, k, i, child))
+            .map(|i| make_compat_fragment::<C, P>(cfg, k, i, child.clone()))
             .collect();
         HoistedCompat {
             fragments,
@@ -757,11 +757,11 @@ impl<F> HoistedFused<F> {
         impl FragmentInto<State = Node<C::State, P>, Action = Act, Op = Op> + RouteMissCounter,
     >
     where
-        C: FragmentInto<Action = Act, Op = Op> + Copy + 'static,
+        C: FragmentInto<Action = Act, Op = Op> + Clone + 'static,
         C::State: TreeState,
     {
         let fragments = (0..cfg.w)
-            .map(|i| make_fused_fragment::<C, P>(cfg, k, i, child))
+            .map(|i| make_fused_fragment::<C, P>(cfg, k, i, child.clone()))
             .collect();
         HoistedFused {
             fragments,
