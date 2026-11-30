@@ -32,7 +32,7 @@ use std::mem::size_of;
 use std::sync::Arc;
 
 use skeleton::{Effect, EffectBuf, EffectId, EffectSink, Fragment, FragmentInto, Reducer};
-use skeleton_infra::compose::{Combine, CombineInto, combine, combine_into};
+use skeleton_infra::compose::{combine, combine_into};
 
 /// 根状态深尺寸上限（含堆上子树）：超配组合在 `initial` 即挡，不进测量。
 pub const MAX_DEEP_SIZE: usize = 16 << 20;
@@ -633,7 +633,7 @@ impl<F> HoistedCompat<F> {
         k: usize,
         child: C,
     ) -> HoistedCompat<
-        impl Fragment<State = Node<C::State, P>, Action = Act, Op = Op> + RouteMissCounter,
+        impl Fragment<State = Node<C::State, P>, Action = Act, Op = Op>,
     >
     where
         C: Fragment<Action = Act, Op = Op> + Clone + 'static,
@@ -652,7 +652,7 @@ impl<F> HoistedCompat<F> {
 
 impl<F> Reducer for HoistedCompat<F>
 where
-    F: Fragment<Action = Act, Op = Op> + RouteMissCounter,
+    F: Fragment<Action = Act, Op = Op>,
     F::State: TreeState,
 {
     type State = F::State;
@@ -695,7 +695,7 @@ fn make_fused_fragment<C, const P: usize>(
     k: usize,
     i: usize,
     child: C,
-) -> impl FragmentInto<State = Node<C::State, P>, Action = Act, Op = Op> + RouteMissCounter
+) -> impl FragmentInto<State = Node<C::State, P>, Action = Act, Op = Op>
 where
     C: FragmentInto<Action = Act, Op = Op> + Clone + 'static,
     C::State: TreeState,
@@ -727,7 +727,7 @@ impl<F> HoistedFused<F> {
         k: usize,
         child: C,
     ) -> HoistedFused<
-        impl FragmentInto<State = Node<C::State, P>, Action = Act, Op = Op> + RouteMissCounter,
+        impl FragmentInto<State = Node<C::State, P>, Action = Act, Op = Op>,
     >
     where
         C: FragmentInto<Action = Act, Op = Op> + Clone + 'static,
@@ -746,7 +746,7 @@ impl<F> HoistedFused<F> {
 
 impl<F> HoistedFused<F>
 where
-    F: FragmentInto<Action = Act, Op = Op> + RouteMissCounter,
+    F: FragmentInto<Action = Act, Op = Op>,
     F::State: TreeState,
 {
     fn initial_state(&self) -> F::State {
@@ -779,7 +779,7 @@ where
 
 impl<F> FragmentInto for HoistedFused<F>
 where
-    F: FragmentInto<Action = Act, Op = Op> + RouteMissCounter,
+    F: FragmentInto<Action = Act, Op = Op>,
     F::State: TreeState,
 {
     type State = F::State;
@@ -796,7 +796,7 @@ where
 
 impl<F> Reducer for HoistedFused<F>
 where
-    F: FragmentInto<Action = Act, Op = Op> + RouteMissCounter,
+    F: FragmentInto<Action = Act, Op = Op>,
     F::State: TreeState,
 {
     type State = F::State;
