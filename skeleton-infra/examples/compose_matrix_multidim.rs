@@ -47,7 +47,13 @@ const WARM: u64 = 1000;
 /// clones / alloc 阶段的稳态拍数。
 const STEADY: u64 = 100;
 
-const PATHS: [Path; 3] = [Path::Legacy, Path::Compat, Path::Fused];
+const PATHS: [Path; 5] = [
+    Path::Legacy,
+    Path::Compat,
+    Path::Fused,
+    Path::CompatHoisted,
+    Path::FusedHoisted,
+];
 const LAYERS: [Layer; 2] = [Layer::ReduceOnly, Layer::Dispatch];
 
 const USAGE: &str = "用法: compose_matrix_multidim <timing|clones|alloc> \
@@ -259,6 +265,8 @@ fn path_name(path: Path) -> &'static str {
         Path::Legacy => "legacy",
         Path::Compat => "compat",
         Path::Fused => "fused",
+        Path::CompatHoisted => "compat_hoisted",
+        Path::FusedHoisted => "fused_hoisted",
     }
 }
 
@@ -290,10 +298,11 @@ fn run_timing(opts: &Opts) {
         for cfg in &opts.configs {
             println!("\n### config={}", cfg.name());
             for layer in LAYERS {
-                let (pooled, compat_ratio, fused_ratio) =
+                verify_fixture_equivalence(*cfg, target);
+                let (pooled, ratios) =
                     timing_samples(*cfg, target, layer, opts.rounds, opts.samples, opts.batch);
                 print_tail_table(layer, pooled);
-                print_paired_table(layer, &compat_ratio, &fused_ratio);
+                print_paired_table(layer, &ratios);
             }
         }
     }
@@ -307,28 +316,51 @@ fn timing_samples(
     rounds: usize,
     samples: usize,
     batch: u64,
-) -> ([Vec<f64>; 3], Vec<f64>, Vec<f64>) {
-    let mut pooled: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    for v in pooled.iter_mut() {
-        v.reserve(rounds * samples);
-    }
-    let mut compat_ratio = Vec::with_capacity(rounds);
-    let mut fused_ratio = Vec::with_capacity(rounds);
+) -> ([Vec<f64>; 5], Vec<Vec<f64>>) {
+    let mut pooled: [Vec<f64>; 5] = std::array::from_fn(|_| Vec::with_capacity(rounds * samples));
+    let mut ratios: Vec<Vec<f64>> = (1..PATHS.len())
+        .map(|_| Vec::with_capacity(rounds))
+        .collect();
     for round in 0..rounds {
-        let start = round % 3;
-        let mut this_round: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-        for step in 0..3 {
-            let idx = (start + step) % 3;
+        let start = round % PATHS.len();
+        let mut this_round: [Vec<f64>; 5] = std::array::from_fn(|_| Vec::new());
+        for step in 0..PATHS.len() {
+            let idx = (start + step) % PATHS.len();
             this_round[idx] = access_samples(cfg, PATHS[idx], target, layer, samples, batch);
         }
         let legacy_median = median(&this_round[0]);
-        compat_ratio.push(median(&this_round[1]) / legacy_median);
-        fused_ratio.push(median(&this_round[2]) / legacy_median);
+        for idx in 1..PATHS.len() {
+            ratios[idx - 1].push(median(&this_round[idx]) / legacy_median);
+        }
         for (dst, src) in pooled.iter_mut().zip(&this_round) {
             dst.extend_from_slice(src);
         }
     }
-    (pooled, compat_ratio, fused_ratio)
+    (pooled, ratios)
+}
+
+/// 对每个目标验证五臂的状态结构与效果序列完全一致；该检查在计时区间外执行。
+fn equivalence_sample(
+    cfg: Config,
+    path: Path,
+    target: Target,
+) -> (Vec<u64>, Vec<(skeleton::EffectId, Op)>, usize) {
+    with_root!(cfg, path, target, |root, initial| {
+        let mut out = EffectBuf::<Act, Op>::new();
+        let next = Reducer::reduce(&root, &initial, Act::leaf(cfg, target), &mut out);
+        let effects = drain(&mut out);
+        (next.leaf_counts(), effects, next.deep_size())
+    })
+}
+
+fn verify_fixture_equivalence(cfg: Config, target: Target) {
+    let baseline = equivalence_sample(cfg, Path::Legacy, target);
+    for path in PATHS.iter().copied().skip(1) {
+        let candidate = equivalence_sample(cfg, path, target);
+        assert_eq!(candidate.0, baseline.0, "{} state leaves differ from legacy", path_name(path));
+        assert_eq!(candidate.1, baseline.1, "{} effect sequence differs from legacy", path_name(path));
+        assert_eq!(candidate.2, baseline.2, "{} deep state size differs from legacy", path_name(path));
+    }
 }
 
 /// 一次访问：新建 root（dispatch 层再新建 store），预热后取 S 个批次样本（ns/拍）。
@@ -395,7 +427,7 @@ fn access_samples(
     })
 }
 
-fn print_tail_table(layer: Layer, mut pooled: [Vec<f64>; 3]) {
+fn print_tail_table(layer: Layer, mut pooled: [Vec<f64>; 5]) {
     println!("\n#### {} · 尾延迟（ns/拍，最近秩；n = R·S）", layer.name());
     println!("| 路径 | n | p50 | p99 | p999 |");
     println!("|---|---|---|---|---|");
@@ -413,15 +445,16 @@ fn print_tail_table(layer: Layer, mut pooled: [Vec<f64>; 3]) {
     }
 }
 
-fn print_paired_table(layer: Layer, compat_ratio: &[f64], fused_ratio: &[f64]) {
+fn print_paired_table(layer: Layer, ratios: &[Vec<f64>]) {
     println!(
         "\n#### {} · 配对（逐轮 S 样本中位数之比；方向无关判据）",
         layer.name()
     );
     println!("| 配对 | 中位 | p25 | p75 | 同号轮/总 | 判定 |");
     println!("|---|---|---|---|---|---|");
-    print_pair_row("compat/legacy", compat_ratio);
-    print_pair_row("fused/legacy", fused_ratio);
+    for (idx, path) in PATHS.iter().enumerate().skip(1) {
+        print_pair_row(&format!("{}/legacy", path_name(*path)), &ratios[idx - 1]);
+    }
 }
 
 fn print_pair_row(name: &str, ratios: &[f64]) {
