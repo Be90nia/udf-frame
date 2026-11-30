@@ -117,7 +117,7 @@ humantime = "2"
 [[bench]]
 name = "infra"
 harness = false
-required-features = ["tokio", "journal", "memgov", "testing", "pool", "view"]
+required-features = ["tokio", "journal", "memgov", "testing", "pool", "view", "compose"]
 
 [lints.clippy]
 await_holding_lock = "deny"
@@ -253,6 +253,13 @@ required-features = ["runtime"]
 [[example]]
 name = "perf_batchc"
 required-features = ["compose", "tracing", "log-fs"]
+
+# 组合矩阵多维采集器（issue#238 P0 可归因基线：三路径 × 筛选配置 × 两观察层的
+# 配对交错计时/尾延迟、clone 计数、分配计量；沿 perf_batchc 纯计时口径——仅开 memgov
+# 时装计数分配器，计时与分配计量分两次构建、分开跑）。
+[[example]]
+name = "compose_matrix_multidim"
+required-features = ["compose"]
 
 # log 文件落盘多维实测采集器（①分配事件逐路径 counting allocator 实证（行写入/
 # 换日首开/格式化）②ns 锚+吞吐③1/2/4/8 竞争曲线⑤p50/p99/p99.9；⑥⑦结构性 n/a

@@ -22,6 +22,10 @@
 //! 矩阵（baseline / contention / bounded / slow reducer / causal feedback）与
 //! 装置纪律见下方该节头注。
 //!
+//! 组合矩阵臂（issue#238 P0）一组 `effect_compose_matrix`：13 配置 ×
+//! {reduce_only, dispatch} × 三路径 = 78 臂——口径见下方该节头注；三路径依赖
+//! `compose` 域，由本 bench target 的 required-features 保证。
+//!
 //! 跑法（required-features 并集，见 Cargo.toml）：
 //! `cargo bench -p udf-skeleton-infra --all-features --bench infra`
 
@@ -50,6 +54,10 @@ use skeleton_infra::view::{
     VecBacking, ViewBridge,
 };
 use skeleton_infra::{Journal, JournalError, JsonlJournal};
+
+// 组合矩阵共享夹具（本 bench target 的 required-features 含 compose，故无 feature 门控）。
+#[path = "../src/test_support/compose_matrix_fixture.rs"]
+mod compose_matrix_fixture;
 
 // 分配面计量前提：CountingAllocator 必须是本二进制的全局分配器，否则
 // live_*/total_* 恒 0（预算闸与 churn 表全部失真）。
@@ -2153,6 +2161,76 @@ fn effect_compose_forms(c: &mut Criterion) {
     group.finish();
 }
 
+// ---- effect_compose_matrix：三路径 × 两观察层 × 13 配置（issue#238 P0）----
+//
+// 三路径同夹具（`src/test_support/compose_matrix_fixture.rs`）：
+// `legacy` = 手写路由 + 每层子缓冲 pop/push；`compat` = `combine` + 子缓冲；
+// `fused` = `combine_into` 直写根 sink（无中间缓冲/分配/搬运）。
+// 两观察层：`reduce_only` 只计纯 `Reducer::reduce`；`dispatch` 走
+// `SyncStore::dispatch` 端到端（含运行时队列与效果执行）。
+// target 固定 `Target::First`（零 miss）；各配置内三路径相邻计时以压漂移。
+// 本组沿用 bench 二进制既有 `CountingAllocator` 全局分配器，与既有臂同条件。
+fn effect_compose_matrix(c: &mut Criterion) {
+    use compose_matrix_fixture::*;
+
+    /// 矩阵臂解释器：只吞效果（夹具的 `Run` 无副作用）。
+    struct MatrixFx;
+
+    impl skeleton::EffectRuntime<Act, Op> for MatrixFx {
+        fn run(&mut self, _effect: Effect<Act, Op>, _back: &skeleton::ActionSender<Act>) {}
+    }
+
+    let mut group = c.benchmark_group("effect_compose_matrix");
+    group
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(2))
+        .sample_size(50);
+    for cfg in Config::SCREENING {
+        for layer in ["reduce_only", "dispatch"] {
+            for (path, path_name) in [
+                (Path::Legacy, "legacy"),
+                (Path::Compat, "compat"),
+                (Path::Fused, "fused"),
+            ] {
+                let id = format!("{layer}/{path_name}/{}", cfg.name());
+                match layer {
+                    "reduce_only" => with_root!(cfg, path, Target::First, |root, initial| {
+                        let act = Act::leaf(cfg, Target::First);
+                        let mut out = EffectBuf::<Act, Op>::new();
+                        let mut state = initial;
+                        for _ in 0..100 {
+                            state = Reducer::reduce(&root, &state, act, &mut out);
+                            out.clear();
+                        }
+                        group.bench_function(id, |b| {
+                            b.iter(|| {
+                                state = Reducer::reduce(
+                                    &root,
+                                    black_box(&state),
+                                    black_box(act),
+                                    &mut out,
+                                );
+                                out.clear();
+                                black_box(&state);
+                            })
+                        });
+                    }),
+                    _ => with_root!(cfg, path, Target::First, |root, _initial| {
+                        let act = Act::leaf(cfg, Target::First);
+                        let store = SyncStore::new(root, MatrixFx);
+                        for _ in 0..1000 {
+                            store.dispatch(act);
+                        }
+                        group.bench_function(id, |b| b.iter(|| store.dispatch(black_box(act))));
+                        store.close();
+                    }),
+                }
+            }
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     fxscope_spawn_join,
@@ -2161,6 +2239,7 @@ criterion_group!(
     effect_batch_forward,
     effect_push_forms,
     effect_compose_forms,
+    effect_compose_matrix,
     dispatch_per_beat,
     notify_dispatch,
     object_pool_acquire_drop,
