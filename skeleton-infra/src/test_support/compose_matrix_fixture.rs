@@ -29,7 +29,6 @@
 
 use std::cell::Cell;
 use std::mem::size_of;
-use std::sync::Arc;
 
 use skeleton::{Effect, EffectBuf, EffectId, EffectSink, Fragment, FragmentInto, Reducer};
 use skeleton_infra::compose::{combine, combine_into};
@@ -543,55 +542,6 @@ where
     }
 }
 
-/// 共享已构造的嵌套分片：只在 fixture 装配时增加一次 Arc，采样热路径不 clone Arc。
-pub struct SharedFragment<T>(Arc<T>);
-
-impl<T> SharedFragment<T> {
-    pub fn new(fragment: T) -> Self {
-        Self(Arc::new(fragment))
-    }
-}
-
-impl<T> Clone for SharedFragment<T> {
-    fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
-    }
-}
-
-impl<T> Fragment for SharedFragment<T>
-where
-    T: Fragment,
-{
-    type State = T::State;
-    type Action = T::Action;
-    type Op = T::Op;
-
-    fn reduce(
-        &self,
-        state: &Self::State,
-        action: Self::Action,
-        out: &mut EffectBuf<Self::Action, Self::Op>,
-    ) -> Self::State {
-        self.0.reduce(state, action, out)
-    }
-}
-
-impl<T> FragmentInto for SharedFragment<T>
-where
-    T: FragmentInto,
-{
-    type State = T::State;
-    type Action = T::Action;
-    type Op = T::Op;
-
-    fn reduce_into<S>(&self, state: &Self::State, action: Self::Action, out: &mut S) -> Self::State
-    where
-        S: EffectSink<Effect<Self::Action, Self::Op>>,
-    {
-        self.0.reduce_into(state, action, out)
-    }
-}
-
 /// 单个预构造 compat 分片。闭包捕获 sibling/layer/fan-out 参数，
 /// 但组合器本身只在 hoisted_compat 中创建一次。
 fn make_compat_fragment<C, const P: usize>(
@@ -601,7 +551,7 @@ fn make_compat_fragment<C, const P: usize>(
     child: C,
 ) -> impl Fragment<State = Node<C::State, P>, Action = Act, Op = Op>
 where
-    C: Fragment<Action = Act, Op = Op> + Clone + 'static,
+    C: Fragment<Action = Act, Op = Op> + 'static,
     C::State: TreeState,
 {
     let f = cfg.f;
@@ -610,7 +560,7 @@ where
         move |s: &mut Node<C::State, P>, c: C::State| s.children[i] = c,
         std::convert::identity,
         move |a: &Act| (usize::from(a.path[k]) == i).then_some(*a),
-        child.clone(),
+        child,
         move |effect: Effect<Act, Op>, out: &mut EffectBuf<Act, Op>| {
             let (id, op) = run_parts(effect);
             for _ in 0..f {
@@ -693,7 +643,7 @@ fn make_fused_fragment<C, const P: usize>(
     child: C,
 ) -> impl FragmentInto<State = Node<C::State, P>, Action = Act, Op = Op>
 where
-    C: FragmentInto<Action = Act, Op = Op> + Clone + 'static,
+    C: FragmentInto<Action = Act, Op = Op> + 'static,
     C::State: TreeState,
 {
     let f = cfg.f;
@@ -702,7 +652,7 @@ where
         move |s: &mut Node<C::State, P>, c: C::State| s.children[i] = c,
         std::convert::identity,
         move |a: &Act| (usize::from(a.path[k]) == i).then_some(*a),
-        child.clone(),
+        child,
         move |effect: Effect<Act, Op>| {
             let (id, op) = run_parts(effect);
             (0..f).map(move |_| Effect::Run { id, op })
@@ -860,12 +810,12 @@ macro_rules! with_root_at {
                 $body
             }
             (1, Path::CompatHoisted) => {
-                let $root = hoisted_compat::<_, $p>($cfg, 0, LeafFx::new($cfg.o));
+                let $root = hoisted_compat::<_, _, $p>($cfg, 0, || LeafFx::new($cfg.o));
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
             }
             (1, Path::FusedHoisted) => {
-                let $root = hoisted_fused::<_, $p>($cfg, 0, LeafFx::new($cfg.o));
+                let $root = hoisted_fused::<_, _, $p>($cfg, 0, || LeafFx::new($cfg.o));
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
             }
@@ -899,7 +849,7 @@ macro_rules! with_root_at {
                 let $root = hoisted_compat::<_, $p>(
                     $cfg,
                     0,
-                    SharedFragment::new(hoisted_compat::<_, $p>($cfg, 1, LeafFx::new($cfg.o))),
+                    || hoisted_compat::<_, _, $p>($cfg, 1, || LeafFx::new($cfg.o)),
                 );
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
@@ -908,7 +858,7 @@ macro_rules! with_root_at {
                 let $root = hoisted_fused::<_, $p>(
                     $cfg,
                     0,
-                    SharedFragment::new(hoisted_fused::<_, $p>($cfg, 1, LeafFx::new($cfg.o))),
+                    || hoisted_fused::<_, _, $p>($cfg, 1, || LeafFx::new($cfg.o)),
                 );
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
