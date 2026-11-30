@@ -593,7 +593,7 @@ where
 }
 
 /// 单个预构造 compat 分片。闭包捕获 sibling/layer/fan-out 参数，
-/// 但组合器本身只在 HoistedCompat::new 中创建一次。
+/// 但组合器本身只在 HoistedCompat::<_>::new 中创建一次。
 fn make_compat_fragment<C, const P: usize>(
     cfg: Config,
     k: usize,
@@ -864,12 +864,12 @@ macro_rules! with_root_at {
                 $body
             }
             (1, Path::CompatHoisted) => {
-                let $root = HoistedCompat::new::<_, $p>($cfg, 0, LeafFx::new($cfg.o));
+                let $root = HoistedCompat::<_>::new::<_, $p>($cfg, 0, LeafFx::new($cfg.o));
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
             }
             (1, Path::FusedHoisted) => {
-                let $root = HoistedFused::new::<_, $p>($cfg, 0, LeafFx::new($cfg.o));
+                let $root = HoistedFused::<_>::new::<_, $p>($cfg, 0, LeafFx::new($cfg.o));
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
             }
@@ -900,19 +900,19 @@ macro_rules! with_root_at {
                 $body
             }
             (2, Path::CompatHoisted) => {
-                let $root = HoistedCompat::new::<_, $p>(
+                let $root = HoistedCompat::<_>::new::<_, $p>(
                     $cfg,
                     0,
-                    SharedFragment::new(HoistedCompat::new::<_, $p>($cfg, 1, LeafFx::new($cfg.o))),
+                    SharedFragment::new(HoistedCompat::<_>::new::<_, $p>($cfg, 1, LeafFx::new($cfg.o))),
                 );
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
             }
             (2, Path::FusedHoisted) => {
-                let $root = HoistedFused::new::<_, $p>(
+                let $root = HoistedFused::<_>::new::<_, $p>(
                     $cfg,
                     0,
-                    SharedFragment::new(HoistedFused::new::<_, $p>($cfg, 1, LeafFx::new($cfg.o))),
+                    SharedFragment::new(HoistedFused::<_>::new::<_, $p>($cfg, 1, LeafFx::new($cfg.o))),
                 );
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
@@ -968,16 +968,16 @@ macro_rules! with_root_at {
                 $body
             }
             (4, Path::CompatHoisted) => {
-                let $root = HoistedCompat::new::<_, $p>(
+                let $root = HoistedCompat::<_>::new::<_, $p>(
                     $cfg,
                     0,
-                    SharedFragment::new(HoistedCompat::new::<_, $p>(
+                    SharedFragment::new(HoistedCompat::<_>::new::<_, $p>(
                         $cfg,
                         1,
-                        SharedFragment::new(HoistedCompat::new::<_, $p>(
+                        SharedFragment::new(HoistedCompat::<_>::new::<_, $p>(
                             $cfg,
                             2,
-                            SharedFragment::new(HoistedCompat::new::<_, $p>(
+                            SharedFragment::new(HoistedCompat::<_>::new::<_, $p>(
                                 $cfg,
                                 3,
                                 LeafFx::new($cfg.o),
@@ -989,16 +989,16 @@ macro_rules! with_root_at {
                 $body
             }
             (4, Path::FusedHoisted) => {
-                let $root = HoistedFused::new::<_, $p>(
+                let $root = HoistedFused::<_>::new::<_, $p>(
                     $cfg,
                     0,
-                    SharedFragment::new(HoistedFused::new::<_, $p>(
+                    SharedFragment::new(HoistedFused::<_>::new::<_, $p>(
                         $cfg,
                         1,
-                        SharedFragment::new(HoistedFused::new::<_, $p>(
+                        SharedFragment::new(HoistedFused::<_>::new::<_, $p>(
                             $cfg,
                             2,
-                            SharedFragment::new(HoistedFused::new::<_, $p>(
+                            SharedFragment::new(HoistedFused::<_>::new::<_, $p>(
                                 $cfg,
                                 3,
                                 LeafFx::new($cfg.o),
