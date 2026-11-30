@@ -14,6 +14,14 @@
 //! `set_default` 挂载不动全局默认；shutdown 埋点全在调用方线程发出，无跨线程
 //! 捕获面；fx 埋点由托管任务发出——current-thread rt 下任务即在测试线程被
 //! 轮询，捕获面同线程可达。
+//!
+//! **但 callsite 的 `Interest` 是进程级缓存（并行用例红线）**：tracing 在
+//! callsite 首次发出时定死其 `Interest`——若首发落在**无订阅器**的线程上
+//! （典型形态：`register` 早于 `set_default`），缓存记成 `never`，此后任何
+//! 线程（含已挂 `set_default` 的线程）对该 callsite 的 emit 都被静默丢弃，
+//! 直到某次 `Dispatch::new` 触发全量重建。⇒ 本文件每条会**首发** shutdown
+//! 埋点的用例必须先挂订阅器再 emit（bd udf-frame-zz5x：两条 report 用例曾
+//! `register` 早于 `set_default`，偶发击穿并行邻居用例的 registry 事件）。
 
 #![cfg(feature = "log-embed")]
 
@@ -343,7 +351,6 @@ fn shutdown_registry_event_emitted_after_commit_and_unlock() {
 #[test]
 fn shutdown_report_event_emitted_after_terminal_state() {
     let c = Arc::new(ShutdownCoordinator::new());
-    c.register("only", || {}).unwrap();
     let probe = probe_for("skeleton::shutdown::report", {
         let c = Arc::clone(&c);
         move || {
@@ -358,7 +365,11 @@ fn shutdown_report_event_emitted_after_terminal_state() {
             }
         }
     });
+    // 订阅器先于**首个** shutdown 埋点挂载：callsite 的 `Interest` 是进程级
+    // 缓存，首发若落在无订阅器线程会被记成 `never`，连带静默丢弃并行邻居用例
+    // 的同类事件（见文件头红线）。
     let _guard = tracing::subscriber::set_default(Arc::clone(&probe));
+    c.register("only", || {}).unwrap();
 
     let report = c.shutdown();
 
@@ -376,12 +387,14 @@ fn shutdown_report_event_emitted_after_terminal_state() {
 #[test]
 fn report_event_subscriber_panic_cannot_strand_terminal_state() {
     let c = Arc::new(ShutdownCoordinator::new());
-    c.register("only", || {}).unwrap();
     let before = skeleton_infra::embedded_event_panic_count();
     let probe = probe_for("skeleton::shutdown::report", || {
         panic!("injected subscriber panic")
     });
+    // 订阅器先于**首个** shutdown 埋点挂载（同上，见文件头红线）：本探针只在
+    // `skeleton::shutdown::report` 上动手，registry 事件照常放行不触发 panic。
     let _guard = tracing::subscriber::set_default(Arc::clone(&probe));
+    c.register("only", || {}).unwrap();
 
     let report = c.shutdown();
 
