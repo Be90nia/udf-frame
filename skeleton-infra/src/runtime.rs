@@ -6135,8 +6135,7 @@ mod tests {
             let a = {
                 let store = Arc::clone(&store);
                 std::thread::spawn(move || {
-                    let outcome = store.try_dispatch(FanAct::Fan(5));
-                    let _ = done.send((outcome, *store.snapshot()));
+                    let _ = done.send(store.try_dispatch(FanAct::Fan(5)));
                 })
             };
             assert!(
@@ -6164,15 +6163,21 @@ mod tests {
             });
             // 放行接手者：排空剩余队列（含 A 的 Leaf4）⇒ A 被唤醒返回。
             stall.release();
-            let (outcome, snapshot) = reports
+            let outcome = reports
                 .recv_timeout(Duration::from_secs(10))
                 .expect("close 期间 A 仍必须被唤醒返回");
             assert_eq!(outcome, AdmissionOutcome::Accepted);
-            assert_eq!(snapshot, 7, "Fan(5) + Leaf0..4 + Leaf99 全部已 reduce");
             a.join().expect("A 不得 panic");
             assert_eq!(
                 taker.join().expect("接手者不得 panic"),
                 AdmissionOutcome::Accepted
+            );
+            // A 的完成边界 = 自己根账本终局（Fan(5)+Leaf0..4），接手者的 Leaf99 可能
+            // 尚未提交 ⇒ 终态只能在两个线程都收尾后读。
+            assert_eq!(
+                *store.snapshot(),
+                7,
+                "Fan(5) + Leaf0..4 + Leaf99 全部已 reduce"
             );
             match store.close_wait_with_report(Duration::from_secs(10)) {
                 CloseReportOutcome::Drained(report) => {
@@ -6185,6 +6190,82 @@ mod tests {
             assert!(!inner.draining.load(Ordering::SeqCst));
             assert_eq!(inner.in_flight.load(Ordering::SeqCst), 0);
         }
+    }
+
+    /// #240 诊断：A 的完成边界 = 自己根账本终局，不含接手者的无亲缘 action。
+    #[test]
+    fn handoff_root_returns_before_takers_unrelated_action_reduces() {
+        let stall3 = Arc::new(CapacitySettle::new());
+        let stall99 = Arc::new(CapacitySettle::new());
+        let (store, log, _frame_ledger, inner) = fan_store_with(
+            4,
+            FanFx::default(),
+            vec![(3, Arc::clone(&stall3)), (99, Arc::clone(&stall99))],
+            Vec::new(),
+        );
+        inner.yield_gate.arm();
+        let (done, reports) = std::sync::mpsc::channel();
+        let a = {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || {
+                let outcome = store.try_dispatch(FanAct::Fan(5));
+                let _ = done.send((outcome, *store.snapshot()));
+            })
+        };
+        assert!(
+            inner.yield_gate.wait_entered(Duration::from_secs(5)),
+            "A 未在让出点停靠"
+        );
+        stall3.arm();
+        let taker = {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || store.try_dispatch(FanAct::Leaf(99)))
+        };
+        assert!(
+            stall3.wait_entered(Duration::from_secs(5)),
+            "接手者未在 Leaf3 停靠"
+        );
+        store.close();
+        inner.yield_gate.release();
+        wait_until("A 交出租约", || {
+            inner.handoffs.load(Ordering::SeqCst) == 1
+        });
+        stall99.arm();
+        stall3.release();
+        assert!(
+            stall99.wait_entered(Duration::from_secs(5)),
+            "接手者未在 Leaf99 停靠"
+        );
+        let (outcome, snapshot) = reports
+            .recv_timeout(Duration::from_secs(10))
+            .expect("H1: 接手者仍停在 Leaf99 时 A 已返回");
+        assert_eq!(outcome, AdmissionOutcome::Accepted);
+        assert_eq!(snapshot, 6, "A 返回时 Leaf99 尚未提交");
+        let at_return = acts(&log.lock().unwrap());
+        println!("A_RETURN snapshot={snapshot} acts={at_return:?}");
+        assert_eq!(
+            at_return,
+            vec![
+                FanAct::Fan(5),
+                FanAct::Leaf(0),
+                FanAct::Leaf(1),
+                FanAct::Leaf(2),
+                FanAct::Leaf(3),
+                FanAct::Leaf(4),
+                FanAct::Leaf(99),
+            ],
+            "reduce 先记日志再停靠：Leaf99 已进入 reduce、尚未提交"
+        );
+        stall99.release();
+        a.join().expect("A 不得 panic");
+        assert_eq!(
+            taker.join().expect("接手者不得 panic"),
+            AdmissionOutcome::Accepted
+        );
+        let final_acts = acts(&log.lock().unwrap());
+        println!("FINAL snapshot={} acts={final_acts:?}", *store.snapshot());
+        assert_eq!(*store.snapshot(), 7, "放行后终态 7");
+        assert_eq!(final_acts.len(), 7, "放行后终态 7");
     }
 
     /// 预留原子性探针（issue#105 第 3 条）：`reserve_gate` 停靠在预留临界区**之前**
