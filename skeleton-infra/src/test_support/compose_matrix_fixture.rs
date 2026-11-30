@@ -116,11 +116,19 @@ impl Config {
     ];
 
     /// Hoisted P0 定向复测配置；不扩展默认 screening 矩阵。
-    pub const HOISTED_RECHECK: [Config; 1] = [Config {
-        d: 1,
-        s: 65536,
-        ..Self::BASELINE
-    }];
+    pub const HOISTED_RECHECK: [Config; 3] = [
+        Config {
+            d: 1,
+            s: 65536,
+            ..Self::BASELINE
+        },
+        Config {
+            d: 2,
+            s: 65536,
+            ..Self::BASELINE
+        },
+        Self::BASELINE,
+    ];
 
     /// 配置名 `d{d}_w{w}_o{o}_f{f}_s{s}`（测试名 / 采集行键）。
     pub fn name(self) -> String {
