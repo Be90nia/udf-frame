@@ -903,7 +903,11 @@ macro_rules! with_root_at {
                 let $root = HoistedCompat::<_>::new::<_, $p>(
                     $cfg,
                     0,
-                    SharedFragment::new(HoistedCompat::<_>::new::<_, $p>($cfg, 1, LeafFx::new($cfg.o))),
+                    SharedFragment::new(HoistedCompat::<_>::new::<_, $p>(
+                        $cfg,
+                        1,
+                        LeafFx::new($cfg.o),
+                    )),
                 );
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
@@ -912,7 +916,11 @@ macro_rules! with_root_at {
                 let $root = HoistedFused::<_>::new::<_, $p>(
                     $cfg,
                     0,
-                    SharedFragment::new(HoistedFused::<_>::new::<_, $p>($cfg, 1, LeafFx::new($cfg.o))),
+                    SharedFragment::new(HoistedFused::<_>::new::<_, $p>(
+                        $cfg,
+                        1,
+                        LeafFx::new($cfg.o),
+                    )),
                 );
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
