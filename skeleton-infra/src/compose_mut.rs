@@ -32,9 +32,9 @@ use crate::compose::MapSink;
 pub trait FragmentMut {
     /// 本层状态（根层即根状态）。
     type State: Send;
-    /// 同 [`Reducer::Action`](skeleton::Reducer::Action)。
+    /// 同 [`Reducer::Action`]。
     type Action: Send;
-    /// 同 [`Reducer::Op`](skeleton::Reducer::Op)。
+    /// 同 [`Reducer::Op`]。
     type Op;
 
     /// 纯函数纪律同旧路径（禁 IO/时钟/随机/写共享态）：只改 `state` 里属于本层的切片。
