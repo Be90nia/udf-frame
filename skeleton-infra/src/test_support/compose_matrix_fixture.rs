@@ -883,7 +883,10 @@ pub mod staging {
     }
 }
 
+// `cargo bench` 构建带 `cfg(test)` 但剥离 `#[test]` 项（无 harness）⇒ 本模块的导入
+// 在 bench/example 构建里显示「未用」；测试本身在 `cargo test` 下照常使用这些导入。
 #[cfg(all(test, feature = "testing"))]
+#[allow(unused_imports)]
 mod staging_tests {
     use super::staging::{Staging, set_tracking, staged_items, staging_profile};
     use super::*;
