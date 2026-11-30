@@ -1,4 +1,4 @@
-#![cfg(all(feature = "runtime", feature = "compose"))]
+#![cfg(all(feature = "runtime", feature = "testing", feature = "compose"))]
 //! Store/combine 行为面补测。每测守一条可观察契约；共享收集走 mpsc channel +
 //! 原子量——测试零锁零毒化面。
 
