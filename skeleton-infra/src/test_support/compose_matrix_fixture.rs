@@ -597,27 +597,6 @@ where
     }
 }
 
-/// 只供 benchmark fixture 使用的路由计数面；生产组合器 API 不变。
-pub trait RouteMissCounter {
-    fn route_misses(&self) -> u64;
-}
-
-impl<PS, PA, PO, CS, CA, CO, G, Se, W, U, C, L> RouteMissCounter
-    for Combine<PS, PA, PO, CS, CA, CO, G, Se, W, U, C, L>
-{
-    fn route_misses(&self) -> u64 {
-        Combine::route_misses(self)
-    }
-}
-
-impl<PS, PA, PO, CS, CA, CO, G, Se, W, U, C, L, I> RouteMissCounter
-    for CombineInto<PS, PA, PO, CS, CA, CO, G, Se, W, U, C, L, I>
-{
-    fn route_misses(&self) -> u64 {
-        CombineInto::route_misses(self)
-    }
-}
-
 /// 单个预构造 compat 分片。闭包捕获 sibling/layer/fan-out 参数，
 /// 但组合器本身只在 HoistedCompat::new 中创建一次。
 fn make_compat_fragment<C, const P: usize>(
@@ -625,7 +604,7 @@ fn make_compat_fragment<C, const P: usize>(
     k: usize,
     i: usize,
     child: C,
-) -> impl Fragment<State = Node<C::State, P>, Action = Act, Op = Op> + RouteMissCounter
+) -> impl Fragment<State = Node<C::State, P>, Action = Act, Op = Op>
 where
     C: Fragment<Action = Act, Op = Op> + Clone + 'static,
     C::State: TreeState,
@@ -702,10 +681,9 @@ where
         action: Act,
         out: &mut EffectBuf<Act, Op>,
     ) -> Self::State {
-        for fragment in &self.fragments {
-            let misses_before = fragment.route_misses();
+        for (i, fragment) in self.fragments.iter().enumerate() {
             let next = fragment.reduce(state, action, out);
-            if fragment.route_misses() == misses_before {
+            if usize::from(action.path[self.k]) == i {
                 return next;
             }
         }
@@ -791,10 +769,9 @@ where
     where
         S: EffectSink<Effect<Act, Op>>,
     {
-        for fragment in &self.fragments {
-            let misses_before = fragment.route_misses();
+        for (i, fragment) in self.fragments.iter().enumerate() {
             let next = FragmentInto::reduce_into(fragment, state, action, out);
-            if fragment.route_misses() == misses_before {
+            if usize::from(action.path[self.k]) == i {
                 return next;
             }
         }
