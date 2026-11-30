@@ -2740,7 +2740,7 @@ pub fn combine_mut<PS, PA, PO, CS, CA, CO, G, W, U, C, L>(
 - **无部分提交**：panic ⇒ 工作副本随栈展开丢弃、已提交状态不动；效果预算溢出 ⇒ store 按 ADR 0011 的全有或全无拒绝整段。
 - **工作副本隔离**：`get_mut` 只借出本层子切片，兄弟切片在类型层面不可达（借用检查器证明）；已提交快照从未被借用为 `&mut`。
 - **d=1 / 单层不迁移**：单层没有层间 clone 可省，只剩「克隆 → 原地改 → move 回」的常量税（实测 +14%～+45%）⇒ 单层保持 `combine` / 手写路由。
-- **路由表（2026-11-30 全格实测包络；135 格 × 2 target × 2 层 × 10 配对轮，win32 x64 / release）**：默认用 `combine_into!`（fused，540 组配对无回退，最大 1.031）；`combine_mut` 在「d≥2 且 f≥1 且非（w≥16 且 target=Last）」的 200 组配对无回退，此包络内优先原地路径；`f=0`（零效果）用 fused（mut/compat 回退 +6%~31%）；`d=1` 与「w≥16 且 Last」用旧路径。跨平台（ubuntu x64 / macos arm64）方向一致；包络外数字见 `reports/2026-12-01-perf-dim5.md`。
+- **路由表（2026-11-30 全格实测包络；135 格 × 2 target × 2 层 × 10 配对轮，win32 x64 / release）**：默认用 `combine_into!`（fused，540 组配对无回退，最大 1.031）；`combine_mut` 在「d≥2 且 f≥1 且非（w≥16 且 target=Last）」的 200 组配对无回退，此包络内优先原地路径；`f=0`（零效果）用 fused（mut/compat 回退 +6%~31%）；`d=1` 与「w≥16 且 Last」用 fused（不要 mut）。跨平台（ubuntu x64 / macos arm64）方向一致；包络外数字见 `reports/2026-12-01-perf-dim5.md`。
 - 收益取决于 `size_of::<State>()`、链深与 hit/miss 比例（实测包络与反例见 ADR 0012）；它不是「无条件更快」的默认路径。
 
 ```rust
