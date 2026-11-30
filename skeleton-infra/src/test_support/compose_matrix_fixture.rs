@@ -12,7 +12,7 @@
 //! | 路径 | 节点 | 每层委托形态 |
 //! |---|---|---|
 //! | [`Path::Legacy`] | [`LegacyNode`] | 手写路由；每层 `EffectBuf::new()` 子缓冲 + `pop_front`/`push`；命中才 clone |
-//! | [`Path::Compat`] | [`CompatNode`] | `combine` + 子缓冲；命中只凭公开读侧 `route_misses()` 差值；miss = 状态 clone 原样返回后继续链 |
+//! | [`Path::Compat`] | [`CompatNode`] | `combine` + 子缓冲；命中下标在调用前从动作直选（`unwrap` 恒 `Some`），无 miss 试错 |
 //! | [`Path::Fused`] | [`FusedNode`]（根 [`FusedRoot`]） | `combine_into` 直写根 sink（无中间缓冲、无装箱、无临时 Vec）；根必须是 `Reducer`（分片作根 = E0277） |
 //! | [`Path::Mut`] | [`MutNode`]（根 [`MutRoot`]） | `combine_mut` 原地改 `&mut` 子切片；整拍只有根一次 snapshot clone（miss 零拷贝），效果直写根 sink |
 //!
@@ -20,8 +20,12 @@
 //! `children[i]` 不是裸字段，`combine!` 的切片表达式限 `状态类型.字段名`（宏字面限制），
 //! 其文档明示这种情形退回函数的 12 参具名形态。
 //!
-//! 为什么命中只凭 `route_misses()`：`Combine`/`CombineInto` 没有别的公开 hit 信号；
-//! 差值判法对「每臂新建实例」与「实例复用」都成立。
+//! 为什么命中用「下标直选」而不是 `route_misses()` 差值：差值判法要把未命中的
+//! `next`（= `s` 的 clone）丢弃，被条件性丢弃的整份状态只能物化在栈临时、返回时
+//! 再拷一份 ⇒ 每拍多一次整状态 memcpy（F4：s=65536 时 fused 假 +45%，差额
+//! 0.0203 ns/byte）。动作里已带每层子下标 `a.path[k]`，直选后可让子件返回值处于
+//! 尾位置，真实调用方也是无条件接收返回值。`route_misses()` 的产品语义不受影响
+//! （它的读侧另有专门测试）。
 //!
 //! 为什么叶子 [`LeafFx`] 同时实现 `Reducer` 与 `FragmentInto`：legacy/compat 链的子件
 //! 走 `EffectBuf` 出参，fused 链的子件直写 sink；一份叶子让三路径只差组合机制。
@@ -488,7 +492,8 @@ where
     }
 }
 
-/// compat 臂节点：`Reducer`，每层一条 `combine` 链，命中只凭 `route_misses()` 差值。
+/// compat 臂节点：`Reducer`，每层一条 `combine` 链；命中下标在调用前从动作直选，
+/// 子件返回值处于尾位置（无条件返回），无 miss 试错克隆。
 #[derive(Clone, Copy)]
 pub struct CompatNode<C, const P: usize>(Level<C>);
 
@@ -513,38 +518,33 @@ where
 
     fn reduce(&self, s: &Self::State, a: Act, out: &mut EffectBuf<Act, Op>) -> Self::State {
         let Level { k, w, f, child } = self.0;
-        for i in 0..w {
-            let frag = combine(
-                move |s: &Self::State| &s.children[i],
-                move |s: &mut Self::State, c: C::State| s.children[i] = c,
-                std::convert::identity,
-                move |a: &Act| (usize::from(a.path[k]) == i).then_some(*a),
-                child,
-                move |effect: Effect<Act, Op>, out: &mut EffectBuf<Act, Op>| {
-                    let (id, op) = run_parts(effect);
-                    for _ in 0..f {
-                        out.push(Effect::Run { id, op });
-                    }
-                },
-            );
-            let misses_before = frag.route_misses();
-            let next = frag.reduce(s, a, out);
-            if frag.route_misses() == misses_before {
-                // 命中即一层 `combine` 借出全部剩余额度（`reserve_all_remaining`）。
-                #[cfg(feature = "testing")]
-                staging::note_reserve();
-                return next;
-            }
-            // miss：`next` 是 `s` 的 clone（零效果），丢弃后继续链。
-        }
-        unreachable!(
-            "path[{k}] = {} 越界（w = {w}）：夹具动作须经 Act::leaf 构造",
-            a.path[k]
-        )
+        let i = usize::from(a.path[k]);
+        assert!(
+            i < w,
+            "path[{k}] = {i} 越界（w = {w}）：夹具动作须经 Act::leaf 构造"
+        );
+        let frag = combine(
+            move |s: &Self::State| &s.children[i],
+            move |s: &mut Self::State, c: C::State| s.children[i] = c,
+            std::convert::identity,
+            |a: &Act| Some(*a),
+            child,
+            move |effect: Effect<Act, Op>, out: &mut EffectBuf<Act, Op>| {
+                let (id, op) = run_parts(effect);
+                for _ in 0..f {
+                    out.push(Effect::Run { id, op });
+                }
+            },
+        );
+        // 命中即一层 `combine` 借出全部剩余额度（`reserve_all_remaining`）。
+        #[cfg(feature = "testing")]
+        staging::note_reserve();
+        frag.reduce(s, a, out)
     }
 }
 
-/// fused 臂节点：`FragmentInto`，每层一条 `combine_into` 链，效果直写父 sink。
+/// fused 臂节点：`FragmentInto`，每层一条 `combine_into` 链，效果直写父 sink；
+/// 命中下标在调用前从动作直选，子件返回值处于尾位置（无条件返回），无 miss 试错。
 #[derive(Clone, Copy)]
 pub struct FusedNode<C, const P: usize>(Level<C>);
 
@@ -568,29 +568,24 @@ where
         S: EffectSink<Effect<Act, Op>>,
     {
         let Level { k, w, f, child } = self.0;
-        for i in 0..w {
-            let frag = combine_into(
-                move |s: &Self::State| &s.children[i],
-                move |s: &mut Self::State, c: C::State| s.children[i] = c,
-                std::convert::identity,
-                move |a: &Act| (usize::from(a.path[k]) == i).then_some(*a),
-                child,
-                move |effect: Effect<Act, Op>| {
-                    let (id, op) = run_parts(effect);
-                    (0..f).map(move |_| Effect::Run { id, op })
-                },
-            );
-            let misses_before = frag.route_misses();
-            let next = frag.reduce_into(s, a, out);
-            if frag.route_misses() == misses_before {
-                return next;
-            }
-            // miss：`next` 是 `s` 的 clone（零效果），丢弃后继续链。
-        }
-        unreachable!(
-            "path[{k}] = {} 越界（w = {w}）：夹具动作须经 Act::leaf 构造",
-            a.path[k]
-        )
+        let i = usize::from(a.path[k]);
+        assert!(
+            i < w,
+            "path[{k}] = {i} 越界（w = {w}）：夹具动作须经 Act::leaf 构造"
+        );
+        let frag = combine_into(
+            move |s: &Self::State| &s.children[i],
+            move |s: &mut Self::State, c: C::State| s.children[i] = c,
+            std::convert::identity,
+            |a: &Act| Some(*a),
+            child,
+            move |effect: Effect<Act, Op>| {
+                let (id, op) = run_parts(effect);
+                (0..f).map(move |_| Effect::Run { id, op })
+            },
+        );
+        // 尾位置：子件返回值直接作本层返回值，无「不命中就丢弃」分支。
+        frag.reduce_into(s, a, out)
     }
 }
 

@@ -530,15 +530,14 @@ fn run_clones(opts: &Opts) {
         }
     }
     println!(
-        "\n期望对照（代码形状）：S(d,w) = Σ_{{k=0..d-1}} Σ_{{j=0..d-1-k}} w^j 为命中链各层子树 Node 数之和；legacy 两列 = S，compat/fused First = S、Last = S×w（即 Last/First = w）；mut 两列 = T(d,w) = Σ_{{j=0..d-1}} w^j（每拍一次根快照 = 整树 Node 数，与 target 无关——嵌套层原地更新不 clone）。三列 staging 为 First 单拍读数（口径见 timing 表脚注）。"
+        "\n期望对照（代码形状）：S(d,w) = Σ_{{k=0..d-1}} Σ_{{j=0..d-1-k}} w^j 为命中链各层子树 Node 数之和；legacy/compat/fused 两列都 = S（三路径都在每层命中位置 clone 一次，与 target 无关——compat/fused 的下标直选不再逐 miss clone 试探）；mut 两列 = T(d,w) = Σ_{{j=0..d-1}} w^j（每拍一次根快照 = 整树 Node 数，与 target 无关——嵌套层原地更新不 clone）。三列 staging 为 First 单拍读数（口径见 timing 表脚注）。"
     );
     let mut mismatches = Vec::new();
     for (cfg, path, first, last) in &rows {
-        let expect_first = expected_clones(*cfg, *path, Target::First);
-        let expect_last = expected_clones(*cfg, *path, Target::Last);
-        if (first - expect_first).abs() > 1e-6 || (last - expect_last).abs() > 1e-6 {
+        let expect = expected_clones(*cfg, *path);
+        if (first - expect).abs() > 1e-6 || (last - expect).abs() > 1e-6 {
             mismatches.push(format!(
-                "{} {}: First={first:.2}（期望 {expect_first:.2}）Last={last:.2}（期望 {expect_last:.2}）",
+                "{} {}: First={first:.2} Last={last:.2}（期望 {expect:.2}）",
                 cfg.name(),
                 path_name(*path)
             ));
@@ -571,17 +570,13 @@ fn subtree_clone_sum(cfg: Config) -> f64 {
     total
 }
 
-fn expected_clones(cfg: Config, path: Path, target: Target) -> f64 {
+fn expected_clones(cfg: Config, path: Path) -> f64 {
     if path == Path::Mut {
         return whole_tree_nodes(cfg);
     }
-    let base = subtree_clone_sum(cfg);
-    // 手写路由只在命中层 clone，miss 不 clone ⇒ 与 target 无关；
-    // compat/fused 每层 miss 也要 clone 原样返回一份 ⇒ Last = base×w。
-    if path == Path::Legacy || target == Target::First {
-        return base;
-    }
-    base * cfg.w as f64
+    // 三路径都在每层命中位置 clone 一次子树：手写路由只在命中层 clone；compat/fused
+    // 直选后同样每层一次（不再逐 miss clone 试探）⇒ 与 target 无关。
+    subtree_clone_sum(cfg)
 }
 
 /// 整棵树的 `Node` 数 `T(d,w) = Σ_{j=0..d-1} w^j`：原地路径每拍只做这一次根快照。
