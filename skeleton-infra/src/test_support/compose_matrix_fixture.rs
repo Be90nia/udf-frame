@@ -632,9 +632,7 @@ impl<F> HoistedCompat<F> {
         cfg: Config,
         k: usize,
         child: C,
-    ) -> HoistedCompat<
-        impl Fragment<State = Node<C::State, P>, Action = Act, Op = Op>,
-    >
+    ) -> HoistedCompat<impl Fragment<State = Node<C::State, P>, Action = Act, Op = Op>>
     where
         C: Fragment<Action = Act, Op = Op> + Clone + 'static,
         C::State: TreeState,
@@ -726,9 +724,7 @@ impl<F> HoistedFused<F> {
         cfg: Config,
         k: usize,
         child: C,
-    ) -> HoistedFused<
-        impl FragmentInto<State = Node<C::State, P>, Action = Act, Op = Op>,
-    >
+    ) -> HoistedFused<impl FragmentInto<State = Node<C::State, P>, Action = Act, Op = Op>>
     where
         C: FragmentInto<Action = Act, Op = Op> + Clone + 'static,
         C::State: TreeState,
