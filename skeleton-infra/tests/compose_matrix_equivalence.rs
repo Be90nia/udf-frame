@@ -90,8 +90,13 @@ fn assert_equivalent(cfg: Config, target: Target, name: &str) {
     let legacy = trace(cfg, Path::Legacy, target);
     let compat = trace(cfg, Path::Compat, target);
     let fused = trace(cfg, Path::Fused, target);
+    let mut_path = trace(cfg, Path::Mut, target);
     assert_eq!(legacy, compat, "{name} {target:?}: legacy ≠ compat");
     assert_eq!(legacy, fused, "{name} {target:?}: legacy ≠ fused");
+    assert_eq!(
+        legacy, mut_path,
+        "{name} {target:?}: legacy ≠ mut（原地 reduce 等义）"
+    );
 
     let fan_out = cfg.f.pow(cfg.d as u32);
     let expected: Vec<(EffectId, Op)> = (0..K)
@@ -104,7 +109,7 @@ fn assert_equivalent(cfg: Config, target: Target, name: &str) {
         "{name} {target:?}: 效果序列 ≠ 解析期望"
     );
 
-    // 只有目标叶子计数前进 K（其余叶子恒 0）⇒ 三路径命中的是同一片叶子。
+    // 只有目标叶子计数前进 K（其余叶子恒 0）⇒ 四路径命中的是同一片叶子。
     let leaves = cfg.w.pow(cfg.d as u32);
     let mut expected_counts = vec![0; leaves];
     let target_leaf = match target {

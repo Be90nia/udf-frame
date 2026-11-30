@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Added(infra/compose): opt-in 原地 reduce（`FragmentMut` / `combine_mut` / `transactional_reduce`，ADR 0012）
+- **纯增量**：新模块 `skeleton_infra::compose_mut`（`compose` feature 门）——`FragmentMut`（状态出参 `&mut`，`State` 只需 `Send`，不要求 `Clone`）、`transactional_reduce`（整拍**唯一一次**根快照）、`combine_mut`/`CombineMut`（`get_mut` 取代 `set`，miss 零拷贝）、`BufferedMut`（旧 `Reducer` → 原地子件）。旧 `combine`/`combine_into`/`combine!`/`combine_into!`/`Fragment`/`FragmentInto` **一字不改**。
+- **语义**：工作副本隔离（`get_mut` 只借出本层切片，兄弟切片类型层面不可达）、panic / 效果预算溢出无部分提交（ADR 0011 全有或全无）、只消框架层 clone（用户 reducer 自己那份 `&CS -> CS` 保留）。
+- **实测（四路径同夹具，10 配对轮 × 25 样本；`verify/2026-11-30-h1-land/`）**：reduce_only `mut/legacy` = d≥2 **0.563–0.828**（无回退，最差 0.828）、d1 **+14%～+45%**（单层只剩常量 move 税）⇒ d1 保持旧路径；clone 6→5（d2_w4）、112→85（d4_w4），复制字节 d2_s65536 −16.7%、d4_w4_s65536 −24.1%。
+- **测试**：`tests/compose_mut.rs` 4 条语义门（隔离 / panic / 预算溢出 / 快照不可见中间态）+ `compose_matrix_equivalence` 等义钉扩到四路径；采集器与夹具加 `mut` 臂（clone 期望 = 整树 `Node` 数，与 target 无关）。
+
 ### Added(contract+compose): 融合写入 opt-in API（#235 二段 / ADR-0011 §2.2）
 - **契约层**：`EffectSink<E>`（`push` / `remaining` / `mark_overflowed` / `reserve_staging` / `release_staging` / 默认 `push_batch`；方法级泛型 ⇒ **不** dyn 兼容，旧 `Fragment` 仍可 dyn）、`FragmentInto`（`reduce_into<S: EffectSink<..>>`）、`impl EffectSink for EffectBuf`（根适配器，不引入额外 newtype）、`SinkLease`（RAII：Drop 归还剩余 credits，panic 展开也安全）、`Buffered<F>`（旧 `Fragment` → `FragmentInto`，保留旧效果回调时点，走有界兼容缓冲）。
 - **infra**：`MapSink`（父 sink + 静态映射闭包：不装箱、不分配、不加锁；`remaining`/`reserve_staging`/`release_staging`/`mark_overflowed` **逐层转发**）、`CombineInto`（同时实现旧 `Fragment` 与新 `FragmentInto`——旧入口下 `EffectBuf` 本身就是 sink，因此同样零中间缓冲）、`combine_into!` 宏（必须显式 `lift:` 或 `discard_effects`：融合路径不做零效果闸的隐式丢弃）。

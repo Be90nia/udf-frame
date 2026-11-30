@@ -54,7 +54,7 @@ const WARM: u64 = 1000;
 /// clones / alloc 阶段的稳态拍数。
 const STEADY: u64 = 100;
 
-const PATHS: [Path; 3] = [Path::Legacy, Path::Compat, Path::Fused];
+const PATHS: [Path; 4] = [Path::Legacy, Path::Compat, Path::Fused, Path::Mut];
 const LAYERS: [Layer; 2] = [Layer::ReduceOnly, Layer::Dispatch];
 
 const USAGE: &str = "用法: compose_matrix_multidim <timing|clones|alloc> \
@@ -298,6 +298,7 @@ fn path_name(path: Path) -> &'static str {
         Path::Legacy => "legacy",
         Path::Compat => "compat",
         Path::Fused => "fused",
+        Path::Mut => "mut",
     }
 }
 
@@ -347,16 +348,16 @@ fn run_timing(opts: &Opts) {
         for cfg in &opts.configs {
             println!("\n### config={}", cfg.name());
             for layer in LAYERS {
-                let (pooled, compat_ratio, fused_ratio) =
+                let (pooled, compat_ratio, fused_ratio, mut_ratio) =
                     timing_samples(*cfg, target, layer, opts.rounds, opts.samples, opts.batch);
                 print_tail_table(*cfg, target, layer, pooled);
-                print_paired_table(layer, &compat_ratio, &fused_ratio);
+                print_paired_table(layer, &compat_ratio, &fused_ratio, &mut_ratio);
             }
         }
     }
 }
 
-/// 每配置 × 层：R 轮轮换路径顺序，得逐轮 S 样本与三路径合并样本。
+/// 每配置 × 层：R 轮轮换路径顺序，得逐轮 S 样本与各路径合并样本。
 fn timing_samples(
     cfg: Config,
     target: Target,
@@ -364,28 +365,31 @@ fn timing_samples(
     rounds: usize,
     samples: usize,
     batch: u64,
-) -> ([Vec<f64>; 3], Vec<f64>, Vec<f64>) {
-    let mut pooled: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+) -> ([Vec<f64>; 4], Vec<f64>, Vec<f64>, Vec<f64>) {
+    let mut pooled: [Vec<f64>; 4] = Default::default();
     for v in pooled.iter_mut() {
         v.reserve(rounds * samples);
     }
     let mut compat_ratio = Vec::with_capacity(rounds);
     let mut fused_ratio = Vec::with_capacity(rounds);
+    let mut mut_ratio = Vec::with_capacity(rounds);
+    let n = PATHS.len();
     for round in 0..rounds {
-        let start = round % 3;
-        let mut this_round: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-        for step in 0..3 {
-            let idx = (start + step) % 3;
+        let start = round % n;
+        let mut this_round: [Vec<f64>; 4] = Default::default();
+        for step in 0..n {
+            let idx = (start + step) % n;
             this_round[idx] = access_samples(cfg, PATHS[idx], target, layer, samples, batch);
         }
         let legacy_median = median(&this_round[0]);
         compat_ratio.push(median(&this_round[1]) / legacy_median);
         fused_ratio.push(median(&this_round[2]) / legacy_median);
+        mut_ratio.push(median(&this_round[3]) / legacy_median);
         for (dst, src) in pooled.iter_mut().zip(&this_round) {
             dst.extend_from_slice(src);
         }
     }
-    (pooled, compat_ratio, fused_ratio)
+    (pooled, compat_ratio, fused_ratio, mut_ratio)
 }
 
 /// 一次访问：新建 root（dispatch 层再新建 store），预热后取 S 个批次样本（ns/拍）。
@@ -452,7 +456,7 @@ fn access_samples(
     })
 }
 
-fn print_tail_table(cfg: Config, target: Target, layer: Layer, mut pooled: [Vec<f64>; 3]) {
+fn print_tail_table(cfg: Config, target: Target, layer: Layer, mut pooled: [Vec<f64>; 4]) {
     println!("\n#### {} · 尾延迟（ns/拍，最近秩；n = R·S）", layer.name());
     println!("| 路径 | n | p50 | p99 | p999 | peak_live | reserve | bytes |");
     println!("|---|---|---|---|---|---|---|---|");
@@ -474,7 +478,7 @@ fn print_tail_table(cfg: Config, target: Target, layer: Layer, mut pooled: [Vec<
     );
 }
 
-fn print_paired_table(layer: Layer, compat_ratio: &[f64], fused_ratio: &[f64]) {
+fn print_paired_table(layer: Layer, compat_ratio: &[f64], fused_ratio: &[f64], mut_ratio: &[f64]) {
     println!(
         "\n#### {} · 配对（逐轮 S 样本中位数之比；方向无关判据）",
         layer.name()
@@ -483,6 +487,7 @@ fn print_paired_table(layer: Layer, compat_ratio: &[f64], fused_ratio: &[f64]) {
     println!("|---|---|---|---|---|---|");
     print_pair_row("compat/legacy", compat_ratio);
     print_pair_row("fused/legacy", fused_ratio);
+    print_pair_row("mut/legacy", mut_ratio);
 }
 
 fn print_pair_row(name: &str, ratios: &[f64]) {
@@ -509,7 +514,7 @@ fn run_clones(opts: &Opts) {
     println!("\n## clones（reduce_only，预热 10 拍后 K={STEADY} 拍均值；克隆计数为线程局部）");
     println!("| 配置 | 路径 | First | Last | miss=Last−First | peak_live | reserve | bytes |");
     println!("|---|---|---|---|---|---|---|---|");
-    let mut rows = Vec::with_capacity(opts.configs.len() * 3);
+    let mut rows = Vec::with_capacity(opts.configs.len() * PATHS.len());
     for cfg in &opts.configs {
         for path in PATHS {
             let first = clones_per_beat(*cfg, path, Target::First);
@@ -525,7 +530,7 @@ fn run_clones(opts: &Opts) {
         }
     }
     println!(
-        "\n期望对照（代码形状）：S(d,w) = Σ_{{k=0..d-1}} Σ_{{j=0..d-1-k}} w^j 为命中链各层子树 Node 数之和；legacy 两列 = S，compat/fused First = S、Last = S×w（即 Last/First = w）。三列 staging 为 First 单拍读数（口径见 timing 表脚注）。"
+        "\n期望对照（代码形状）：S(d,w) = Σ_{{k=0..d-1}} Σ_{{j=0..d-1-k}} w^j 为命中链各层子树 Node 数之和；legacy 两列 = S，compat/fused First = S、Last = S×w（即 Last/First = w）；mut 两列 = T(d,w) = Σ_{{j=0..d-1}} w^j（每拍一次根快照 = 整树 Node 数，与 target 无关——嵌套层原地更新不 clone）。三列 staging 为 First 单拍读数（口径见 timing 表脚注）。"
     );
     let mut mismatches = Vec::new();
     for (cfg, path, first, last) in &rows {
@@ -567,11 +572,27 @@ fn subtree_clone_sum(cfg: Config) -> f64 {
 }
 
 fn expected_clones(cfg: Config, path: Path, target: Target) -> f64 {
-    let base = subtree_clone_sum(cfg);
-    match (path, target) {
-        (Path::Legacy, _) | (_, Target::First) => base,
-        (_, Target::Last) => base * cfg.w as f64,
+    if path == Path::Mut {
+        return whole_tree_nodes(cfg);
     }
+    let base = subtree_clone_sum(cfg);
+    // 手写路由只在命中层 clone，miss 不 clone ⇒ 与 target 无关；
+    // compat/fused 每层 miss 也要 clone 原样返回一份 ⇒ Last = base×w。
+    if path == Path::Legacy || target == Target::First {
+        return base;
+    }
+    base * cfg.w as f64
+}
+
+/// 整棵树的 `Node` 数 `T(d,w) = Σ_{j=0..d-1} w^j`：原地路径每拍只做这一次根快照。
+fn whole_tree_nodes(cfg: Config) -> f64 {
+    let mut total = 0.0;
+    let mut width = 1.0;
+    for _ in 0..cfg.d {
+        total += width;
+        width *= cfg.w as f64;
+    }
+    total
 }
 
 fn clones_per_beat(cfg: Config, path: Path, target: Target) -> f64 {

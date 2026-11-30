@@ -74,6 +74,7 @@
 | log | `log`（含 `log-fs`） | `logx`：门面绑定（init 系/双 sink）；`log-fs` 单开=密钥掩码/路径解析/文件落盘 | [`logx`](#logx--日志门面) |
 | tracing | `tracing` | `tracingx`：审计事件流 → tracing 桥 | [`tracingx`](#tracingx--tracing-桥) |
 | compose | `compose` | `combine`/`combine!` 父子分片组合器 | [`compose`](#compose--父子分片组合器) |
+| compose_mut | `compose` | opt-in 原地 reduce（`FragmentMut`/`combine_mut`/`transactional_reduce`，ADR 0012） | [`compose`](#compose--父子分片组合器) |
 | view | `view` | `ViewBridge` 语言无关视图桥（投影/意图/双编码矩阵/水位/未知标签跳过） | [`view`](#view--语言无关视图桥) |
 | log-embed | `log-embed` | 九域 55 埋点规范（target/级别/字段纪律） | [`log-embed`](#log-embed--埋点规范) |
 
@@ -2709,6 +2710,68 @@ fn child_fragment() -> impl FragmentInto<State = Parent, Action = PAct, Op = Inf
 - **回退**：保留旧 `combine!` / `Fragment`（两套并存，旧路径语义与性能不变），或把 `combine_into!` 改回 `combine!` + `reduce`。
 
 可编译校验：`skeleton-infra/tests/migration_guide_examples.rs`（旧/新/桥三形态等义断言）。
+
+### 原地 reduce（`FragmentMut` / `combine_mut` / `transactional_reduce`，ADR 0012）
+
+**opt-in**：旧 `combine` / `combine_into` 零改动。原地路径的状态出参是 `&mut S`（本层只改自己的子切片），不是旧契约的 `&S -> S`。
+
+```rust
+pub trait FragmentMut {
+    type State: Send;      // 不要求 Clone：嵌套层不 clone
+    type Action: Send;
+    type Op;
+    fn reduce_mut<S: EffectSink<Effect<Self::Action, Self::Op>>>(
+        &self, state: &mut Self::State, action: Self::Action, out: &mut S,
+    );
+}
+
+pub fn transactional_reduce<F, S>(fragment: &F, committed: &F::State, action: F::Action, out: &mut S) -> F::State
+where F: FragmentMut, F::State: Clone;   // 唯一一次快照：committed.clone()
+
+pub fn combine_mut<PS, PA, PO, CS, CA, CO, G, W, U, C, L>(
+    get_mut: G,   // Fn(&mut PS) -> &mut CS（旧 set 的位置）
+    wrap: W, unwrap: U, child: C, lift: L,
+) -> CombineMut<…>   // impl FragmentMut（无 set：子切片原地改，不按值交接）
+```
+
+- **每拍一次根快照**：`transactional_reduce` 里 `committed.clone()` 是整拍唯一一次框架层 clone；嵌套层直接改工作副本，miss = 什么都不做（旧路径 miss 要 `state.clone()` 再丢弃）。
+- **根自己驱动事务**：根契约仍是 `Reducer`——它的 `reduce` 调 `transactional_reduce`；分片作根没有 `initial`（同 `combine` 的 E0277）。
+- **旧件混用**：`BufferedMut::new(old_reducer)` 把任意 `Reducer` 当原地子件（子自己那份 `&CS -> CS` clone 保留，只消组合链上每层框架 clone）。
+- **无部分提交**：panic ⇒ 工作副本随栈展开丢弃、已提交状态不动；效果预算溢出 ⇒ store 按 ADR 0011 的全有或全无拒绝整段。
+- **工作副本隔离**：`get_mut` 只借出本层子切片，兄弟切片在类型层面不可达（借用检查器证明）；已提交快照从未被借用为 `&mut`。
+- **d=1 / 单层不迁移**：单层没有层间 clone 可省，只剩「克隆 → 原地改 → move 回」的常量税（实测 +14%～+45%）⇒ 单层保持 `combine` / 手写路由。
+- 收益取决于 `size_of::<State>()`、链深与 hit/miss 比例（实测包络与反例见 ADR 0012）；它不是「无条件更快」的默认路径。
+
+```rust
+use skeleton::{EffectBuf, Reducer};
+use skeleton_infra::compose_mut::{BufferedMut, combine_mut, transactional_reduce};
+
+#[derive(Clone, Debug, PartialEq)]
+struct Pair { total: u32, a: u32 }
+
+struct AddA;                     // 旧 Reducer：&u32 -> u32（自己那份 clone 保留）
+impl Reducer for AddA { /* State = u32, Action = u32, Op = u64 */ }
+
+struct Root;
+impl Reducer for Root {
+    type State = Pair; type Action = u32; type Op = u64;
+    fn initial(&self) -> Pair { Pair { total: 0, a: 0 } }
+    fn reduce(&self, s: &Pair, a: u32, out: &mut EffectBuf<u32, u64>) -> Pair {
+        let frag = combine_mut(
+            |s: &mut Pair| &mut s.a,                  // 只借出 a：total 与兄弟切片不可达
+            std::convert::identity,                   // wrap
+            |a: &u32| Some(*a),                       // unwrap = None ⇒ miss（零拷贝）
+            BufferedMut::new(AddA),
+            std::iter::once,                          // lift
+        );
+        let mut next = transactional_reduce(&frag, s, a, out);
+        next.total += 1;                              // 父自有字段由父层原地改
+        next
+    }
+}
+```
+
+可编译校验：`skeleton-infra/tests/compose_mut.rs`（四项语义门）；四路径等义钉在 `tests/compose_matrix_equivalence.rs`。
 
 ---
 

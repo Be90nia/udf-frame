@@ -14,6 +14,7 @@
 //! | [`Path::Legacy`] | [`LegacyNode`] | 手写路由；每层 `EffectBuf::new()` 子缓冲 + `pop_front`/`push`；命中才 clone |
 //! | [`Path::Compat`] | [`CompatNode`] | `combine` + 子缓冲；命中只凭公开读侧 `route_misses()` 差值；miss = 状态 clone 原样返回后继续链 |
 //! | [`Path::Fused`] | [`FusedNode`]（根 [`FusedRoot`]） | `combine_into` 直写根 sink（无中间缓冲、无装箱、无临时 Vec）；根必须是 `Reducer`（分片作根 = E0277） |
+//! | [`Path::Mut`] | [`MutNode`]（根 [`MutRoot`]） | `combine_mut` 原地改 `&mut` 子切片；整拍只有根一次 snapshot clone（miss 零拷贝），效果直写根 sink |
 //!
 //! 为什么 compat/fused 用 `combine`/`combine_into` 函数而非 `combine!` 宏：切片是
 //! `children[i]` 不是裸字段，`combine!` 的切片表达式限 `状态类型.字段名`（宏字面限制），
@@ -32,6 +33,7 @@ use std::mem::size_of;
 
 use skeleton::{Effect, EffectBuf, EffectId, EffectSink, Fragment, FragmentInto, Reducer};
 use skeleton_infra::compose::{combine, combine_into};
+use skeleton_infra::compose_mut::{FragmentMut, combine_mut, transactional_reduce};
 
 /// 根状态深尺寸上限（含堆上子树）：超配组合在 `initial` 即挡，不进测量。
 pub const MAX_DEEP_SIZE: usize = 16 << 20;
@@ -219,6 +221,8 @@ pub enum Path {
     Compat,
     /// `combine_into`（融合写入：直写根 sink）。
     Fused,
+    /// `combine_mut`（原地 reduce：根快照一次 + 向下 `&mut` 更新，融合写入）。
+    Mut,
 }
 
 /// 目标叶子在每层链中的位置。
@@ -620,6 +624,87 @@ where
     }
 }
 
+/// 原地臂节点：`FragmentMut`，每层一条 `combine_mut` 链，效果直写父 sink；
+/// 状态经 `&mut` 原地更新（miss 零拷贝，不是「clone 原样返回」）。
+#[derive(Clone, Copy)]
+pub struct MutNode<C, const P: usize>(Level<C>);
+
+impl<C, const P: usize> MutNode<C, P> {
+    /// 第 `k` 层节点（`k = 0` 为根）。
+    pub fn new(cfg: Config, k: usize, child: C) -> Self {
+        Self(Level::new(cfg, k, child))
+    }
+}
+
+impl<C, const P: usize> FragmentMut for MutNode<C, P>
+where
+    C: FragmentMut<Action = Act, Op = Op, State: TreeState> + Copy + 'static,
+{
+    type State = Node<C::State, P>;
+    type Action = Act;
+    type Op = Op;
+
+    fn reduce_mut<S>(&self, s: &mut Self::State, a: Act, out: &mut S)
+    where
+        S: EffectSink<Effect<Act, Op>>,
+    {
+        let Level { k, w, f, child } = self.0;
+        for i in 0..w {
+            let frag = combine_mut(
+                move |s: &mut Self::State| &mut s.children[i],
+                std::convert::identity,
+                move |a: &Act| (usize::from(a.path[k]) == i).then_some(*a),
+                child,
+                move |effect: Effect<Act, Op>| {
+                    let (id, op) = run_parts(effect);
+                    (0..f).map(move |_| Effect::Run { id, op })
+                },
+            );
+            let misses_before = frag.route_misses();
+            frag.reduce_mut(s, a, out);
+            if frag.route_misses() == misses_before {
+                return;
+            }
+            // miss：工作副本没动，继续链（旧路径此处要 clone 整份子树再丢弃）。
+        }
+        unreachable!(
+            "path[{k}] = {} 越界（w = {w}）：夹具动作须经 Act::leaf 构造",
+            a.path[k]
+        )
+    }
+}
+
+/// 原地臂的根：根契约必须是 `Reducer`；`reduce` 走 `transactional_reduce`
+/// （**每拍一次**根快照 + 原地 reduce + 提交副本）。
+#[derive(Clone, Copy)]
+pub struct MutRoot<C, const P: usize>(Level<C>);
+
+impl<C, const P: usize> MutRoot<C, P> {
+    /// 根（恒为第 0 层）。
+    pub fn new(cfg: Config, child: C) -> Self {
+        Self(Level::new(cfg, 0, child))
+    }
+}
+
+impl<C, const P: usize> Reducer for MutRoot<C, P>
+where
+    // 根快照要 `Clone`（只有根需要；`FragmentMut::State` 本身不要 `Clone`）。
+    C: FragmentMut<Action = Act, Op = Op, State: TreeState> + Copy + 'static,
+    C::State: Clone,
+{
+    type State = Node<C::State, P>;
+    type Action = Act;
+    type Op = Op;
+
+    fn initial(&self) -> Self::State {
+        initial_state::<C::State, P>(self.0.w)
+    }
+
+    fn reduce(&self, s: &Self::State, a: Act, out: &mut EffectBuf<Act, Op>) -> Self::State {
+        transactional_reduce(&MutNode::<C, P>(self.0), s, a, out)
+    }
+}
+
 /// 排空效果缓冲：逐条 `pop_front` 收集为 `(id, op)`（保持产出序）。
 pub fn drain(out: &mut EffectBuf<Act, Op>) -> Vec<(EffectId, Op)> {
     let mut drained = Vec::new();
@@ -670,6 +755,14 @@ macro_rules! with_root_at {
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
             }
+            (1, Path::Mut) => {
+                let $root = MutRoot::<_, $p>::new(
+                    $cfg,
+                    ::skeleton_infra::compose_mut::BufferedMut::new(LeafFx::new($cfg.o)),
+                );
+                let $initial = ::skeleton::Reducer::initial(&$root);
+                $body
+            }
             (2, Path::Legacy) => {
                 let $root = LegacyNode::<_, $p>::new(
                     $cfg,
@@ -692,6 +785,18 @@ macro_rules! with_root_at {
                 let $root = FusedRoot::<_, $p>::new(
                     $cfg,
                     FusedNode::<_, $p>::new($cfg, 1, LeafFx::new($cfg.o)),
+                );
+                let $initial = ::skeleton::Reducer::initial(&$root);
+                $body
+            }
+            (2, Path::Mut) => {
+                let $root = MutRoot::<_, $p>::new(
+                    $cfg,
+                    MutNode::<_, $p>::new(
+                        $cfg,
+                        1,
+                        ::skeleton_infra::compose_mut::BufferedMut::new(LeafFx::new($cfg.o)),
+                    ),
                 );
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
@@ -740,6 +845,28 @@ macro_rules! with_root_at {
                             $cfg,
                             2,
                             FusedNode::<_, $p>::new($cfg, 3, LeafFx::new($cfg.o)),
+                        ),
+                    ),
+                );
+                let $initial = ::skeleton::Reducer::initial(&$root);
+                $body
+            }
+            (4, Path::Mut) => {
+                let $root = MutRoot::<_, $p>::new(
+                    $cfg,
+                    MutNode::<_, $p>::new(
+                        $cfg,
+                        1,
+                        MutNode::<_, $p>::new(
+                            $cfg,
+                            2,
+                            MutNode::<_, $p>::new(
+                                $cfg,
+                                3,
+                                ::skeleton_infra::compose_mut::BufferedMut::new(LeafFx::new(
+                                    $cfg.o,
+                                )),
+                            ),
                         ),
                     ),
                 );

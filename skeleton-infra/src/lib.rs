@@ -198,6 +198,10 @@ pub mod size_class_pool;
 #[cfg(feature = "compose")]
 pub mod compose;
 
+/// 原地 reduce 路径（opt-in，见 ADR 0012）：根快照一次 + 向下 `&mut` 更新。
+#[cfg(feature = "compose")]
+pub mod compose_mut;
+
 pub use shutdown::{
     ComponentOutcome, OutcomeKind, RegisterError, ShutdownCoordinator, ShutdownReport,
 };
@@ -269,6 +273,9 @@ pub use size_class_pool::{SizeClassHandle, SizeClassMetrics, SizeClassPool, Size
 
 #[cfg(feature = "compose")]
 pub use compose::{Combine, combine};
+
+#[cfg(feature = "compose")]
+pub use compose_mut::{BufferedMut, CombineMut, FragmentMut, combine_mut, transactional_reduce};
 
 #[cfg(all(test, feature = "log-embed"))]
 mod embedded_event_panic_tests {
