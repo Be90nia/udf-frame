@@ -577,17 +577,18 @@ pub struct HoistedCompat<F> {
     k: usize,
 }
 
-pub fn hoisted_compat<C, const P: usize>(
+pub fn hoisted_compat<C, F, const P: usize>(
     cfg: Config,
     k: usize,
-    child: C,
+    child_factory: F,
 ) -> HoistedCompat<impl Fragment<State = Node<C::State, P>, Action = Act, Op = Op>>
 where
-    C: Fragment<Action = Act, Op = Op> + Clone + 'static,
+    C: Fragment<Action = Act, Op = Op> + 'static,
+    F: Fn() -> C,
     C::State: TreeState,
 {
     let fragments = (0..cfg.w)
-        .map(|i| make_compat_fragment::<C, P>(cfg, k, i, child.clone()))
+        .map(|i| make_compat_fragment::<C, P>(cfg, k, i, child_factory()))
         .collect();
     HoistedCompat {
         fragments,
@@ -667,17 +668,18 @@ pub struct HoistedFused<F> {
     k: usize,
 }
 
-pub fn hoisted_fused<C, const P: usize>(
+pub fn hoisted_fused<C, F, const P: usize>(
     cfg: Config,
     k: usize,
-    child: C,
+    child_factory: F,
 ) -> HoistedFused<impl FragmentInto<State = Node<C::State, P>, Action = Act, Op = Op>>
 where
-    C: FragmentInto<Action = Act, Op = Op> + Clone + 'static,
+    C: FragmentInto<Action = Act, Op = Op> + 'static,
+    F: Fn() -> C,
     C::State: TreeState,
 {
     let fragments = (0..cfg.w)
-        .map(|i| make_fused_fragment::<C, P>(cfg, k, i, child.clone()))
+        .map(|i| make_fused_fragment::<C, P>(cfg, k, i, child_factory()))
         .collect();
     HoistedFused {
         fragments,
@@ -846,7 +848,7 @@ macro_rules! with_root_at {
                 $body
             }
             (2, Path::CompatHoisted) => {
-                let $root = hoisted_compat::<_, $p>(
+                let $root = hoisted_compat::<_, _, $p>(
                     $cfg,
                     0,
                     || hoisted_compat::<_, _, $p>($cfg, 1, || LeafFx::new($cfg.o)),
@@ -855,7 +857,7 @@ macro_rules! with_root_at {
                 $body
             }
             (2, Path::FusedHoisted) => {
-                let $root = hoisted_fused::<_, $p>(
+                let $root = hoisted_fused::<_, _, $p>(
                     $cfg,
                     0,
                     || hoisted_fused::<_, _, $p>($cfg, 1, || LeafFx::new($cfg.o)),
