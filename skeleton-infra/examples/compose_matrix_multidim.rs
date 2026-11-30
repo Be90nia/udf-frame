@@ -56,13 +56,14 @@ const HOISTED_PATHS: [Path; 5] = [
     Path::FusedHoisted,
 ];
 
-/// Hoisted fixture arms are intentionally limited to depths 1/2; depth 4 keeps
-/// the original three-arm control to avoid excessive nested generic monomorphization.
+/// Only the three H2-affected configurations get the hoisted arms. The normal
+/// screening matrix remains the original three-arm baseline; depth 4 also stays
+/// on the original arms to avoid unrelated monomorphization and measurement drift.
 fn paths_for(cfg: Config) -> &'static [Path] {
-    if cfg.d == 4 {
-        &BASE_PATHS
-    } else {
+    if Config::HOISTED_RECHECK.contains(&cfg) {
         &HOISTED_PATHS
+    } else {
+        &BASE_PATHS
     }
 }
 const LAYERS: [Layer; 2] = [Layer::ReduceOnly, Layer::Dispatch];
