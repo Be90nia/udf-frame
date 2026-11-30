@@ -170,16 +170,12 @@ mod hoisted_recheck_d1_s65536 {
 
     #[test]
     fn first() {
-        on_large_stack(|| {
-            assert_equivalent(CFG, Target::First, "d1_w4_o16_f1_s65536")
-        });
+        on_large_stack(|| assert_equivalent(CFG, Target::First, "d1_w4_o16_f1_s65536"));
     }
 
     #[test]
     fn last() {
-        on_large_stack(|| {
-            assert_equivalent(CFG, Target::Last, "d1_w4_o16_f1_s65536")
-        });
+        on_large_stack(|| assert_equivalent(CFG, Target::Last, "d1_w4_o16_f1_s65536"));
     }
 }
 
