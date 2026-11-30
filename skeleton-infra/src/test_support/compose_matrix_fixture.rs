@@ -570,6 +570,22 @@ where
     )
 }
 
+fn make_leaf_fx(cfg: Config) -> LeafFx {
+    LeafFx::new(cfg.o)
+}
+
+fn make_hoisted_compat_depth1<const P: usize>(
+    cfg: Config,
+) -> impl Reducer<Action = Act, Op = Op> {
+    hoisted_compat::<_, P>(cfg, 1, make_leaf_fx)
+}
+
+fn make_hoisted_fused_depth1<const P: usize>(
+    cfg: Config,
+) -> impl FragmentInto<Action = Act, Op = Op> {
+    hoisted_fused::<_, P>(cfg, 1, make_leaf_fx)
+}
+
 /// Hoisted compat：每个 sibling 的 Combine 在初始化时构造并持有。
 pub struct HoistedCompat<F> {
     fragments: Vec<F>,
@@ -577,18 +593,17 @@ pub struct HoistedCompat<F> {
     k: usize,
 }
 
-pub fn hoisted_compat<C, F, const P: usize>(
+pub fn hoisted_compat<C, const P: usize>(
     cfg: Config,
     k: usize,
-    child_factory: F,
+    child_factory: fn(Config) -> C,
 ) -> HoistedCompat<impl Fragment<State = Node<C::State, P>, Action = Act, Op = Op>>
 where
     C: Fragment<Action = Act, Op = Op> + 'static,
-    F: Fn() -> C,
     C::State: TreeState,
 {
     let fragments = (0..cfg.w)
-        .map(|i| make_compat_fragment::<C, P>(cfg, k, i, child_factory()))
+        .map(|i| make_compat_fragment::<C, P>(cfg, k, i, child_factory(cfg)))
         .collect();
     HoistedCompat {
         fragments,
@@ -668,18 +683,17 @@ pub struct HoistedFused<F> {
     k: usize,
 }
 
-pub fn hoisted_fused<C, F, const P: usize>(
+pub fn hoisted_fused<C, const P: usize>(
     cfg: Config,
     k: usize,
-    child_factory: F,
+    child_factory: fn(Config) -> C,
 ) -> HoistedFused<impl FragmentInto<State = Node<C::State, P>, Action = Act, Op = Op>>
 where
     C: FragmentInto<Action = Act, Op = Op> + 'static,
-    F: Fn() -> C,
     C::State: TreeState,
 {
     let fragments = (0..cfg.w)
-        .map(|i| make_fused_fragment::<C, P>(cfg, k, i, child_factory()))
+        .map(|i| make_fused_fragment::<C, P>(cfg, k, i, child_factory(cfg)))
         .collect();
     HoistedFused {
         fragments,
@@ -812,12 +826,12 @@ macro_rules! with_root_at {
                 $body
             }
             (1, Path::CompatHoisted) => {
-                let $root = hoisted_compat::<_, _, $p>($cfg, 0, || LeafFx::new($cfg.o));
+                let $root = hoisted_compat::<_, $p>($cfg, 0, make_leaf_fx);
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
             }
             (1, Path::FusedHoisted) => {
-                let $root = hoisted_fused::<_, _, $p>($cfg, 0, || LeafFx::new($cfg.o));
+                let $root = hoisted_fused::<_, $p>($cfg, 0, make_leaf_fx);
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
             }
@@ -848,16 +862,12 @@ macro_rules! with_root_at {
                 $body
             }
             (2, Path::CompatHoisted) => {
-                let $root = hoisted_compat::<_, _, $p>($cfg, 0, || {
-                    hoisted_compat::<_, _, $p>($cfg, 1, || LeafFx::new($cfg.o))
-                });
+                let $root = hoisted_compat::<_, $p>($cfg, 0, make_hoisted_compat_depth1::<$p>);
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
             }
             (2, Path::FusedHoisted) => {
-                let $root = hoisted_fused::<_, _, $p>($cfg, 0, || {
-                    hoisted_fused::<_, _, $p>($cfg, 1, || LeafFx::new($cfg.o))
-                });
+                let $root = hoisted_fused::<_, $p>($cfg, 0, make_hoisted_fused_depth1::<$p>);
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
             }
