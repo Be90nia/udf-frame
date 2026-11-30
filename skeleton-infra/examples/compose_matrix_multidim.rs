@@ -22,6 +22,8 @@
 //! ③ 每访问重建夹具 + 预热：一次（配置, 层, 路径, target）访问 = 新 root（dispatch 层
 //!    再新 store），预热 1000 拍后才取样本。
 //! ④ 粗测（std Instant）非 criterion——数字供判级，不供微优化基线。
+//! ⑤ `--configs all` = 筛选矩阵（13）+ Hoisted 定向复测（与筛选矩阵逐字段重复者按
+//!    首次出现去重）；省略 `--configs` 仍是纯筛选矩阵（13）。
 //!
 //! 配对判据（方向无关）：`max(#{r>1}, #{r<1}) ≥ ceil(2R/3)` 且
 //! `|中位−1| > (p75−p25)/2` ⇒ 显著，否则噪声内。
@@ -47,7 +49,25 @@ const WARM: u64 = 1000;
 /// clones / alloc 阶段的稳态拍数。
 const STEADY: u64 = 100;
 
-const PATHS: [Path; 3] = [Path::Legacy, Path::Compat, Path::Fused];
+const BASE_PATHS: [Path; 3] = [Path::Legacy, Path::Compat, Path::Fused];
+const HOISTED_PATHS: [Path; 5] = [
+    Path::Legacy,
+    Path::Compat,
+    Path::Fused,
+    Path::CompatHoisted,
+    Path::FusedHoisted,
+];
+
+/// Only the three H2-affected configurations get the hoisted arms. The normal
+/// screening matrix remains the original three-arm baseline; depth 4 also stays
+/// on the original arms to avoid unrelated monomorphization and measurement drift.
+fn paths_for(cfg: Config) -> &'static [Path] {
+    if Config::HOISTED_RECHECK.contains(&cfg) {
+        &HOISTED_PATHS
+    } else {
+        &BASE_PATHS
+    }
+}
 const LAYERS: [Layer; 2] = [Layer::ReduceOnly, Layer::Dispatch];
 
 const USAGE: &str = "用法: compose_matrix_multidim <timing|clones|alloc> \
@@ -177,14 +197,32 @@ fn parse_args(args: Vec<String>) -> Opts {
     }
 }
 
-fn parse_configs(spec: &str) -> Vec<Config> {
-    if spec == "all" {
-        return Config::SCREENING.to_vec();
+/// `all` 口径：筛选矩阵 + Hoisted 定向复测（BASELINE 两边都有，按首次出现去重）。
+fn matrix_configs() -> Vec<Config> {
+    let mut matrix = Vec::new();
+    for cfg in Config::SCREENING
+        .iter()
+        .chain(Config::HOISTED_RECHECK.iter())
+        .copied()
+    {
+        if !matrix.contains(&cfg) {
+            matrix.push(cfg);
+        }
     }
-    let all: Vec<String> = Config::SCREENING.iter().map(|c| c.name()).collect();
+    matrix
+}
+
+fn parse_configs(spec: &str) -> Vec<Config> {
+    let matrix = matrix_configs();
+    if spec == "all" {
+        return matrix;
+    }
+    // 名字查找面 = 矩阵（screening + recheck）。
+    let available = matrix;
+    let all: Vec<String> = available.iter().map(|c| c.name()).collect();
     spec.split(',')
         .map(|name| {
-            Config::SCREENING
+            available
                 .iter()
                 .copied()
                 .find(|c| c.name() == name)
@@ -259,6 +297,8 @@ fn path_name(path: Path) -> &'static str {
         Path::Legacy => "legacy",
         Path::Compat => "compat",
         Path::Fused => "fused",
+        Path::CompatHoisted => "compat_hoisted",
+        Path::FusedHoisted => "fused_hoisted",
     }
 }
 
@@ -290,16 +330,18 @@ fn run_timing(opts: &Opts) {
         for cfg in &opts.configs {
             println!("\n### config={}", cfg.name());
             for layer in LAYERS {
-                let (pooled, compat_ratio, fused_ratio) =
+                verify_fixture_equivalence(*cfg, target);
+                let (pooled, ratios) =
                     timing_samples(*cfg, target, layer, opts.rounds, opts.samples, opts.batch);
-                print_tail_table(layer, pooled);
-                print_paired_table(layer, &compat_ratio, &fused_ratio);
+                let paths = paths_for(*cfg);
+                print_tail_table(layer, pooled, paths);
+                print_paired_table(layer, &ratios, paths);
             }
         }
     }
 }
 
-/// 每配置 × 层：R 轮轮换路径顺序，得逐轮 S 样本与三路径合并样本。
+/// 每配置 × 层：R 轮轮换路径顺序，得逐轮 S 样本与各路径合并样本。
 fn timing_samples(
     cfg: Config,
     target: Target,
@@ -307,28 +349,69 @@ fn timing_samples(
     rounds: usize,
     samples: usize,
     batch: u64,
-) -> ([Vec<f64>; 3], Vec<f64>, Vec<f64>) {
-    let mut pooled: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    for v in pooled.iter_mut() {
-        v.reserve(rounds * samples);
-    }
-    let mut compat_ratio = Vec::with_capacity(rounds);
-    let mut fused_ratio = Vec::with_capacity(rounds);
+) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+    let paths = paths_for(cfg);
+    let mut pooled: Vec<Vec<f64>> = (0..paths.len())
+        .map(|_| Vec::with_capacity(rounds * samples))
+        .collect();
+    let mut ratios: Vec<Vec<f64>> = (1..paths.len())
+        .map(|_| Vec::with_capacity(rounds))
+        .collect();
     for round in 0..rounds {
-        let start = round % 3;
-        let mut this_round: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-        for step in 0..3 {
-            let idx = (start + step) % 3;
-            this_round[idx] = access_samples(cfg, PATHS[idx], target, layer, samples, batch);
+        let start = round % paths.len();
+        let mut this_round: Vec<Vec<f64>> = (0..paths.len()).map(|_| Vec::new()).collect();
+        for step in 0..paths.len() {
+            let idx = (start + step) % paths.len();
+            this_round[idx] = access_samples(cfg, paths[idx], target, layer, samples, batch);
         }
         let legacy_median = median(&this_round[0]);
-        compat_ratio.push(median(&this_round[1]) / legacy_median);
-        fused_ratio.push(median(&this_round[2]) / legacy_median);
+        for idx in 1..paths.len() {
+            ratios[idx - 1].push(median(&this_round[idx]) / legacy_median);
+        }
         for (dst, src) in pooled.iter_mut().zip(&this_round) {
             dst.extend_from_slice(src);
         }
     }
-    (pooled, compat_ratio, fused_ratio)
+    (pooled, ratios)
+}
+
+/// 对每个目标验证五臂的状态结构与效果序列完全一致；该检查在计时区间外执行。
+fn equivalence_sample(
+    cfg: Config,
+    path: Path,
+    target: Target,
+) -> (Vec<u64>, Vec<(skeleton::EffectId, Op)>, usize) {
+    with_root!(cfg, path, target, |root, initial| {
+        let mut out = EffectBuf::<Act, Op>::new();
+        let next = Reducer::reduce(&root, &initial, Act::leaf(cfg, target), &mut out);
+        let effects = drain(&mut out);
+        (next.leaf_counts(), effects, next.deep_size())
+    })
+}
+
+fn verify_fixture_equivalence(cfg: Config, target: Target) {
+    let baseline = equivalence_sample(cfg, Path::Legacy, target);
+    for path in paths_for(cfg).iter().copied().skip(1) {
+        let candidate = equivalence_sample(cfg, path, target);
+        assert_eq!(
+            candidate.0,
+            baseline.0,
+            "{} state leaves differ from legacy",
+            path_name(path)
+        );
+        assert_eq!(
+            candidate.1,
+            baseline.1,
+            "{} effect sequence differs from legacy",
+            path_name(path)
+        );
+        assert_eq!(
+            candidate.2,
+            baseline.2,
+            "{} deep state size differs from legacy",
+            path_name(path)
+        );
+    }
 }
 
 /// 一次访问：新建 root（dispatch 层再新建 store），预热后取 S 个批次样本（ns/拍）。
@@ -395,11 +478,11 @@ fn access_samples(
     })
 }
 
-fn print_tail_table(layer: Layer, mut pooled: [Vec<f64>; 3]) {
+fn print_tail_table(layer: Layer, mut pooled: Vec<Vec<f64>>, paths: &[Path]) {
     println!("\n#### {} · 尾延迟（ns/拍，最近秩；n = R·S）", layer.name());
     println!("| 路径 | n | p50 | p99 | p999 |");
     println!("|---|---|---|---|---|");
-    for (i, path) in PATHS.iter().enumerate() {
+    for (i, path) in paths.iter().enumerate() {
         let v = &mut pooled[i];
         v.sort_by(f64::total_cmp);
         println!(
@@ -413,15 +496,16 @@ fn print_tail_table(layer: Layer, mut pooled: [Vec<f64>; 3]) {
     }
 }
 
-fn print_paired_table(layer: Layer, compat_ratio: &[f64], fused_ratio: &[f64]) {
+fn print_paired_table(layer: Layer, ratios: &[Vec<f64>], paths: &[Path]) {
     println!(
         "\n#### {} · 配对（逐轮 S 样本中位数之比；方向无关判据）",
         layer.name()
     );
     println!("| 配对 | 中位 | p25 | p75 | 同号轮/总 | 判定 |");
     println!("|---|---|---|---|---|---|");
-    print_pair_row("compat/legacy", compat_ratio);
-    print_pair_row("fused/legacy", fused_ratio);
+    for (idx, path) in paths.iter().enumerate().skip(1) {
+        print_pair_row(&format!("{}/legacy", path_name(*path)), &ratios[idx - 1]);
+    }
 }
 
 fn print_pair_row(name: &str, ratios: &[f64]) {
@@ -448,9 +532,9 @@ fn run_clones(opts: &Opts) {
     println!("\n## clones（reduce_only，预热 10 拍后 K={STEADY} 拍均值；克隆计数为线程局部）");
     println!("| 配置 | 路径 | First | Last | miss=Last−First |");
     println!("|---|---|---|---|---|");
-    let mut rows = Vec::with_capacity(opts.configs.len() * 3);
+    let mut rows = Vec::new();
     for cfg in &opts.configs {
-        for path in PATHS {
+        for path in paths_for(*cfg).iter().copied() {
             let first = clones_per_beat(*cfg, path, Target::First);
             let last = clones_per_beat(*cfg, path, Target::Last);
             println!(
@@ -555,7 +639,7 @@ fn run_alloc(opts: &Opts) {
         println!("|---|---|---|---|---|---|");
         for cfg in &opts.configs {
             for layer in LAYERS {
-                for path in PATHS {
+                for path in paths_for(*cfg).iter().copied() {
                     let (allocs, peak, net) = alloc_windows(*cfg, path, target, layer);
                     println!(
                         "| {} | {} | {} | {allocs:.2} | {peak} | {net:+} |",
@@ -650,4 +734,29 @@ fn summarize_windows(allocs: &[usize], peaks: &[usize], nets: &[isize]) -> (f64,
     let peak = peaks.iter().copied().max().unwrap_or(0);
     let net = nets.last().copied().unwrap_or(0);
     (mean, peak, net)
+}
+
+#[cfg(test)]
+mod config_selection {
+    use super::*;
+
+    #[test]
+    fn all_includes_hoisted_recheck() {
+        let all = parse_configs("all");
+        for cfg in Config::HOISTED_RECHECK {
+            assert!(
+                all.contains(&cfg),
+                "--configs all 缺 recheck 配置 {}",
+                cfg.name()
+            );
+        }
+        let unique: std::collections::BTreeSet<String> = all.iter().map(|c| c.name()).collect();
+        assert_eq!(unique.len(), all.len(), "--configs all 不得有重复配置");
+    }
+
+    #[test]
+    fn name_lookup_reaches_recheck() {
+        let cfg = parse_configs("d1_w4_o16_f1_s65536");
+        assert_eq!(cfg, vec![Config::HOISTED_RECHECK[0]]);
+    }
 }
