@@ -36,8 +36,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Rust 1.96.0 (pinned)
         uses: dtolnay/rust-toolchain@1.96.0
+      # 纯计时口径：关掉 default（runtime,pool 连带 memgov 的每分配原子加），只开 compose。
       - name: Build collector (release)
-        run: cargo build --release -p udf-skeleton-infra --features compose --example compose_matrix_multidim
+        run: cargo build --release -p udf-skeleton-infra --no-default-features --features compose --example compose_matrix_multidim
       - name: Run matrix (timing, first+last)
         run: |
           ./target/release/examples/compose_matrix_multidim timing \
