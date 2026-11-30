@@ -362,9 +362,24 @@ fn verify_fixture_equivalence(cfg: Config, target: Target) {
     let baseline = equivalence_sample(cfg, Path::Legacy, target);
     for path in PATHS.iter().copied().skip(1) {
         let candidate = equivalence_sample(cfg, path, target);
-        assert_eq!(candidate.0, baseline.0, "{} state leaves differ from legacy", path_name(path));
-        assert_eq!(candidate.1, baseline.1, "{} effect sequence differs from legacy", path_name(path));
-        assert_eq!(candidate.2, baseline.2, "{} deep state size differs from legacy", path_name(path));
+        assert_eq!(
+            candidate.0,
+            baseline.0,
+            "{} state leaves differ from legacy",
+            path_name(path)
+        );
+        assert_eq!(
+            candidate.1,
+            baseline.1,
+            "{} effect sequence differs from legacy",
+            path_name(path)
+        );
+        assert_eq!(
+            candidate.2,
+            baseline.2,
+            "{} deep state size differs from legacy",
+            path_name(path)
+        );
     }
 }
 
