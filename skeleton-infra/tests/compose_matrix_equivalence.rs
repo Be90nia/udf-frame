@@ -93,6 +93,20 @@ fn assert_equivalent(cfg: Config, target: Target, name: &str) {
     assert_eq!(legacy, compat, "{name} {target:?}: legacy ≠ compat");
     assert_eq!(legacy, fused, "{name} {target:?}: legacy ≠ fused");
 
+    // Hoisted 仅在 P0 定向深度 1/2 配置启用；depth 4 保持原三路径控制。
+    if cfg.d != 4 {
+        let compat_hoisted = trace(cfg, Path::CompatHoisted, target);
+        let fused_hoisted = trace(cfg, Path::FusedHoisted, target);
+        assert_eq!(
+            legacy, compat_hoisted,
+            "{name} {target:?}: legacy ≠ compat_hoisted"
+        );
+        assert_eq!(
+            legacy, fused_hoisted,
+            "{name} {target:?}: legacy ≠ fused_hoisted"
+        );
+    }
+
     let fan_out = cfg.f.pow(cfg.d as u32);
     let expected: Vec<(EffectId, Op)> = (0..K)
         .flat_map(|n| {
@@ -148,6 +162,25 @@ macro_rules! equivalence_tests {
             }
         )*
     };
+}
+
+mod hoisted_recheck_d1_s65536 {
+    use super::*;
+    const CFG: Config = Config::HOISTED_RECHECK[0];
+
+    #[test]
+    fn first() {
+        on_large_stack(|| {
+            assert_equivalent(CFG, Target::First, "d1_w4_o16_f1_s65536")
+        });
+    }
+
+    #[test]
+    fn last() {
+        on_large_stack(|| {
+            assert_equivalent(CFG, Target::Last, "d1_w4_o16_f1_s65536")
+        });
+    }
 }
 
 equivalence_tests! {
