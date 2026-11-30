@@ -31,7 +31,7 @@ use std::cell::Cell;
 use std::mem::size_of;
 
 use skeleton::{Effect, EffectBuf, EffectId, EffectSink, Fragment, FragmentInto, Reducer};
-use skeleton_infra::compose::{combine, combine_into, Combine, CombineInto};
+use skeleton_infra::compose::{Combine, CombineInto, combine, combine_into};
 
 /// 根状态深尺寸上限（含堆上子树）：超配组合在 `initial` 即挡，不进测量。
 pub const MAX_DEEP_SIZE: usize = 16 << 20;
@@ -792,7 +792,6 @@ where
     }
 }
 
-
 /// 排空效果缓冲：逐条 `pop_front` 收集为 `(id, op)`（保持产出序）。
 pub fn drain(out: &mut EffectBuf<Act, Op>) -> Vec<(EffectId, Op)> {
     let mut drained = Vec::new();
@@ -881,14 +880,18 @@ macro_rules! with_root_at {
             }
             (2, Path::CompatHoisted) => {
                 let $root = HoistedCompat::new::<_, $p>(
-                    $cfg, 0, HoistedCompat::new::<_, $p>($cfg, 1, LeafFx::new($cfg.o))
+                    $cfg,
+                    0,
+                    HoistedCompat::new::<_, $p>($cfg, 1, LeafFx::new($cfg.o)),
                 );
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
             }
             (2, Path::FusedHoisted) => {
                 let $root = HoistedFused::new::<_, $p>(
-                    $cfg, 0, HoistedFused::new::<_, $p>($cfg, 1, LeafFx::new($cfg.o))
+                    $cfg,
+                    0,
+                    HoistedFused::new::<_, $p>($cfg, 1, LeafFx::new($cfg.o)),
                 );
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
@@ -945,11 +948,14 @@ macro_rules! with_root_at {
             }
             (4, Path::CompatHoisted) => {
                 let $root = HoistedCompat::new::<_, $p>(
-                    $cfg, 0,
+                    $cfg,
+                    0,
                     HoistedCompat::new::<_, $p>(
-                        $cfg, 1,
+                        $cfg,
+                        1,
                         HoistedCompat::new::<_, $p>(
-                            $cfg, 2,
+                            $cfg,
+                            2,
                             HoistedCompat::new::<_, $p>($cfg, 3, LeafFx::new($cfg.o)),
                         ),
                     ),
@@ -959,11 +965,14 @@ macro_rules! with_root_at {
             }
             (4, Path::FusedHoisted) => {
                 let $root = HoistedFused::new::<_, $p>(
-                    $cfg, 0,
+                    $cfg,
+                    0,
                     HoistedFused::new::<_, $p>(
-                        $cfg, 1,
+                        $cfg,
+                        1,
                         HoistedFused::new::<_, $p>(
-                            $cfg, 2,
+                            $cfg,
+                            2,
                             HoistedFused::new::<_, $p>($cfg, 3, LeafFx::new($cfg.o)),
                         ),
                     ),
