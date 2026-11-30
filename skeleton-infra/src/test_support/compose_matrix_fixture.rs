@@ -578,15 +578,15 @@ where
     )
 }
 
-fn make_leaf_fx(cfg: Config) -> LeafFx {
+pub fn make_leaf_fx(cfg: Config) -> LeafFx {
     LeafFx::new(cfg.o)
 }
 
-fn make_hoisted_compat_depth1<const P: usize>(cfg: Config) -> impl Reducer<Action = Act, Op = Op> {
+pub fn make_hoisted_compat_depth1<const P: usize>(cfg: Config) -> impl Reducer<Action = Act, Op = Op> {
     hoisted_compat::<_, P>(cfg, 1, make_leaf_fx)
 }
 
-fn make_hoisted_fused_depth1<const P: usize>(
+pub fn make_hoisted_fused_depth1<const P: usize>(
     cfg: Config,
 ) -> impl FragmentInto<Action = Act, Op = Op> {
     hoisted_fused::<_, P>(cfg, 1, make_leaf_fx)
