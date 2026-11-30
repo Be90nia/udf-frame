@@ -47,13 +47,24 @@ const WARM: u64 = 1000;
 /// clones / alloc 阶段的稳态拍数。
 const STEADY: u64 = 100;
 
-const PATHS: [Path; 5] = [
+const BASE_PATHS: [Path; 3] = [Path::Legacy, Path::Compat, Path::Fused];
+const HOISTED_PATHS: [Path; 5] = [
     Path::Legacy,
     Path::Compat,
     Path::Fused,
     Path::CompatHoisted,
     Path::FusedHoisted,
 ];
+
+/// Hoisted fixture arms are intentionally limited to depths 1/2; depth 4 keeps
+/// the original three-arm control to avoid excessive nested generic monomorphization.
+fn paths_for(cfg: Config) -> &'static [Path] {
+    if cfg.d == 4 {
+        &BASE_PATHS
+    } else {
+        &HOISTED_PATHS
+    }
+}
 const LAYERS: [Layer; 2] = [Layer::ReduceOnly, Layer::Dispatch];
 
 const USAGE: &str = "用法: compose_matrix_multidim <timing|clones|alloc> \
@@ -306,14 +317,15 @@ fn run_timing(opts: &Opts) {
                 verify_fixture_equivalence(*cfg, target);
                 let (pooled, ratios) =
                     timing_samples(*cfg, target, layer, opts.rounds, opts.samples, opts.batch);
-                print_tail_table(layer, pooled);
-                print_paired_table(layer, &ratios);
+                let paths = paths_for(*cfg);
+                print_tail_table(layer, pooled, paths);
+                print_paired_table(layer, &ratios, paths);
             }
         }
     }
 }
 
-/// 每配置 × 层：R 轮轮换路径顺序，得逐轮 S 样本与三路径合并样本。
+/// 每配置 × 层：R 轮轮换路径顺序，得逐轮 S 样本与各路径合并样本。
 fn timing_samples(
     cfg: Config,
     target: Target,
@@ -321,20 +333,23 @@ fn timing_samples(
     rounds: usize,
     samples: usize,
     batch: u64,
-) -> ([Vec<f64>; 5], Vec<Vec<f64>>) {
-    let mut pooled: [Vec<f64>; 5] = std::array::from_fn(|_| Vec::with_capacity(rounds * samples));
-    let mut ratios: Vec<Vec<f64>> = (1..PATHS.len())
+) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+    let paths = paths_for(cfg);
+    let mut pooled: Vec<Vec<f64>> = (0..paths.len())
+        .map(|_| Vec::with_capacity(rounds * samples))
+        .collect();
+    let mut ratios: Vec<Vec<f64>> = (1..paths.len())
         .map(|_| Vec::with_capacity(rounds))
         .collect();
     for round in 0..rounds {
-        let start = round % PATHS.len();
-        let mut this_round: [Vec<f64>; 5] = std::array::from_fn(|_| Vec::new());
-        for step in 0..PATHS.len() {
-            let idx = (start + step) % PATHS.len();
-            this_round[idx] = access_samples(cfg, PATHS[idx], target, layer, samples, batch);
+        let start = round % paths.len();
+        let mut this_round: Vec<Vec<f64>> = (0..paths.len()).map(|_| Vec::new()).collect();
+        for step in 0..paths.len() {
+            let idx = (start + step) % paths.len();
+            this_round[idx] = access_samples(cfg, paths[idx], target, layer, samples, batch);
         }
         let legacy_median = median(&this_round[0]);
-        for idx in 1..PATHS.len() {
+        for idx in 1..paths.len() {
             ratios[idx - 1].push(median(&this_round[idx]) / legacy_median);
         }
         for (dst, src) in pooled.iter_mut().zip(&this_round) {
@@ -360,7 +375,7 @@ fn equivalence_sample(
 
 fn verify_fixture_equivalence(cfg: Config, target: Target) {
     let baseline = equivalence_sample(cfg, Path::Legacy, target);
-    for path in PATHS.iter().copied().skip(1) {
+    for path in paths_for(cfg).iter().copied().skip(1) {
         let candidate = equivalence_sample(cfg, path, target);
         assert_eq!(
             candidate.0,
@@ -447,11 +462,11 @@ fn access_samples(
     })
 }
 
-fn print_tail_table(layer: Layer, mut pooled: [Vec<f64>; 5]) {
+fn print_tail_table(layer: Layer, mut pooled: Vec<Vec<f64>>, paths: &[Path]) {
     println!("\n#### {} · 尾延迟（ns/拍，最近秩；n = R·S）", layer.name());
     println!("| 路径 | n | p50 | p99 | p999 |");
     println!("|---|---|---|---|---|");
-    for (i, path) in PATHS.iter().enumerate() {
+    for (i, path) in paths.iter().enumerate() {
         let v = &mut pooled[i];
         v.sort_by(f64::total_cmp);
         println!(
@@ -465,14 +480,14 @@ fn print_tail_table(layer: Layer, mut pooled: [Vec<f64>; 5]) {
     }
 }
 
-fn print_paired_table(layer: Layer, ratios: &[Vec<f64>]) {
+fn print_paired_table(layer: Layer, ratios: &[Vec<f64>], paths: &[Path]) {
     println!(
         "\n#### {} · 配对（逐轮 S 样本中位数之比；方向无关判据）",
         layer.name()
     );
     println!("| 配对 | 中位 | p25 | p75 | 同号轮/总 | 判定 |");
     println!("|---|---|---|---|---|---|");
-    for (idx, path) in PATHS.iter().enumerate().skip(1) {
+    for (idx, path) in paths.iter().enumerate().skip(1) {
         print_pair_row(&format!("{}/legacy", path_name(*path)), &ratios[idx - 1]);
     }
 }
@@ -501,9 +516,9 @@ fn run_clones(opts: &Opts) {
     println!("\n## clones（reduce_only，预热 10 拍后 K={STEADY} 拍均值；克隆计数为线程局部）");
     println!("| 配置 | 路径 | First | Last | miss=Last−First |");
     println!("|---|---|---|---|---|");
-    let mut rows = Vec::with_capacity(opts.configs.len() * PATHS.len());
+    let mut rows = Vec::new();
     for cfg in &opts.configs {
-        for path in PATHS {
+        for path in paths_for(*cfg).iter().copied() {
             let first = clones_per_beat(*cfg, path, Target::First);
             let last = clones_per_beat(*cfg, path, Target::Last);
             println!(
@@ -608,7 +623,7 @@ fn run_alloc(opts: &Opts) {
         println!("|---|---|---|---|---|---|");
         for cfg in &opts.configs {
             for layer in LAYERS {
-                for path in PATHS {
+                for path in paths_for(*cfg).iter().copied() {
                     let (allocs, peak, net) = alloc_windows(*cfg, path, target, layer);
                     println!(
                         "| {} | {} | {} | {allocs:.2} | {peak} | {net:+} |",
