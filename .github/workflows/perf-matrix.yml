@@ -1,0 +1,53 @@
+# 跨平台 compose 矩阵（手动触发，不进 push/PR 闸）
+#
+# 目的：#238 判据#4「至少两平台结论方向一致」。只做测量与留档，不设红绿判据
+# （数值环境相关；方向一致性由人工/报告比对，见 reports/2026-12-XX-perf-dim5.md）。
+name: perf matrix (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      configs:
+        description: "collector --configs 选择集（all | grid | grid_s65536 | <名字逗号分隔>）"
+        required: false
+        default: all
+      rounds:
+        description: "配对轮数"
+        required: false
+        default: "5"
+      samples:
+        description: "每臂采样数"
+        required: false
+        default: "25"
+
+permissions:
+  contents: read
+
+jobs:
+  matrix:
+    name: matrix (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust 1.96.0 (pinned)
+        uses: dtolnay/rust-toolchain@1.96.0
+      - name: Build collector (release)
+        run: cargo build --release -p udf-skeleton-infra --features compose --example compose_matrix_multidim
+      - name: Run matrix (timing, first+last)
+        run: |
+          ./target/release/examples/compose_matrix_multidim timing \
+            --configs "${{ inputs.configs }}" \
+            --target both \
+            --rounds "${{ inputs.rounds }}" \
+            --samples "${{ inputs.samples }}" 2>&1 | tee matrix.log
+      - name: Upload log
+        uses: actions/upload-artifact@v4
+        with:
+          name: matrix-${{ matrix.os }}
+          path: matrix.log
+          retention-days: 30
