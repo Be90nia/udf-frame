@@ -963,48 +963,6 @@ macro_rules! with_root_at {
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
             }
-            (4, Path::CompatHoisted) => {
-                let $root = hoisted_compat::<_, $p>(
-                    $cfg,
-                    0,
-                    SharedFragment::new(hoisted_compat::<_, $p>(
-                        $cfg,
-                        1,
-                        SharedFragment::new(hoisted_compat::<_, $p>(
-                            $cfg,
-                            2,
-                            SharedFragment::new(hoisted_compat::<_, $p>(
-                                $cfg,
-                                3,
-                                LeafFx::new($cfg.o),
-                            )),
-                        )),
-                    )),
-                );
-                let $initial = ::skeleton::Reducer::initial(&$root);
-                $body
-            }
-            (4, Path::FusedHoisted) => {
-                let $root = hoisted_fused::<_, $p>(
-                    $cfg,
-                    0,
-                    SharedFragment::new(hoisted_fused::<_, $p>(
-                        $cfg,
-                        1,
-                        SharedFragment::new(hoisted_fused::<_, $p>(
-                            $cfg,
-                            2,
-                            SharedFragment::new(hoisted_fused::<_, $p>(
-                                $cfg,
-                                3,
-                                LeafFx::new($cfg.o),
-                            )),
-                        )),
-                    )),
-                );
-                let $initial = ::skeleton::Reducer::initial(&$root);
-                $body
-            }
             (d, _) => panic!("with_root!: d 只支持 1/2/4，得 {d}"),
         }
     }};
