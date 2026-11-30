@@ -22,6 +22,8 @@
 //! ③ 每访问重建夹具 + 预热：一次（配置, 层, 路径, target）访问 = 新 root（dispatch 层
 //!    再新 store），预热 1000 拍后才取样本。
 //! ④ 粗测（std Instant）非 criterion——数字供判级，不供微优化基线。
+//! ⑤ `--configs all` = 筛选矩阵（13）+ Hoisted 定向复测（与筛选矩阵逐字段重复者按
+//!    首次出现去重）；省略 `--configs` 仍是纯筛选矩阵（13）。
 //!
 //! 配对判据（方向无关）：`max(#{r>1}, #{r<1}) ≥ ceil(2R/3)` 且
 //! `|中位−1| > (p75−p25)/2` ⇒ 显著，否则噪声内。
@@ -195,15 +197,28 @@ fn parse_args(args: Vec<String>) -> Opts {
     }
 }
 
-fn parse_configs(spec: &str) -> Vec<Config> {
-    if spec == "all" {
-        return Config::SCREENING.to_vec();
-    }
-    let available: Vec<Config> = Config::SCREENING
+/// `all` 口径：筛选矩阵 + Hoisted 定向复测（BASELINE 两边都有，按首次出现去重）。
+fn matrix_configs() -> Vec<Config> {
+    let mut matrix = Vec::new();
+    for cfg in Config::SCREENING
         .iter()
         .chain(Config::HOISTED_RECHECK.iter())
         .copied()
-        .collect();
+    {
+        if !matrix.contains(&cfg) {
+            matrix.push(cfg);
+        }
+    }
+    matrix
+}
+
+fn parse_configs(spec: &str) -> Vec<Config> {
+    let matrix = matrix_configs();
+    if spec == "all" {
+        return matrix;
+    }
+    // 名字查找面 = 矩阵（screening + recheck）。
+    let available = matrix;
     let all: Vec<String> = available.iter().map(|c| c.name()).collect();
     spec.split(',')
         .map(|name| {
@@ -719,4 +734,29 @@ fn summarize_windows(allocs: &[usize], peaks: &[usize], nets: &[isize]) -> (f64,
     let peak = peaks.iter().copied().max().unwrap_or(0);
     let net = nets.last().copied().unwrap_or(0);
     (mean, peak, net)
+}
+
+#[cfg(test)]
+mod config_selection {
+    use super::*;
+
+    #[test]
+    fn all_includes_hoisted_recheck() {
+        let all = parse_configs("all");
+        for cfg in Config::HOISTED_RECHECK {
+            assert!(
+                all.contains(&cfg),
+                "--configs all 缺 recheck 配置 {}",
+                cfg.name()
+            );
+        }
+        let unique: std::collections::BTreeSet<String> = all.iter().map(|c| c.name()).collect();
+        assert_eq!(unique.len(), all.len(), "--configs all 不得有重复配置");
+    }
+
+    #[test]
+    fn name_lookup_reaches_recheck() {
+        let cfg = parse_configs("d1_w4_o16_f1_s65536");
+        assert_eq!(cfg, vec![Config::HOISTED_RECHECK[0]]);
+    }
 }
