@@ -115,6 +115,16 @@ impl Config {
         },
     ];
 
+    /// 全格矩阵（判据#1 全覆盖）：d{1,2,4} × w{1,4,16} × o{1,16,64,256,1024} × f{0,1,3}，
+    /// s=8，共 135 格。`with_root_at!` 的臂只按 `(d, path)` 展开，宽度 `w` 是运行时数据
+    /// （`Level::new` 取 `cfg.w`）⇒ 9 个 (d,w) 组合全部已被同一批臂覆盖，无需新臂。
+    pub const GRID: [Config; 135] = grid_configs();
+
+    /// 64 KiB payload 档（判据#2 字节级）：(d,w) ∈ {1,2,4}×{1,4,16} × o{1,16,1024} ×
+    /// f=1，s=65536，共 27 格。其中 d=4,w=16 的 3 格深尺寸 ≈ 286 MiB，超
+    /// [`MAX_DEEP_SIZE`]——采集器按 [`Config::fits`] 跳过（`initial` 的闸是硬界）。
+    pub const GRID_S65536: [Config; 27] = grid_s65536_configs();
+
     /// 配置名 `d{d}_w{w}_o{o}_f{f}_s{s}`（测试名 / 采集行键）。
     pub fn name(self) -> String {
         format!(
@@ -122,6 +132,82 @@ impl Config {
             self.d, self.w, self.o, self.f, self.s
         )
     }
+
+    /// 深尺寸闭式（与 `TreeState::deep_size` 同口径）：Σ_{L<d} w^L·(s + `Vec` 头) +
+    /// w^d·`size_of::<Leaf>()`。s ∈ {8,4096,65536} 均为 `Vec` 对齐倍数 ⇒ 无填充。
+    pub fn deep_size_estimate(self) -> usize {
+        let node = self.s + size_of::<Vec<Leaf>>();
+        let mut total = 0;
+        let mut width = 1;
+        for _ in 0..self.d {
+            total += width * node;
+            width *= self.w;
+        }
+        total + width * size_of::<Leaf>()
+    }
+
+    /// 是否在夹具的深尺寸硬界内（超配组合不进测量）。
+    pub fn fits(self) -> bool {
+        self.deep_size_estimate() <= MAX_DEEP_SIZE
+    }
+}
+
+/// [`Config::GRID`] 的构造（135 = 3×3×5×3 笛卡尔积，s=8）。
+const fn grid_configs() -> [Config; 135] {
+    let (ds, ws, os, fs) = ([1, 2, 4], [1, 4, 16], [1, 16, 64, 256, 1024], [0, 1, 3]);
+    let mut out = [Config::BASELINE; 135];
+    let (mut i, mut di) = (0, 0);
+    while di < ds.len() {
+        let mut wi = 0;
+        while wi < ws.len() {
+            let mut oi = 0;
+            while oi < os.len() {
+                let mut fi = 0;
+                while fi < fs.len() {
+                    out[i] = Config {
+                        d: ds[di],
+                        w: ws[wi],
+                        o: os[oi],
+                        f: fs[fi],
+                        s: 8,
+                    };
+                    i += 1;
+                    fi += 1;
+                }
+                oi += 1;
+            }
+            wi += 1;
+        }
+        di += 1;
+    }
+    out
+}
+
+/// [`Config::GRID_S65536`] 的构造（27 = 3×3×3，f=1，s=65536）。
+const fn grid_s65536_configs() -> [Config; 27] {
+    let (ds, ws, os) = ([1, 2, 4], [1, 4, 16], [1, 16, 1024]);
+    let mut out = [Config::BASELINE; 27];
+    let (mut i, mut di) = (0, 0);
+    while di < ds.len() {
+        let mut wi = 0;
+        while wi < ws.len() {
+            let mut oi = 0;
+            while oi < os.len() {
+                out[i] = Config {
+                    d: ds[di],
+                    w: ws[wi],
+                    o: os[oi],
+                    f: 1,
+                    s: 65536,
+                };
+                i += 1;
+                oi += 1;
+            }
+            wi += 1;
+        }
+        di += 1;
+    }
+    out
 }
 
 /// 三路径之一。
@@ -440,6 +526,9 @@ where
             let misses_before = frag.route_misses();
             let next = frag.reduce(s, a, out);
             if frag.route_misses() == misses_before {
+                // 命中即一层 `combine` 借出全部剩余额度（`reserve_all_remaining`）。
+                #[cfg(feature = "testing")]
+                staging::note_reserve();
                 return next;
             }
             // miss：`next` 是 `s` 的 clone（零效果），丢弃后继续链。
@@ -662,3 +751,227 @@ macro_rules! with_root_at {
     }};
 }
 pub(crate) use with_root_at;
+
+// ── staging 三计数器（判据#2：条数级高水位 / reserve 触发次数 / 字节数）────────────
+//
+// 口径（都是实测，不是按配置推算）：
+// ① `peak_live`：根出参缓冲里同时在途的效果条数峰值。夹具一拍只在末尾排空 ⇒ 拍末
+//    `EffectBuf::len()` 即高水位；闭式 = `o·f^d`（f=0 时为 0：子件效果在该层被丢弃，
+//    没进根缓冲）。它与路径无关，故也是「三路径语义相同」的又一条不变量。
+// ② `reserve_events`：staging 额度借出（`EffectBuf::reserve_all_remaining`）的触发
+//    次数。只有走 `combine` 的兼容臂每命中一层借一次（`compose.rs` 的 `Fragment::reduce`
+//    → 子缓冲 + 逐条归还 credit）；手写路由的 legacy 与 `combine_into` 直写 sink 的
+//    fused 都不借额度 ⇒ 0。这是本夹具唯一能**实测**到协议触发的路径差异。
+// ③ `bytes`：`peak_live · size_of::<Effect<Act, Op>>()` = 暂存效果的载荷字节（不含
+//    `VecDeque` 余量）。真实分配器字节另见采集器 `alloc` 阶段（`CountingAllocator`）。
+//
+// 门控 `testing`：计数器是本夹具自己的 TLS 账，纯计时构建（`--features compose`）里
+// 连记账语句都不编（`note_*` 调用点全在 `#[cfg(feature = "testing")]` 下）⇒ 零计时污染。
+#[cfg(feature = "testing")]
+pub mod staging {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static LEDGER: Cell<Ledger> = const { Cell::new(Ledger::new()) };
+    }
+
+    #[derive(Clone, Copy)]
+    struct Ledger {
+        peak_live: usize,
+        reserve_events: usize,
+        tracking: bool,
+    }
+
+    impl Ledger {
+        const fn new() -> Self {
+            Self {
+                peak_live: 0,
+                reserve_events: 0,
+                tracking: true,
+            }
+        }
+    }
+
+    /// 一拍的 staging 观测。
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Staging {
+        /// 根缓冲在途条数峰值（= `o·f^d`）。
+        pub peak_live: usize,
+        /// staging 额度借出触发次数（仅 `combine` 路径非零）。
+        pub reserve_events: usize,
+        /// 暂存效果载荷字节（`peak_live · size_of::<Effect>`）。
+        pub bytes: usize,
+    }
+
+    /// 开关跟踪（变异自证用）：关掉后 [`staging_profile`] 三项全零，跑的动作不变。
+    pub fn set_tracking(on: bool) {
+        LEDGER.with(|ledger| {
+            let mut value = ledger.get();
+            value.tracking = on;
+            ledger.set(value);
+        });
+    }
+
+    /// 兼容臂每命中一层调用一次（= 一次 `reserve_all_remaining` 借出）。
+    pub(crate) fn note_reserve() {
+        LEDGER.with(|ledger| {
+            let mut value = ledger.get();
+            if value.tracking {
+                value.reserve_events += 1;
+                ledger.set(value);
+            }
+        });
+    }
+
+    fn note_live(live: usize) {
+        LEDGER.with(|ledger| {
+            let mut value = ledger.get();
+            if value.tracking && live > value.peak_live {
+                value.peak_live = live;
+                ledger.set(value);
+            }
+        });
+    }
+
+    fn reset() {
+        LEDGER.with(|ledger| {
+            let tracking = ledger.get().tracking;
+            ledger.set(Ledger {
+                peak_live: 0,
+                reserve_events: 0,
+                tracking,
+            });
+        });
+    }
+
+    fn take() -> Staging {
+        LEDGER.with(|ledger| {
+            let value = ledger.get();
+            // 复位计数但保留跟踪开关（同一次 with 内完成，避免对同一 key 递归 with）。
+            ledger.set(Ledger {
+                peak_live: 0,
+                reserve_events: 0,
+                tracking: value.tracking,
+            });
+            Staging {
+                peak_live: value.peak_live,
+                reserve_events: value.reserve_events,
+                bytes: value.peak_live * size_of::<Effect<Act, Op>>(),
+            }
+        })
+    }
+
+    /// 一拍后在途效果条数（不走账本 ⇒ 可与并行测试共存）。
+    pub fn staged_items(cfg: Config, path: Path, target: Target) -> usize {
+        with_root!(cfg, path, target, |root, initial| {
+            let mut out: EffectBuf<Act, Op> = EffectBuf::new();
+            let _next = Reducer::reduce(&root, &initial, Act::leaf(cfg, target), &mut out);
+            out.len()
+        })
+    }
+
+    /// 跑一拍并取三计数器（拍首清零 → reduce → 拍末取账；建树动作不在账内）。
+    pub fn staging_profile(cfg: Config, path: Path, target: Target) -> Staging {
+        reset();
+        with_root!(cfg, path, target, |root, initial| {
+            let mut out: EffectBuf<Act, Op> = EffectBuf::new();
+            let _next = Reducer::reduce(&root, &initial, Act::leaf(cfg, target), &mut out);
+            note_live(out.len());
+            take()
+        })
+    }
+}
+
+#[cfg(all(test, feature = "testing"))]
+mod staging_tests {
+    use super::staging::{Staging, set_tracking, staged_items, staging_profile};
+    use super::*;
+    use std::collections::BTreeSet;
+
+    const PATHS: [Path; 3] = [Path::Legacy, Path::Compat, Path::Fused];
+
+    /// 全格覆盖：135 格名唯一、9 个 (d,w) 组合齐全，且每格三路径的在途条数都等于
+    /// 闭式 `o·f^d`（宏臂对 (d,w) 全覆盖的证据：没有 w 维度上的分支）。
+    #[test]
+    fn grid_covers_all_135_cells() {
+        let names: BTreeSet<String> = Config::GRID.iter().map(|cfg| cfg.name()).collect();
+        assert_eq!(names.len(), 135, "GRID 有重复或缺失配置");
+        let combos: BTreeSet<(usize, usize)> =
+            Config::GRID.iter().map(|cfg| (cfg.d, cfg.w)).collect();
+        assert_eq!(combos.len(), 9, "9 个 (d,w) 组合必须齐全，实得 {combos:?}");
+        assert!(
+            Config::GRID.iter().all(|cfg| cfg.fits()),
+            "s=8 档全部应在 16 MiB 闸内"
+        );
+        for cfg in Config::GRID {
+            let expected = cfg.o * cfg.f.pow(cfg.d as u32);
+            for path in PATHS {
+                assert_eq!(
+                    staged_items(cfg, path, Target::First),
+                    expected,
+                    "{} {path:?}: 根缓冲在途条数 ≠ o·f^d",
+                    cfg.name()
+                );
+            }
+        }
+
+        assert_eq!(Config::GRID_S65536.len(), 27);
+        assert!(
+            Config::GRID_S65536
+                .iter()
+                .all(|cfg| cfg.s == 65536 && cfg.f == 1)
+        );
+        let oversize: Vec<String> = Config::GRID_S65536
+            .iter()
+            .filter(|cfg| !cfg.fits())
+            .map(|cfg| cfg.name())
+            .collect();
+        assert_eq!(
+            oversize,
+            [
+                "d4_w16_o1_f1_s65536",
+                "d4_w16_o16_f1_s65536",
+                "d4_w16_o1024_f1_s65536"
+            ],
+            "超 16 MiB 闸的只有 (d4,w16) 三格（采集器按 fits 跳过）"
+        );
+    }
+
+    /// 计数器会动 + 变异自证：三路径的在途条数/字节都等于闭式，reserve 只在兼容臂
+    /// 非零（= 每层借一次额度）；关掉跟踪后三项归零，闭式断言必然不成立。
+    #[test]
+    fn counters_move_and_tracking_off_kills_them() {
+        let cfg = Config {
+            d: 2,
+            w: 4,
+            o: 4,
+            f: 3,
+            s: 8,
+        };
+        let expected = cfg.o * cfg.f.pow(cfg.d as u32);
+        for path in PATHS {
+            let live = staging_profile(cfg, path, Target::First);
+            assert_eq!(live.peak_live, expected, "{path:?}: 在途条数峰值 ≠ o·f^d");
+            assert_eq!(
+                live.bytes,
+                expected * size_of::<Effect<Act, Op>>(),
+                "{path:?}: 载荷字节 ≠ 条数×单项尺寸"
+            );
+            let leases = if path == Path::Compat { cfg.d } else { 0 };
+            assert_eq!(
+                live.reserve_events, leases,
+                "{path:?}: reserve 触发次数（只有 combine 每层借一次额度）"
+            );
+        }
+
+        set_tracking(false);
+        let off = staging_profile(cfg, Path::Compat, Target::First);
+        set_tracking(true);
+        assert_eq!(off, Staging::default(), "关掉跟踪后三项必须全零");
+        assert_ne!(
+            off.peak_live, expected,
+            "关掉跟踪后读数仍等于闭式 ⇒ 闭式断言没有鉴别力"
+        );
+    }
+}

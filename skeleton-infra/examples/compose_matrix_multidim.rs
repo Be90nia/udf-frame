@@ -5,13 +5,20 @@
 //! ```text
 //! cargo run --release -p udf-skeleton-infra --example compose_matrix_multidim \
 //!     --no-default-features --features compose -- timing \
-//!     [--configs all|<name>[,<name>...]] [--target first|last|both] \
+//!     [--configs all|grid|grid_s65536|<name>[,<name>...]] [--target first|last|both] \
 //!     [--rounds 30] [--samples 25] [--batch 64]
 //! cargo run --release -p udf-skeleton-infra --example compose_matrix_multidim \
 //!     --no-default-features --features compose -- clones ...
 //! cargo run --release -p udf-skeleton-infra --example compose_matrix_multidim \
 //!     --no-default-features --features compose,memgov -- alloc ...
 //! ```
+//!
+//! `--configs` 的选择集：`all` = 13 筛选配置（`SCREENING`，语义不变）、`grid` = 135 全格
+//! （`d{1,2,4}×w{1,4,16}×o{1,16,64,256,1024}×f{0,1,3}`，s=8）、`grid_s65536` = 27 格
+//! 64 KiB 档。超 16 MiB 深尺寸闸的格（`grid_s65536` 的 3 个 `d4_w16_*`）开跑前跳过。
+//!
+//! timing/clones 的每行带三列 staging 观测（`peak_live` / `reserve` / `bytes`，口径见
+//! 夹具 `staging` 模块）；本构建未开 `testing` 时三列印 `n/a`。
 //!
 //! 口径注：
 //! ① 纯计时无分配器：default = ["runtime","pool"] 且 pool 连带 memgov，故 timing/clones
@@ -51,7 +58,8 @@ const PATHS: [Path; 3] = [Path::Legacy, Path::Compat, Path::Fused];
 const LAYERS: [Layer; 2] = [Layer::ReduceOnly, Layer::Dispatch];
 
 const USAGE: &str = "用法: compose_matrix_multidim <timing|clones|alloc> \
-[--configs all|<name>[,<name>...]] [--target first|last|both] [--rounds N] [--samples S] [--batch B]";
+[--configs all|grid|grid_s65536|<name>[,<name>...]] [--target first|last|both] \
+[--rounds N] [--samples S] [--batch B]";
 
 // ---- 帧内共享件（夹具调用的解析目标）----
 
@@ -178,17 +186,29 @@ fn parse_args(args: Vec<String>) -> Opts {
 }
 
 fn parse_configs(spec: &str) -> Vec<Config> {
-    if spec == "all" {
-        return Config::SCREENING.to_vec();
+    match spec {
+        "all" => return Config::SCREENING.to_vec(),
+        "grid" => return Config::GRID.to_vec(),
+        "grid_s65536" => return Config::GRID_S65536.to_vec(),
+        _ => {}
     }
-    let all: Vec<String> = Config::SCREENING.iter().map(|c| c.name()).collect();
+    // 名字查找跨三张表（SCREENING ∪ GRID ∪ GRID_S65536，按名去重）。
+    let mut pool: Vec<Config> = Config::SCREENING.to_vec();
+    for table in [&Config::GRID[..], &Config::GRID_S65536[..]] {
+        for cfg in table {
+            if !pool.contains(cfg) {
+                pool.push(*cfg);
+            }
+        }
+    }
     spec.split(',')
         .map(|name| {
-            Config::SCREENING
-                .iter()
+            pool.iter()
                 .copied()
-                .find(|c| c.name() == name)
-                .unwrap_or_else(|| panic!("{USAGE}\n未知配置: {name:?}（可选 {}）", all.join(",")))
+                .find(|cfg| cfg.name() == name)
+                .unwrap_or_else(|| {
+                    panic!("{USAGE}\n未知配置: {name:?}（可选 all=13 / grid=135 / grid_s65536=27 / 配置名）")
+                })
         })
         .collect()
 }
@@ -220,7 +240,26 @@ fn main() {
     }
 }
 
-fn run(opts: Opts) {
+fn run(mut opts: Opts) {
+    let oversize: Vec<String> = opts
+        .configs
+        .iter()
+        .filter(|cfg| !cfg.fits())
+        .map(|cfg| cfg.name())
+        .collect();
+    if !oversize.is_empty() {
+        println!(
+            "跳过 {} 格（深尺寸超 {} MiB 闸，夹具 initial 会挡）：{}",
+            oversize.len(),
+            MAX_DEEP_SIZE >> 20,
+            oversize.join(",")
+        );
+        opts.configs.retain(|cfg| cfg.fits());
+    }
+    if opts.configs.is_empty() {
+        println!("无可测配置（全部超配）。");
+        return;
+    }
     let names: Vec<String> = opts.configs.iter().map(|c| c.name()).collect();
     println!(
         "阶段={} 配置={} target={} rounds={} samples={} batch={}",
@@ -269,6 +308,24 @@ fn target_name(target: Target) -> &'static str {
     }
 }
 
+// ---- staging 三计数器（timing/clones 表的 peak_live / reserve / bytes 列）----
+
+/// 三列单元格：单拍 staging 观测（reduce 层）。
+/// `n/a` = 本构建未开 `testing`（计数器只存在于测试采集面）。
+#[cfg(feature = "testing")]
+fn staging_cells(cfg: Config, path: Path, target: Target) -> String {
+    let staging = staging::staging_profile(cfg, path, target);
+    format!(
+        "{} | {} | {}",
+        staging.peak_live, staging.reserve_events, staging.bytes
+    )
+}
+
+#[cfg(not(feature = "testing"))]
+fn staging_cells(_: Config, _: Path, _: Target) -> String {
+    "n/a | n/a | n/a".to_string()
+}
+
 // ---- timing ----
 
 /// 默认 feature 的 `pool` 连带 memgov：此时计时含分配器原子加，须声明不采信。
@@ -292,7 +349,7 @@ fn run_timing(opts: &Opts) {
             for layer in LAYERS {
                 let (pooled, compat_ratio, fused_ratio) =
                     timing_samples(*cfg, target, layer, opts.rounds, opts.samples, opts.batch);
-                print_tail_table(layer, pooled);
+                print_tail_table(*cfg, target, layer, pooled);
                 print_paired_table(layer, &compat_ratio, &fused_ratio);
             }
         }
@@ -395,22 +452,26 @@ fn access_samples(
     })
 }
 
-fn print_tail_table(layer: Layer, mut pooled: [Vec<f64>; 3]) {
+fn print_tail_table(cfg: Config, target: Target, layer: Layer, mut pooled: [Vec<f64>; 3]) {
     println!("\n#### {} · 尾延迟（ns/拍，最近秩；n = R·S）", layer.name());
-    println!("| 路径 | n | p50 | p99 | p999 |");
-    println!("|---|---|---|---|---|");
+    println!("| 路径 | n | p50 | p99 | p999 | peak_live | reserve | bytes |");
+    println!("|---|---|---|---|---|---|---|---|");
     for (i, path) in PATHS.iter().enumerate() {
         let v = &mut pooled[i];
         v.sort_by(f64::total_cmp);
         println!(
-            "| {} | {} | {:.2} | {:.2} | {:.2} |",
+            "| {} | {} | {:.2} | {:.2} | {:.2} | {} |",
             path_name(*path),
             v.len(),
             quantile_sorted(v, 500),
             quantile_sorted(v, 990),
-            quantile_sorted(v, 999)
+            quantile_sorted(v, 999),
+            staging_cells(cfg, *path, target)
         );
     }
+    println!(
+        "（peak_live/reserve/bytes = reduce 层单拍 staging 观测：根缓冲在途条数峰值 / 额度借出触发次数（仅 combine 非零）/ 暂存载荷字节）"
+    );
 }
 
 fn print_paired_table(layer: Layer, compat_ratio: &[f64], fused_ratio: &[f64]) {
@@ -446,24 +507,25 @@ fn print_pair_row(name: &str, ratios: &[f64]) {
 
 fn run_clones(opts: &Opts) {
     println!("\n## clones（reduce_only，预热 10 拍后 K={STEADY} 拍均值；克隆计数为线程局部）");
-    println!("| 配置 | 路径 | First | Last | miss=Last−First |");
-    println!("|---|---|---|---|---|");
+    println!("| 配置 | 路径 | First | Last | miss=Last−First | peak_live | reserve | bytes |");
+    println!("|---|---|---|---|---|---|---|---|");
     let mut rows = Vec::with_capacity(opts.configs.len() * 3);
     for cfg in &opts.configs {
         for path in PATHS {
             let first = clones_per_beat(*cfg, path, Target::First);
             let last = clones_per_beat(*cfg, path, Target::Last);
             println!(
-                "| {} | {} | {first:.2} | {last:.2} | {:+.2} |",
+                "| {} | {} | {first:.2} | {last:.2} | {:+.2} | {} |",
                 cfg.name(),
                 path_name(path),
-                last - first
+                last - first,
+                staging_cells(*cfg, path, Target::First)
             );
             rows.push((*cfg, path, first, last));
         }
     }
     println!(
-        "\n期望对照（代码形状）：S(d,w) = Σ_{{k=0..d-1}} Σ_{{j=0..d-1-k}} w^j 为命中链各层子树 Node 数之和；legacy 两列 = S，compat/fused First = S、Last = S×w（即 Last/First = w）。"
+        "\n期望对照（代码形状）：S(d,w) = Σ_{{k=0..d-1}} Σ_{{j=0..d-1-k}} w^j 为命中链各层子树 Node 数之和；legacy 两列 = S，compat/fused First = S、Last = S×w（即 Last/First = w）。三列 staging 为 First 单拍读数（口径见 timing 表脚注）。"
     );
     let mut mismatches = Vec::new();
     for (cfg, path, first, last) in &rows {
