@@ -574,9 +574,7 @@ fn make_leaf_fx(cfg: Config) -> LeafFx {
     LeafFx::new(cfg.o)
 }
 
-fn make_hoisted_compat_depth1<const P: usize>(
-    cfg: Config,
-) -> impl Reducer<Action = Act, Op = Op> {
+fn make_hoisted_compat_depth1<const P: usize>(cfg: Config) -> impl Reducer<Action = Act, Op = Op> {
     hoisted_compat::<_, P>(cfg, 1, make_leaf_fx)
 }
 
