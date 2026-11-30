@@ -31,7 +31,7 @@ use std::cell::Cell;
 use std::mem::size_of;
 
 use skeleton::{Effect, EffectBuf, EffectId, EffectSink, Fragment, FragmentInto, Reducer};
-use skeleton_infra::compose::{combine, combine_into};
+use skeleton_infra::compose::{combine, combine_into, Combine, CombineInto};
 
 /// 根状态深尺寸上限（含堆上子树）：超配组合在 `initial` 即挡，不进测量。
 pub const MAX_DEEP_SIZE: usize = 16 << 20;
@@ -133,6 +133,10 @@ pub enum Path {
     Compat,
     /// `combine_into`（融合写入：直写根 sink）。
     Fused,
+    /// compat 组合器在 fixture 初始化时预构造并跨拍复用。
+    CompatHoisted,
+    /// fused 组合器在 fixture 初始化时预构造并跨拍复用。
+    FusedHoisted,
 }
 
 /// 目标叶子在每层链中的位置。
@@ -531,6 +535,223 @@ where
     }
 }
 
+
+
+/// 只供 benchmark fixture 使用的路由计数面；生产组合器 API 不变。
+pub trait RouteMissCounter {
+    fn route_misses(&self) -> u64;
+}
+
+impl<PS, PA, PO, CS, CA, CO, G, Se, W, U, C, L> RouteMissCounter
+    for Combine<PS, PA, PO, CS, CA, CO, G, Se, W, U, C, L>
+{
+    fn route_misses(&self) -> u64 {
+        Combine::route_misses(self)
+    }
+}
+
+impl<PS, PA, PO, CS, CA, CO, G, Se, W, U, C, L, I> RouteMissCounter
+    for CombineInto<PS, PA, PO, CS, CA, CO, G, Se, W, U, C, L, I>
+{
+    fn route_misses(&self) -> u64 {
+        CombineInto::route_misses(self)
+    }
+}
+
+/// 单个预构造 compat 分片。闭包捕获 sibling/layer/fan-out 参数，
+/// 但组合器本身只在 HoistedCompat::new 中创建一次。
+fn make_compat_fragment<C, const P: usize>(
+    cfg: Config,
+    k: usize,
+    i: usize,
+    child: C,
+) -> impl Fragment<State = Node<C::State, P>, Action = Act, Op = Op> + RouteMissCounter
+where
+    C: Reducer<Action = Act, Op = Op> + Copy + 'static,
+    C::State: TreeState,
+{
+    let f = cfg.f;
+    combine(
+        move |s: &Node<C::State, P>| &s.children[i],
+        move |s: &mut Node<C::State, P>, c: C::State| s.children[i] = c,
+        std::convert::identity,
+        move |a: &Act| (usize::from(a.path[k]) == i).then_some(*a),
+        child,
+        move |effect: Effect<Act, Op>, out: &mut EffectBuf<Act, Op>| {
+            let (id, op) = run_parts(effect);
+            for _ in 0..f {
+                out.push(Effect::Run { id, op });
+            }
+        },
+    )
+}
+
+/// Hoisted compat：每个 sibling 的 Combine 在初始化时构造并持有。
+pub struct HoistedCompat<F> {
+    fragments: Vec<F>,
+    w: usize,
+    k: usize,
+}
+
+impl<F> HoistedCompat<F> {
+    pub fn new<C, const P: usize>(
+        cfg: Config,
+        k: usize,
+        child: C,
+    ) -> HoistedCompat<
+        impl Fragment<State = Node<C::State, P>, Action = Act, Op = Op> + RouteMissCounter,
+    >
+    where
+        C: Reducer<Action = Act, Op = Op> + Copy + 'static,
+        C::State: TreeState,
+    {
+        let fragments = (0..cfg.w)
+            .map(|i| make_compat_fragment::<C, P>(cfg, k, i, child))
+            .collect();
+        HoistedCompat {
+            fragments,
+            w: cfg.w,
+            k,
+        }
+    }
+}
+
+impl<F> Reducer for HoistedCompat<F>
+where
+    F: Fragment<Action = Act, Op = Op> + RouteMissCounter,
+    F::State: TreeState,
+{
+    type State = F::State;
+    type Action = Act;
+    type Op = Op;
+
+    fn initial(&self) -> Self::State {
+        let state = F::State::empty(self.w);
+        assert!(
+            state.deep_size() <= MAX_DEEP_SIZE,
+            "hoisted compat 根状态 deep_size {} 超过 {} 字节",
+            state.deep_size(),
+            MAX_DEEP_SIZE
+        );
+        state
+    }
+
+    fn reduce(
+        &self,
+        state: &Self::State,
+        action: Act,
+        out: &mut EffectBuf<Act, Op>,
+    ) -> Self::State {
+        for fragment in &self.fragments {
+            let misses_before = fragment.route_misses();
+            let next = fragment.reduce(state, action, out);
+            if fragment.route_misses() == misses_before {
+                return next;
+            }
+        }
+        unreachable!(
+            "hoisted compat path[{}] = {} 越界（w = {}）",
+            self.k, action.path[self.k], self.w
+        )
+    }
+}
+
+/// 单个预构造 fused 分片。
+fn make_fused_fragment<C, const P: usize>(
+    cfg: Config,
+    k: usize,
+    i: usize,
+    child: C,
+) -> impl FragmentInto<State = Node<C::State, P>, Action = Act, Op = Op> + RouteMissCounter
+where
+    C: FragmentInto<Action = Act, Op = Op> + Copy + 'static,
+    C::State: TreeState,
+{
+    let f = cfg.f;
+    combine_into(
+        move |s: &Node<C::State, P>| &s.children[i],
+        move |s: &mut Node<C::State, P>, c: C::State| s.children[i] = c,
+        std::convert::identity,
+        move |a: &Act| (usize::from(a.path[k]) == i).then_some(*a),
+        child,
+        move |effect: Effect<Act, Op>| {
+            let (id, op) = run_parts(effect);
+            (0..f).map(move |_| Effect::Run { id, op })
+        },
+    )
+}
+
+/// Hoisted fused：每个 sibling 的 CombineInto 在初始化时构造并持有。
+pub struct HoistedFused<F> {
+    fragments: Vec<F>,
+    w: usize,
+    k: usize,
+}
+
+impl<F> HoistedFused<F> {
+    pub fn new<C, const P: usize>(
+        cfg: Config,
+        k: usize,
+        child: C,
+    ) -> HoistedFused<
+        impl FragmentInto<State = Node<C::State, P>, Action = Act, Op = Op> + RouteMissCounter,
+    >
+    where
+        C: FragmentInto<Action = Act, Op = Op> + Copy + 'static,
+        C::State: TreeState,
+    {
+        let fragments = (0..cfg.w)
+            .map(|i| make_fused_fragment::<C, P>(cfg, k, i, child))
+            .collect();
+        HoistedFused {
+            fragments,
+            w: cfg.w,
+            k,
+        }
+    }
+}
+
+impl<F> Reducer for HoistedFused<F>
+where
+    F: FragmentInto<Action = Act, Op = Op> + RouteMissCounter,
+    F::State: TreeState,
+{
+    type State = F::State;
+    type Action = Act;
+    type Op = Op;
+
+    fn initial(&self) -> Self::State {
+        let state = F::State::empty(self.w);
+        assert!(
+            state.deep_size() <= MAX_DEEP_SIZE,
+            "hoisted fused 根状态 deep_size {} 超过 {} 字节",
+            state.deep_size(),
+            MAX_DEEP_SIZE
+        );
+        state
+    }
+
+    fn reduce(
+        &self,
+        state: &Self::State,
+        action: Act,
+        out: &mut EffectBuf<Act, Op>,
+    ) -> Self::State {
+        for fragment in &self.fragments {
+            let misses_before = fragment.route_misses();
+            let next = FragmentInto::reduce_into(fragment, state, action, out);
+            if fragment.route_misses() == misses_before {
+                return next;
+            }
+        }
+        unreachable!(
+            "hoisted fused path[{}] = {} 越界（w = {}）",
+            self.k, action.path[self.k], self.w
+        )
+    }
+}
+
+
 /// 排空效果缓冲：逐条 `pop_front` 收集为 `(id, op)`（保持产出序）。
 pub fn drain(out: &mut EffectBuf<Act, Op>) -> Vec<(EffectId, Op)> {
     let mut drained = Vec::new();
@@ -581,6 +802,16 @@ macro_rules! with_root_at {
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
             }
+            (1, Path::CompatHoisted) => {
+                let $root = HoistedCompat::new::<_, $p>($cfg, 0, LeafFx::new($cfg.o));
+                let $initial = ::skeleton::Reducer::initial(&$root);
+                $body
+            }
+            (1, Path::FusedHoisted) => {
+                let $root = HoistedFused::new::<_, $p>($cfg, 0, LeafFx::new($cfg.o));
+                let $initial = ::skeleton::Reducer::initial(&$root);
+                $body
+            }
             (2, Path::Legacy) => {
                 let $root = LegacyNode::<_, $p>::new(
                     $cfg,
@@ -603,6 +834,20 @@ macro_rules! with_root_at {
                 let $root = FusedRoot::<_, $p>::new(
                     $cfg,
                     FusedNode::<_, $p>::new($cfg, 1, LeafFx::new($cfg.o)),
+                );
+                let $initial = ::skeleton::Reducer::initial(&$root);
+                $body
+            }
+            (2, Path::CompatHoisted) => {
+                let $root = HoistedCompat::new::<_, $p>(
+                    $cfg, 0, HoistedCompat::new::<_, $p>($cfg, 1, LeafFx::new($cfg.o))
+                );
+                let $initial = ::skeleton::Reducer::initial(&$root);
+                $body
+            }
+            (2, Path::FusedHoisted) => {
+                let $root = HoistedFused::new::<_, $p>(
+                    $cfg, 0, HoistedFused::new::<_, $p>($cfg, 1, LeafFx::new($cfg.o))
                 );
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
@@ -651,6 +896,34 @@ macro_rules! with_root_at {
                             $cfg,
                             2,
                             FusedNode::<_, $p>::new($cfg, 3, LeafFx::new($cfg.o)),
+                        ),
+                    ),
+                );
+                let $initial = ::skeleton::Reducer::initial(&$root);
+                $body
+            }
+            (4, Path::CompatHoisted) => {
+                let $root = HoistedCompat::new::<_, $p>(
+                    $cfg, 0,
+                    HoistedCompat::new::<_, $p>(
+                        $cfg, 1,
+                        HoistedCompat::new::<_, $p>(
+                            $cfg, 2,
+                            HoistedCompat::new::<_, $p>($cfg, 3, LeafFx::new($cfg.o)),
+                        ),
+                    ),
+                );
+                let $initial = ::skeleton::Reducer::initial(&$root);
+                $body
+            }
+            (4, Path::FusedHoisted) => {
+                let $root = HoistedFused::new::<_, $p>(
+                    $cfg, 0,
+                    HoistedFused::new::<_, $p>(
+                        $cfg, 1,
+                        HoistedFused::new::<_, $p>(
+                            $cfg, 2,
+                            HoistedFused::new::<_, $p>($cfg, 3, LeafFx::new($cfg.o)),
                         ),
                     ),
                 );
