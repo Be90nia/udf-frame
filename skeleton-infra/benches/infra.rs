@@ -51,7 +51,7 @@ use skeleton_infra::pool::{
 use skeleton_infra::runtime::{AdmissionOutcome, DispatchOutcome, SyncStore};
 use skeleton_infra::view::{
     Coverage, Encoders, IntentError, JsonEncoder, RegionBacking, RegionEncoder, RegionWriter,
-    VecBacking, ViewBridge,
+    VecBacking, ViewBridge, read::RegionReader,
 };
 use skeleton_infra::{Journal, JournalError, JsonlJournal};
 
@@ -1862,6 +1862,61 @@ fn view_notify(c: &mut Criterion) {
     group.finish();
 }
 
+// ---- ViewBridge 区域读侧扫描（issue#247）----
+//
+// 口径：同一次 `read_snapshot` 扫描（Header/Index 走查 + 重复 BindingId 检测 +
+// 逐段解码），字节在 iter 外用共享夹具构造（`view_region_fixture`），吞吐按
+// 条目数。三分布 × 三规模 9 臂（dense/sparse/hostile × 1k/10k/50k）+ 大字节
+// 载荷 2 臂。判读纪律：修复前后用 OLD↔NEW 同会话交替配对（≥8 轮、奇偶轮换、
+// 直接调 exe），本组不设阈值、不写机器相关基线（§9 性能实践）。
+#[path = "../src/test_support/view_region_fixture.rs"]
+mod view_region_fixture;
+
+fn view_region_scan(c: &mut Criterion) {
+    use view_region_fixture::{DECLS_KIND1, Dist, region_scan_fixture};
+    let mut group = c.benchmark_group("view_region_scan");
+    // 分钟级采样纪律（机械盘）：单组 ≈ 9 臂 × ~1.5s。
+    group.warm_up_time(Duration::from_millis(400));
+    group.measurement_time(Duration::from_secs(1));
+    group.sample_size(30);
+    for (dist_name, dist) in [
+        ("dense", Dist::Dense),
+        ("sparse", Dist::Sparse),
+        ("hostile", Dist::Hostile),
+    ] {
+        for n in [1_000usize, 10_000, 50_000] {
+            let bytes = region_scan_fixture(n, dist);
+            let decls = &DECLS_KIND1[..];
+            group.throughput(Throughput::Elements(n as u64));
+            group.bench_function(format!("{dist_name}_{n}"), |b| {
+                b.iter(|| {
+                    RegionReader::read_snapshot(black_box(&bytes), decls).expect("valid region")
+                })
+            });
+        }
+    }
+    group.finish();
+}
+
+/// D-247-2 基线臂：`TAG_BYTES` 逐字节 `Value::Array` 物化的扫描代价（计时面；
+/// 分配/峰值数字由 `tests/view_region_scan.rs` 用 CountingAllocator 计量）。
+fn view_bytes_payload(c: &mut Criterion) {
+    use view_region_fixture::{DECLS_KIND1, region_bytes_fixture};
+    let mut group = c.benchmark_group("view_bytes_payload");
+    group.warm_up_time(Duration::from_millis(400));
+    group.measurement_time(Duration::from_secs(1));
+    group.sample_size(30);
+    for size in [64 * 1024usize, 1024 * 1024] {
+        let bytes = region_bytes_fixture(size);
+        let decls = &DECLS_KIND1[..];
+        group.throughput(Throughput::Bytes(size as u64));
+        group.bench_function(format!("value_{size}"), |b| {
+            b.iter(|| RegionReader::read_snapshot(black_box(&bytes), decls).expect("valid region"))
+        });
+    }
+    group.finish();
+}
+
 // ---- effect_push_forms：单条 `push` vs 批量 `push_batch` 的逐条成本（issue#237）----
 //
 // 两臂在**同一二进制、同一次运行**内对照（对照的是两条代码路径，不是历史基线
@@ -2253,6 +2308,8 @@ criterion_group!(
     multi_producer_dispatch,
     alloc_atomics,
     view_publish,
-    view_notify
+    view_notify,
+    view_region_scan,
+    view_bytes_payload
 );
 criterion_main!(benches);

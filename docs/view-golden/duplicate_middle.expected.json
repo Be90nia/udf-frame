@@ -1,0 +1,6 @@
+{
+  "error": {
+    "detail": "duplicate BindingId in index",
+    "kind": "malformed"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "needs_resync": true,
+  "patches": [
+    [
+      "/x",
+      1,
+      42
+    ]
+  ],
+  "unknown_tags_skipped": 2,
+  "unsupported_version": false
+}

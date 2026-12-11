@@ -6,6 +6,9 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
 
 import {
   DEFAULT_RETRIES,
@@ -534,3 +537,92 @@ const GOLDEN_REGION_HEX =
   "0100000050000000000000000d0000000000000007000000000000006000000000000000" +
   "0d0000000000000000080000002a00000000000000000000000800000009000000000000" +
   "00";
+
+// ── ④ 共享 golden 夹具差分（issue#247 / D-247-3）──
+//
+// docs/view-golden/ 是 Rust（tests/view_region_scan.rs）与 TS 镜像**共享**的字节
+// 夹具：`*.bin` 为冻结线格式字节，`*.expected.json` 为手工推导的 canonical 快照
+// （values 按 id 排序的 [id, value] 数组；>2^53 的 sequence 折字符串防双侧精度
+// 差）。本测试证明 TS 参考读器对同一批字节产出同一快照。
+// 口径差：TS RegionError 不携带 detail/need/got 字段 ⇒ 错误夹具按 kind（+
+// sequence/major/attempts 可选字段）比对；完整形状契约由 Rust 侧测试持有。
+
+function canonicalValue(value: unknown): unknown {
+  if (typeof value === "bigint") {
+    return value >= -(2n ** 53n) && value <= 2n ** 53n ? Number(value) : value.toString();
+  }
+  if (value instanceof Uint8Array) return [...value];
+  if (Array.isArray(value)) return value.map(canonicalValue);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, canonicalValue(v)]));
+  }
+  return value;
+}
+
+/** 与 Rust 侧 canonical 同形状的快照（values 按 id 排序的 [id, value] 数组）。 */
+interface CanonicalRead {
+  sequence: number | string;
+  region_id: number;
+  unknown_tags_skipped: number;
+  needs_resync: boolean;
+  values: unknown[];
+}
+
+function canonicalRead(read: RegionRead): CanonicalRead {
+  const values = [...read.values.entries()].sort((a, b) => a[0] - b[0]);
+  return {
+    // >2^53 折字符串（与 Rust 侧同规则；wraparound_seq 夹具覆盖）。
+    sequence:
+      read.sequence <= BigInt(2) ** BigInt(53) ? Number(read.sequence) : read.sequence.toString(),
+    region_id: read.regionId,
+    unknown_tags_skipped: read.unknownTagsSkipped,
+    needs_resync: read.needsResync,
+    values: values.map(([id, v]) => [id, canonicalValue(v)]),
+  };
+}
+
+/** 错误夹具的比对形状（kind 层；TS RegionError 不带 detail/need/got）。 */
+type GoldenError = { error: { kind: string; sequence?: number } };
+
+const GOLDEN_DIR = join(dirname(fileURLToPath(import.meta.url)), "view-golden");
+
+test("共享 golden 夹具：TS 参考读器与期望快照一致（含错误 kind）", () => {
+  const names = [
+    "basic",
+    "skip_unknown",
+    "odd_seq",
+    "truncated_arena",
+    "overlap_segments",
+    "end_overflow",
+    "wraparound_seq",
+    "duplicate_first",
+    "duplicate_middle",
+    "duplicate_last",
+  ];
+  for (const name of names) {
+    const bytes = new Uint8Array(readFileSync(join(GOLDEN_DIR, `${name}.bin`)));
+    const expected = JSON.parse(
+      readFileSync(join(GOLDEN_DIR, `${name}.expected.json`), "utf-8"),
+    );
+    let got: CanonicalRead | GoldenError;
+    try {
+      got = canonicalRead(readRegionSnapshot(bytes, DECLS));
+    } catch (error) {
+      if (!(error instanceof RegionError)) throw error;
+      got = {
+        error: {
+          kind: error.kind,
+          ...(error.major !== undefined ? { major: error.major } : {}),
+          ...(error.sequence !== undefined ? { sequence: Number(error.sequence) } : {}),
+          ...(error.attempts !== undefined ? { attempts: error.attempts } : {}),
+        },
+      };
+    }
+    // 错误夹具只比 kind 层（TS 错误无 detail/need/got；完整形状归 Rust 侧持有）。
+    if ("error" in got) {
+      assert.equal(got.error.kind, expected.error.kind, `golden ${name}: error kind diverged`);
+    } else {
+      assert.deepEqual(got, expected, `golden ${name}: reference decoder diverged`);
+    }
+  }
+});

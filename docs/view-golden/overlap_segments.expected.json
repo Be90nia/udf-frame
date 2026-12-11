@@ -1,0 +1,12 @@
+{
+  "needs_resync": true,
+  "region_id": 0,
+  "sequence": 2,
+  "unknown_tags_skipped": 1,
+  "values": [
+    [
+      0,
+      42
+    ]
+  ]
+}
