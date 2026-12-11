@@ -202,7 +202,7 @@ fn jr246_oversized_complete_line_is_hard_error_not_truncated() {
     }
 }
 
-/// 上限算术边界：上限小于头行（9B）⇒ create 立即拒；上限恰好等于头行 ⇒ 可建。
+/// 上限算术边界：上限小于头行（8B）⇒ create 立即拒；上限恰好等于头行 ⇒ 可建。
 #[test]
 fn jr246_limit_arithmetic_boundaries() {
     let dir = case_dir("limit-arith");
