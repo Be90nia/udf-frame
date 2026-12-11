@@ -119,6 +119,13 @@ name = "infra"
 harness = false
 required-features = ["tokio", "journal", "memgov", "testing", "pool", "view", "compose"]
 
+# 环境元数据采集器（issue#245 设计要求 4）：独立 bench target，纯 std 零 feature
+# 依赖 ⇒ 不设 required-features（编译面与 feature 组合无关，无 hollow gate）；
+# harness=false 自带 main，只采集环境写 JSON、不测任何东西。跑法见头注。
+[[bench]]
+name = "bench_env"
+harness = false
+
 [lints.clippy]
 await_holding_lock = "deny"
 await_holding_refcell_ref = "deny"

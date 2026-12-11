@@ -1,0 +1,270 @@
+# 基准 manifest（issue#245 设计要求 1/3：逻辑 ID 与 artifact 路径一对一、缺失显式）。
+#
+# 结构：
+#   [domains.<domain>]      —— issue#245 要求的 9 个性能敏感域；status = implemented（域内至少
+#                              一个已实做基准）| missing（域内尚无任何基准，显式登记）。
+#   [[benchmarks]]          —— 基准逻辑 ID ↔ artifact 路径一对一映射。id 是稳定契约（嵌套用 /，
+#                              与 criterion 组/臂命名一致），artifact 是相对 baseline_root 的
+#                              证据 JSON 路径，恒等规则：artifact == id + ".json"（嵌套保留为
+#                              目录层级）。tests/manifest_roundtrip.rs 钉死该恒等式与唯一性。
+#
+# baseline_root 相对仓库根：reports/2026-12-11-roadmap/baseline/（reports/ 不入库，
+# 为证据区；runner 会按本表逐项落盘并在 summary 里显式呈现 complete/missing/failed）。
+#
+# ── 测量口径（写死，禁止口径漂移；2026-12-11 在 main=01c5d10 实测）────────────
+# 1. 本仓唯一 bench 目标 = udf-skeleton-infra 的 `infra`（criterion），其
+#    required-features = tokio,journal,memgov,testing,pool,view,compose（七 feature
+#    并集，见 Cargo.toml [[bench]] infra）。因此：
+#      纯计时/分配同口径跑法 =
+#      cargo +1.96.0 bench -p udf-skeleton-infra --no-default-features \
+#        --features tokio,journal,memgov,testing,pool,view,compose --bench infra
+#    显式列全七个 feature（禁裸 default：default=[runtime,pool] 连带 memgov，靠
+#    默认面会随 default 定义漂移；--no-default-features + 显式并集不随漂移）。
+# 2. 【实测勘误】派单文中「纯计时跑 --no-default-features --features compose」
+#    在 HEAD 上不成立：compose = ["runtime"] 不连带 tokio/journal 等，required-
+#    features 不满足 ⇒ infra 目标被 cargo 静默跳过、无任何基准执行。两口径均已
+#    实测留档（verify/2026-12-11-roadmap/bench-infra/list-compose-only.* vs
+#    list-union7.*）。
+# 3. infra bench 二进制自带 CountingAllocator 全局分配器（infra.rs 头注：稳态
+#    预算闸的前提）⇒ 本口径下计时读数恒含「每分配 2 次 Relaxed 原子加」噪声，
+#    且分配计量恒开。这是既有测量语义，本波不改（改动 = 新建独立纯计时 bench
+#    target，随后续专项票）。即：计时与分配两套口径在本目标上暂合一，manifest
+#    仍按派单要求把两套口径的语义写明于此。
+# 4. runner 纪律：任何基准 run 必须先用真实 criterion 输出验证解析器（解析出的
+#    条目数 == criterion --list 自报条目数，脚本内断言），每轮结果原子落盘
+#    （tmp→replace），汇总 JSON 带 status（complete/missing/failed）字段；缺失
+#    或失败轮次显式呈现；无任何 baseline 晋级路径，不完整 run 必非零退出。
+# 5. 采样纪律：机械盘低速环境，单组基准 ≤3 分钟；跨轮基线自建 summary 滚动
+#    （criterion 自带 change 对比是工作区局部的，不作跨轮基线）。
+
+manifest_version = 1
+baseline_root = "reports/2026-12-11-roadmap/baseline"
+
+# ── 9 域覆盖表（issue#245 Required workload coverage 逐条）──────────────────
+
+[domains.syncstore]
+title = "SyncStore dispatch/drain/admission and Effect composition"
+status = "implemented"
+note = "已覆盖 dispatch 稳态/批量转发/命中-Cancel/准入-完成/布局三组/组合矩阵/效果形态；drain 与 admission 饱和臂仍缺，随专项票补"
+
+[domains.threadpool]
+title = "ThreadPool scheduling, resizing, rejection and retirement"
+status = "implemented"
+note = "仅 rejection 臂；scheduling/resize/retirement 基准随专项票补"
+
+[domains.scheduler]
+title = "Scheduler register/cancel/tick and worker mode"
+status = "missing"
+note = "scheduler 域随批 5-2 拆至 udf-std-ext，skeleton-infra 无对应 bench 目标；待专项票在 std-ext 建 bench 后回填本表"
+
+[domains.cache]
+title = "Cache hit/miss/insert/eviction/TTL expiry and same-key contention"
+status = "missing"
+note = "cache 域随批 5-2 拆至 udf-std-ext，skeleton-infra 无对应 bench 目标；待专项票补"
+
+[domains.pools]
+title = "ObjectPool/MemoryPool/SizeClassPool acquire/release/resize/shard skew"
+status = "implemented"
+note = "已覆盖 ObjectPool/MemoryPool 借还、ByteBudget 争用、分配器原子开销；SizeClassPool 与 resize/shard-skew 臂随专项票补"
+
+[domains.viewbridge]
+title = "ViewBridge reader/writer encode/decode and malformed inputs"
+status = "implemented"
+note = "仅 publish/notify 两臂；reader/writer 编解码与 malformed 输入臂随专项票补"
+
+[domains.journal]
+title = "Journal append/flush/replay/recovery"
+status = "implemented"
+note = "仅 append 臂；flush/replay/recovery 臂随专项票补"
+
+[domains.config]
+title = "Config merge/load/save"
+status = "missing"
+note = "config 域有实现无基准；merge/load/save 臂随专项票补"
+
+[domains.observability]
+title = "Notify/Audit/Tracing/Logging dispatch and overflow"
+status = "implemented"
+note = "仅 Notify dispatch 臂；Audit/Tracing/Logging 与 overflow 臂随专项票补"
+
+# ── 基准逻辑 ID ↔ artifact 一对一映射 ────────────────────────────────────────
+# implemented 条目：criterion = infra bench 里的组名（即 cargo bench 的过滤名，
+# 与 criterion --list 输出一致）；runner 逐轮核对解析条目与 --list。
+# missing 条目：criterion 留空（尚无对应组），artifact 为预留路径。
+
+[[benchmarks]]
+id = "syncstore/fxscope_spawn_join"
+domain = "syncstore"
+criterion = "fxscope_spawn_join"
+artifact = "syncstore/fxscope_spawn_join.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "syncstore/effect_steady_state"
+domain = "syncstore"
+criterion = "effect_steady_state"
+artifact = "syncstore/effect_steady_state.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "syncstore/effect_batch_forward"
+domain = "syncstore"
+criterion = "effect_batch_forward"
+artifact = "syncstore/effect_batch_forward.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "syncstore/effect_push_forms"
+domain = "syncstore"
+criterion = "effect_push_forms"
+artifact = "syncstore/effect_push_forms.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "syncstore/effect_compose_forms"
+domain = "syncstore"
+criterion = "effect_compose_forms"
+artifact = "syncstore/effect_compose_forms.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "syncstore/effect_compose_matrix"
+domain = "syncstore"
+criterion = "effect_compose_matrix"
+artifact = "syncstore/effect_compose_matrix.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "syncstore/dispatch_per_beat"
+domain = "syncstore"
+criterion = "dispatch_per_beat"
+artifact = "syncstore/dispatch_per_beat.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "syncstore/state_layout_update"
+domain = "syncstore"
+criterion = "state_layout_update"
+artifact = "syncstore/state_layout_update.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "syncstore/state_layout_update_scope"
+domain = "syncstore"
+criterion = "state_layout_update_scope"
+artifact = "syncstore/state_layout_update_scope.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "syncstore/state_layout_retention"
+domain = "syncstore"
+criterion = "state_layout_retention"
+artifact = "syncstore/state_layout_retention.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "syncstore/multi_producer_admission"
+domain = "syncstore"
+criterion = "multi_producer_admission"
+artifact = "syncstore/multi_producer_admission.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "syncstore/multi_producer_dispatch"
+domain = "syncstore"
+criterion = "multi_producer_dispatch"
+artifact = "syncstore/multi_producer_dispatch.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "journal/journal_append_line"
+domain = "journal"
+criterion = "journal_append_line"
+artifact = "journal/journal_append_line.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "pools/object_pool_acquire_drop"
+domain = "pools"
+criterion = "object_pool_acquire_drop"
+artifact = "pools/object_pool_acquire_drop.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "pools/memory_pool_acquire_drop"
+domain = "pools"
+criterion = "memory_pool_acquire_drop"
+artifact = "pools/memory_pool_acquire_drop.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "pools/byte_budget_contention"
+domain = "pools"
+criterion = "byte_budget_contention"
+artifact = "pools/byte_budget_contention.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "pools/alloc_atomics"
+domain = "pools"
+criterion = "alloc_atomics"
+artifact = "pools/alloc_atomics.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "threadpool/thread_pool_reject"
+domain = "threadpool"
+criterion = "thread_pool_reject"
+artifact = "threadpool/thread_pool_reject.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "viewbridge/view_publish"
+domain = "viewbridge"
+criterion = "view_publish"
+artifact = "viewbridge/view_publish.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "viewbridge/view_notify"
+domain = "viewbridge"
+criterion = "view_notify"
+artifact = "viewbridge/view_notify.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "observability/notify_dispatch"
+domain = "observability"
+criterion = "notify_dispatch"
+artifact = "observability/notify_dispatch.json"
+status = "implemented"
+
+# ── missing 域的预留条目（显式缺失；回填时改 status 并补 criterion 组名）─────
+
+[[benchmarks]]
+id = "scheduler/register_cancel_tick"
+domain = "scheduler"
+criterion = ""
+artifact = "scheduler/register_cancel_tick.json"
+status = "missing"
+
+[[benchmarks]]
+id = "scheduler/worker_mode"
+domain = "scheduler"
+criterion = ""
+artifact = "scheduler/worker_mode.json"
+status = "missing"
+
+[[benchmarks]]
+id = "cache/hit_miss_insert_evict_ttl"
+domain = "cache"
+criterion = ""
+artifact = "cache/hit_miss_insert_evict_ttl.json"
+status = "missing"
+
+[[benchmarks]]
+id = "config/merge_load_save"
+domain = "config"
+criterion = ""
+artifact = "config/merge_load_save.json"
+status = "missing"
