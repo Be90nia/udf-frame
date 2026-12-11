@@ -1,0 +1,79 @@
+# 八维评分基线（scorecard）
+
+> 对应 GH issue #244 交付物 2。行 id 对齐 `inventory.md`（G01–G54）。本波只定**初始基线分**：
+> 证据存在的按现有证据打；证据缺失的维度封顶（Performance 无基准证据封顶 4，其余无专项证据封顶 5-6）并标 `evidence-missing`；
+> **全表无 10/10**（issue 明文：Performance 无基准不得 10；证据未经独立评审不得改分）。
+> 维度：Corr=Correctness，Conc=Concurrency&lifecycle，Perf=Performance，Res=Resource governance，
+> API=API&composability，Obs=Observability，Test=Test evidence，Doc=Contract&docs。
+> 缺陷引用 id 对齐 `defects.md`；skeleton 零 feature，std-ext/infra 门控见 inventory。
+
+| id | 组（crate） | Corr | Conc | Perf | Res | API | Obs | Test | Doc | 证据（源码/测试/基准） | 扣分理由 | 状态 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| G01 | 核心状态契约（skeleton） | 7 | 7 | 3 | 7 | 8 | 6 | 7 | 8 | `skeleton/src/lib.rs`（reducer/Fragment 契约文档）；doctest（toy 环、compile_fail 分片作根）；`docs/reference.md` | Perf 无基准；「reducer 禁 IO」为实现/架构不变式非编译期保证（issue#136 已文档化，非缺陷） | baseline; evidence-missing(perf) |
+| G02 | 效果词表（skeleton） | 8 | 7 | 4 | 7 | 8 | 7 | 8 | 8 | `skeleton/src/lib.rs`（EffectId 受控构造 compile_fail doctest）；`skeleton/tests/staging_multi_sibling.rs`；infra 侧 `tests/effect_namespace.rs`、`tests/bounded_staging*.rs`、`tests/effect_interrupted_identity.rs` | 效果 id 撞车观测面依赖实现方读侧（契约文档已写明组合纪律，issue#163） | baseline |
+| G03 | 效果解释（skeleton） | 7 | 7 | 3 | 6 | 7 | 6 | 6 | 7 | `skeleton/src/lib.rs`（EffectRuntime/NoFx）；infra `tests/effect_two_tier.rs`、`tests/effect_forward_panic.rs` | Perf 无基准；解释器 panic 传播语义依赖实现方兑现 | baseline; evidence-missing(perf) |
+| G04 | 回灌与订阅（skeleton） | 8 | 8 | 4 | 7 | 8 | 7 | 8 | 8 | `skeleton/src/lib.rs`（ActionSender/Subscription 契约表）；`skeleton/tests/subscription_teardown.rs`；infra `tests/subscribe_close_linearization.rs`、`tests/runtime_subscription_self_drop.rs`、`tests/ticket_removal_delivery.rs`、`tests/local_subs_reentrancy.rs` | Perf 无基准；闭门 subscribe「永无通知」为已文档化取舍 | baseline |
+| G05 | Store/Driver（skeleton） | 8 | 8 | 4 | 7 | 8 | 7 | 8 | 8 | `skeleton/src/lib.rs`（闭门入口对照表/fail-visible 七条）；infra `tests/driver_port.rs`、`tests/conformance_lifecycle.rs`、`tests/robust_panic_recovery.rs`、`tests/store_behavior_gaps.rs` | Perf 无基准；快照一致性语义依赖实现方 | baseline |
+| G06 | 持久化端口（skeleton） | 7 | 6 | 3 | 6 | 8 | 6 | 7 | 8 | `skeleton/src/lib.rs`（JournalPort 五条语义契约）；infra `tests/journal_port.rs` | 端口语义（append=缓冲接受）依赖实现方兑现；实现层恢复耐久缺口见 D-246-1/2（P0 在案） | baseline |
+| G07 | 效果汇（skeleton） | 7 | 7 | 4 | 7 | 8 | 6 | 7 | 7 | `skeleton/src/sink.rs`；`skeleton/tests/staging_multi_sibling.rs`；infra `tests/bounded_staging_compose.rs` | Perf 无基准；Buffered 上限语义由实现方参数化 | baseline; evidence-missing(perf) |
+| G08 | 时间源（skeleton） | 8 | 8 | 4 | 7 | 8 | 6 | 6 | 8 | `skeleton/src/clock.rs`；std-ext scheduler/retry/ratelimit 消费面测试间接覆盖 | 无 clock 专项测试文件（零依赖小面）；Perf 无基准 | baseline; evidence-missing(perf,test) |
+| G09 | 配置契约（skeleton） | 7 | 7 | 3 | 6 | 8 | 6 | 6 | 7 | `skeleton/src/config.rs`；infra `tests/config.rs`（契约侧） | 校验语义边界（深值/病态键）证据不足见 D-252-1 | baseline |
+| G10 | 可观测字段（skeleton） | 8 | 8 | 5 | 8 | 8 | 8 | 8 | 8 | `skeleton/src/fields.rs`；`skeleton/tests/fields.rs`、`tests/fields_alloc.rs`（有分配证据） | 克隆 O(1) 声明有 alloc 测试佐证，无吞吐基准 | baseline |
+| G11 | 配置 lint 阶段表（skeleton） | 8 | 8 | 5 | 7 | 8 | 7 | 8 | 8 | `skeleton/src/lint.rs`；`skeleton/tests/lint.rs`、`tests/lint_alloc.rs` | 稳态零堆分配有 alloc 测试；无并发规模基准 | baseline |
+| G12 | 日志路径契约（skeleton） | 8 | 8 | 4 | 7 | 8 | 6 | 6 | 8 | `skeleton/src/logpath.rs`；infra `tests/log_path_validation.rs`、`tests/log_resolver_home.rs` | 单 trait 小面；Perf 无基准 | baseline; evidence-missing(perf) |
+| G13 | 变更通知（skeleton） | 7 | 7 | 4 | 6 | 8 | 7 | 7 | 8 | `skeleton/src/notify.rs`；infra `tests/async_notify.rs` | 丢拍可检出的端到端证据主要在实现侧；Perf 无基准 | baseline; evidence-missing(perf) |
+| G14 | 解析端口（skeleton） | 7 | 7 | 3 | 6 | 8 | 6 | 7 | 7 | `skeleton/src/parse.rs`；infra `tests/`（parse_mock 消费面）+ doctest | 端口本身零实现；替身测试面在 G36 计分 | baseline; evidence-missing(perf) |
+| G15 | 池契约（skeleton） | 8 | 8 | 4 | 7 | 8 | 7 | 8 | 8 | `skeleton/src/pool.rs`；`skeleton/tests/pool.rs`；infra `tests/pool_audit_concurrent_delivery.rs`、`tests/pool_weight_hook_cross_pool.rs` | 审计票据投递的丢弃可见性依赖实现方 | baseline |
+| G16 | 视图契约（skeleton） | 8 | 7 | 4 | 7 | 8 | 6 | 7 | 8 | `skeleton/src/view.rs`（PROTOCOL_VERSION/BindingDecl）；infra `tests/view_region_wire.rs`（wire 契约） | 跨语言 golden vectors 缺失见 D-247-3 | baseline |
+| G17 | 退避延迟（std-ext） | 8 | 8 | 4 | 8 | 8 | 6 | 7 | 7 | `std-ext/src/backoff.rs`；infra `tests/`（retry 消费面）+ doctest | 溢出/饱和边界无专项测试见 D-251-4；Perf 无基准 | baseline; evidence-missing(perf) |
+| G18 | 缓存（std-ext） | 7 | 6 | 4 | 5 | 7 | 6 | 7 | 7 | `std-ext/src/cache.rs`；`std-ext/tests/cache.rs`、`tests/cache_clone_outside_lock.rs`、`tests/cache_drop_outside_lock.rs`、`tests/alloc_anchors.rs` | 读路径 Hash/Eq/V::clone 在共享锁内（D-251-1，已文档化限制）；LRU 线性化下并发规模基准缺失 | baseline |
+| G19 | 时间格式化（std-ext） | 8 | 8 | 4 | 8 | 8 | 6 | 7 | 7 | `std-ext/src/clock.rs`、`clock/rfc3339.rs`；dev-dep humantime 对照基线（Cargo.toml） | 大时长/浮点边界证据薄；Perf 无基准 | baseline; evidence-missing(perf) |
+| G20 | 编码（std-ext） | 8 | 8 | 4 | 8 | 8 | 6 | 7 | 7 | `std-ext/src/encode.rs`（doctest 密集）；std-ext `tests/`（间接） | 无吞吐基准；BOM/UTF-16 病态输入专项矩阵薄 | baseline; evidence-missing(perf) |
+| G21 | 文件系统（std-ext） | 6 | 7 | 3 | 6 | 8 | 6 | 7 | 7 | `std-ext/src/fsx.rs`、`fsx/atomic.rs`；`std-ext/tests/fsx.rs`；消费方 infra config 原子写测试 `tests/config_permissions.rs` | symlink/TOCTOU 威胁模型未显式化（D-252-2，path-check 后 open 非无竞态沙箱）；无规模基准 | baseline |
+| G22 | 稳定哈希（std-ext） | 8 | 8 | 4 | 8 | 8 | 6 | 6 | 7 | `std-ext/src/hash.rs`（HASH_VERSION 版本面） | 跨版本稳定性回归向量缺失；Perf 无基准 | baseline; evidence-missing(perf) |
+| G23 | ID 生成（std-ext） | 8 | 8 | 4 | 8 | 8 | 6 | 7 | 8 | `std-ext/src/id.rs`；`std-ext/tests/id.rs`；random 熵纪律 armor 文档（fail-closed） | RandomId（[random]）无专项测试证据；Perf 无基准 | baseline |
+| G24 | 迭代器扩展（std-ext） | 8 | 8 | 4 | 8 | 8 | 6 | 7 | 7 | `std-ext/src/iter.rs`；`std-ext/tests/iter.rs`；`examples/iter_multidim.rs` | Perf 无基准（纯函数性质使微基准易被折叠，见 #245 方法论要求） | baseline; evidence-missing(perf) |
+| G25 | JSON 双模解码（std-ext） | 8 | 8 | 4 | 8 | 8 | 6 | 7 | 7 | `std-ext/src/json.rs`（MAX_INPUT_BYTES 上限）；`std-ext/tests/json.rs`、`tests/json_strip_bounded.rs` | serde_json 底座性能不归本仓；借用面生命周期边界测试薄 | baseline |
+| G26 | 路径工具（std-ext） | 8 | 8 | 4 | 8 | 8 | 6 | 8 | 7 | `std-ext/src/paths.rs`；`std-ext/tests/paths_io.rs`、`tests/paths_xdg.rs`、`tests/paths_alloc.rs` | Windows verbatim 剥除有平台双定义（已文档化）；无规模基准 | baseline |
+| G27 | 限流（std-ext） | 7 | 6 | 4 | 6 | 7 | 6 | 7 | 7 | `std-ext/src/ratelimit.rs`；`std-ext/tests/ratelimit.rs` | 并发 refill/consume 竞态、时钟回拨、公平性表述未验证（D-251-5）；waiter 有界性未证 | baseline |
+| G28 | 重试（std-ext） | 7 | 7 | 4 | 7 | 8 | 6 | 7 | 7 | `std-ext/src/retry.rs`；`std-ext/tests/retry.rs` | deadline 后重试/幂等责任显式化未验证（D-251-4）；fake-clock 测试面薄 | baseline |
+| G29 | 定时调度器（std-ext） | 7 | 6 | 5 | 6 | 8 | 7 | 8 | 7 | `std-ext/src/scheduler.rs`；`std-ext/tests/scheduler.rs`、`tests/scheduler_bounded_admission.rs`、`tests/scheduler_handle_lifecycle.rs`；log-embed 14 埋点 | 取消墓碑保留/压实 O(寿命) 风险未验证（D-251-2）；timer 漂移/missed-wake 未验证（D-251-3） | baseline |
+| G30 | 文本工具（std-ext） | 8 | 8 | 4 | 8 | 8 | 6 | 7 | 7 | `std-ext/src/text.rs`；`examples/text_multidim.rs` | 大输入边界矩阵薄；Perf 无基准 | baseline; evidence-missing(perf) |
+| G31 | 埋点观测计数（std-ext） | 8 | 8 | 5 | 8 | 8 | 7 | 7 | 8 | `std-ext/src/lib.rs`（panic 边界 + 计数）；`std-ext/tests/log_embed.rs`、`tests/telemetry_isolation.rs` | 宏非 macro_export（文本作用域副本，跨 crate 各一份——维护性债，非缺陷） | baseline |
+| G32 | 同步运行时核心（infra） | 8 | 8 | 5 | 7 | 8 | 7 | 9 | 8 | `skeleton-infra/src/runtime.rs`（+ close_wait/receipt/local_subs）；tests：`dispatch_outcome.rs`、`dispatch_receipts.rs`、`close_report_contract.rs`、`close_wait.rs`、`drain_handoff.rs`、`drain_regressions.rs`、`robust_panic_recovery.rs`、`run_id_diagnostics.rs` 等；bench `effect_steady_state`；`unsafe_evidence.rs` 差分证据 | 延迟恢复（DeferredResume）宽度预算在案（D-250-1）；Perf 分数受基准覆盖面限制（仅稳态臂） | baseline |
+| G33 | 审计事件流（infra） | 8 | 8 | 4 | 7 | 8 | 7 | 8 | 7 | `skeleton-infra/src/audit.rs`；tests：`audit_dispatch_delivery.rs`、`audit_callback_reentrancy.rs`、`audit_gate_generation.rs`、`audit_no_subscriber_alloc.rs` | 环形满载时投递降级的端到端观测面薄；Perf 无专项基准 | baseline |
+| G34 | 异步效果作用域（infra） | 7 | 6 | 5 | 7 | 8 | 7 | 8 | 8 | `skeleton-infra/src/fx.rs`；tests：`fx_lifecycle.rs`、`fx_resource_axes.rs`、`fx_cancel_source_clone.rs`、`fx_default_token_cancel.rs`、`fx_join_timeout_semantics.rs`、`fx_self_shutdown.rs`、`deadline_guard_abort.rs`、`bounded_admission.rs`；bench `fxscope_spawn_join` | 关闭门线性化窗口在案（D-249-1，与文档化停机序冲突）；watchdog 容量耗尽的延迟退役证据待补 | baseline |
+| G35 | 脚本化测试替身（infra） | 8 | 8 | 4 | 8 | 8 | 6 | 7 | 7 | `skeleton-infra/src/testing.rs`；tests：`combine_teststore.rs`、`minimal_loop.rs` | 测试替身自身无基准需求；错误注入面 Script 覆盖薄 | baseline |
+| G36 | 解析测试替身（infra） | 8 | 8 | 4 | 8 | 8 | 6 | 6 | 7 | `skeleton-infra/src/parse_mock.rs`；消费面 doctest | 替身无专项测试文件（经由 doctest/组合测试间接覆盖） | baseline; evidence-missing(test) |
+| G37 | JSONL 账本（infra） | 5 | 5 | 5 | 6 | 7 | 5 | 6 | 7 | `skeleton-infra/src/journal.rs`；tests：`journal_hardening.rs`、`journal_port.rs`；bench `journal_append_line` | **P0 在案**：恢复截断耐久（D-246-1）、父目录持久性（D-246-2）；故障注入矩阵缺失 → Corr/Conc 封顶 5；#246 验收前 durability 维不得高分 | baseline; leads-unverified(#246) |
+| G38 | 视图桥（infra） | 6 | 7 | 4 | 6 | 7 | 6 | 7 | 7 | `skeleton-infra/src/view.rs`；tests：`view_bridge_test.rs`、`view_bridge_two_phase.rs`、`view_cells_two_phase.rs`、`view_region_wire.rs`；bench 含 view 发布/通知臂 | O(N²) 重复 BindingId 检测（D-247-1）；TAG_BYTES→Value::Array 分配放大（D-247-2）；跨语言 golden vectors 缺失（D-247-3） | baseline; leads-unverified(#247) |
+| G39 | 区域读器（infra） | 7 | 7 | 3 | 6 | 7 | 6 | 6 | 7 | `skeleton-infra/src/view/read.rs`（+ `docs/` TS 镜像读器，typed 结局以 Rust 参考为准） | 大区域线性扩展与越界矩阵见 #247 测试矩阵（未跑）；无基准 | baseline; evidence-missing(perf) |
+| G40 | 日志落盘面（infra） | 6 | 7 | 3 | 5 | 7 | 7 | 8 | 7 | `skeleton-infra/src/logx.rs`（log-fs 面）；tests：`log_file.rs`、`log_redaction.rs`、`log_redaction_alloc.rs`、`log_retention.rs`、`log_event_framing.rs`、`log_path_validation.rs`、`logx_soft_failure.rs` | 脱敏对结构化嵌套字段/错误链覆盖未验证（D-252-3）；retention/队列上界与溢出可观测性未证（D-252-4） | baseline; leads-unverified(#252) |
+| G41 | 日志门面绑定（infra） | 6 | 6 | 3 | 5 | 7 | 7 | 7 | 7 | `skeleton-infra/src/logx.rs`（log 面）；tests：`logx_channels.rs`、`log_channel_locking.rs`、`log_private_permissions.rs`、`log_root_ownership.rs` | sink panic/failure 递归触发同一 sink 未证（D-252-5）；disabled 路径开销未基准化（D-252-6） | baseline; leads-unverified(#252) |
+| G42 | tracing 桥（infra） | 7 | 7 | 3 | 6 | 7 | 7 | 6 | 7 | `skeleton-infra/src/tracingx.rs`；消费面 doctest | 桥的热路径分配/失真证据缺失（issue 明文「diagnostics without hot-path distortion」未证） | baseline; evidence-missing(perf,test) |
+| G43 | 内存治理（infra） | 8 | 8 | 4 | 8 | 8 | 7 | 8 | 7 | `skeleton-infra/src/memgov.rs`；tests：`memgov.rs`；examples：`alloc_site_multidim.rs` | 泄漏报告的误报/漏报边界（Weak 存活形态）无专项测试；Perf 无基准 | baseline |
+| G44 | 内存池（infra） | 7 | 7 | 4 | 7 | 7 | 6 | 7 | 7 | `memgov.rs` 内联 `memory_pool` 模块；tests：`memory_pool.rs`；examples：`memory_pool_profile.rs` | 指标为快照非原子、resize 与在途 reservation 竞态为**已文档化语义**（#248 要求不得误改）；per-class/全局预算歧义见 D-248-2 | baseline; leads-unverified(#248) |
+| G45 | 归还闸（infra） | 8 | 8 | 4 | 8 | 8 | 6 | 6 | 7 | `memgov.rs` L1003（[memgov+pool+testing]）；`memory_pool.rs` 消费面 | 测试专用面；无独立证据文件 | baseline; evidence-missing(test) |
+| G46 | 分配位点（infra） | 8 | 8 | 4 | 8 | 8 | 7 | 7 | 7 | `skeleton-infra/src/alloc_site.rs`（`alloc_sites!` 宏）；tests：`alloc_site.rs` | 全局开关的并发可见性测试薄；Perf 无基准 | baseline |
+| G47 | 线程池（infra） | 8 | 8 | 5 | 7 | 8 | 7 | 8 | 7 | `skeleton-infra/src/pool.rs`；tests：`thread_pool.rs`、`pool_base.rs`、`pool_reject_shutdown.rs`、`pool_self_join.rs`、`threadpool_resize_reservation.rs`、`pool_acquire_timeout_overflow.rs`；bench 池组臂 | shard/配额语义同 D-248 族风险面；resize 与拒绝策略交互的故障矩阵薄 | baseline |
+| G48 | 对象池（infra） | 7 | 7 | 5 | 6 | 7 | 6 | 8 | 7 | `skeleton-infra/src/objpool.rs`；tests：`object_pool.rs`、`byte_budget.rs`、`drop_contract_unwind.rs`；examples：`object_pool_multidim.rs` | shard max/idle cap 按片分摊的偏斜/闲置配额问题在案（D-248-1）；factory/reset panic 已有测试但跨片转移面未证 | baseline; leads-unverified(#248) |
+| G49 | 池化线程池组合件（infra） | 8 | 8 | 4 | 7 | 8 | 6 | 7 | 7 | `skeleton-infra/src/pooled_thread_pool.rs`；tests：`pooled_thread_pool.rs`；examples：`pooled_thread_pool_multidim.rs` | 双池组合的饱和交互矩阵薄；Perf 无专项基准 | baseline |
+| G50 | 尺寸分类池（infra） | 7 | 7 | 4 | 5 | 6 | 6 | 7 | 6 | `skeleton-infra/src/size_class_pool.rs`；tests：`size_class_pool.rs` | per-class max 与全局总预算歧义在案（D-248-2）；类间不平衡驱逐策略未定义（#248-C） | baseline; leads-unverified(#248) |
+| G51 | 静态组合器（infra） | 7 | 7 | 4 | 6 | 8 | 6 | 8 | 7 | `skeleton-infra/src/compose.rs`（`combine!`/`combine_into!` 宏）；tests：`compose_matrix_equivalence.rs`、`compose_into.rs`、`compose_teststore.rs`、`bounded_staging_compose.rs`、`causal_budget.rs` | 子 EffectBuf 在父级决策前累积的宽度内存风险在案（D-250-1）；clone 成本随深度/宽度递归放大（memory 实测教训） | baseline; leads-unverified(#250) |
+| G52 | 原地组合器（infra） | 7 | 7 | 4 | 6 | 8 | 6 | 7 | 7 | `skeleton-infra/src/compose_mut.rs`；tests：`compose_mut.rs`、`compose_matrix_mut_equivalence.rs` | 同 D-250-1（原地路径的预算面）；事务性 rollback 的 panic 矩阵薄 | baseline; leads-unverified(#250) |
+| G53 | 停机编排（infra） | 8 | 7 | 4 | 7 | 8 | 7 | 8 | 8 | `skeleton-infra/src/shutdown.rs`；tests：`shutdown.rs`、`shutdown_watchdog_bound.rs`；examples：`shutdown_multidim.rs` | 顺序执行无依赖图语义（已文档化契约，#249-7 要求 enforce/explain）；并发 shutdown 共享终态报告的确定性测试待补 | baseline |
+| G54 | 配置文件读写（infra） | 6 | 7 | 3 | 5 | 7 | 6 | 7 | 7 | `skeleton-infra/src/config.rs`；tests：`config.rs`、`config_limit.rs`、`config_permissions.rs`；examples：`config_atomic_multidim.rs` | 程序化 `.layer(Value)` 绕过深度治理 → 栈溢出风险在案（D-252-1）；save 失败/临时文件清理矩阵薄 | baseline; leads-unverified(#252) |
+
+## 评分口径（本波基线）
+
+1. **无基准证据 → Perf ≤ 4 且标 `evidence-missing(perf)`**（issue 明文禁止代码检视得 10）。有 bench 臂覆盖的组（G32/G34/G37/G38 + 池组）Perf 记 5，因基准覆盖面未达 #245 全矩阵。
+2. **有 open audit lead 的维度封顶 6-5**，扣分理由引用 defects.md 条目；leads 裁决归各专项票，改分须独立评审后进行。
+3. **Test 维**按测试文件存在性 + 断言针对性打分：专项密集测试 7-9，间接/doctest 6，缺失 ≤5 并标 `evidence-missing(test)`。
+4. **全表无 10/10**；10 的门槛（issue 列七条）在本波证据条件下无一满足。
+5. 改分规则：对应证据落地 + 独立评审通过后方可上调；下调无需评审。
+
+## 汇总（非总分）
+
+- 基线分布：Corr 5-8 / Conc 5-8 / Perf 3-5 / Res 5-8 / API 6-8 / Obs 6-7 / Test 6-9 / Doc 6-8。
+- 最低分组：G37（journal，P0）、G38（view，O(N²)+分配放大）、G40/G41（logx，#252 族）、G50（size_class_pool，预算歧义）。
+- evidence-missing 主因：基准覆盖率（#245 未落地）与跨语言 golden vectors（#247-7）。
