@@ -53,7 +53,7 @@ use std::{
     },
 };
 
-use crate::objpool::{ObjectPool, ObjectPoolMetrics, Pooled};
+use crate::objpool::{ByteBudget, ObjectPool, ObjectPoolMetrics, Pooled};
 
 /// 单档读数：档字节 + 该档池的完整 [`ObjectPoolMetrics`]。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -65,13 +65,21 @@ pub struct SizeClassStat {
     pub pool: ObjectPoolMetrics,
 }
 
-/// 组合读数：按档明细（与档位表同序同长）+ 档外降级计数。
+/// 组合读数：按档明细（与档位表同序同长）+ 档外降级计数 + **全局字节轴读数**
+/// （issue#248 C 五轴分离：对象轴逐档、字节轴全局）。快照语义 = 逐面观测、
+/// 非原子复合快照（与池域 metrics 同口径）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct SizeClassMetrics {
     /// 按档明细，与 [`SizeClassPool::class_bytes`] 同序同长。
     pub classes: Vec<SizeClassStat>,
     /// 超最大档的档外直构次数（不入任何档池、归还即释放）。
     pub over_max_degraded: u64,
+    /// 全档 idle 常驻字节合计（**共享预算**构造下 = 全局 [`ByteBudget`] 的
+    /// held，含各档认领合计；未配预算恒 0）。与单池读数同口径：共享账本
+    /// 单一账面，不按档归因。
+    pub idle_bytes: usize,
+    /// 全档共享字节预算总额（构造期定死；未配预算恒 0）。
+    pub byte_budget: usize,
 }
 
 impl SizeClassMetrics {
@@ -101,9 +109,10 @@ impl SizeClassMetrics {
 /// 构造期 fail-fast（同 [`ObjectPool::new`] 纪律）：
 /// - 档位表为空 / 含 0 / 非严格递增（重复档也是非法——同一档两次出现等于
 ///   沉默的双池，选档结果不确定）；
-/// - `max` / `idle_cap` 非法（由 [`ObjectPool::new`] 校验：0 或 `idle_cap > max`）。
+/// - `per_class_max` / `idle_cap` 非法（由 [`ObjectPool::new`] 校验：0 或 `idle_cap > per_class_max`）。
 ///
-/// 每档池深相同（`max` / `idle_cap` 逐档复用）：档深差异化需求先改单池调参面，
+/// 每档池深相同（`per_class_max` / `idle_cap` 逐档复用；**聚合宇宙 = 档数 ×
+/// `per_class_max`**，issue#248 C 命名消歧）：档深差异化需求先改单池调参面，
 /// 本件不复制第二个调参入口。
 ///
 /// # Examples
@@ -141,12 +150,17 @@ pub struct SizeClassPool<T> {
 }
 
 impl<T: 'static> SizeClassPool<T> {
-    /// 装配：`class_bytes` 为严格递增档位表（如 `[64, 256, 1024, …, 1 << 16]`），
-    /// `factory` 收**字节数**（池化路 = 档字节；档外直构路 = 请求字节）造对象。
+    /// 装配（**字节轴 opt-out**：不配全局字节预算的构造路——借还路径零字节
+    /// 原子；需要全档共享 idle 字节上界用 [`Self::with_byte_budget`]）。
+    /// `class_bytes` 为严格递增档位表（如 `[64, 256, 1024, …, 1 << 16]`），
+    /// `per_class_max` / `idle_cap` 为**每档**池深（聚合宇宙 = 档数 ×
+    /// `per_class_max`，issue#248 C 命名消歧——「全池对象总数上限」的误读由此
+    /// 显式排除）。`factory` 收**字节数**（池化路 = 档字节；档外直构路 =
+    /// 请求字节）造对象。
     /// 工厂要求 `'static`（同 [`ObjectPool::new`]）⇒ `T` 随之受 `'static` 约束。
     pub fn new(
         class_bytes: impl IntoIterator<Item = usize>,
-        max: usize,
+        per_class_max: usize,
         idle_cap: usize,
         factory: impl Fn(usize) -> T + Send + Sync + 'static,
     ) -> Self {
@@ -157,7 +171,7 @@ impl<T: 'static> SizeClassPool<T> {
             .iter()
             .map(|&size| {
                 let factory = Arc::clone(&factory);
-                ObjectPool::new(max, idle_cap, move || factory(size))
+                ObjectPool::new(per_class_max, idle_cap, move || factory(size))
             })
             .collect();
         Self {
@@ -168,6 +182,59 @@ impl<T: 'static> SizeClassPool<T> {
         }
     }
 
+    /// 装配 + **全档共享字节预算**（issue#248 C）：全部档池共用同一份
+    /// [`ByteBudget`]——**全局 idle 常驻字节轴**（各档留存的字节合计 ≤
+    /// `byte_budget`）。对象轴（`per_class_max` / `idle_cap`）仍**逐档独立**：
+    /// 「档内宇宙满但全局字节有余量」时对象 admission 依旧按档降级（跨档移
+    /// 对象破坏「池化对象等重」红线），只有字节轴跨档共享——冷档未认领的
+    /// 字节额度可被热档的留存认领。这就是「某档满而他档闲」的显式策略：
+    /// **对象不跨档，字节额度跨档**。
+    ///
+    /// opt-out = [`Self::new`]：不配字节预算的组合**字节轴零原子**（借还路径
+    /// 不触碰任何计数，[`ObjectPool::budget_admits`] 的 `None` 短路）——
+    /// 「可选全局预算不把全局原子强加给不需要它的用户」由该构造器分界兑现。
+    ///
+    /// `weight` 计量钩子全档同份（按对象当前真实驻留字节计，`Vec` 类 =
+    /// `capacity()`）；计量值随槽存档（issue#35），释放路径不再调钩子。
+    ///
+    /// # Panics
+    ///
+    /// 同 [`Self::new`]；`byte_budget == 0`（[`ByteBudget::new`] 纪律）。
+    pub fn with_byte_budget(
+        class_bytes: impl IntoIterator<Item = usize>,
+        per_class_max: usize,
+        idle_cap: usize,
+        byte_budget: usize,
+        weight: impl Fn(&T) -> usize + Send + Sync + 'static,
+        factory: impl Fn(usize) -> T + Send + Sync + 'static,
+    ) -> Self {
+        let class_bytes: Vec<usize> = class_bytes.into_iter().collect();
+        validate_classes(&class_bytes);
+        let factory: Arc<dyn Fn(usize) -> T + Send + Sync> = Arc::new(factory);
+        let weight: Arc<dyn Fn(&T) -> usize + Send + Sync> = Arc::new(weight);
+        let budget = Arc::new(ByteBudget::new(byte_budget));
+        let pools = class_bytes
+            .iter()
+            .map(|&size| {
+                let factory = Arc::clone(&factory);
+                let weight = Arc::clone(&weight);
+                let budget = Arc::clone(&budget);
+                ObjectPool::with_shared_byte_quota(
+                    per_class_max,
+                    idle_cap,
+                    move || factory(size),
+                    budget,
+                    move |obj: &T| weight(obj),
+                )
+            })
+            .collect();
+        Self {
+            class_bytes,
+            pools,
+            factory,
+            over_max_degraded: AtomicU64::new(0),
+        }
+    }
     /// 按需借出：向上取整到最小满足档；超最大档走档外降级直构。
     ///
     /// **「永不失败」指不存在容量/超时拒绝路径**（不像阻塞池那样在期限窗内
@@ -203,11 +270,21 @@ impl<T: 'static> SizeClassPool<T> {
         (index < self.class_bytes.len()).then_some(index)
     }
 
-    /// 组合读数：按档明细（与档位表同序同长）+ 档外降级计数。
+    /// 组合读数：按档明细（与档位表同序同长）+ 档外降级计数 + 全局字节轴读数
+    /// （issue#248 C：对象轴逐档、字节轴全局——字节读数取自共享
+    /// [`ByteBudget`]，各档 [`ObjectPoolMetrics::idle_bytes`] 同为全局 held）。
     ///
     /// O(档数 × 分片数) 取锁求和，非热路径（每次调用分配一个 `Vec`：档数固定、
     /// 诊断面才读）。
     pub fn metrics(&self) -> SizeClassMetrics {
+        let (byte_budget, idle_bytes) = self
+            .pools
+            .first()
+            .map(|pool| {
+                let snapshot = pool.metrics();
+                (snapshot.byte_budget, snapshot.idle_bytes)
+            })
+            .unwrap_or((0, 0));
         SizeClassMetrics {
             classes: self
                 .class_bytes
@@ -219,6 +296,8 @@ impl<T: 'static> SizeClassPool<T> {
                 })
                 .collect(),
             over_max_degraded: self.over_max_degraded.load(Ordering::Relaxed),
+            idle_bytes,
+            byte_budget,
         }
     }
 }

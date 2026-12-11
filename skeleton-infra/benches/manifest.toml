@@ -65,7 +65,7 @@ note = "cache 域随批 5-2 拆至 udf-std-ext，skeleton-infra 无对应 bench 
 [domains.pools]
 title = "ObjectPool/MemoryPool/SizeClassPool acquire/release/resize/shard skew"
 status = "implemented"
-note = "已覆盖 ObjectPool/MemoryPool 借还、ByteBudget 争用、分配器原子开销；SizeClassPool 与 resize/shard-skew 臂随专项票补"
+note = "已覆盖 ObjectPool/MemoryPool 借还、ByteBudget 争用、分配器原子开销；issue 248 补 ObjectPool 分片偏斜 vs 均匀负载（uniform_t1/t8 + skew_2hot_hold6_t8，聚合吞吐可比）与 SizeClassPool 借还 + 全局字节轴 opt-in/opt-out 两臂"
 
 [domains.viewbridge]
 title = "ViewBridge reader/writer encode/decode and malformed inputs"
@@ -188,6 +188,20 @@ id = "pools/object_pool_acquire_drop"
 domain = "pools"
 criterion = "object_pool_acquire_drop"
 artifact = "pools/object_pool_acquire_drop.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "pools/object_pool_shard_skew"
+domain = "pools"
+criterion = "object_pool_shard_skew"
+artifact = "pools/object_pool_shard_skew.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "pools/size_class_acquire_drop"
+domain = "pools"
+criterion = "size_class_acquire_drop"
+artifact = "pools/size_class_acquire_drop.json"
 status = "implemented"
 
 [[benchmarks]]

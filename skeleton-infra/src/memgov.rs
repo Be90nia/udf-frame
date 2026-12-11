@@ -443,14 +443,21 @@ mod memory_pool {
         pub idle_cap: usize,
     }
 
-    /// 内存池指标：共享核心形 + 内存池特有读数（闲槽上限）。经 [`Borrow`] 可达
-    /// [`PoolMetrics`]（宿主对任何池取同一组核心读数——契约面）。
+    /// 内存池指标：共享核心形 + 内存池特有读数（闲槽上限 + 工厂在途预留）。
+    /// 经 [`Borrow`] 可达 [`PoolMetrics`]（宿主对任何池取同一组核心读数——契约面）。
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub struct MemoryPoolMetrics {
         /// 共享核心读数（max/idle/borrowed/dropped_overflow/watermark）。
         pub core: PoolMetrics,
         /// 闲槽上限（resize 可调）。
         pub idle_cap: usize,
+        /// **工厂在途预留数**（issue#248 D 五轴之「in-flight」轴）：
+        /// `= created −（槽内 idle + 已交付借出）`，饱和减法。工厂在途窗口里
+        /// `idle + borrowed` 短时小于真实人口，差值即创建中预留——本读数把它
+        /// 显式化（supersede issue#100「不为账面完美新增公共 `creating` 指标」：
+        /// issue#248 明文要求预留可观测）。逐面快照口径与 `core` 相同：与
+        /// `idle` / `borrowed` 非同一时刻复合快照，诊断读数、不作裁决。
+        pub in_flight: usize,
     }
 
     impl Borrow<PoolMetrics> for MemoryPoolMetrics {
@@ -566,9 +573,8 @@ mod memory_pool {
         /// 递减——配额随件回吐。
         ///
         /// 故工厂在途窗口里 `metrics().core.idle + borrowed` **小于**本值，差值即
-        /// 「创建中预留」；`PoolMetrics` 是观测面，不是 admission 的完整预留账本
-        /// （本类型不为账面完美新增公共 `creating` 指标，测试经 `slot_snapshot`
-        /// 的 `created` 反推）。
+        /// 「创建中预留」，经 `metrics().in_flight` 显式可观测（issue#248；
+        /// `PoolMetrics` 是观测面，不是 admission 的完整预留账本）。
         created: usize,
         /// 池深副本（只由 resize 经串行闸写；create 配额判定用）。
         max: usize,
@@ -676,9 +682,9 @@ mod memory_pool {
         /// 因此 `metrics().core.borrowed` 是**已交付借出读数**，不含创建中预留；
         /// [`PoolMetrics`] 是观测面，**不是** admission 的完整预留账本——
         /// `idle + borrowed == created` 只在无工厂在途时成立，工厂在途窗口的真实
-        /// 人口是 `idle + borrowed + creating`。本类型不为此新增公共 `creating`
-        /// 指标（不为了账面完美扩公开面）；测试面用 `slot_snapshot()` 的
-        /// `created` 减去 `idle` / `borrowed` 反推创建中数量。
+        /// 人口是 `idle + borrowed + creating`，创建中数量经
+        /// `metrics().in_flight` 可观测（issue#248 D；测试面亦可经
+        /// `slot_snapshot()` 的 `created` 减去 `idle` / `borrowed` 反推）。
         ///
         /// 缩容期间该预留不被撤销，见 [`Self::resize`] 的「缩容线性化边界」。
         ///
@@ -847,11 +853,22 @@ mod memory_pool {
         /// **不是 admission 的完整预留账本**（issue#100）：`core.borrowed` 只含
         /// 已交付句柄，工厂创建中预留既不在 `borrowed` 也不在 `idle`——工厂在途
         /// 窗口里两者之和**可短时小于**真实人口 `idle + borrowed + creating`；
-        /// 差值只能经测试面 `slot_snapshot()` 的 `created` 反推。
+        /// 差值 = `in_flight` 读数（issue#248 D，与 `idle`/`borrowed` 非同一
+        /// 时刻复合快照，诊断口径）。
         pub fn metrics(&self) -> MemoryPoolMetrics {
             let core = self.base.metrics();
-            let idle_cap = lock(&self.inner).idle_cap;
-            MemoryPoolMetrics { core, idle_cap }
+            let inner = lock(&self.inner);
+            // in-flight = 已占席位 −（槽内 idle + 已交付借出），饱和减法：
+            // 归还 pre-commit 窗口（core 已裁决、槽位未提交，issue#98）与工厂
+            // 在途窗口都按「偏保守」读数呈现，逐面快照不作裁决。
+            let in_flight = inner
+                .created
+                .saturating_sub(inner.idle.len() + core.borrowed);
+            MemoryPoolMetrics {
+                core,
+                idle_cap: inner.idle_cap,
+                in_flight,
+            }
         }
 
         /// 测试面（`feature = "testing"`）：`resizing` / `inner` / base `core`
@@ -878,7 +895,7 @@ mod memory_pool {
         /// （`metrics()` 的 `idle` 是账本读数，本方法取槽位锁读真值——对账面断言
         /// 用）。`created` 含工厂创建中预留（issue#100），故工厂在途时
         /// `created > slots + metrics().core.borrowed`，差值即构造中数量
-        /// （生产面不设该公共指标）。
+        /// （生产面读数 = `metrics().in_flight`，issue#248 D）。
         #[cfg(feature = "testing")]
         #[doc(hidden)]
         pub fn slot_snapshot(&self) -> (usize, usize) {

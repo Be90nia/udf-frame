@@ -6,8 +6,9 @@
 //! # 借出路径（顺序固定，永不阻塞、永不失败）
 //!
 //! [`ObjectPool::acquire`] 无超时参数——结构上不存在等待模式：①本线程起始片
-//! 有货 → 移出（`reused` +1）；②本片空 → 轮转扫其余片（提命中率）；③全池无
-//! 货且宇宙未满 → 工厂**锁外**新建（`constructed` +1，宇宙 +1；工厂 panic ⇒
+//! 有货 → 移出（`reused` +1）；②本片空 → 从 last-hit 提示片起轮转扫其余片
+//! （提命中率；起点 = 本线程上次命中/认领/留存的片，线程本地震存，快路径零
+//! 共享状态——issue#248 B）；③全池无
 //! 宇宙配额回滚后 panic 原样传播，同 `MemoryPool::acquire` 纪律，测试
 //! `tests/object_pool.rs::factory_panic_rolls_back_universe_and_pool_stays_usable`
 //! 钉死）；④宇宙已满 → **降级直构**（`degraded` +1，`constructed` 同步 +1——
@@ -143,11 +144,22 @@
 //! 变更 = 槽位重分布，复杂度不值）。
 //!
 //! **线程亲和片**：同一 (线程, 池) **稳定领一个片号**（`AFFINITY` 表；首个
-//! 领号者拿 0 号 ⇒ 单线程用法与旧游标起点一致、行为确定性不随线程调度漂移），
-//! 借出先扫本片、空则轮转扫其余片。**亲和表按池地址分槽**（`AFFINITY_SLOTS`
-//! 个）——同一线程同时用多个池（加解密 ctx 池 + 连接池是 ADR 背景里的真实宿主
-//! 形态）时各自稳定、互不覆盖；单槽实现会让线程每次换池都重新领号，亲和等于
-//! 失效。**归还优先回 home 片**（借出时的片，LIFO 热件常驻热缓存）；**home 满时
+//! 领号者拿 0 号 ⇒ 单线程用法与旧游标起点一致、行为确定性不随线程调度漂移）。
+//! **亲和表按池地址分槽**（`AFFINITY_SLOTS` 个）——同一线程同时用多个池
+//! （加解密 ctx 池 + 连接池是 ADR 背景里的真实宿主形态）时各自稳定、互不覆盖；
+//! 单槽实现会让线程每次换池都重新领号，亲和等于失效。
+//!
+//! **扫片起点 = last-hit 提示**（issue#248 B）：借出扫片与宇宙认领的起点不是
+//! 亲和片而是 `SCAN_HINT` 表里本线程对该池「上次命中 / 认领 / 留存」的片
+//! （无记录回退亲和片）。偏斜负载下热线程的对象常驻在非亲和片（hold 超过片
+//! 份额时的跨片认领与迁移），从提示片起扫把「取回自己刚放下的件」从全片环扫
+//! 缩到 1 锁命中；提示只在慢路径写（跨片命中 / 认领成功 / 迁移留存），借还
+//! 快路径零 TLS 写、零共享状态、零原子。**公平性/饿死语义**：扫片无论起点都
+//! 全片环扫不跳片 ⇒ 任一片的闲置件任何线程最终可见，无饿死；池不承诺「对象
+//! 迁到借用方亲和片」（对象留在留存片，扫到即得——跨片对象转移 = 每借还多两
+//! 次片锁，被「先懂再干」口径否决）。提示陈旧（池地址复用误认同 `AFFINITY`）
+//! 最坏只是起点偏移，正确性与上界不依赖它。
+//! **归还优先回 home 片**（借出时的片，LIFO 热件常驻热缓存）；**home 满时
 //! 迁入有余量的片**（`alive` 随迁、先迁入再退 home ⇒ 账面守恒且永不低估），
 //! **迁片只发生在归还且 home 片 idle 满这一种情形**。
 //!
@@ -338,6 +350,25 @@ pub struct ObjectPoolMetrics {
     pub idle_bytes: usize,
     /// 池字节预算（构造期定死；未启用恒 0）。
     pub byte_budget: usize,
+}
+/// 单片配额快照（诊断面）：per-shard quota 行为的可观测出口（issue#248 B
+/// 「intentional and observable」）。`idle_cap_share` / `max_share` 是本片当前
+/// 生效的配额份额（[`share`] 同式，取锁前快照）；`idle` / `borrowed` / `alive`
+/// 是片锁内真值。快照语义 = 逐片观测（各片取锁时刻可以不同），与池域
+/// metrics 的快照口径一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct ShardQuotaSnapshot {
+    /// 本片 idle 槽数。
+    pub idle: usize,
+    /// 本片借出数。
+    pub borrowed: usize,
+    /// 本片宇宙存活数（idle + 正常借出）。
+    pub alive: usize,
+    /// 本片 idle 留存份额（`share(idle_cap, shards, idx)`）。
+    pub idle_cap_share: usize,
+    /// 本片宇宙配额份额（`share(max, shards, idx)`）。
+    pub max_share: usize,
 }
 
 impl Borrow<PoolMetrics> for ObjectPoolMetrics {
@@ -544,6 +575,14 @@ thread_local! {
     /// 接近线性）。池不再被本线程使用后旧记录自然失效：片号只决定「起始片」，
     /// 陈旧值最坏只是起点偏一点（正确性不依赖它）。
     static AFFINITY: Cell<[(usize, usize); AFFINITY_SLOTS]> =
+        const { Cell::new([(EMPTY_AFFINITY_KEY, 0); AFFINITY_SLOTS]) };
+    /// last-hit 扫片提示表（issue#248 B）：`(池地址, 提示片号)` ×
+    /// `AFFINITY_SLOTS`——与 [`AFFINITY`] 同形同槽宽。记录本线程对该池「上次
+    /// 命中/认领/留存」的片：偏斜负载下热线程的对象常驻在非亲和片（hold 超过
+    /// 片份额时的跨片认领与迁移），从提示片起扫把「取回自己刚放下的件」从全片
+    /// 环扫缩到 1 锁命中。纯线程本地读写，无共享状态、无原子；陈旧值（含池
+    /// 地址复用误认，同 [`AFFINITY`]）最坏只是起点偏移，正确性与上界不依赖它。
+    static SCAN_HINT: Cell<[(usize, usize); AFFINITY_SLOTS]> =
         const { Cell::new([(EMPTY_AFFINITY_KEY, 0); AFFINITY_SLOTS]) };
     /// reset 钩子在途标记：钩子体内再进借还路径的 reset = 契约违规——
     /// 归还路径重入 = 无限递归（每层归还再触发钩子）+ 非重入锁自死锁面，
@@ -911,13 +950,13 @@ impl<T> ObjectPool<T> {
             degraded,
         }
     }
-
     /// 借出四路径（[`Self::acquire`] / [`Self::acquire_owned`] 共用）：返回
-    /// (home 片, 对象, 是否降级)。
+    /// (home 片, 对象, 是否降级)。①② 复用/扫片走 last-hit 提示起点；③④
+    /// 宇宙认领与降级记账走亲和片起点（认领向 home 浓缩——见路径③上方的
+    /// 游走回退实录）。
     fn pop_or_build(&self) -> (usize, T, bool) {
-        let start = self.home_shard();
-        // ①② 本线程片优先、空则轮转扫其余片（锁内同时回卷本片借出数）。
-        if let Some((mut obj, home)) = self.pop_idle(start) {
+        // ①② 扫片起点 = last-hit 提示：取回自己刚放下的件 1 锁命中（issue#248 B）。
+        if let Some((mut obj, home)) = self.pop_idle(self.scan_start()) {
             if self.phase == ResetPhase::OnAcquire {
                 if let Some(reset) = self.reset.as_ref() {
                     if let Err(payload) = run_reset_hook(reset.as_ref(), &mut obj) {
@@ -930,8 +969,14 @@ impl<T> ObjectPool<T> {
             self.sink.emit(PoolAuditKind::Borrowed);
             return (home, obj, false);
         }
+        // ③④ 宇宙认领与降级记账走**亲和片**起点（不是提示片）：认领要向 home
+        // 浓缩——提示追着「上次留存片」走，认领若也从提示起步会在偏斜/超份额
+        // 负载下跨片游走（每步占一个新片的 alive 份额），把归还逼成处处迁移
+        // （2026-12-11 OLD↔NEW 配对实测：提示起步认领 = 0.33-0.87x 吞吐回退 +
+        // 尾延迟 +150-430%，修复 = 本行改回 home 起步）。
+        let home = self.home_shard();
         // ③ 确有片仍有宇宙空位：工厂锁外新建（新对象不调 reset）。
-        if let Some(home) = self.claim_growth(start) {
+        if let Some(home) = self.claim_growth(home) {
             // 计数在工厂调用前落账：工厂 panic 时 constructed 已 +1（调用留痕）。
             self.constructed.fetch_add(1, Ordering::Relaxed);
             let obj = match catch_unwind(AssertUnwindSafe(|| (self.factory)())) {
@@ -954,9 +999,9 @@ impl<T> ObjectPool<T> {
             // 无宇宙配额可回滚（降级对象从未入宇宙）——panic 原样传播。
             Err(payload) => resume_unwind(payload),
         };
-        self.record_borrow(start);
+        self.record_borrow(home);
         self.sink.emit(PoolAuditKind::Borrowed);
-        (start, obj, true)
+        (home, obj, true)
     }
 
     /// 按值插入（「按值归还」口子）：把**已有**对象放进 idle 槽，供后续
@@ -1014,7 +1059,7 @@ impl<T> ObjectPool<T> {
     fn push_inserted(&self, obj: T) -> Result<(), T> {
         let weight = self.weight_of(&obj);
         let shards = self.slots.len();
-        let start = self.home_shard();
+        let start = self.scan_start();
         for i in 0..shards {
             let idx = (start + i) % shards;
             let mut shard = self.shard_lock(idx);
@@ -1032,6 +1077,9 @@ impl<T> ObjectPool<T> {
                     weight,
                 });
                 shard.alive += 1;
+                if idx != start {
+                    self.note_scan_hint(idx);
+                }
                 return Ok(());
             }
         }
@@ -1302,6 +1350,44 @@ impl<T> ObjectPool<T> {
             slot % self.slots.len()
         })
     }
+    /// 扫片起点（**last-hit 提示**，issue#248 B）：本线程对该池「上次命中 /
+    /// 认领 / 留存」的片；无记录时回退亲和片（[`Self::home_shard`]）。偏斜
+    /// 负载下热线程的对象常驻在非亲和片（hold 超过片份额时的跨片认领与迁移），
+    /// 从提示片起扫把「取回自己刚放下的件」从全片环扫缩到 1 锁命中。纯线程
+    /// 本地读，无共享状态、无原子；提示只决定「起始片」，陈旧值最坏只是起点
+    /// 偏移（正确性与上界不依赖它，同 [`AFFINITY`] 的失效论证）。
+    fn scan_start(&self) -> usize {
+        let key = self as *const Self as usize;
+        let shards = self.slots.len();
+        SCAN_HINT.with(|c| {
+            for entry in c.get().iter() {
+                if entry.0 == key {
+                    return entry.1 % shards;
+                }
+            }
+            self.home_shard()
+        })
+    }
+
+    /// 记录 last-hit 提示（**只在慢路径调用**：跨片命中 / 认领成功 / 迁移留存
+    /// / 插入留存到非起点片——借还快路径零 TLS 写）。无槽位时不占用（回退
+    /// 亲和片起扫，正确性不依赖提示）。
+    fn note_scan_hint(&self, shard: usize) {
+        let key = self as *const Self as usize;
+        SCAN_HINT.with(|c| {
+            let mut table = c.get();
+            match table.iter_mut().find(|entry| entry.0 == key) {
+                Some(slot) => slot.1 = shard,
+                None => {
+                    if let Some(slot) = table.iter().position(|entry| entry.0 == EMPTY_AFFINITY_KEY)
+                    {
+                        table[slot] = (key, shard);
+                        c.set(table);
+                    }
+                }
+            }
+        })
+    }
 
     /// 扫片移出：起始片优先、空则轮转扫其余片；锁内一并回卷本片借出数（命中即
     /// 在同一临界区完成记账）——逐片取锁、锁不嵌套。字节回卷用 `IdleSlot.weight`
@@ -1315,6 +1401,10 @@ impl<T> ObjectPool<T> {
                 shard.reused += 1;
                 // 借出 = 不再驻留：字节回卷（与归还的 `try_take` 对称配平）。
                 self.budget_release(slot.weight);
+                // 跨片命中：更新 last-hit 提示——下次同池借还从该片起扫（1 锁命中）。
+                if idx != start {
+                    self.note_scan_hint(idx);
+                }
                 return Some((slot.obj, idx));
             }
         }
@@ -1338,6 +1428,8 @@ impl<T> ObjectPool<T> {
             let max = self.max.load(Ordering::Relaxed);
             if shard.alive < share(max, shards, idx) {
                 shard.alive += 1;
+                // 认领成功：last-hit 提示指向新片（归还回本片 ⇒ 下次 1 锁命中）。
+                self.note_scan_hint(idx);
                 return Some(idx);
             }
         }
@@ -1404,6 +1496,8 @@ impl<T> ObjectPool<T> {
                 weight,
             });
             candidate.alive += 1;
+            // 迁移留存：last-hit 提示指向迁入片（下次同池借还 1 锁命中）。
+            self.note_scan_hint(idx);
             drop(candidate);
             take(&mut self.shard_lock(home).alive, 1, "universe alive");
             return None;
@@ -1433,6 +1527,27 @@ impl<T> ObjectPool<T> {
     /// 重入防呆——同池 = 递归面，跨池取锁合法（issue#117）。
     fn shard_lock(&self, idx: usize) -> MutexGuard<'_, Shard<T>> {
         lock(self.identity(), &self.slots[idx])
+    }
+    /// 逐片配额快照（诊断面，`#[doc(hidden)]`）：诊断、测试与基准的 per-shard
+    /// quota 观测出口（issue#248 B）。O(shards) 逐片取锁，非热路径；与
+    /// [`Self::metrics`] 同口径的快照语义（逐面观测、非原子复合快照）。
+    #[doc(hidden)]
+    pub fn shard_quotas(&self) -> Vec<ShardQuotaSnapshot> {
+        let shards = self.slots.len();
+        let idle_cap = self.idle_cap.load(Ordering::Relaxed);
+        let max = self.max.load(Ordering::Relaxed);
+        (0..shards)
+            .map(|idx| {
+                let shard = self.shard_lock(idx);
+                ShardQuotaSnapshot {
+                    idle: shard.idle.len(),
+                    borrowed: shard.borrowed,
+                    alive: shard.alive,
+                    idle_cap_share: share(idle_cap, shards, idx),
+                    max_share: share(max, shards, idx),
+                }
+            })
+            .collect()
     }
 
     /// 池身份（重入防呆的比较键）：池存活期内地址唯一，且只在「钩子在场 +

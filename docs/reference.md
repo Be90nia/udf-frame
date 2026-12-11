@@ -403,6 +403,18 @@ store.close(); // 闭门后 dispatch no-op、计入 rejected_after_close
 4. **界是准入闸（hard cap），不是指标**：指标（borrowed/idle/dropped…）与准入闸分离，禁一个计数兼任两职（#28 教训）。
 5. **pre-publication 时钟**：默认值一旦发布即表现层契约——**改大 = 兼容放宽，改小 = 破坏性变更（走 ADR）**。
 
+### 五轴预算模型（池域，#248）
+
+池域的「资源上限」是**五条独立轴**——各轴覆盖群体、满容量行为、读数口径各自成账，**禁合并成一个含混的 `max`**，也禁从一条轴推导另一条（「三轴各自独立，禁互相推导」的 ObjectPool 口径在此推广为五轴正典）：
+
+| 轴 | 覆盖群体 | 载体 | 满容量行为 | 读数 |
+|---|---|---|---|---|
+| **alive（对象宇宙轴）** | idle + 正常借出的对象数 | `ObjectPool.max`（按片均分）；`SizeClassPool` 逐档 `per_class_max`（聚合宇宙 = 档数 × per_class_max） | 宇宙满 ⇒ 降级直构（`degraded` 计数，对象不入宇宙、归还即释放） | `metrics().core.max` / `core.borrowed` / `core.idle`；水位线可 >1.0（降级件在宇宙外） |
+| **idle（留存槽轴）** | 仅 idle 槽位 | `idle_cap`（ObjectPool 按片均分 + 归还迁移；MemoryPool 槽位锁内裁决） | 留存满 ⇒ 丢弃 + `dropped_overflow`（容量因） | `core.idle` / `core.dropped_overflow` |
+| **idle-bytes（常驻字节轴）** | **仅 idle 常驻字节**（借出对象不计——`total` 不是进程/借出内存上限） | `ByteBudget`（池私有 / 多池共享 / SizeClass 全档共享，opt-in） | 余额不足 ⇒ 容量因丢弃（`try_take` 原子 check+act，无「认领一半」） | `metrics().idle_bytes` / `byte_budget`；未启用恒 0（**零原子零成本 opt-out**） |
+| **in-flight（在途预留轴）** | 工厂创建中的席位（预留先于工厂，issue#100） | MemoryPool `created` 席位账（槽位锁内 check-and-act）；resize 缩容不撤销在途席位 | 预留照常交付；`created` 可短时 > 新 `max`，随归还收敛 | `MemoryPoolMetrics.in_flight`（issue#248 D 显式化；逐面快照口径） |
+| **snapshot（读数一致性轴）** | 全部 metrics 读数 | 逐面观测、**非原子复合快照**（并发 `resize` 间隙各面可来自相邻时刻） | 不适用（观测面） | 成对读须在 resize 后静止点取，或调用方外部串行化；诊断不作裁决 |
+
 ### 当前策略（基线 = 实现现状；默认值已由维护者拍板 keep current，见下方决定记录）
 
 | # | 资源项 | 所在面 | `0` 含义 | **当前基线** | 超界行为 | 逃生口 |
@@ -682,7 +694,7 @@ impl<T> Drop for Pooled<'_, T> { /* Drop 即还（禁手动还） */ }
 - **unwind 感知归还**：`Pooled::drop` 首查 `thread::panicking()`——panic 路径析构 ⇒ **不调 reset、不回池**，直接销毁 + `panic_dropped` +1（r2d2 #31 教训：归还不变量已破的对象会污染下一个借出方）。
 - **有界降级**：`acquire()` 无超时参数、结构上不存在等待——池宇宙（idle + 正常借出，硬上界 `max`）已满时**直接构造**（`degraded` +1），该对象**不入宇宙**、归还即释放、永不进 idle；**限额是留存限额，不是对象总数限额**（.NET 官方口径）。
 - **释放三路径**：`idle_cap` 满 ⇒ 归还即丢弃（`dropped_overflow`）；`prune_idle_with_clock(max_idle_age, clock)` 显式老化口（宿主按自己节奏调，**池不起后台线程**；`Instant` 版 `prune_idle` 已弃用）；池 `drop` ⇒ 全部 idle 析构 **+ 其认领的字节额度回卷**（`impl Drop`；共享 `Arc<ByteBudget>` 下不回卷会让额度在池死后永久不可用）。**两条析构期承重假设**：①（**issue#35 起退役**）析构**不调** `weight` 钩子——字节按**入池时的存储权重**（`IdleSlot.weight`）随件回卷；故「钩子必须是留存对象的纯函数」这一假设**已撤销**（钩子只在入池计量时调用一次；钩子 panic 不再让字节永久漏记、计数悬挂）；②片锁中毒时按 `PoisonError::into_inner` 尽力回卷、不 panic（析构期数据已不可信，「拒绝归还」严格更差；若在 unwind 中 panic 还会 abort 进程）——这是「记账 bug 一律 fail-fast」的唯一刻意例外。**另**：由于①，钩子已不在片锁内运行 ⇒ 片锁中毒的**毒源消失**，②保留为**防御性容忍**而非常规路径。
-- **分片与计数**：分片数构造期自适应 `clamp(idle_cap, 1, 8)`（不设旋钮）；每片一把 `Mutex`，`borrowed`/`alive`/`reused` 等**热路径计数下沉进片内**（普通 `usize`、锁内读写，无跨线程原子 RMW），且每片 `#[repr(align(64))]` 独占一条 cache line（相邻片伪共享同样把 8 线程扩展比压在 1 以下）。`max`/`idle_cap` **按片均分**（余数补给前几片，各片之和恰等于配置值 ⇒「总和 ≤ 配置值」硬上界不变；`resize` 后按新配额逐片裁剪）；**配额一律在目标片锁内读**——`resize` 先 `store` 新值再逐片加锁裁剪，于是并发归还的留存裁决要么读到新值、要么其入片被紧随其后的裁剪覆盖（锁外的陈旧快照没有这条收敛路径，缩容并发归还能把 idle 永久顶在新上界之外）；`metrics()` 逐片取锁求和（O(shards)，非热路径）。借用走**线程亲和片**（亲和表按池地址分槽、每 (线程, 池) 领一个片号后固定，首个领号者拿 0 号 ⇒ 单线程行为确定；同线程多池互不覆盖）、归还**优先回 home 片**（借出时的片，LIFO 热件常驻）；home 片 idle 满时**迁入有余量的片**（`alive` 随迁、先迁入再退 home ⇒ 账面守恒不低估；迁片只发生在归还且 home 满这一情形），全池余量为零才丢弃。`degraded` 与 `constructed` 是两个独立计数，不得混账；`constructed` 等**非每借还热路径**计数仍是全局原子（miss 路径打一次，dim4 计时窗内为 0 次）。**并发消费者调参**：`idle_cap` 按片均分 ⇒ `idle_cap = 16` 在 8 片下每片仅 2 槽，而每个线程通常「1 件在飞 + 1 件常驻」即占满本片，导致归还走迁片、借出走扫片（实测 `pop_iters/op` 2.00→14.06、`ret_steps/op` 1.00→4.26，每多一步 = 一次 mutex）。多线程消费者建议 `idle_cap >= 2 × 线程数` 以维持 home 片稳态；这是**调参建议不是正确性要求**（任何合法 `idle_cap` 都保证「总和 ≤ 配置值」硬上界）。
+- **分片与计数**：分片数构造期自适应 `clamp(idle_cap, 1, 8)`（不设旋钮）；每片一把 `Mutex`，`borrowed`/`alive`/`reused` 等**热路径计数下沉进片内**（普通 `usize`、锁内读写，无跨线程原子 RMW），且每片 `#[repr(align(64))]` 独占一条 cache line（相邻片伪共享同样把 8 线程扩展比压在 1 以下）。`max`/`idle_cap` **按片均分**（余数补给前几片，各片之和恰等于配置值 ⇒「总和 ≤ 配置值」硬上界不变；`resize` 后按新配额逐片裁剪）；**配额一律在目标片锁内读**——`resize` 先 `store` 新值再逐片加锁裁剪，于是并发归还的留存裁决要么读到新值、要么其入片被紧随其后的裁剪覆盖（锁外的陈旧快照没有这条收敛路径，缩容并发归还能把 idle 永久顶在新上界之外）；`metrics()` 逐片取锁求和（O(shards)，非热路径）。借用走**线程亲和片**（亲和表按池地址分槽、每 (线程, 池) 领一个片号后固定，首个领号者拿 0 号 ⇒ 单线程行为确定；同线程多池互不覆盖）、归还**优先回 home 片**（借出时的片，LIFO 热件常驻）；home 片 idle 满时**迁入有余量的片**（`alive` 随迁、先迁入再退 home ⇒ 账面守恒不低估；迁片只发生在归还且 home 满这一情形），全池余量为零才丢弃。`degraded` 与 `constructed` 是两个独立计数，不得混账；`constructed` 等**非每借还热路径**计数仍是全局原子（miss 路径打一次，dim4 计时窗内为 0 次）。**并发消费者调参**：`idle_cap` 按片均分 ⇒ `idle_cap = 16` 在 8 片下每片仅 2 槽，而每个线程通常「1 件在飞 + 1 件常驻」即占满本片，导致归还走迁片、借出走扫片（实测 `pop_iters/op` 2.00→14.06、`ret_steps/op` 1.00→4.26，每多一步 = 一次 mutex）。多线程消费者建议 `idle_cap >= 2 × 线程数` 以维持 home 片稳态；这是**调参建议不是正确性要求**（任何合法 `idle_cap` 都保证「总和 ≤ 配置值」硬上界）。**扫片起点 = last-hit 提示（#248 B）**：借出扫片/宇宙认领/插入的起点是本线程对该池「上次命中 / 认领 / 留存」的片（`SCAN_HINT` 线程本地震存，无记录回退亲和片）——偏斜负载下热线程的对象常驻在非亲和片（hold 超过片份额时的跨片认领与迁移），从提示片起扫把「取回自己刚放下的件」从全片环扫缩到 1 锁命中；提示只在慢路径写（跨片命中 / 认领成功 / 迁移留存 / 插入留存到非起点片），借还快路径**零 TLS 写、零共享状态、零原子**（无竞争快路径不变的构造性证明 + 配对基准见 `verify/2026-12-11-roadmap/wave3-248-receipt.md`）。**公平性/饿死语义**：扫片无论起点都全片环扫不跳片 ⇒ 任一片的闲置件任何线程最终可见，无饿死；池**不承诺**「对象迁到借用方亲和片」（对象留在留存片，扫到即得——跨片对象转移 = 每借还多两次片锁，被否决；同被否决的还有全局原子 permit——ByteBudget 文档实测 4 线程 19-25x 退化、每 acquire 中央热点）。**per-shard 配额可观测**：`ObjectPool::shard_quotas()`（`#[doc(hidden)]` 诊断面）逐片读 `idle/borrowed/alive` 与当前生效份额（`ShardQuotaSnapshot`），O(shards) 取锁、非热路径——per-shard quota 行为「intentional and observable」的出口（#248 B）。
 - **调用方红线**：坏对象禁还池（判定权在调用方——池不知道 `T` 是什么，处置 = `detach` 带走，r2d2 `has_broken` / Commons Pool2 `invalidateObject` 动机）；池化对象应「等重」（reset 负责容量归一，大小悬殊对象混池 = 池毒化 DoS，golang/go#23199、#27735）；`prune_idle_with_clock` 尽力而为，不构成释放失败信号；**weight 钩子体内禁 acquire 同一池**（片锁内计量 = 死锁面；debug 构建 fail-fast 检出，release 零开销仍禁）。**字节配额**：`idle_bytes` 在共享预算池（`with_shared_byte_quota`）下是全局 held 读数、不构成按池归因——按池归因用池私有预算（`with_byte_quota`），本件刻意不引入池侧第二账本。
 - **与 `memgov::PoolGuard` 的关系**：两个**独立守卫类型**（非模式变体）——`Pooled` = 对象所有权移交式借用（`DerefMut` 改参数即复用 / RAII 归还 / `detach` 永久移交），`PoolGuard` = 缓冲借用（`acquire` 超时失败语义）。`Pooled<'p, T>` 借用池、非 `'static`，带不进 `'static` 任务闭包——用 `detach()` 移交后由任务/连接自持。尺寸分档不在本件（通用池单类型）；分档 = 组合层按档多实例，见下文 **`### SizeClassPool`**。
 - 决策依据 ADR 0010：issue 字面要求的「idle 槽存 `Weak`」与「复用保证」结构性矛盾（权威依据：HikariCP 弱引用只能当缓存层、Go `sync.Pool` 官方明说放弃复用保证、Rust `Weak::upgrade` 可能返回 `None`），改以**行为等价**形态交付上述三条释放路径。
@@ -696,6 +708,8 @@ pub struct SizeClassStat { pub class_bytes: usize, pub pool: ObjectPoolMetrics }
 pub struct SizeClassMetrics {
     pub classes: Vec<SizeClassStat>,   // 按档明细，与档位表同序同长
     pub over_max_degraded: u64,        // 超最大档的档外直构次数（独立口径）
+    pub idle_bytes: usize,             // 全档 idle 常驻字节（共享预算下 = 全局 held；未配恒 0）
+    pub byte_budget: usize,            // 全档共享字节预算总额（未配恒 0）
 }
 impl SizeClassMetrics {
     pub fn idle(&self) -> usize;         // 全档合计
@@ -706,12 +720,19 @@ impl SizeClassMetrics {
 pub struct SizeClassPool<T> { /* 档位表 + 每档一个 ObjectPool */ }
 impl<T: 'static> SizeClassPool<T> {
     pub fn new(class_bytes: impl IntoIterator<Item = usize>,
-        max: usize, idle_cap: usize,
+        per_class_max: usize, idle_cap: usize,
         factory: impl Fn(usize) -> T + Send + Sync + 'static) -> Self;
-        // 非法档表 panic（空 / 含 0 / 非严格递增）；max/idle_cap 校验同 ObjectPool
+        // 非法档表 panic（空 / 含 0 / 非严格递增）；per_class_max/idle_cap 校验同 ObjectPool。
+        // 字节轴 opt-out：借还路径零字节原子。
+    pub fn with_byte_budget(class_bytes: …, per_class_max: usize, idle_cap: usize,
+        byte_budget: usize,
+        weight: impl Fn(&T) -> usize + Send + Sync + 'static,
+        factory: impl Fn(usize) -> T + Send + Sync + 'static) -> Self;
+        // 全档共享一份 Arc<ByteBudget> = 全局 idle 字节轴（opt-in）；
+        // byte_budget == 0 panic（ByteBudget 纪律）。
     pub fn acquire(&self, need: usize) -> SizeClassHandle<'_, T>;  // 永不失败
     pub fn class_bytes(&self) -> &[usize];                         // 档位表
-    pub fn metrics(&self) -> SizeClassMetrics;                     // 按档明细 + 档外降级
+    pub fn metrics(&self) -> SizeClassMetrics;                     // 按档明细 + 档外降级 + 字节轴读数
 }
 
 pub struct SizeClassHandle<'p, T>(/* … */);
@@ -728,7 +749,9 @@ impl<T> Deref for SizeClassHandle<'_, T> { type Target = T; }  // + DerefMut；D
 - **超最大档 = 档外降级直构**：按**请求字节**直接构造（`over_max_degraded` +1），不入任何档的池宇宙、归还即释放；**不静默回退到最大档**——否则「请求 1MB 拿到 64KB」成为无信号的隐式截断，调用方拿到远小于请求的对象却查不到任何线头。
 - **池内降级与档外降级分账**：档内池满走的仍是 `ObjectPool` 的降级直构（读数在 `classes[i].pool.degraded`）；与 `over_max_degraded` 是两个独立计数——混账则「档位错配」与「容量不足」无法区分。`classes[i].pool.core.borrowed` 含池内降级借出（同单池口径）。
 - **组合红线**：①**池化对象等重**（同档件都应是该档字节量级；`factory` 收到档字节或请求字节，按其开容量）；②**若配 reset 钩子，钩子必须把容量归一到档字节**（`Vec::clear` 不缩容量，需 `shrink_to`）——容量只涨不归则档位语义随时间漂移、按档读数与字节预算全失真。本件构造的档池走 `ObjectPool::new`（无 reset 钩子，对象状态跨借还保留）；需要归还时重置的部署自建 `ObjectPool::with_reset` 档池并自证归一——本件刻意不暴露 reset 配置面（单池钩子相位/重入/panic 纪律属单池契约，组合层再开一个调参入口会让调用方无从判断哪个生效）。
-- **每档池深相同**（`max`/`idle_cap` 逐档复用）：**聚合宇宙 = 档数 × `max`**——`max` 是**每档**的正常对象上界（idle + 正常借出），全池可同时持有的正常对象上限是 `档数 × max`；把它当「全池对象总数上限」是确切误读。档深差异化需求先改单池调参面，本件不复制第二个调参入口。`metrics()` 为 O(档数 × 分片数) 取锁求和、每次分配一个 `Vec`（档数固定、诊断面才读）。
+- **每档池深相同**（`per_class_max`/`idle_cap` 逐档复用；参数名即语义——**`per_class_max` 是「每档」的正常对象上界，聚合宇宙 = 档数 × `per_class_max`**，issue#248 C 命名消歧：「全池对象总数上限 = `max`」是确切误读）：档深差异化需求先改单池调参面，本件不复制第二个调参入口。`metrics()` 为 O(档数 × 分片数) 取锁求和、每次分配一个 `Vec`（档数固定、诊断面才读）。
+- **全局字节轴（#248 C，opt-in）**：`with_byte_budget` 让全部档池共用同一份 `Arc<ByteBudget>`——各档留存的字节**合计** ≤ `byte_budget`（全局 idle 常驻字节轴；对象轴仍逐档独立）。opt-out = `new`：不配预算的组合借还路径**零字节原子**（`budget_admits` 的 `None` 短路）——「可选全局预算不把全局原子强加给不需要它的用户」由构造器分界兑现，成本差见 bench `size_class_acquire_drop` 两臂。
+- **「某档满而他档闲」的显式策略**：**对象不跨档，字节额度跨档**——对象 admission 按档隔离（跨档移对象破坏「池化对象等重」红线：64B 件进 1KiB 档池 = 池毒化），档满即走档内降级直构；只有 idle-bytes 轴跨档共享——冷档未认领的字节额度可被热档的留存认领，热档归还遇全局字节轴满 ⇒ 容量因丢弃（`classes[i].pool.core.dropped_overflow`）。档内隔离需要硬保证时直接用 `new`（字节轴不存在）。
 
 **最小示例**
 
@@ -774,7 +797,7 @@ assert_eq!(n.load(std::sync::atomic::Ordering::Relaxed), 1);
 | 入口 | ①覆盖群体 | ②满容量行为 | ③超配中间态与收敛 | ④读数口径 | 代码锚 |
 |---|---|---|---|---|---|
 | `BoundedRegistry::capacity` | 条目数（`len`），**不约束值体量** | `Eviction::Reject` ⇒ `Err(BoundError { capacity })` 且原内容不动；`Eviction::EvictOldest` ⇒ 先 `pop_first()`（首键）再插；已存在 key = 覆盖（`len` 不变，不触发淘汰） | 否：判定与插入同函数内完成，`len <= capacity` 恒成立；`Clone` 是深拷贝，副本容量语义逐句柄独立 | `len()` / `capacity()`；`BoundError.capacity` 回报撞上的上界 | `memgov.rs`（`BoundedRegistry::new`、`BoundedRegistry::insert`） |
-| `MemoryPool::max` | `created` = idle 槽 + 借出在外 + **工厂创建中预留**（issue#100；**槽位锁内** check-and-act：`inner.created < inner.max`） | 闲槽空且 `created == max` ⇒ condvar park 至调用方期限，到期 `Err(PoolAcquireTimeout)`（`Duration::ZERO` = 非阻塞尝试）；有配额空位则工厂**锁外**新建（panic 经配额回滚后原样传播） | 是：`resize` 缩容只弃超限 idle（`created` 同步递减），借出句柄不受影响 ⇒ `created` 可短时 > 新 `max`，随归还跌破（丢弃路径 `created -= 1`） | `metrics().core`：`max` 当前配置 / `idle` 闲槽 / `borrowed` 在外（**不含**在途工厂预留）/ `dropped_overflow` 容量因丢弃累计 / `watermark = borrowed / max`；`MemoryPoolMetrics.idle_cap` 单列；创建中数量用 `slot_snapshot().created − idle − borrowed` 反推（`feature = "testing"`） | `memgov.rs`（`MemoryPool::acquire`，内含 `created < max` 槽位锁内判决） |
+| `MemoryPool::max` | `created` = idle 槽 + 借出在外 + **工厂创建中预留**（issue#100；**槽位锁内** check-and-act：`inner.created < inner.max`） | 闲槽空且 `created == max` ⇒ condvar park 至调用方期限，到期 `Err(PoolAcquireTimeout)`（`Duration::ZERO` = 非阻塞尝试）；有配额空位则工厂**锁外**新建（panic 经配额回滚后原样传播） | 是：`resize` 缩容只弃超限 idle（`created` 同步递减），借出句柄不受影响 ⇒ `created` 可短时 > 新 `max`，随归还跌破（丢弃路径 `created -= 1`） | `metrics().core`：`max` 当前配置 / `idle` 闲槽 / `borrowed` 在外（**不含**在途工厂预留）/ `dropped_overflow` 容量因丢弃累计 / `watermark = borrowed / max`；`MemoryPoolMetrics.idle_cap` 单列；创建中数量 = `metrics().in_flight`（#248 D 显式化；逐面快照口径，`feature = "testing"` 下亦可经 `slot_snapshot().created − idle − borrowed` 反推） | `memgov.rs`（`MemoryPool::acquire`，内含 `created < max` 槽位锁内判决） |
 | `MemoryPool::idle_cap` | 闲槽上限（收回留裁决） | 归还时判 `idle < idle_cap && idle + borrowed < max`；不满足 ⇒ 对象析构 + `created` 配额回吐 + `dropped_overflow` +1 | 仅账本瞬窗：缩容在同一临界区 `truncate` idle，`PoolBase` 账本更新跟在槽位锁之后（一次 `note_idle_delta` 延迟）——是读数时序，不是容量击穿 | `MemoryPoolMetrics.idle_cap` = 当前配置（resize 可调） | `pool.rs`（`PoolBase::note_return`，裁决）、`memgov.rs`（`PoolGuard::drop` 经 `note_return_with`，调用点） |
 | `ByteBudget::total` | **仅 idle 常驻字节**（多池共享同一份 `Arc<ByteBudget>` 时 = 各池 idle 之和） | `try_take` 单字原子 CAS check+act（无锁）：余额不足返回 `false`，调用方按容量因丢弃；`n == 0` 恒 `true`（未启用计量面的调用点短路） | 否：`held <= total` 恒成立（总额构造期定死、不可 resize）；借出 / prune / resize 裁剪经 `give_back` 回卷，下溢 = 记账 bug ⇒ panic | `total()` 总额、`held()` 已认领、`available()` 余额；共享预算下 `ObjectPool::metrics().idle_bytes` = 全局 held，**不构成按池归因** | `objpool.rs`（`ByteBudget::try_take`、`ByteBudget::total`） |
 
@@ -835,7 +858,9 @@ impl<K: Ord, V> BoundedRegistry<K, V> {
 
 ```rust
 pub struct MemoryTuning { pub max: usize, pub idle_cap: usize }
-pub struct MemoryPoolMetrics { pub core: PoolMetrics, pub idle_cap: usize }  // Borrow<PoolMetrics>
+pub struct MemoryPoolMetrics { pub core: PoolMetrics, pub idle_cap: usize, pub in_flight: usize }  // Borrow<PoolMetrics>
+// in_flight = created −（槽内 idle + 已交付借出），饱和减法——工厂在途预留显式可观测（#248 D，
+// 逐面快照口径，与 idle/borrowed 非同一时刻复合快照，诊断不作裁决）。
 pub struct PoolAcquireTimeout;   // Copy；Display 面错误
 
 #[repr(C)]
@@ -855,6 +880,8 @@ impl<T> Drop for PoolGuard<'_, T> { /* Drop 即还；禁手动还（armor #26）
 ```
 
 三参封顶：max/idle_cap 在 `MemoryTuning`（resize 可调）；获取超时逐调用必填（D21——拿不到=显式 `PoolAcquireTimeout`，`Duration::ZERO` = 非阻塞尝试），结构上不存在无限等模式。闲槽直取 LIFO；空槽且配额未满则工厂**锁外**新建（panic 经配额回滚后如实传播）；否则 condvar park 至期限（零自旋）。归还：闲槽未满留存，槽满对象析构+配额回吐。并发形态：锁不嵌套（账本锁与槽位锁顺序各取）；`#[repr(C)]` + `align(64)` 垫片防伪共享。
+
+**预留显式状态模型（#248 D）**：一次借出经三态——`reserved`（席位已在槽位锁内 check-and-act 占住，`created < max` ⇒ `created += 1`）→ `factory`（**锁外**构造，席位持续被占 ⇒ 并发 acquire 不会超卖；panic ⇒ `reserved` 回滚（`created -= 1`）+ 唤醒一个等待者 + panic 原样传播）→ `commit`（交付给调用方：席位转「已借出」，`borrowed +1`）。归还 = 账本锁内裁决 + 同区提交槽位/配额回吐（issue#98：按旧边界批准、缩容后才入槽的窗口不存在）；`resize` 缩容**不撤销**已取得的席位（在途工厂跑完并交付，`created` 短时 > 新 `max`，随归还收敛——`tests/pool_budget_axes.rs::memory_pool_resize_racing_in_flight_factory_seat_survives_and_converges` 钉死）。回调（审计）与对象析构一律在全部内部锁**之外**（issue#99）。
 
 ### 最小示例
 

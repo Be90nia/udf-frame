@@ -53,7 +53,7 @@ use skeleton_infra::view::{
     Coverage, Encoders, IntentError, JsonEncoder, RegionBacking, RegionEncoder, RegionWriter,
     VecBacking, ViewBridge, read::RegionReader,
 };
-use skeleton_infra::{Journal, JournalError, JsonlJournal};
+use skeleton_infra::{Journal, JournalError, JsonlJournal, SizeClassPool};
 
 // 组合矩阵共享夹具（本 bench target 的 required-features 含 compose，故无 feature 门控）。
 #[path = "../src/test_support/compose_matrix_fixture.rs"]
@@ -2285,6 +2285,113 @@ fn effect_compose_matrix(c: &mut Criterion) {
     }
     group.finish();
 }
+// ---- 池维度⑤：分片偏斜 vs 均匀负载（issue#248 B）----
+//
+// 量「同池同负载、只变线程分布」的聚合吞吐：uniform = 各线程等量 churn；
+// skew = 2 个热线程承担 1/3 的 op 且各持 6 件（> 片留存份额 2 ⇒ 跨片认领与
+// 扫片），冷线程各持 1 件。两组总 op 数相同 ⇒ Throughput 直接可比；
+// utilization/份额分布的诊断数字由 tests/pool_budget_axes.rs 的 `shard_quotas`
+// 断言与 verify 探针承接，bench 只产可比时间面。
+
+const SKEW_OPS_PER_THREAD: usize = 45_000;
+
+fn churn_round_trips(pool: &ObjectPool<Vec<u8>>, hold: usize, ops: usize) {
+    let mut handles: Vec<_> = (0..hold).map(|_| pool.acquire()).collect();
+    for _ in 0..ops {
+        let old = handles.remove(0);
+        drop(old);
+        let fresh = pool.acquire();
+        black_box(&*fresh);
+        handles.push(fresh);
+    }
+    for h in handles {
+        drop(h);
+    }
+}
+
+fn object_pool_shard_skew(c: &mut Criterion) {
+    let mut group = c.benchmark_group("object_pool_shard_skew");
+
+    // max=64 / idle_cap=16 ⇒ 8 片：片留存份额 2、宇宙份额 8。hold=6 > 2 ⇒
+    // 热线程必走跨片认领 + 扫片（偏斜面的真实成本形态）。
+    let uniform = Arc::new(ObjectPool::new(64, 16, || Vec::<u8>::with_capacity(256)));
+    let skew = Arc::new(ObjectPool::new(64, 16, || Vec::<u8>::with_capacity(256)));
+
+    let uniform_ops = 8 * SKEW_OPS_PER_THREAD;
+    group.throughput(Throughput::Elements(uniform_ops as u64));
+    group.bench_function("uniform_t1", |b| {
+        b.iter(|| churn_round_trips(&uniform, 1, uniform_ops))
+    });
+    group.bench_function("uniform_t8", |b| {
+        b.iter(|| {
+            thread::scope(|s| {
+                for _ in 0..8 {
+                    let pool = Arc::clone(&uniform);
+                    s.spawn(move || churn_round_trips(&pool, 1, SKEW_OPS_PER_THREAD));
+                }
+            })
+        })
+    });
+
+    // 偏斜：2 热线程各 60k op、持 6 件；6 冷线程各 40k、持 1 件（总 op 同 t8）。
+    group.bench_function("skew_2hot_hold6_t8", |b| {
+        b.iter(|| {
+            thread::scope(|s| {
+                for t in 0..8 {
+                    let pool = Arc::clone(&skew);
+                    let (ops, hold) = if t < 2 { (60_000, 6) } else { (40_000, 1) };
+                    s.spawn(move || churn_round_trips(&pool, hold, ops));
+                }
+            })
+        })
+    });
+
+    group.finish();
+}
+
+// ---- 池维度⑥：SizeClassPool 借还 + 全局字节轴 opt-in/opt-out（issue#248 C）----
+//
+// unbudgeted（`new`，opt-out）vs budgeted（`with_byte_budget`，opt-in）同形
+// 借还：差价 = 字节轴 try_take/give_back 的原子成本；opt-out 臂同时是「不开
+// 全局预算不加任何字节轴操作」的成本证明（配 tests/pool_budget_axes.rs 的
+// 零字节读数断言）。
+
+fn size_class_acquire_drop(c: &mut Criterion) {
+    let mut group = c.benchmark_group("size_class_acquire_drop");
+    group.throughput(Throughput::Elements(1));
+
+    let plain = SizeClassPool::new([256usize, 4096], 8, 4, Vec::<u8>::with_capacity);
+    let budgeted = SizeClassPool::with_byte_budget(
+        [256usize, 4096],
+        8,
+        4,
+        64 * 1024,
+        |buf: &Vec<u8>| buf.capacity(),
+        Vec::<u8>::with_capacity,
+    );
+    // 预热两档各留一件 ⇒ 计时落在「选档 + 复用借还」路径。
+    drop(plain.acquire(256));
+    drop(plain.acquire(4096));
+    drop(budgeted.acquire(256));
+    drop(budgeted.acquire(4096));
+
+    group.bench_function("unbudgeted_round_trip", |b| {
+        b.iter(|| {
+            let buf = plain.acquire(1000); // 向上取整 → 4096 档
+            black_box(&*buf);
+            drop(buf);
+        })
+    });
+    group.bench_function("budgeted_round_trip", |b| {
+        b.iter(|| {
+            let buf = budgeted.acquire(1000);
+            black_box(&*buf);
+            drop(buf);
+        })
+    });
+
+    group.finish();
+}
 
 criterion_group!(
     benches,
@@ -2298,6 +2405,8 @@ criterion_group!(
     dispatch_per_beat,
     notify_dispatch,
     object_pool_acquire_drop,
+    object_pool_shard_skew,
+    size_class_acquire_drop,
     memory_pool_acquire_drop,
     thread_pool_reject,
     byte_budget_contention,
