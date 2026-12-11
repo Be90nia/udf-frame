@@ -36,6 +36,13 @@
 //! - **create 失败不留下半成品**（#212）：同目录独占临时文件初始化 + 硬链接原子
 //!   发布（目标已存在即 `EEXIST`，`create_new` 语义与「绝不覆盖已有文件」原样保留）；
 //!   失败只删本次创建的临时文件并保留原始 IO 错误。
+//! - **恢复事务与发布耐久**（#246 / D-246-1 / D-246-2）：open 的残尾截断后必须
+//!   `sync_all` 屏障落盘才发布可写状态（屏障失败=Err，永不返回半恢复的可写账本；
+//!   重复恢复幂等）；残尾豁免只覆盖最后一个 `\n` 之后的未终结后缀——换行结尾的
+//!   完整记录（畸形 JSON/非对象/非法 UTF-8/超限）保持硬错误，恢复不静默扩权。
+//!   create 发布协议：临时内容 `sync_all` → `hard_link` → unix（非 mac）sync 父
+//!   目录项；macOS/Windows 无可靠目录 sync 面 ⇒ 显式弱保证（数据已落盘、目录项
+//!   耐久交卷层）；发布后句柄退场再删临时名（Windows 不留 `.tmp` 孤儿）。
 //!
 //! 零依赖纪律（同 text.rs 先例）：thiserror 不入 manifest，手写同形
 //! `Display`/`Error` impl（错误文案与 thiserror 派生形态逐字一致），引入
@@ -422,6 +429,11 @@ impl<A, S> JsonlJournal<A, S> {
     /// （清理失败并入错误文案：`temp file … cleanup failed`）。目标路径不会出现
     /// 「看似已建但打不开」的半成品。
     ///
+    /// 发布耐久（#246 / D-246-2）：临时内容 `sync_all` → 硬链接 → unix（非 mac）
+    /// `sync_all` 父目录（目录项耐久）；macOS/Windows 无可靠目录 sync 面 ⇒ 显式
+    /// 弱保证（数据已落盘、目录项耐久交卷层）。发布后句柄退场再删临时名——
+    /// Windows 上打开着的句柄删不掉 `.tmp`，不留孤儿临时文件。
+    ///
     /// `shortcut:` 依赖文件系统支持硬链接（NTFS/主流 Unix 均满足）；FAT/exFAT 等
     /// 不支持硬链接的卷上 create 直接报底层 IO 错误，需要时再补「独占目标+直写」退化路径。
     pub fn create(path: impl AsRef<Path>) -> Result<Self, JournalError> {
@@ -431,8 +443,15 @@ impl<A, S> JsonlJournal<A, S> {
     /// 同 [`JsonlJournal::create`]，但显式覆盖单条记录编码上限（字节，含终止换行）。
     ///
     /// 仅当应用存在**已证实**更大的 action/snapshot 载荷时上调；上限同样作用于
-    /// 头行/回放/快照扫描（#217）。上限小于头行字节数（9B）时立即 `RecordTooLarge`
+    /// 头行/回放/快照扫描（#217）。上限小于头行字节数（8B）时立即 `RecordTooLarge`
     /// ——不建出自身不可 open 的账本。
+    ///
+    /// 发布协议（#246 / D-246-2）：① 临时文件写头 → flush → `sync_all`（数据耐久
+    /// 先于发布）；② `hard_link` 原子发布（`EEXIST`=不覆盖）；③ unix（非 mac）
+    /// `sync_all` 父目录项，失败回收本次发布链接并清临时——create 失败 ⇒ 目标不
+    /// 存在+零临时残留；④ 句柄退场 → 删临时名 → 重开目标续写（Windows 上打开着
+    /// 的句柄删不掉 `.tmp`）。macOS/Windows 无可靠目录 sync 面：弱保证=数据已
+    /// `sync_all`，目录项耐久交卷层（见 [`sync_parent_dir`]）。
     pub fn create_with_limit(
         path: impl AsRef<Path>,
         max_record_bytes: usize,
@@ -446,6 +465,8 @@ impl<A, S> JsonlJournal<A, S> {
             });
         }
         let tmp = temp_sibling(path);
+        #[cfg(test)]
+        fault::check("create-open").map_err(|e| io_err(path, e))?;
         let file = open_new_private(&tmp).map_err(|e| io_err(path, e))?;
         let mut writer = BufWriter::with_capacity(WRITE_BUF, file);
         // 版本头写后即刷+落盘：open 往返与挂载校验都依赖头行对读侧可见（flush 点=持久点）。
@@ -456,23 +477,56 @@ impl<A, S> JsonlJournal<A, S> {
             writer.flush()?;
             #[cfg(test)]
             fault::check("create-flush")?;
-            writer.get_ref().sync_all()?;
-            Ok(())
+            #[cfg(test)]
+            let synced = fault::check("create-sync").and_then(|()| writer.get_ref().sync_all());
+            #[cfg(not(test))]
+            let synced = writer.get_ref().sync_all();
+            synced
         })();
         if let Err(e) = init {
             // 句柄必须先关（Windows 上开着删不掉），再清临时文件。
             drop(writer);
             return Err(create_failed(path, &tmp, e));
         }
-        // 原子发布：hard_link 不覆盖已存在目标（`EEXIST`），删除临时名退场。
-        if let Err(e) = std::fs::hard_link(&tmp, path) {
+        // 原子发布（#246 / D-246-2）：hard_link 不覆盖已存在目标（`EEXIST`）；
+        // unix（非 mac）发布后 fsync 父目录，失败回收本次链接恢复「无账本」状态
+        // （单写者契约下 create 期间无并发依赖者，回收只动本次创建的名字）。
+        let mut published = false;
+        if let Err(e) = (|| -> std::io::Result<()> {
+            #[cfg(test)]
+            fault::check("publish-link")?;
+            std::fs::hard_link(&tmp, path)?;
+            published = true;
+            sync_parent_dir(path)
+        })() {
             drop(writer);
+            if published {
+                // 链接已建但目录项耐久未定：回收本次链接；回收失败则目标可能残留
+                // 一份**完整**账本（内容已 sync），重试改走 open（原错误如实上抛）。
+                let _ = std::fs::remove_file(path);
+            }
             return Err(create_failed(path, &tmp, e));
         }
-        // 临时名退场失败只留一个孤儿 tmp 名字（账本已可用），不升级为错误。
+        // 句柄退场（Windows 上打开着的句柄删不掉临时名）→ 删临时名 → 重开目标续写
+        // （数据已 sync，重开句柄与旧句柄同 inode 等价）。重开失败回收发布链接：
+        // create 失败 ⇒ 目标不存在（回收失败才可能残留**完整**账本，重试走 open）。
+        drop(writer);
+        // 临时名退场失败只留一个孤儿 tmp 名（账本已可用），不升级为错误。
         let _ = std::fs::remove_file(&tmp);
+        let mut file = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) => {
+                let _ = std::fs::remove_file(path);
+                return Err(create_failed(path, &tmp, e));
+            }
+        };
+        file.seek(SeekFrom::End(0)).map_err(|e| io_err(path, e))?;
         Ok(Self {
-            writer,
+            writer: BufWriter::with_capacity(WRITE_BUF, file),
             path: path.to_path_buf(),
             version: 1,
             snapshot_every: None,
@@ -494,12 +548,21 @@ impl<A, S> JsonlJournal<A, S> {
     /// 末行无 `\n` 结尾=崩溃残行 → 截断到上一完整行边界并计数留痕（`Debug` 可见）。
     /// 残行截断安全：残行必未完整越过 flush 点=非持久，截断不丢任何已持久 action；
     /// 拒绝挂载会令账本报废不可修，故取截断+fail-visible。
+    ///
+    /// 恢复是状态机（#246 / D-246-1）：inspect（找残尾）→ truncate（只裁最后一个
+    /// `\n` 之后的未终结后缀）→ sync 屏障（截断落盘）→ 可写发布。换行结尾的完整
+    /// 记录**永不**被恢复改动（畸形=硬错误交回放裁决）；屏障失败 ⇒ Err，**不返回
+    /// 可写账本**；重复 open 幂等（已恢复文件无残尾，不再触碰）。
     pub fn open(path: impl AsRef<Path>, expected_version: u32) -> Result<Self, JournalError> {
         Self::open_with_limit(path, expected_version, DEFAULT_MAX_RECORD_BYTES)
     }
 
     /// 同 [`JsonlJournal::open`]，但显式覆盖单条记录编码上限（含头行与后续回放/扫描）。
     /// 须与创建该账本时的 [`JsonlJournal::create_with_limit`] 取同值，否则读写口径不一致。
+    ///
+    /// 恢复事务（#246 / D-246-1）：残尾截断（`set_len`）后必须 `sync_all` 屏障才
+    /// 发布可写状态——截断只改 OS 视图，不 sync 掉电可回卷出「复活残尾」。屏障
+    /// 任一步失败 ⇒ Err，**永不返回可写账本**；下一次 open 幂等重做恢复。
     pub fn open_with_limit(
         path: impl AsRef<Path>,
         expected_version: u32,
@@ -541,7 +604,11 @@ impl<A, S> JsonlJournal<A, S> {
             });
         }
 
-        // ② 尾部完整性：末行无 \n=崩溃残行 → 截断到上一完整行边界。
+        // ② 尾部完整性（恢复事务，#246 / D-246-1）：末行无 \n=崩溃残行 → 只裁最后
+        // 一个 \n 之后的未终结后缀 → `sync_all` 屏障落盘 → 才发布可写状态。截断只
+        // 改 OS 视图，不 sync 掉电可回卷；屏障任一步失败 ⇒ fail-closed 返回 Err，
+        // 永不返回可写账本（下一次 open 幂等重做恢复）。换行结尾的完整记录（含
+        // 畸形/非法 UTF-8/超限）不被本步触碰——裁决权归回放，恢复不静默扩权。
         let mut truncated_tail = 0u64;
         let size = reader.seek(SeekFrom::End(0)).map_err(|e| io_err(path, e))?;
         if size > header_len {
@@ -550,10 +617,15 @@ impl<A, S> JsonlJournal<A, S> {
                 let complete_end = pos + 1;
                 if complete_end < size {
                     truncated_tail = size - complete_end;
-                    reader
-                        .get_mut()
-                        .set_len(complete_end)
-                        .map_err(|e| io_err(path, e))?;
+                    let file = reader.get_mut();
+                    #[cfg(test)]
+                    fault::check("truncate").map_err(|e| io_err(path, e))?;
+                    file.set_len(complete_end).map_err(|e| io_err(path, e))?;
+                    #[cfg(test)]
+                    let barrier = fault::check("truncate-sync").and_then(|()| file.sync_all());
+                    #[cfg(not(test))]
+                    let barrier = file.sync_all();
+                    barrier.map_err(|e| io_err(path, e))?;
                 }
             }
         }
@@ -790,6 +862,26 @@ fn create_failed(path: &Path, tmp: &Path, source: std::io::Error) -> JournalErro
             ),
         ),
     }
+}
+/// 发布后的父目录项耐久（#246 / D-246-2）：unix（非 mac）打开父目录 + `sync_all`
+/// ——目录项（名字→inode 映射）只有目录文件本身落盘后才耐久，缺此步发布后掉电
+/// 可能「内容在、名字没了」。无可靠目录 sync 面的平台（Windows：std 无
+/// `FILE_FLAG_BACKUP_SEMANTICS` 打开面；macOS：`fsync(目录)` 无 POSIX 保证）弱保证
+/// 直通——临时内容已 `sync_all`，目录项耐久交卷层，限制显式文档化不假装同步。
+#[cfg(all(unix, not(target_os = "macos")))]
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let file = std::fs::File::open(dir)?;
+    #[cfg(test)]
+    fault::check("publish-sync-dir")?;
+    file.sync_all()
+}
+
+/// macOS/Windows/其他：无可靠目录 sync 面，弱保证直通（见上）。
+#[cfg(any(not(unix), target_os = "macos"))]
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    let _ = path;
+    Ok(())
 }
 
 /// 有界序列化落点（#217 R2）：写满 `cap` 字节后再写即拒，**不先物化超限载荷**。
@@ -2082,5 +2174,229 @@ mod tests {
             String::from_utf8_lossy(&after[before.len()..]).starts_with("{\"t\":\"s\""),
             "超限拒绝后下一条正常写入照常落盘"
         );
+    }
+    // ── #246：崩溃恢复事务 + 发布耐久（故障注入矩阵） ────────────────────────
+
+    /// 字节夹具（[`write_private`] 只收 `&str`；非法 UTF-8 用例走这里）。Unix 上
+    /// 收紧 0600，否则 `open` 的隐私校验把夹具拒之门外（#181）。
+    fn write_raw(path: &Path, body: &[u8]) {
+        std::fs::write(path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    /// 崩溃残尾夹具：头行 + 完整 action ×2 + 追加的残尾字节（残尾不带换行）。
+    fn write_tailed(path: &Path, tail: &str) {
+        let mut body = b"{\"v\":1}\n\
+    {\"t\":\"a\",\"id\":1,\"label\":\"a\"}\n\
+    {\"t\":\"a\",\"id\":2,\"label\":\"b\"}\n"
+            .to_vec();
+        body.extend_from_slice(tail.as_bytes());
+        write_raw(path, &body);
+    }
+
+    /// #246 矩阵①：create 路径五个 I/O 边界（建临时文件/写头/刷/同步内容/硬链接
+    /// 发布）任一失败 ⇒ Err、目标不存在、目录零残留，重试可建成且读写正常。
+    #[test]
+    fn j246_create_fault_matrix_every_boundary_cleans_up() {
+        for stage in [
+            "create-open",
+            "create-write",
+            "create-flush",
+            "create-sync",
+            "publish-link",
+        ] {
+            let dir = case_dir("create-fault-matrix");
+            let path = dir.join("j.jsonl");
+            fault::arm(stage);
+            match JsonlJournal::<Act, St>::create(&path) {
+                Err(JournalError::Io { source, .. }) => {
+                    assert!(source.to_string().contains(stage), "{stage}: {source}");
+                }
+                other => panic!("stage {stage}: expected Io, got {other:?}"),
+            }
+            assert!(!path.exists(), "stage {stage}: 目标路径不得存在");
+            assert_eq!(
+                std::fs::read_dir(&*dir).unwrap().count(),
+                0,
+                "stage {stage}: 临时文件必须被清掉"
+            );
+            // 故障解除后重试：可建成，且后续读写正常（1 条精确可见）。
+            let mut j = JsonlJournal::<Act, St>::create(&path).unwrap();
+            app(
+                &mut j,
+                &Act {
+                    id: 1,
+                    label: "a".into(),
+                },
+            );
+            j.flush().unwrap();
+            drop(j);
+            let j = JsonlJournal::<Act, St>::open(&path, 1).unwrap();
+            let got: Vec<Act> = rep(&j).map(Result::unwrap).collect();
+            assert_eq!(got.len(), 1, "stage {stage}: 重试后记录精确可见");
+        }
+    }
+
+    /// #246 矩阵②（unix only）：发布后父目录 sync 失败 ⇒ create Err，且不留任何
+    /// 名字（发布链接回收 + 临时文件清理）——目录项耐久失败按错误如实上报。
+    #[cfg(unix)]
+    #[test]
+    fn j246_publish_dir_sync_failure_leaves_no_artifact() {
+        let dir = case_dir("publish-dir-sync-fail");
+        let path = dir.join("j.jsonl");
+        fault::arm("publish-sync-dir");
+        match JsonlJournal::<Act, St>::create(&path) {
+            Err(JournalError::Io { source, .. }) => {
+                assert!(source.to_string().contains("publish-sync-dir"), "{source}");
+            }
+            other => panic!("expected Io(dir-sync fault), got {other:?}"),
+        }
+        assert!(!path.exists(), "发布链接必须被回收");
+        assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 0, "零残留");
+    }
+
+    /// #246 矩阵③：恢复截断（`set_len`）失败 ⇒ open Err、文件字节原样；故障解除
+    /// 后重开=残尾截断、完整前缀精确可见（失败恢复不返回可写账本的一半）。
+    #[test]
+    fn j246_truncate_fault_fails_open_and_leaves_file_untouched() {
+        let dir = case_dir("truncate-fault");
+        let path = dir.join("j.jsonl");
+        write_tailed(&path, "{\"t\":\"a\",\"id\":3,\"label\":\"c\"}");
+        let orig = std::fs::read(&path).unwrap();
+        fault::arm("truncate");
+        match JsonlJournal::<Act, St>::open(&path, 1) {
+            Err(JournalError::Io { source, .. }) => {
+                assert!(source.to_string().contains("truncate"), "{source}");
+            }
+            other => panic!("expected Io(truncate fault), got {other:?}"),
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), orig, "截断失败文件原样");
+        let j = JsonlJournal::<Act, St>::open(&path, 1).unwrap();
+        let got: Vec<Act> = rep(&j).map(Result::unwrap).collect();
+        assert_eq!(got.len(), 2, "完整前缀精确可见");
+        assert_eq!(got[1].id, 2);
+    }
+
+    /// #246 矩阵④（D-246-1）：截断后的 sync 失败 ⇒ open Err，**永不返回可写账本**
+    /// ——修复前（main）无 sync 屏障，open 成功返回可写句柄=缺陷本体；下一次干净
+    /// 重开必须幂等恢复出完整前缀。
+    #[test]
+    fn j246_sync_after_truncate_failure_never_returns_writable_journal() {
+        let dir = case_dir("truncate-sync-fault");
+        let path = dir.join("j.jsonl");
+        write_tailed(&path, "{\"t\":\"a\",\"id\":3,\"label\":\"c\"}");
+        fault::arm("truncate-sync");
+        match JsonlJournal::<Act, St>::open(&path, 1) {
+            Err(JournalError::Io { source, .. }) => {
+                assert!(source.to_string().contains("truncate-sync"), "{source}");
+            }
+            other => panic!("expected Io(sync-after-truncate fault), got {other:?}"),
+        }
+        // sync 失败=耐久未定（进程内文件视图已截）；干净重开=幂等恢复。
+        let j = JsonlJournal::<Act, St>::open(&path, 1).unwrap();
+        let got: Vec<Act> = rep(&j).map(Result::unwrap).collect();
+        assert_eq!(got.len(), 2, "完整前缀精确可见");
+        assert_eq!(got[0].id, 1);
+        assert_eq!(j.truncated_tail, 0, "重开后不得再有残尾");
+    }
+
+    /// #246：重复恢复幂等（3 轮重开读数恒等）+ 恢复后可续写。
+    #[test]
+    fn j246_repeated_recovery_cycles_are_idempotent() {
+        let dir = case_dir("recovery-idempotent");
+        let path = dir.join("j.jsonl");
+        write_tailed(&path, "{\"t\":\"a\",\"id\":3,\"label\":\"c\"}");
+        let mut j = JsonlJournal::<Act, St>::open(&path, 1).unwrap();
+        assert_eq!(rep(&j).count(), 2);
+        assert!(j.truncated_tail > 0, "首开截掉残尾并留痕");
+        app(
+            &mut j,
+            &Act {
+                id: 4,
+                label: "d".into(),
+            },
+        );
+        j.flush().unwrap();
+        drop(j);
+        for round in 0..3 {
+            let j = JsonlJournal::<Act, St>::open(&path, 1).unwrap();
+            let got: Vec<Act> = rep(&j).map(Result::unwrap).collect();
+            assert_eq!(got.len(), 3, "round {round}: 记录精确且稳定");
+            assert_eq!(j.truncated_tail, 0, "round {round}: 恢复必须幂等");
+        }
+    }
+
+    /// #246 反测试：完整换行结尾的畸形记录=硬错误（Corrupt 带行号），open 不得
+    /// 静默截断中段损坏——残尾豁免只覆盖「未终结后缀」。
+    #[test]
+    fn j246_complete_malformed_line_is_hard_error_not_silently_truncated() {
+        let dir = case_dir("mid-corrupt");
+        let path = dir.join("j.jsonl");
+        let body = b"{\"v\":1}\n\
+    {\"t\":\"a\",\"id\":1,\"label\":\"a\"}\n\
+    not-json\n\
+    {\"t\":\"a\",\"id\":2,\"label\":\"b\"}\n";
+        write_raw(&path, body);
+        let j = JsonlJournal::<Act, St>::open(&path, 1).unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            body,
+            "open 不得改动换行结尾的完整记录（含畸形行）"
+        );
+        match rep(&j).find_map(Result::err) {
+            Some(ReplayError::Corrupt { line: 3, .. }) => {}
+            other => panic!("expected Corrupt(line 3), got {other:?}"),
+        }
+    }
+
+    /// #246：合法 JSON 但缺终止换行的末行——本契约不允许无换行记录（行格式恒
+    /// `\n` 终止），故按崩溃残尾截断（不拒挂载、不静默吞成记录）。
+    #[test]
+    fn j246_valid_json_without_final_newline_is_crash_residue() {
+        let dir = case_dir("no-final-newline");
+        let path = dir.join("j.jsonl");
+        write_private(
+            &path,
+            "{\"v\":1}\n{\"t\":\"a\",\"id\":1,\"label\":\"a\"}\n{\"t\":\"a\",\"id\":2,\"label\":\"b\"}",
+        );
+        let mut j = JsonlJournal::<Act, St>::open(&path, 1).unwrap();
+        let got: Vec<Act> = rep(&j).map(Result::unwrap).collect();
+        assert_eq!(got.len(), 1, "无换行末行不是合法记录：残尾截断");
+        assert!(j.truncated_tail > 0);
+        // 恢复后可续写：新 append 落在截断点，重开精确可见 2 条。
+        app(
+            &mut j,
+            &Act {
+                id: 3,
+                label: "c".into(),
+            },
+        );
+        j.flush().unwrap();
+        drop(j);
+        let j = JsonlJournal::<Act, St>::open(&path, 1).unwrap();
+        assert_eq!(rep(&j).count(), 2);
+    }
+
+    /// #246：换行结尾的非法 UTF-8 完整行=硬错误（Corrupt line 3），不截断不跳过。
+    #[test]
+    fn j246_invalid_utf8_complete_line_is_hard_error() {
+        let dir = case_dir("bad-utf8");
+        let path = dir.join("j.jsonl");
+        let mut body = b"{\"v\":1}\n\
+    {\"t\":\"a\",\"id\":1,\"label\":\"a\"}\n"
+            .to_vec();
+        body.extend_from_slice(&[0xFF, 0xFE, b'\n']);
+        write_raw(&path, &body);
+        let j = JsonlJournal::<Act, St>::open(&path, 1).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), body, "不得静默截断");
+        match rep(&j).find_map(Result::err) {
+            Some(ReplayError::Corrupt { line: 3, .. }) => {}
+            other => panic!("expected Corrupt(line 3), got {other:?}"),
+        }
     }
 }
