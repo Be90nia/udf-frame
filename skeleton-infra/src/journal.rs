@@ -2242,9 +2242,10 @@ mod tests {
         }
     }
 
-    /// #246 矩阵②（unix only）：发布后父目录 sync 失败 ⇒ create Err，且不留任何
-    /// 名字（发布链接回收 + 临时文件清理）——目录项耐久失败按错误如实上报。
-    #[cfg(unix)]
+    /// #246 矩阵②（unix 非 mac：`publish-sync-dir` 注入点仅在 `sync_parent_dir`
+    /// 的 unix-non-mac 分支存在，macOS 弱保证直通无注入面）——发布后父目录 sync
+    /// 失败 ⇒ create Err，且不留任何名字（发布链接回收 + 临时文件清理）。
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn j246_publish_dir_sync_failure_leaves_no_artifact() {
         let dir = case_dir("publish-dir-sync-fail");
