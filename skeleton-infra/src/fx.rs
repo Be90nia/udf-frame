@@ -896,8 +896,9 @@ impl FxScope {
         self.token.clone()
     }
 
-    /// accepting 闸：拒新 spawn，放行在途（kameo 语义；fx 域停机三段的①段
-    /// ——闸已关、② abort_all 未发的窗，三段定义见 [`Self::shutdown`] 文档）。
+    /// accepting 闸：拒新 spawn，放行在途（kameo 语义；fx 域停机序①段——闸关
+    /// 线性化点：此处原子翻转 false 获胜后，两端口 spawn 一律 Err；闸关先于停机
+    /// 的取消/Draining 可观测，#249，见 [`Self::shutdown`]）。
     pub fn close(&self) {
         // CAS 失败=已关幂等（close 侧显式）。
         let _ = self
@@ -1041,8 +1042,10 @@ impl FxScope {
     }
 
     /// 取集合锁并核验 accepting 闸（闸核验 = 原子 RMW 而非 plain load：close
-    /// 并发下准入的线性化点）。**锁内核验** ⇒ 与 shutdown 的 `abort_all` 串行
-    /// ——过闸任务必被 shutdown 覆及（不存在「过闸却逃过停机」的窗）。
+    /// 并发下准入的线性化点 = 本原子翻转；close 侧翻转发生在 `begin_drain` 的
+    /// watch 临界区内，先于取消/Draining 可观测，#249）。**锁内核验** ⇒ 与
+    /// shutdown 的 `abort_all` 串行——过闸任务必被 shutdown 覆及（不存在「过闸
+    /// 却逃过停机」的窗）。
     fn admit_gate(&self) -> Result<MutexGuard<'_, JoinSet<Result<(), TaskError>>>, ScopeClosed> {
         let set = lock(&self.set);
         if self
@@ -1213,18 +1216,28 @@ impl FxScope {
     /// 尝试成为排空 owner（issue#70）：`Open → Draining` 的原子转换**先于**取走
     /// JoinSet——否则并发调用者会把「集合已被取走」误读成「排空已完成」。
     ///
+    /// 停机序①②③（#249/D-249-1）：Open 臂内**先关 accepting 闸**（与 Draining
+    /// 发布同一 watch 临界区、发布在前字面紧邻），胜出后再取消内部源 ⇒ 「取消/
+    /// 排空可观测 ⇒ 闸已关」自此为不变量（关闭序窗口的确定性复现与钉死见
+    /// `tests/fx_close_order.rs`）。旧实现先发布 Draining/取消、最后才在
+    /// `close_and_take` 关闸 ⇒ 存在「取消已发布、闸仍开」的窗口（任务未逃过
+    /// abort——准入与 abort_all 经 `set` 锁串行——但顺序与文档序相悖）。
+    ///
     /// owner 身份 = 赢得这次转换的调用者（本地知识，无需可观测载荷）；发布
     /// `Draining` 的作用是让并发调用者看到「排空在途」而非「空集 = 完成」。
     fn begin_drain(&self) -> DrainSlot {
         let won = self.drain.send_if_modified(|state| match state {
             DrainState::Open => {
+                // 停机序①：闸关先于 Draining 发布可观测（同一 watch 临界区内
+                // 相邻两步；close 只碰 accepting 原子，无锁可重入、无死锁面）。
+                self.close();
                 *state = DrainState::Draining;
                 true
             }
             _ => false,
         });
         if won {
-            // 停机首转的唯一赢家：一次性取消内部源（issue#119）。协作取消通知
+            // 停机序②：停机首转的唯一赢家一次性取消内部源（issue#119）。协作取消通知
             // 与随后的 abort_all **同批**下发，不给「协作任务先反应」的宽限期。
             self.cancel_owned_source();
             return DrainSlot::Owner;
@@ -1240,11 +1253,13 @@ impl FxScope {
         }
     }
 
-    /// fx 域停机三段一次收拢：① close（accepting 闸关，拒新 spawn）→
-    /// ② 取消 + abort_all（**先**触发内部取消源的粘性取消——[`CancelSource`]
-    /// 协作取消通知面，issue#119；**同批**随即 abort_all）→ ③ 等净（join_next
-    /// 循环至任务集清空）。锁内取消 + abort_all + mem::take(JoinSet)，take 后的
-    /// set 在锁外 await join_next 循环（禁持 std 锁跨 await）。
+    /// fx 域停机五步一次收拢（#249 线性化序）：① close（accepting 闸关，拒新
+    /// spawn；与 `Open → Draining` 发布同一 watch 临界区，**先**于取消可观测）→
+    /// ② 取消（**先**触发内部取消源的粘性取消——[`CancelSource`] 协作取消通知
+    /// 面，issue#119）→ ③ abort_all + take（**同批**，set 锁内，与准入串行）→
+    /// ④ 等净（join_next 循环至任务集清空）→ ⑤ 发布报告。take 后的 set 在锁外
+    /// await join_next 循环（禁持 std 锁跨 await）。不变量：取消/排空可观测时
+    /// 闸必已关 ⇒ 闸后无新准入（确定性证据 `tests/fx_close_order.rs`）。
     ///
     /// **取消只是通知，不是宽限期**（issue#119）：`token` 变 `true` 与 abort 请求
     /// 同批下发——协作任务若想在停机时做收尾，必须**自己**在 `cancelled()` 之后
@@ -1447,6 +1462,8 @@ impl FxScope {
     }
 
     fn close_and_take(&self) -> JoinSet<Result<(), TaskError>> {
+        // 停机序③的闸关重置：begin_drain 已在 watch 临界区内关过闸（#249）——
+        // 此处幂等 CAS 保留使「关闸+abort_all+take」三联自足（新路径可独立正确）。
         self.close();
         let mut set = lock(&self.set);
         set.abort_all();
@@ -1627,6 +1644,40 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+    }
+
+    /// ⓪报告桶归类互斥且穷尽（#249 ⑥）：typed `TaskError` 终局各落恰一桶，
+    /// 无桶间串账；截止计数（`timed_out`）与来源标记（`drain_interrupted`）是
+    /// record 不触碰的正交面。JoinError 侧的 Err 臂（abort=cancelled、panic 载荷
+    /// 归一）由真实任务面钉死（`mixed_outcomes_classified_without_deadline`/
+    /// `try_reap_*`），未知 join 变体臂为前瞻兜底（真实构造面不存在）。
+    #[test]
+    fn report_record_buckets_are_mutually_exclusive() {
+        let mut report = ShutdownReport::default();
+        report.record(Ok(Ok(())));
+        report.record(Ok(Err(TaskError::Cancelled)));
+        report.record(Ok(Err(TaskError::Panicked("boom".into()))));
+        report.record(Ok(Err(TaskError::TimedOut)));
+        assert_eq!(report.completed, 1);
+        assert_eq!(report.cancelled, 1);
+        assert_eq!(report.panicked, vec!["boom".to_owned()]);
+        assert_eq!(report.failed, 1);
+        assert_eq!(
+            report.errors.len(),
+            report.failed,
+            "errors 与 failed 同点写入"
+        );
+        assert_eq!(
+            report.completed
+                + report.cancelled
+                + report.failed
+                + report.still_running
+                + report.panicked.len(),
+            4,
+            "互斥穷尽：每条终局恰落一桶"
+        );
+        assert_eq!(report.timed_out, 0, "record 不触碰截止计数");
+        assert!(!report.drain_interrupted, "record 不触碰来源标记");
     }
 
     /// ①spawn/join 值直传 Ok。
@@ -2600,13 +2651,23 @@ mod tests {
 
     /// issue#133：自停机拒绝与排空状态**无关**——别人已是 owner（`Draining`）时，
     /// 本 scope 的托管任务调用仍 fail-fast，不会退化成「成为等待者再被 owner 的
-    /// abort 掉」；且拒绝路径不动闸、不改排空状态。
+    /// abort 掉」；且拒绝路径不改排空状态。
+    ///
+    /// 闸态断言的两个形态（#249 起分离）：**合法** `begin_drain` 转换自身关闸
+    /// （停机序①段，与 Draining 发布同临界区）⇒ Draining 态上断言「拒绝不改变
+    /// 转换已落的闸态」；「拒绝不关闸」的用户可见语义（拒绝后 scope 仍可被外部
+    /// 正常停机）在 Open 态的 fresh scope 上验证——拒绝发生在赢转换**之前**，
+    /// 不触碰闸与排空状态。
     #[test]
     fn self_shutdown_rejection_is_independent_of_drain_state() {
         let scope = FxScope::new();
         assert!(
             matches!(scope.begin_drain(), DrainSlot::Owner),
             "本测试需先让 scope 进入 Draining"
+        );
+        assert!(
+            scope.is_closed(),
+            "#249：合法 begin_drain 转换已关闸（停机序①段）"
         );
         let rejected = catch_unwind(AssertUnwindSafe(|| {
             let _mark = ScopeMark::install(scope.id);
@@ -2617,7 +2678,27 @@ mod tests {
             matches!(&*scope.drain.borrow(), DrainState::Draining),
             "拒绝不得改排空状态（仍是 Draining，未被结算）"
         );
-        assert!(!scope.is_closed(), "拒绝不得关 accepting 闸");
+        assert!(
+            scope.is_closed(),
+            "拒绝不改闸态（转换已关，仍关——拒绝路径不触碰闸）"
+        );
+
+        // 「拒绝不关闸」的用户可见语义（#133 保持）：Open 态 fresh scope 上托管
+        // 任务的自停机尝试 panic 后，闸仍开、排空仍 Open ⇒ scope 可被外部正常停机。
+        let fresh = FxScope::new();
+        let rejected_open = catch_unwind(AssertUnwindSafe(|| {
+            let _mark = ScopeMark::install(fresh.id);
+            fresh.reject_self_shutdown("shutdown");
+        }));
+        assert!(rejected_open.is_err(), "Open 态自停机同样 fail-fast");
+        assert!(
+            !fresh.is_closed(),
+            "Open 态的自停机拒绝不得关闸（#133 语义保持）"
+        );
+        assert!(
+            matches!(&*fresh.drain.borrow(), DrainState::Open),
+            "拒绝不得改排空状态（仍是 Open）"
+        );
     }
 
     /// 对照：标记不在本 scope 身份上（外部调用者 / 其他 scope 的任务）时不拒。

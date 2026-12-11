@@ -1376,6 +1376,8 @@ impl ShutdownReport { pub fn is_clean(&self) -> bool; }
 - watchdog 线程创建失败/上报通道断连：显式 `Failed`（fail-visible）。
 - **watchdog 执行数有上界**（#54）：带超时组件的闭包跑在 watchdog 线程上，超时=**放弃等待、线程照跑** ⇒ 组件大量挂死时仍在跑的 watchdog 数随组件数线性增长。`with_max_watchdogs(n)` 给硬上界：**许可在 spawn 之前占用、于持有者消亡时归还**（线程退出/panic，或起线程失败时 std 丢弃闭包连带归还）⇒ 不靠手写每条分支。许可耗尽时该组件**未启动**（不 spawn 线程、不内联跑闭包），如实记 `Failed{reason: "watchdog capacity exhausted; component not started"}`——**非静默丢弃停机回调**。`live_watchdogs()` / `peak_watchdogs()` 给运营读数（区分「此刻仍在跑」与「曾堆积」）。默认**不限**（既有用户行为零变化）。
 - 停机中/后注册静默丢失被 `Err(Closed)` 封死；重名静默覆盖被 `Err(Duplicate)` 封死。
+- **报告三态由类型互斥且穷尽**（#249）：每组件结论恰是 `Stopped`/`Failed`/`TimedOut` 三态之一（enum 构造性互斥，无桶间串账）；报告全量如实且不回写——超时上报后组件迟到 panic **不改写**已发布的 `TimedOut`（证据 `tests/shutdown_watchdog_bound.rs` 的 `component_panicking_after_timeout_report_leaves_no_residue`）。
+- **Join/detach 语义如实声明（#249）**：协调器**不 join** 超时 detach 的 watchdog 线程——`TimedOut` ≠ 中断 ≠ 终止，detach 线程寿命不受 shutdown 返回约束；许可直至底层操作真退役才归还（`live_watchdogs()` 读数即「真退役」判定面）。组件 panic（内联/watchdog 双路 catch_unwind）不留永久 in-progress：报告发布后 phase=Done，二次调用恒取同一终态报告。依赖序 = 注册序（本域唯一契约，注册方负责逆启动序注册，见本节开头）。
 
 ```rust,no_run
 use skeleton_infra::shutdown::ShutdownCoordinator;
@@ -2203,7 +2205,7 @@ impl FxScope {
         -> Result<Spawned<T>, ScopeClosed>
     where T: Send + 'static;
     pub fn try_reap(&self) -> Vec<TaskError>;              // 增量收割口：锁内同步扫已完成条目（禁 await）
-    pub async fn shutdown(&self) -> ShutdownReport;        // 三段：close→abort_all→等净+收割
+    pub async fn shutdown(&self) -> ShutdownReport;        // 五步：close→取消→abort_all→等净收割→报告（闸关先于取消可观测，#249）
     pub async fn shutdown_timeout(&self, d: Duration) -> ShutdownReport; // 超时不再是 Err，timed_out>0
 }
 impl Default for FxScope { /* new() */ }
@@ -2275,6 +2277,7 @@ impl FxScope {
 - **runtime 上下文前置条件（issue#92）**：`try_spawn_tracked` / `spawn_detached` 在**取任何内部锁之前**做 `Handle::try_current()` 预检——无当前 Tokio runtime ⇒ `AdmissionError::NoRuntime`：**不入容量账**（`admitted`/`tracked`/`active`/`waiting`/`rejected` 全不变）、**不消费宿主 Future**、不触闸。`spawn_tracked` 是 fail-visible 旧口（无 runtime 带因 panic，rustdoc `# Panics` 指向 typed 口）。`spawn_detached` 返回类型已统一为 `Result<JoinHandle<T>, AdmissionError>`（原 `ScopeClosed`），脱管语义（不进 JoinSet、不受 shutdown 等待、不计 tracked/in_flight）不变；入集用 `JoinSet::spawn_on(.., &handle)`、脱管用 `handle.spawn(..)`（不再隐式读当前位置）。timeout 面另需 runtime **启用 time driver**：`shutdown_timeout` / `join_timeout` 的 `# Panics` 已写明（`Builder::new_current_thread().build()` 未 `enable_time()` 即 panic），签名与返回面不变。
 - 任务结局归一：panic 经 catch_unwind 归一 `TaskError::Panicked(消息)`（payload downcast &str/String，否则哨兵文案）；发送端消亡=Cancelled；**join 超时=`TimedOut` = 截止已过 + 已请求 abort（`AbortHandle::abort()` 只是取消请求）——不表示任务体已终止、其守卫已运行或集合条目已被收割**（issue#67 契约冻结；超时后的证据是 scope 级 `in_flight` / `expect_body_idle` / `expect_fully_reaped_idle` / `counts()`；abort 仍是请求，任务守卫与 `in_flight` 跟踪在任务真正退出前具权威）。
 - `spawn_tracked` 线性化=锁内原子 RMW 过闸 + 插入与 shutdown 的 abort_all 串行——过闸任务必被 shutdown 覆及。
+- **停机序与线性化点（#249/D-249-1）**：五步线性化序——① **close**（accepting 原子翻转；与 `Open→Draining` 发布同一 watch 临界区，发布前字面相邻）② **cancel**（内部源 watch 通知，胜者紧随临界区）③ **abort_all+take**（`set` 锁内）④ **等净/收割** ⑤ **发布 Settled 报告**。准入线性化点 = accepting 原子翻转：false 获胜后 spawn 两端口一律 `Err`；true 获胜（过闸）者与 abort_all 经 `set` 锁串行 ⇒ 必被本次停机覆及（无逃逸）。不变量：**取消/排空可观测 ⇒ 闸必已关**（旧实现先发布 Draining/取消、最后才关闸，存在「取消已发布、闸仍开」的窗口——未逃过 abort 但顺序与文档序相悖；waker-seam 通道握手确定性复现与钉死：`tests/fx_close_order.rs`）。六个概念互斥分立：**close gate**（拒新准入的闸）≠ **cancel**（协作取消通知，非宽限期）≠ **drain**（排空等待至净）≠ **abort**（取消请求，下一让渡点生效）≠ **timeout**（调用方停止等待）≠ **task termination**（真终局；仅 completed/cancelled/panicked/failed 四桶是已观测终局，still_running 恒为「终止未观测」）。
 - 条目滞留与收割（issue#13）：生命周期集条目不再静默丢弃——panic 载荷进集合（句柄被丢也不丢），**join 与 `try_reap`/停机排空双重可见**（同一 panic 两条路都可能报出，诊断面语义非 exactly-once）；完成条目滞留集合至 `try_reap`（增量收割口：锁内同步 `try_join_next` 扫已完成条目，空集零分配、幂等，不动在途任务、不改 in_flight）或停机排空显式消费。
 - 停机报告：`shutdown` 排空收割 panic 载荷入 `ShutdownReport.panicked`（abort 条目=预期消亡不计入）；`shutdown_timeout` 超时不再返回 `Err`——超时即返前先增量收割已完结条目（panic 载荷不因超时丢失），剩余未完成数计 `timed_out`（剩余集 Drop=abort 兜底，零残留）。
 - **并发停机契约（issue#70）**：三个角色。**owner** = 首个进入排空的调用（`Open→Draining` 在取 JoinSet **之前**原子发布）——由它决定排空策略并发布 **canonical 报告**（正常完成 / 自身截止），实现上是一条 RAII 守卫，**每条退出路径（成功 / 超时 / panic / 取消）都先结算共享谓词再通知等待者**，共享状态锁内只碰报告自有数据（不跑用户代码、不跑用户析构）；守卫被 drop（owner future 被弃置）⇒ 发布**中断结果**（`drain_interrupted=true` + 中断时已知计数）再让 JoinSet drop 请求 abort，**绝不**停在 `Draining`。**等待者** = 之后的并发调用——醒来拿到同一份 canonical 报告；等待者**自己的**截止到期时只按自身读数返回（终局桶空，只有自身的 `timed_out`/`still_running`），**不得改写 owner 的策略**，其报告**不是** canonical。**已结算** = 排空完成后的再次调用——返回该次排空的 **canonical 报告副本**（顺序与并发晚到者可见面一致；审计 F3 修正：旧实现「先判 Draining、再 borrow」两次读，恰在结算瞬间到达的调用会落进已结算分支却只拿到默认报告 ⇒ 并发停机时 panic 载荷被静默丢）。判「整 scope 停机完成」请用「已结算」或 `in_flight()==0`，勿只看报告字段：中断/超时都**只请求 abort，不确认终止**。

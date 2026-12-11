@@ -321,3 +321,63 @@ fn watchdog_cap_keeps_reentrancy_armor() {
     }
     assert_eq!(coord.live_watchdogs(), 0, "许可未归还");
 }
+
+// ---- 超时后组件 panic（迟到失败，issue#249）----
+
+// 组件在 TimedOut 已上报之后才 panic（底层操作在 detach 线程上真退役）：
+// 报告已是 TimedOut（不回写 Failed）；迟到 panic 被 watchdog catch_unwind 捕获、
+// 许可随线程退出归还；协调器不留永久 in-progress（phase=Done，二次调用同报告）。
+// 同时钉「超时不释放容量直至底层操作真退役」（issue#249 验收④后半）：
+// TimedOut 上报瞬间底层操作仍在跑 ⇒ live 仍占 1，真退役后归 0。
+#[test]
+fn component_panicking_after_timeout_report_leaves_no_residue() {
+    let coord = Arc::new(ShutdownCoordinator::new());
+    let (open_tx, open_rx) = std::sync::mpsc::channel::<()>();
+    coord
+        .register_with_timeout(
+            "late-boom",
+            move || {
+                // 阻塞到测试放行（超时 30ms 必先到）；放行后在 detach 线程上 panic。
+                let _ = open_rx.recv();
+                panic!("迟到爆炸");
+            },
+            Duration::from_millis(30),
+        )
+        .unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let c = Arc::clone(&coord);
+        thread::spawn(move || {
+            let report = c.shutdown();
+            tx.send(report).unwrap();
+        });
+    }
+    let report = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("shutdown 未在有界窗内完成");
+
+    // 报告面：超时=放弃等待（非中断），组件线程此刻仍在跑（阻塞在 recv 上）。
+    assert!(
+        matches!(report.per_component[0].kind, OutcomeKind::TimedOut),
+        "超时上报不因后续 panic 回写（实为: {:?}）",
+        report.per_component[0].kind
+    );
+    // 超时不释放容量：底层操作未真退役 ⇒ 许可仍被占用（live=1，非 0）。
+    assert_eq!(
+        coord.live_watchdogs(),
+        1,
+        "TimedOut 上报后底层操作仍在跑 ⇒ 许可不得提前释放"
+    );
+    assert!(coord.is_shutdown(), "停机进行中/完成即 is_shutdown");
+
+    // 底层操作此刻真退役（放行 → panic 在 watchdog catch_unwind 内被捕获）。
+    open_tx.send(()).unwrap();
+    assert!(
+        wait_until(|| coord.live_watchdogs() == 0),
+        "底层操作真退役后许可未归还"
+    );
+
+    // panic 未留永久 in-progress：phase 已 Done，二次调用取同一报告（不重跑组件）。
+    assert_eq!(coord.shutdown(), report, "二次调用须返回同一终态报告");
+}
