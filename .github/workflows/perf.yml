@@ -320,6 +320,36 @@ jobs:
               # ── allocator instrumentation 干扰上界 micro 臂（issue#103）──
               # 单臂单组：只钉「组消失」；读数随机器变，不设阈值。
               "alloc_atomics/relaxed_rmw",
+              # ── issue#256：九大性能域缺失基准（九个 infra 新组 + reject 组
+              # 两臂 + 两个独立 target 的 config/observability 组代表臂）──
+              # 只钉「组整组消失/中途死掉」；参数表属 bench 调参面，不逐条钉。
+              "syncstore_drain_saturation/full_queue_drain_t4",
+              "syncstore_drain_saturation/close_wait_contention_t4",
+              "thread_pool_scheduling/idle_submit_t1",
+              "thread_pool_scheduling/thread_spawn_join_cost",
+              "thread_pool_resize/idle_up_1to8",
+              "thread_pool_resize/busy_down_4to2",
+              "thread_pool_retirement/shutdown_join_idle",
+              "thread_pool_reject/discard",
+              "thread_pool_reject/discard_oldest",
+              "view_malformed_inputs/valid_1k_baseline",
+              "view_malformed_inputs/unknown_kind_1k",
+              "journal_flush_replay_recovery/append_flush_small_hot",
+              "journal_flush_replay_recovery/recovery_tail_torn_1k",
+              "cache_contention_persistent/persistent_pool_slow_hash_get_t4",
+              "cache_contention_persistent/slow_eq_get_t1",
+              "cache_contention_persistent/spawn_4_noop_cost",
+              "pool_depth_matrix/round_trip_max16_t8",
+              "pool_depth_matrix/prune_idle_64",
+              "scheduler_depth/cancel_density_10_1k",
+              "scheduler_depth/deadline_spread_1k_half_fire",
+              "config_merge_load_save/merge_overlap_2layer_512keys",
+              "config_merge_load_save/load_json_2048keys",
+              "observability_audit/audit_on_one_subscriber",
+              "observability_audit/audit_ring_saturated_take_64",
+              "observability_tracing/bridge_sink_subscriber",
+              "observability_log/emit_noop_sink",
+              "observability_log/filesink_write_line_128b",
           }
           base_keys = {k for k in baseline if not k.startswith("_")}
           expected_keys = EXPECTED_BENCH_IDS | base_keys

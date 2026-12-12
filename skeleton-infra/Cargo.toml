@@ -126,6 +126,22 @@ required-features = ["tokio", "journal", "memgov", "testing", "pool", "view", "c
 name = "bench_env"
 harness = false
 
+# issue#256：config 域基准（merge/load/save，JSON/TOML 双格式）。独立 target——
+# config-json/config-toml 不进 infra 目标的七 feature 正典并集（manifest 测量
+# 口径第 1 条不漂移）；required-features 取实际用量并集（hollow gate 纪律）。
+[[bench]]
+name = "infra_config"
+harness = false
+required-features = ["config-json", "config-toml"]
+
+# issue#256：observability 域基准（audit/tracing/logx 面）。同上独立 target；
+# audit 走 runtime，FileSink 走 log-fs，ChannelRegistry 走 log，tracingx 桥走
+# tracing（log 已连带 tracing-subscriber）。
+[[bench]]
+name = "infra_observability"
+harness = false
+required-features = ["runtime", "log-fs", "log", "tracing"]
+
 [lints.clippy]
 await_holding_lock = "deny"
 await_holding_refcell_ref = "deny"

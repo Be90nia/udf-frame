@@ -27,9 +27,15 @@
 #    list-union7.*）。
 # 3. infra bench 二进制自带 CountingAllocator 全局分配器（infra.rs 头注：稳态
 #    预算闸的前提）⇒ 本口径下计时读数恒含「每分配 2 次 Relaxed 原子加」噪声，
-#    且分配计量恒开。这是既有测量语义，本波不改（改动 = 新建独立纯计时 bench
-#    target，随后续专项票）。即：计时与分配两套口径在本目标上暂合一，manifest
-#    仍按派单要求把两套口径的语义写明于此。
+#    且分配计量恒开。这是既有测量语义（2026-12-12 issue 256 维持不变）。
+#    **纯计时面** = issue 256 新增的两个独立 bench target（系统全局分配器，
+#    分配原子开销不进读数）：
+#      cargo +1.96.0 bench -p udf-skeleton-infra --no-default-features \
+#        --features config-json,config-toml --bench infra_config
+#      cargo +1.96.0 bench -p udf-skeleton-infra --no-default-features \
+#        --features runtime,log-fs,log,tracing --bench infra_observability
+#    config / observability 域的条目按各自 target 的 feature 面跑，禁套用
+#    七 feature 并集（required-features 不同 ⇒ 整目标被 cargo 静默跳过）。
 # 4. runner 纪律：任何基准 run 必须先用真实 criterion 输出验证解析器（解析出的
 #    条目数 == criterion --list 自报条目数，脚本内断言），每轮结果原子落盘
 #    （tmp→replace），汇总 JSON 带 status（complete/missing/failed）字段；缺失
@@ -45,12 +51,12 @@ baseline_root = "reports/2026-12-11-roadmap/baseline"
 [domains.syncstore]
 title = "SyncStore dispatch/drain/admission and Effect composition"
 status = "implemented"
-note = "已覆盖 dispatch 稳态/批量转发/命中-Cancel/准入-完成/布局三组/组合矩阵/效果形态；drain 与 admission 饱和臂仍缺，随专项票补"
+note = "已覆盖 dispatch 稳态/批量转发/命中-Cancel/准入-完成/布局三组/组合矩阵/效果形态（admission 饱和=multi_producer_* 组 bounded_saturated 臂、drain 深度=effect_batch_forward k 臂）；issue 256 补 syncstore_drain_saturation：满队列排空（暂停者持租约×多生产者装载×放行排空）与关闭竞争（close_wait 竞争/空转两臂）"
 
 [domains.threadpool]
 title = "ThreadPool scheduling, resizing, rejection and retirement"
 status = "implemented"
-note = "仅 rejection 臂；scheduling/resize/retirement 基准随专项票补"
+note = "issue 256 补齐：thread_pool_scheduling（空闲/繁忙提交×队列饱和批量×线程创建成本单列）/thread_pool_resize（idle/busy × 扩缩 2×2）/thread_pool_retirement（shutdown+join 空闲/排空后）+ reject 组补 discard/discard_oldest 两臂（原 abort/caller_runs 之外四策略全）"
 
 [domains.scheduler]
 title = "Scheduler register/cancel/tick and worker mode"
@@ -60,32 +66,32 @@ note = "issue 251 补 infra 臂：register_cancel_burst_1k（注册+取消+阈�
 [domains.cache]
 title = "Cache hit/miss/insert/eviction/TTL expiry and same-key contention"
 status = "implemented"
-note = "issue 251 补 infra 臂：hit_u32_t1（命中）/insert_evict_t1（满插淘汰）/ttl_hit_t1（TTL 惰性过期）/expensive_key_get_t1+expensive_key_get_t4（昂贵 Hash 键 contention 对比臂）"
+note = "issue 251 补 infra 臂：hit_u32_t1（命中）/insert_evict_t1（满插淘汰）/ttl_hit_t1（TTL 惰性过期）/expensive_key_get_t1+t4（昂贵 Hash，每迭代 spawn 形态）；issue 256 补 cache_contention_persistent：持久线程池竞争臂（协议第 4 条，spawn 成本单列）+ 锁内边界分账（D-251-1：Hash 锁外/slow-Eq 锁内/大值 V::clone 锁内，t1 vs 池 t4）"
 
 [domains.pools]
 title = "ObjectPool/MemoryPool/SizeClassPool acquire/release/resize/shard skew"
 status = "implemented"
-note = "已覆盖 ObjectPool/MemoryPool 借还、ByteBudget 争用、分配器原子开销；issue 248 补 ObjectPool 分片偏斜 vs 均匀负载（uniform_t1/t8 + skew_2hot_hold6_t8，聚合吞吐可比）与 SizeClassPool 借还 + 全局字节轴 opt-in/opt-out 两臂"
+note = "已覆盖 ObjectPool/MemoryPool 借还、ByteBudget 争用、分配器原子开销；issue 248 补偏斜 vs 均匀负载与 SizeClassPool 两臂；issue 256 补 pool_depth_matrix：池宇宙梯度（max16 跨片 miss 扫描 vs max1024 亲和命中 ×8 线程）/突发 64 批借还/长持有近满往返/resize×in-flight/prune 全量回收"
 
 [domains.viewbridge]
 title = "ViewBridge reader/writer encode/decode and malformed inputs"
 status = "implemented"
-note = "publish/notify 两臂 + 区域读侧扫描（issue 247：3 分布 × 1k/10k/50k）+ 大字节载荷两臂（默认值面计时；分配面在 tests/view_region_alloc.rs 独立进程计量）；malformed 输入臂随专项票补"
+note = "publish/notify 两臂 + 区域读侧扫描（issue 247）+ 大字节载荷两臂；issue 256 补 view_malformed_inputs：截断（头/尾）/序列奇数/未知 kind 1k（跳过+计数+resync）/越界段/重叠段/valid 基线 7 臂——正确性判别（RegionError 变体断言）在计时区段外，计时只测失败路径本身"
 
 [domains.journal]
 title = "Journal append/flush/replay/recovery"
 status = "implemented"
-note = "仅 append 臂；flush/replay/recovery 臂随专项票补"
+note = "issue 256 补齐：journal_flush_replay_recovery——append+flush 小记录（含 sync_all 真持久屏障）/批量 100+一次 flush/replay 1k 小/大记录/崩溃残尾恢复（无换行半行，静默跳过语义）/超限记录拒绝路径/冷文件 create+append+flush；append 无 flush 基线在既有 journal_append_line"
 
 [domains.config]
 title = "Config merge/load/save"
-status = "missing"
-note = "config 域有实现无基准；merge/load/save 臂随专项票补"
+status = "implemented"
+note = "issue 256 补齐（独立 bench target infra_config，required-features=config-json,config-toml）：config_merge_load_save——merge 浅 2 层覆盖率两臂（不相交/全重叠）+ 深层 8 层、load JSON 512/2048 键、save 原子写 2048 键、TOML load/save 512 键；并发读写臂不设（ConfigFile 一次性 builder 契约无共享句柄——显式记 skip 非静默缺）"
 
 [domains.observability]
 title = "Notify/Audit/Tracing/Logging dispatch and overflow"
 status = "implemented"
-note = "仅 Notify dispatch 臂；Audit/Tracing/Logging 与 overflow 臂随专项票补"
+note = "Notify dispatch 既有两臂；issue 256 补（独立 bench target infra_observability，required-features=runtime,log-fs,log,tracing）：observability_audit（关/开订阅/历史环 take/环饱和）、observability_tracing（桥无订阅=兴趣缓存早退/有 fmt 订阅者写 sink）、observability_log（未注册静默/级别过滤/no-op sink/饱和丢弃 sink/FileSink 真实 128B 行小窗限 IO/mask_secrets 透传与命中）"
 
 # ── 基准逻辑 ID ↔ artifact 一对一映射 ────────────────────────────────────────
 # implemented 条目：criterion = infra bench 里的组名（即 cargo bench 的过滤名，
@@ -185,10 +191,24 @@ artifact = "syncstore/multi_producer_dispatch.json"
 status = "implemented"
 
 [[benchmarks]]
+id = "syncstore/syncstore_drain_saturation"
+domain = "syncstore"
+criterion = "syncstore_drain_saturation"
+artifact = "syncstore/syncstore_drain_saturation.json"
+status = "implemented"
+
+[[benchmarks]]
 id = "journal/journal_append_line"
 domain = "journal"
 criterion = "journal_append_line"
 artifact = "journal/journal_append_line.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "journal/journal_flush_replay_recovery"
+domain = "journal"
+criterion = "journal_flush_replay_recovery"
+artifact = "journal/journal_flush_replay_recovery.json"
 status = "implemented"
 
 [[benchmarks]]
@@ -234,10 +254,38 @@ artifact = "pools/alloc_atomics.json"
 status = "implemented"
 
 [[benchmarks]]
+id = "pools/pool_depth_matrix"
+domain = "pools"
+criterion = "pool_depth_matrix"
+artifact = "pools/pool_depth_matrix.json"
+status = "implemented"
+
+[[benchmarks]]
 id = "threadpool/thread_pool_reject"
 domain = "threadpool"
 criterion = "thread_pool_reject"
 artifact = "threadpool/thread_pool_reject.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "threadpool/thread_pool_scheduling"
+domain = "threadpool"
+criterion = "thread_pool_scheduling"
+artifact = "threadpool/thread_pool_scheduling.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "threadpool/thread_pool_resize"
+domain = "threadpool"
+criterion = "thread_pool_resize"
+artifact = "threadpool/thread_pool_resize.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "threadpool/thread_pool_retirement"
+domain = "threadpool"
+criterion = "thread_pool_retirement"
+artifact = "threadpool/thread_pool_retirement.json"
 status = "implemented"
 
 [[benchmarks]]
@@ -269,13 +317,41 @@ artifact = "viewbridge/bytes_payload.json"
 status = "implemented"
 
 [[benchmarks]]
+id = "viewbridge/view_malformed_inputs"
+domain = "viewbridge"
+criterion = "view_malformed_inputs"
+artifact = "viewbridge/view_malformed_inputs.json"
+status = "implemented"
+
+[[benchmarks]]
 id = "observability/notify_dispatch"
 domain = "observability"
 criterion = "notify_dispatch"
 artifact = "observability/notify_dispatch.json"
 status = "implemented"
 
-# ── missing 域的预留条目（显式缺失；回填时改 status 并补 criterion 组名）─────
+[[benchmarks]]
+id = "observability/audit_faces"
+domain = "observability"
+criterion = "observability_audit"
+artifact = "observability/audit_faces.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "observability/tracing_bridge"
+domain = "observability"
+criterion = "observability_tracing"
+artifact = "observability/tracing_bridge.json"
+status = "implemented"
+
+[[benchmarks]]
+id = "observability/log_faces"
+domain = "observability"
+criterion = "observability_log"
+artifact = "observability/log_faces.json"
+status = "implemented"
+
+# ── （2026-12-12 issue 256 后：9 域全部 implemented，无 missing 预留条目）───
 
 [[benchmarks]]
 id = "scheduler/register_cancel_tick"
@@ -292,6 +368,13 @@ artifact = "scheduler/worker_mode.json"
 status = "implemented"
 
 [[benchmarks]]
+id = "scheduler/scheduler_depth"
+domain = "scheduler"
+criterion = "scheduler_depth"
+artifact = "scheduler/scheduler_depth.json"
+status = "implemented"
+
+[[benchmarks]]
 id = "cache/hit_miss_insert_evict_ttl"
 domain = "cache"
 criterion = "cache_hit_miss_insert_evict_ttl"
@@ -299,8 +382,15 @@ artifact = "cache/hit_miss_insert_evict_ttl.json"
 status = "implemented"
 
 [[benchmarks]]
+id = "cache/cache_contention_persistent"
+domain = "cache"
+criterion = "cache_contention_persistent"
+artifact = "cache/cache_contention_persistent.json"
+status = "implemented"
+
+[[benchmarks]]
 id = "config/merge_load_save"
 domain = "config"
-criterion = ""
+criterion = "config_merge_load_save"
 artifact = "config/merge_load_save.json"
-status = "missing"
+status = "implemented"

@@ -43,20 +43,26 @@ use std_ext::cache::{SyncLruCache, SyncTtlCache};
 use std_ext::scheduler::Scheduler;
 
 use skeleton::notify::{Notify as _, NotifySink};
+use skeleton::view::region_layout::{
+    ENTRY_LEN, ENTRY_OFFSET_KIND, ENTRY_OFFSET_OFFSET, HEADER_LEN, OFFSET_PUBLISH_SEQ,
+};
 use skeleton::view::{BindingDecl, IntentMap, PayloadTag, ViewMap};
 use skeleton::{Effect, EffectBuf, Fragment, Infallible, Reducer, Store as _};
 use skeleton_infra::fx::FxScope;
 use skeleton_infra::memgov::{CountingAllocator, MemoryPool};
 use skeleton_infra::objpool::{ByteBudget, ObjectPool};
 use skeleton_infra::pool::{
-    AbortPolicy, CallerRunsPolicy, RejectPolicy, ThreadPool, ThreadPoolTuning,
+    AbortPolicy, CallerRunsPolicy, DiscardOldestPolicy, DiscardPolicy, RejectPolicy, ThreadPool,
+    ThreadPoolTuning,
 };
+use skeleton_infra::runtime::CloseWaitOutcome;
 use skeleton_infra::runtime::{AdmissionOutcome, DispatchOutcome, SyncStore};
+use skeleton_infra::view::RegionError;
 use skeleton_infra::view::{
     Coverage, Encoders, IntentError, JsonEncoder, RegionBacking, RegionEncoder, RegionWriter,
     VecBacking, ViewBridge, read::RegionReader,
 };
-use skeleton_infra::{Journal, JournalError, JsonlJournal, SizeClassPool};
+use skeleton_infra::{Journal, JournalError, JsonlJournal, ObjectPoolTuning, SizeClassPool};
 
 // 组合矩阵共享夹具（本 bench target 的 required-features 含 compose，故无 feature 门控）。
 #[path = "../src/test_support/compose_matrix_fixture.rs"]
@@ -310,6 +316,13 @@ impl skeleton::EffectRuntime<u64, Beep> for NullFx {
     fn run(&mut self, _effect: Effect<u64, Beep>, _back: &skeleton::ActionSender<u64>) {}
 }
 
+/// GateAct 域的空解释器（满队列臂专用——NullFx 是 u64 域的）。
+struct NullGateFx;
+
+impl skeleton::EffectRuntime<GateAct, Beep> for NullGateFx {
+    fn run(&mut self, _effect: Effect<GateAct, Beep>, _back: &skeleton::ActionSender<GateAct>) {}
+}
+
 /// 投递口：只落一个原子（O(1) 契约的最省形态，不引入测量噪声）。
 struct Latest(Arc<AtomicU64>);
 
@@ -526,6 +539,51 @@ fn thread_pool_reject(c: &mut Criterion) {
         })
     });
     drain_pool(&caller_pool, &caller_release);
+
+    // Discard：静默丢弃——execute 返回 Ok 但任务不跑（新提交被弃、既有队列
+    // 不动 ⇒ `discarded` 不变、`rejected` 照常 +1（issue#118 分账口径）；
+    // issue#256 补臂）。
+    let (discard_pool, discard_release) = saturated_pool(Arc::new(DiscardPolicy));
+    expect_rejection(&discard_pool);
+    group.bench_function("discard", |b| {
+        b.iter(|| {
+            let rejected_before = discard_pool.metrics().rejected;
+            let discarded_before = discard_pool.metrics().discarded;
+            discard_pool
+                .execute(|| {})
+                .expect("discard accepts then drops");
+            let m = discard_pool.metrics();
+            assert_eq!(
+                m.rejected,
+                rejected_before + 1,
+                "策略触发必须计数（装置闸）"
+            );
+            assert_eq!(
+                m.discarded, discarded_before,
+                "静默弃新任务不吃既有队列（装置闸）"
+            );
+        })
+    });
+    drain_pool(&discard_pool, &discard_release);
+
+    // DiscardOldest：换血——丢最旧排队任务、新任务入队（队列恒满形态；
+    // 读数 = 锁内找最旧 + 丢弃 + 入队，issue#256 补臂）。
+    let (oldest_pool, oldest_release) = saturated_pool(Arc::new(DiscardOldestPolicy));
+    expect_rejection(&oldest_pool);
+    group.bench_function("discard_oldest", |b| {
+        b.iter(|| {
+            let before = oldest_pool.metrics().discarded;
+            oldest_pool
+                .execute(|| {})
+                .expect("discard-oldest swaps in the new task");
+            assert_eq!(
+                oldest_pool.metrics().discarded,
+                before + 1,
+                "换血丢弃必须计数（装置闸）"
+            );
+        })
+    });
+    drain_pool(&oldest_pool, &oldest_release);
 
     group.finish();
 }
@@ -2670,8 +2728,1136 @@ fn scheduler_worker_mode(c: &mut Criterion) {
     group.finish();
 }
 
+// ---- issue#256：九大性能域缺失基准（九组新 + reject 组两臂）--------------
+//
+// 口径同既有臂：CountingAllocator 全局分配器在位（计时含每分配 2 次 Relaxed
+// 原子加，与 alloc_atomics 上界臂可比）。**本节只产数据**：阈值与回归判据归
+// perf.yml 滚动基线；全部为首次基线，无 OLD↔NEW 配对对象——不做 before/after
+// 结论（统一测量协议第 2/5 条）。竞争臂统一用持久 ThreadPool（协议第 4 条：
+// 线程创建成本单列为 thread_spawn_join_cost 臂，不污染临界区读数）。
+// drain 深度扩展（每拍 1..4096 条效果）已由 effect_batch_forward 覆盖，本节
+// 不重复——syncstore 缺口收敛为「满队列排空」与「关闭竞争」。
+
+/// 满队列臂载荷：`Work` 每拍推一条 Run 效果；`Pause` 在 reduce 内阻塞在受控
+/// 停顿（排空者夺租约后停在里面，生产者得以把队列装满）。
+struct GateReducer {
+    gate: Mutex<mpsc::Receiver<()>>,
+    entered: Mutex<mpsc::Sender<()>>,
+}
+
+#[derive(Clone, Copy)]
+enum GateAct {
+    Pause,
+    Work,
+}
+
+impl skeleton::Reducer for GateReducer {
+    type State = u64;
+    type Action = GateAct;
+    type Op = Beep;
+
+    fn initial(&self) -> u64 {
+        0
+    }
+
+    fn reduce(&self, s: &u64, a: GateAct, out: &mut skeleton::EffectBuf<GateAct, Beep>) -> u64 {
+        match a {
+            GateAct::Pause => {
+                self.entered.lock().expect("entered lock").send(()).ok();
+                // 阻塞在 reduce 内 = 排空租约持有者停帧；队列由生产者填充。
+                self.gate.lock().expect("gate lock").recv().expect("gate");
+                s + 1
+            }
+            GateAct::Work => {
+                out.push(Effect::Run {
+                    id: skeleton::EffectId::new(*s + 1),
+                    op: Beep::One,
+                });
+                s + 1
+            }
+        }
+    }
+}
+
+fn syncstore_drain_saturation(c: &mut Criterion) {
+    let mut group = c.benchmark_group("syncstore_drain_saturation");
+    group.sample_size(20);
+    group.warm_up_time(Duration::from_millis(400));
+    group.measurement_time(Duration::from_secs(1));
+
+    // ① 满队列排空（多生产者装载、暂停者持租约、放行后排空）：容量 64 的
+    //    store。setup（不计时）：排空者 dispatch(Pause) 夺租约并阻塞在
+    //    reduce 内 → 4 生产者 try_dispatch(Work) 装到 Full 后退出。计时 =
+    //    放行闸 → 排空环把队列里 64 条待办（各带一件 Run 效果）全部清完
+    //    （Pause 条返回即排空完成）。
+    group.throughput(Throughput::Elements(64));
+    group.bench_function("full_queue_drain_t4", |b| {
+        b.iter_batched(
+            || {
+                let (gate_tx, gate_rx) = mpsc::channel();
+                let (entered_tx, entered_rx) = mpsc::channel();
+                let store = Arc::new(SyncStore::new(
+                    GateReducer {
+                        gate: Mutex::new(gate_rx),
+                        entered: Mutex::new(entered_tx),
+                    },
+                    NullGateFx,
+                ));
+                store.set_capacity(64);
+                let (done_tx, done_rx) = mpsc::channel();
+                let store_for_pause = Arc::clone(&store);
+                let pause_thread = thread::spawn(move || {
+                    store_for_pause.dispatch(GateAct::Pause);
+                    done_tx.send(()).expect("done signal");
+                });
+                entered_rx.recv().expect("排空者必须进入受控停顿");
+                let store_for_fill = Arc::clone(&store);
+                thread::scope(|s| {
+                    for _ in 0..4 {
+                        let st = Arc::clone(&store_for_fill);
+                        s.spawn(move || {
+                            loop {
+                                match st.try_dispatch(GateAct::Work) {
+                                    AdmissionOutcome::Accepted => continue,
+                                    AdmissionOutcome::Full => break,
+                                    AdmissionOutcome::Closed => panic!("bench store 不闭门"),
+                                }
+                            }
+                        });
+                    }
+                });
+                assert_eq!(store.pending_actions(), 64, "装载必须打满（装置闸）");
+                (store, gate_tx, done_rx, pause_thread)
+            },
+            |(store, gate_tx, done_rx, pause_thread)| {
+                gate_tx.send(()).expect("release gate");
+                done_rx.recv().expect("drain completion");
+                pause_thread.join().expect("pause thread");
+                assert_eq!(store.pending_actions(), 0, "放行后必须排空（装置闸）");
+                // JoinHandle 被 join 消费，不回传；store 移出计时窗析构。
+                (store, gate_tx, done_rx)
+            },
+            BatchSize::PerIteration,
+        )
+    });
+
+    // ② 关闭竞争：4 生产者持续 try_dispatch（Full 即让位重试），计时 =
+    //    close() + close_wait_timeout(5s)——闭门翻转 + 等租约释放 + 队列清空。
+    group.throughput(Throughput::Elements(1));
+    group.bench_function("close_wait_contention_t4", |b| {
+        b.iter_batched(
+            || {
+                let store = Arc::new(SyncStore::new(Hit, NullFx));
+                store.set_capacity(256);
+                for _ in 0..1_000u64 {
+                    store.dispatch(0);
+                    if store.pending_actions() == 0 {
+                        break;
+                    }
+                }
+                let producers_stop = Arc::new(AtomicBool::new(false));
+                let handles: Vec<_> = (0..4)
+                    .map(|_| {
+                        let st = Arc::clone(&store);
+                        let stop = Arc::clone(&producers_stop);
+                        thread::spawn(move || {
+                            while !stop.load(Ordering::Acquire) {
+                                match st.try_dispatch(1u64) {
+                                    AdmissionOutcome::Accepted => {}
+                                    AdmissionOutcome::Full => std::thread::yield_now(),
+                                    AdmissionOutcome::Closed => break,
+                                }
+                            }
+                        })
+                    })
+                    .collect();
+                (store, producers_stop, handles)
+            },
+            |(store, stop, handles)| {
+                store.close();
+                assert_eq!(
+                    store.close_wait_timeout(Duration::from_secs(5)),
+                    CloseWaitOutcome::Drained,
+                    "竞争关闭必须在时限内排空至静止（装置闸）"
+                );
+                stop.store(true, Ordering::Release);
+                for h in handles {
+                    h.join().expect("producer thread");
+                }
+                // JoinHandle 被 join 消费，不回传；store 移出计时窗析构。
+                (store, stop)
+            },
+            BatchSize::PerIteration,
+        )
+    });
+
+    // ③ 关闭基线（空转 store）：同②形态去掉生产者——隔离「闭门翻转 + 静止
+    //    判定」本身与「竞争排空」两份成本。
+    group.bench_function("close_wait_idle_t1", |b| {
+        b.iter_batched(
+            || {
+                let store = SyncStore::new(Hit, NullFx);
+                store.close();
+                store
+            },
+            |store| {
+                assert_eq!(
+                    store.close_wait_timeout(Duration::from_secs(5)),
+                    CloseWaitOutcome::Drained
+                );
+                store
+            },
+            BatchSize::PerIteration,
+        )
+    });
+
+    group.finish();
+}
+
+// ---- threadpool：scheduling / resize / retirement（reject 两臂并入既有组）--
+
+fn thread_pool_scheduling(c: &mut Criterion) {
+    let mut group = c.benchmark_group("thread_pool_scheduling");
+    group.throughput(Throughput::Elements(1));
+    group.sample_size(20);
+    group.warm_up_time(Duration::from_millis(300));
+    group.measurement_time(Duration::from_secs(1));
+
+    // ① 空闲池单 worker 提交：worker 已 park ⇒ 读数 = 入队 + 唤醒成本。
+    //    每迭代独立空池（提交不消耗——跨迭代堆积会撞队列上限，装置失真）。
+    //    守卫从计时闭包**返回**（criterion PerIteration 对 input 在计时窗内
+    //    析构——guard 内含池 shutdown/join，必须移出计时窗，下同）。
+    group.bench_function("idle_submit_t1", |b| {
+        b.iter_batched(
+            || {
+                let pool = ThreadPool::new(ThreadPoolTuning::new(1, 1, 1024));
+                pool.execute(|| {}).expect("warm task queued");
+                while pool.metrics().completed < 1 {
+                    std::thread::yield_now();
+                }
+                PoolGuard(pool, Arc::new(AtomicBool::new(false)))
+            },
+            |guard| {
+                guard.0.execute(|| {}).expect("idle pool accepts");
+                guard
+            },
+            BatchSize::PerIteration,
+        )
+    });
+
+    // ② 繁忙池提交：4 worker 全被闸任务占住 ⇒ 读数 = 纯入队路径（无唤醒）。
+    // ③ 队列饱和批量：同②形态一次批量提交 256 条 ⇒ 饱和形态的提交吞吐
+    //    口径（队列上限 1024 容得下单迭代批量；跨迭代不复用池）。
+    for (name, batch) in [("busy_submit_t4", 1usize), ("saturating_batch_256", 256)] {
+        group.throughput(Throughput::Elements(batch as u64));
+        group.bench_function(name, |b| {
+            b.iter_batched(
+                || {
+                    let pool = ThreadPool::new(ThreadPoolTuning::new(4, 4, 1024));
+                    let release = Arc::new(AtomicBool::new(false));
+                    for _ in 0..4 {
+                        let gate = Arc::clone(&release);
+                        pool.execute(move || {
+                            while !gate.load(Ordering::Acquire) {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                        })
+                        .expect("gate task queued");
+                    }
+                    while pool.metrics().busy < 4 {
+                        std::thread::yield_now();
+                    }
+                    PoolGuard(pool, release)
+                },
+                |guard| {
+                    for _ in 0..batch {
+                        guard.0.execute(|| {}).expect("queue has room");
+                    }
+                    guard
+                },
+                BatchSize::PerIteration,
+            )
+        });
+    }
+
+    // ④ 线程创建成本（协议第 4 条单列指标）：spawn + join 空线程一次。
+    group.throughput(Throughput::Elements(1));
+    group.bench_function("thread_spawn_join_cost", |b| {
+        b.iter(|| {
+            thread::scope(|s| {
+                s.spawn(|| {}).join().expect("noop thread");
+            })
+        })
+    });
+
+    group.finish();
+}
+
+fn thread_pool_resize(c: &mut Criterion) {
+    let mut group = c.benchmark_group("thread_pool_resize");
+    group.throughput(Throughput::Elements(1));
+    group.sample_size(30);
+    group.warm_up_time(Duration::from_millis(300));
+    group.measurement_time(Duration::from_secs(1));
+
+    // 四臂同形态：计时 = 一次 pool.resize(tuning) 调用（装置闸断言目标形态
+    // 生效；扩缩方向 × 空闲/繁忙 2×2）。
+    let up = ThreadPoolTuning::new(8, 8, 64);
+    let down = ThreadPoolTuning::new(2, 2, 64);
+
+    // 空闲扩容：1→8（worker 逐个创建的同步段在 resize 调用内）。
+    group.bench_function("idle_up_1to8", |b| {
+        b.iter_batched(
+            || {
+                let pool = ThreadPool::new(ThreadPoolTuning::new(1, 1, 64));
+                pool.execute(|| {}).expect("warm");
+                while pool.metrics().completed < 1 {
+                    std::thread::yield_now();
+                }
+                pool
+            },
+            |pool| {
+                pool.resize(up).expect("resize up");
+                assert_eq!(pool.metrics().core, 8, "resize 目标形态必须生效（装置闸）");
+                pool
+            },
+            BatchSize::PerIteration,
+        )
+    });
+
+    // 空闲缩容：8→2（超额 worker 退役；resize 调用本身不等其退出）。
+    group.bench_function("idle_down_8to2", |b| {
+        b.iter_batched(
+            || {
+                let pool = ThreadPool::new(ThreadPoolTuning::new(8, 8, 64));
+                pool.execute(|| {}).expect("warm");
+                while pool.metrics().completed < 1 {
+                    std::thread::yield_now();
+                }
+                pool
+            },
+            |pool| {
+                pool.resize(down).expect("resize down");
+                assert_eq!(pool.metrics().core, 2, "resize 目标形态必须生效（装置闸）");
+                pool
+            },
+            BatchSize::PerIteration,
+        )
+    });
+
+    // 繁忙扩容/缩容：4 worker 全被闸任务占住时 resize（缩容语义 = 超额
+    // worker 跑完当前任务后退役；计时只含 resize 调用，不含闸任务收尾）。
+    for (name, target) in [("busy_up_4to8", up), ("busy_down_4to2", down)] {
+        group.bench_function(name, |b| {
+            b.iter_batched(
+                || {
+                    let pool = ThreadPool::new(ThreadPoolTuning::new(4, 4, 64));
+                    let release = Arc::new(AtomicBool::new(false));
+                    for _ in 0..4 {
+                        let gate = Arc::clone(&release);
+                        pool.execute(move || {
+                            while !gate.load(Ordering::Acquire) {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                        })
+                        .expect("gate task queued");
+                    }
+                    while pool.metrics().busy < 4 {
+                        std::thread::yield_now();
+                    }
+                    (pool, release)
+                },
+                |(pool, release)| {
+                    pool.resize(target).expect("resize under load");
+                    assert_eq!(
+                        pool.metrics().core,
+                        target.core,
+                        "resize 目标形态必须生效（装置闸）"
+                    );
+                    release.store(true, Ordering::Release);
+                    (pool, release)
+                },
+                BatchSize::PerIteration,
+            )
+        });
+    }
+
+    group.finish();
+}
+
+fn thread_pool_retirement(c: &mut Criterion) {
+    let mut group = c.benchmark_group("thread_pool_retirement");
+    group.throughput(Throughput::Elements(1));
+    group.sample_size(30);
+    group.warm_up_time(Duration::from_millis(300));
+    group.measurement_time(Duration::from_secs(1));
+
+    // ① 空闲退役：shutdown + join，无在途任务 ⇒ 读数 = 通知 + 收尸。
+    group.bench_function("shutdown_join_idle", |b| {
+        b.iter_batched(
+            || {
+                let pool = ThreadPool::new(ThreadPoolTuning::new(4, 4, 64));
+                pool.execute(|| {}).expect("warm");
+                while pool.metrics().completed < 1 {
+                    std::thread::yield_now();
+                }
+                pool
+            },
+            |pool| {
+                pool.shutdown();
+                pool.join();
+            },
+            BatchSize::PerIteration,
+        )
+    });
+
+    // ② 排空后退役：256 条任务已被 worker 消化完再 shutdown（队列空、
+    //    worker 回 park）——「优雅停机在排空完成后」的对照基线。
+    group.bench_function("shutdown_join_drained", |b| {
+        b.iter_batched(
+            || {
+                let pool = ThreadPool::new(ThreadPoolTuning::new(4, 4, 1024));
+                for _ in 0..256 {
+                    pool.execute(|| {}).expect("task queued");
+                }
+                while pool.metrics().completed < 256 {
+                    std::thread::yield_now();
+                }
+                pool
+            },
+            |pool| {
+                pool.shutdown();
+                pool.join();
+            },
+            BatchSize::PerIteration,
+        )
+    });
+
+    group.finish();
+}
+
+// ---- viewbridge：malformed 输入失败路径（性能测量与正确性判别分离）------
+//
+// 每臂在**计时区段外**（本 fn 体内一次性）断言期望的 RegionError 变体
+// （正确性判别），计时闭包只测 read_snapshot 失败路径本身。字节补丁全部用
+// region_layout 公共常量定位，无裸偏移。
+
+fn view_malformed_inputs(c: &mut Criterion) {
+    use view_region_fixture::{DECLS_KIND1, Dist, region_scan_fixture};
+
+    let mut group = c.benchmark_group("view_malformed_inputs");
+    group.throughput(Throughput::Elements(1_000));
+    group.warm_up_time(Duration::from_millis(300));
+    group.measurement_time(Duration::from_secs(1));
+    group.sample_size(30);
+
+    let decls = &DECLS_KIND1[..];
+    let valid = region_scan_fixture(1_000, Dist::Dense);
+
+    // 截断（头不足 / 尾截）。
+    let head_cut = &valid[..HEADER_LEN / 2];
+    assert!(matches!(
+        RegionReader::read_snapshot(head_cut, decls),
+        Err(RegionError::Truncated { .. })
+    ));
+    group.bench_function("truncated_header", |b| {
+        b.iter(|| {
+            assert!(matches!(
+                RegionReader::read_snapshot(black_box(head_cut), decls),
+                Err(RegionError::Truncated { .. })
+            ));
+        })
+    });
+
+    // 尾截：切在索引区之后的段区中点 ⇒ 必有某条目的段字节缺失（Truncated）。
+    // （只切 1 字节会落在段间 padding 上，读取仍然成功——装置闸在此钉住。）
+    let index_end = HEADER_LEN + 1_000 * ENTRY_LEN;
+    let tail_cut = &valid[..(index_end + valid.len()) / 2];
+    assert!(matches!(
+        RegionReader::read_snapshot(tail_cut, decls),
+        Err(RegionError::Truncated { .. })
+    ));
+    group.bench_function("truncated_tail", |b| {
+        b.iter(|| {
+            assert!(matches!(
+                RegionReader::read_snapshot(black_box(tail_cut), decls),
+                Err(RegionError::Truncated { .. })
+            ));
+        })
+    });
+
+    // 序列奇数（写事务进行中形态）：发布序列字节补成 odd。
+    let mut seq_odd = valid.clone();
+    seq_odd[OFFSET_PUBLISH_SEQ..OFFSET_PUBLISH_SEQ + 8].copy_from_slice(&7u64.to_le_bytes());
+    assert!(matches!(
+        RegionReader::read_snapshot(&seq_odd, decls),
+        Err(RegionError::WriterInProgress { sequence: 7 })
+    ));
+    group.bench_function("seq_odd_writer_in_progress", |b| {
+        b.iter(|| {
+            assert!(matches!(
+                RegionReader::read_snapshot(black_box(&seq_odd), decls),
+                Err(RegionError::WriterInProgress { .. })
+            ));
+        })
+    });
+
+    // 未知 kind ×1000（跳过+计数+resync 路径——不是整区失败）。
+    let mut unknown = valid.clone();
+    for i in 0..1_000usize {
+        let at = HEADER_LEN + ENTRY_LEN * i + ENTRY_OFFSET_KIND;
+        unknown[at..at + 2].copy_from_slice(&0xFFFFu16.to_le_bytes());
+    }
+    let read = RegionReader::read_snapshot(&unknown, decls).expect("未知 kind 走跳过路径");
+    assert_eq!(read.values.len(), 0, "全部条目 kind 未知 ⇒ 零解出");
+    assert!(read.needs_resync, "未知 kind 必须置 resync 提示");
+    group.bench_function("unknown_kind_1k", |b| {
+        b.iter(|| RegionReader::read_snapshot(black_box(&unknown), decls).expect("skip path"))
+    });
+
+    // 越界段：首条目 offset 指到字节尾之外（结构损坏 Malformed）。
+    let mut oob = valid.clone();
+    let at = HEADER_LEN + ENTRY_OFFSET_OFFSET;
+    let oob_len = oob.len() as u64;
+    oob[at..at + 8].copy_from_slice(&oob_len.to_le_bytes());
+    // 越界段语义如实记录：几何可表示（对齐、≥index_end）但字节缺失 ⇒ 走
+    // Truncated{need,got}（read.rs 几何闸只有 Malformed 的三条：不对齐/
+    // 落进 Header/Index/算术溢出——越界读数归 Truncated）。
+    assert!(matches!(
+        RegionReader::read_snapshot(&oob, decls),
+        Err(RegionError::Truncated { .. })
+    ));
+    group.bench_function("segment_out_of_bounds", |b| {
+        b.iter(|| {
+            assert!(matches!(
+                RegionReader::read_snapshot(black_box(&oob), decls),
+                Err(RegionError::Truncated { .. })
+            ));
+        })
+    });
+
+    // 段与索引区重叠：第 2 条目 offset 改指索引区内（几何闸 Malformed
+    // "segment overlaps header/index"——条目间重叠读侧不判，如实记录）。
+    let mut overlap = valid.clone();
+    let at2 = HEADER_LEN + ENTRY_LEN + ENTRY_OFFSET_OFFSET;
+    overlap[at2..at2 + 8].copy_from_slice(&8u64.to_le_bytes());
+    assert!(matches!(
+        RegionReader::read_snapshot(&overlap, decls),
+        Err(RegionError::Malformed {
+            detail: "segment overlaps header/index"
+        })
+    ));
+    group.bench_function("segment_overlaps_index", |b| {
+        b.iter(|| {
+            assert!(matches!(
+                RegionReader::read_snapshot(black_box(&overlap), decls),
+                Err(RegionError::Malformed { .. })
+            ));
+        })
+    });
+
+    // 合法基线臂：同尺寸 valid 区域的成功读取（失败臂的对照锚）。
+    group.bench_function("valid_1k_baseline", |b| {
+        b.iter(|| RegionReader::read_snapshot(black_box(&valid), decls).expect("valid region"))
+    });
+
+    group.finish();
+}
+
+// ---- journal：flush（含 sync 屏障）/ replay / recovery / 故障注入 --------
+
+fn journal_flush_replay_recovery(c: &mut Criterion) {
+    // 临时件归 crate 构建隔离目录，禁系统 TEMP/用户目录（journal_append_line
+    // 同款纪律）。
+    let dir = Path::new("../../target-iso/bench-journal-256");
+    std::fs::create_dir_all(dir).expect("mkdir target-iso/bench-journal-256");
+    let mut group = c.benchmark_group("journal_flush_replay_recovery");
+    group.sample_size(20);
+    group.warm_up_time(Duration::from_millis(300));
+    group.measurement_time(Duration::from_secs(1));
+
+    let small = BenchAction {
+        id: 1,
+        label: "bench".to_string(),
+    };
+    let large = BenchAction {
+        id: 2,
+        label: "x".repeat(512),
+    };
+
+    // ① 追加+flush（小记录）：flush = BufWriter flush + sync_all——**含真
+    //    fsync 屏障**（机械盘 ms 级；「flush 点=持久点」语义的实测成本）。
+    //    append 单独成本已有 journal_append_line 基线，两臂之差可归因 flush。
+    let hot_path = dir.join("flush-small.jsonl");
+    let _ = std::fs::remove_file(&hot_path);
+    let mut hot =
+        JsonlJournal::<BenchAction, BenchState>::create(&hot_path).expect("create hot journal");
+    group.throughput(Throughput::Elements(1));
+    group.bench_function("append_flush_small_hot", |b| {
+        b.iter(|| {
+            hot.append_action(black_box(&small)).expect("append ok");
+            hot.flush().expect("flush ok");
+        })
+    });
+    hot.flush().expect("final flush");
+    drop(hot);
+    let _ = std::fs::remove_file(&hot_path);
+
+    // ② 批量追加+一次 flush：100 条摊一次 sync 屏障（批量持久化口径）。
+    let batch_path = dir.join("flush-batch.jsonl");
+    let _ = std::fs::remove_file(&batch_path);
+    let mut batch =
+        JsonlJournal::<BenchAction, BenchState>::create(&batch_path).expect("create batch journal");
+    group.throughput(Throughput::Elements(100));
+    group.bench_function("append_flush_batch_100", |b| {
+        b.iter(|| {
+            for _ in 0..100 {
+                batch.append_action(black_box(&small)).expect("append ok");
+            }
+            batch.flush().expect("flush ok");
+        })
+    });
+    batch.flush().expect("final flush");
+    drop(batch);
+    let _ = std::fs::remove_file(&batch_path);
+
+    // 预建 replay 夹具（计时区段外）：1k 小记录 / 1k 大记录 / 1k+截断尾。
+    let seed = |path: &Path, action: &BenchAction| {
+        let _ = std::fs::remove_file(path);
+        let mut j = JsonlJournal::<BenchAction, BenchState>::create(path).expect("seed journal");
+        for _ in 0..1_000 {
+            j.append_action(action).expect("seed append");
+        }
+        j.flush().expect("seed flush");
+        drop(j);
+    };
+    let replay_small_path = dir.join("replay-small.jsonl");
+    seed(&replay_small_path, &small);
+    let replay_large_path = dir.join("replay-large.jsonl");
+    seed(&replay_large_path, &large);
+    let truncated_path = dir.join("recovery-tail.jsonl");
+    seed(&truncated_path, &small);
+    {
+        // 尾部截断：append 半行（ BufWriter 缓冲直接裸写半条 JSON）。
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&truncated_path)
+            .expect("open tail");
+        std::io::Write::write_all(&mut f, b"{\"id\":999,\"label\":\"trunc").expect("half line");
+    }
+
+    // 正确性判别（计时区段外一次）：open+replay 能数出 1k；截断残尾语义按
+    // journal.rs 测试钉死（无 \n 残行 = 恢复面静默跳过、恰见完整序列，不报
+    // Corrupt）。
+    let count_replay = |path: &Path| -> (u64, u64) {
+        let j = JsonlJournal::<BenchAction, BenchState>::open(path, 1).expect("open");
+        let replay = j.replay().expect("replay open");
+        let mut ok = 0u64;
+        let mut err = 0u64;
+        for item in replay {
+            if item.is_ok() {
+                ok += 1;
+            } else {
+                err += 1;
+            }
+        }
+        (ok, err)
+    };
+    assert_eq!(count_replay(&replay_small_path), (1_000, 0));
+    assert_eq!(count_replay(&replay_large_path), (1_000, 0));
+    assert_eq!(
+        count_replay(&truncated_path),
+        (1_000, 0),
+        "截断残尾必须静默跳过（恢复面语义，正确性判别）"
+    );
+
+    group.throughput(Throughput::Elements(1_000));
+    group.bench_function("replay_1k_small_records", |b| {
+        b.iter(|| {
+            let j = JsonlJournal::<BenchAction, BenchState>::open(black_box(&replay_small_path), 1)
+                .expect("open");
+            let replay = j.replay().expect("replay open");
+            let mut n = 0u64;
+            for item in replay {
+                assert!(item.is_ok(), "有效日志不得报错");
+                n += 1;
+            }
+            assert_eq!(n, 1_000);
+        })
+    });
+    group.bench_function("replay_1k_large_records", |b| {
+        b.iter(|| {
+            let j = JsonlJournal::<BenchAction, BenchState>::open(black_box(&replay_large_path), 1)
+                .expect("open");
+            let replay = j.replay().expect("replay open");
+            let mut n = 0u64;
+            for item in replay {
+                assert!(item.is_ok(), "有效日志不得报错");
+                n += 1;
+            }
+            assert_eq!(n, 1_000);
+        })
+    });
+
+    // 恢复面：崩溃残尾（无 \n 半行）的 open+replay——残尾边界检测成本进
+    // 读数（语义判别见上：残行静默跳过、恰见 1k 完整记录）。
+    group.bench_function("recovery_tail_torn_1k", |b| {
+        b.iter(|| {
+            let j = JsonlJournal::<BenchAction, BenchState>::open(black_box(&truncated_path), 1)
+                .expect("open");
+            let replay = j.replay().expect("replay open");
+            let mut n = 0u64;
+            for item in replay {
+                assert!(item.is_ok(), "残尾恢复面不得报错（装置闸）");
+                n += 1;
+            }
+            assert_eq!(n, 1_000);
+        })
+    });
+
+    // 故障注入成本：超限记录的拒绝路径（create_with_limit + 大记录 →
+    // RecordTooLarge；正确性判别在首次调用时由 assert 钉住）。
+    let limit_path = dir.join("fault-limit.jsonl");
+    let _ = std::fs::remove_file(&limit_path);
+    let mut limited = JsonlJournal::<BenchAction, BenchState>::create_with_limit(&limit_path, 128)
+        .expect("create limited journal");
+    limited.append_action(&large).expect_err("超限必拒");
+    group.throughput(Throughput::Elements(1));
+    group.bench_function("append_record_too_large_err", |b| {
+        b.iter(|| {
+            assert!(matches!(
+                limited.append_action(black_box(&large)),
+                Err(JournalError::RecordTooLarge { .. })
+            ));
+        })
+    });
+    drop(limited);
+    let _ = std::fs::remove_file(&limit_path);
+
+    // 冷文件：create + append + flush 一次（含文件创建；同路径复用，删除在
+    // setup 不计时——机械盘纪律：不每迭代制造新文件名）。
+    let cold_path = dir.join("cold.jsonl");
+    group.bench_function("cold_create_append_flush", |b| {
+        b.iter_batched(
+            || {
+                let _ = std::fs::remove_file(&cold_path);
+            },
+            |_| {
+                let mut j = JsonlJournal::<BenchAction, BenchState>::create(&cold_path)
+                    .expect("create cold journal");
+                j.append_action(black_box(&small)).expect("append ok");
+                j.flush().expect("flush ok");
+                j
+            },
+            BatchSize::PerIteration,
+        )
+    });
+    let _ = std::fs::remove_file(&cold_path);
+
+    group.finish();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---- cache：持久线程池竞争臂 + Hash/Eq/V::clone 锁内边界分账 --------------
+//
+// D-251-1 锁内边界如实记录：SyncLruCache::get 返回 Option<V>（V::clone 在
+// 锁内）；Eq 比较发生在锁内；Hash 已在锁外（#251 修后）。本组分账：
+//   expensive_hash_*（Hash 锁外）≠ slow_eq_*（Eq 锁内）≠ big_value_*（V::clone
+//   锁内）。持久池臂（protocol 4）与每迭代 spawn 臂分离，spawn 成本单列。
+
+/// 便宜 Hash、昂贵 Eq 的探针键：Eq 做 512 轮乘加混合（~µs 级）。
+#[derive(Clone, Debug)]
+struct SlowEqKey(u64);
+
+impl std::hash::Hash for SlowEqKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        black_box(self.0).hash(state);
+    }
+}
+
+impl PartialEq for SlowEqKey {
+    fn eq(&self, other: &Self) -> bool {
+        let mut x = black_box(self.0) ^ black_box(other.0);
+        for i in 0..512u64 {
+            x = x.wrapping_mul(0x100_0000_01b3).wrapping_add(i);
+        }
+        x == 0
+    }
+}
+
+impl Eq for SlowEqKey {}
+
+/// 持久池完成闸：4 任务各自跑完后撞 barrier，主线程同撞 ⇒ 全部完成才返回。
+/// 任务体闭包 `Fn + 'static`（Arc 分发进各 worker），不串行化——并发面由
+/// 4 个池 worker 真实承担。
+fn pool_run_4_tasks<F>(pool: &ThreadPool, tasks: F)
+where
+    F: Fn(usize) + Send + Sync + 'static,
+{
+    let barrier = Arc::new(Barrier::new(5));
+    let tasks = Arc::new(tasks);
+    for t in 0..4 {
+        let barrier = Arc::clone(&barrier);
+        let tasks = Arc::clone(&tasks);
+        pool.execute(move || {
+            tasks(t);
+            barrier.wait();
+        })
+        .expect("pool task queued");
+    }
+    barrier.wait();
+}
+
+/// 计时区段外的池收尾守卫：drop 时放行闸任务并 shutdown+join（不悬 worker）。
+struct PoolGuard(ThreadPool, Arc<AtomicBool>);
+
+impl Drop for PoolGuard {
+    fn drop(&mut self) {
+        self.1.store(true, Ordering::Release);
+        self.0.shutdown();
+        self.0.join();
+    }
+}
+
+fn cache_contention_persistent(c: &mut Criterion) {
+    let mut group = c.benchmark_group("cache_contention_persistent");
+    group.sample_size(20);
+    group.warm_up_time(Duration::from_millis(400));
+    group.measurement_time(Duration::from_secs(1));
+
+    let pool = Arc::new(ThreadPool::new(ThreadPoolTuning::new(4, 4, 64)));
+
+    // ① 持久池竞争（对照既有 expensive_key_get_t4 的每迭代 spawn 形态）：
+    //    慢 Hash 键（Hash 锁外）× 4 池 worker × 各 256 次 get。
+    let slow: Arc<SyncLruCache<SlowHashKey, u64>> = Arc::new(SyncLruCache::new(1024));
+    for k in 0..1024u64 {
+        slow.insert(SlowHashKey(k), k);
+    }
+    group.throughput(Throughput::Elements(1024));
+    group.bench_function("persistent_pool_slow_hash_get_t4", |b| {
+        let pool = Arc::clone(&pool);
+        let slow = Arc::clone(&slow);
+        b.iter(move || {
+            let slow = Arc::clone(&slow);
+            pool_run_4_tasks(&pool, move |t| {
+                for i in 0..256u64 {
+                    let k = SlowHashKey(black_box(t as u64 + i));
+                    black_box(slow.get(&k));
+                }
+            });
+        })
+    });
+
+    // ② 慢 Eq 锁内臂（D-251-1 边界）：Eq 在锁内 ⇒ t4 串行化塌缩预期。
+    let sloweq: Arc<SyncLruCache<SlowEqKey, u64>> = Arc::new(SyncLruCache::new(1024));
+    for k in 0..1024u64 {
+        sloweq.insert(SlowEqKey(k), k);
+    }
+    group.throughput(Throughput::Elements(1));
+    group.bench_function("slow_eq_get_t1", |b| {
+        b.iter(|| {
+            let k = SlowEqKey(black_box(7));
+            black_box(sloweq.get(&k));
+        })
+    });
+    group.throughput(Throughput::Elements(1024));
+    group.bench_function("persistent_pool_slow_eq_get_t4", |b| {
+        let pool = Arc::clone(&pool);
+        let sloweq = Arc::clone(&sloweq);
+        b.iter(move || {
+            let sloweq = Arc::clone(&sloweq);
+            pool_run_4_tasks(&pool, move |t| {
+                for i in 0..256u64 {
+                    let k = SlowEqKey(black_box(t as u64 + i));
+                    black_box(sloweq.get(&k));
+                }
+            });
+        })
+    });
+
+    // ③ 大值克隆锁内臂：V = 4 KiB 数组，get 的 Option<V> 克隆在锁内。
+    let big: Arc<SyncLruCache<u64, [u64; 512]>> = Arc::new(SyncLruCache::new(1024));
+    for k in 0..1024u64 {
+        big.insert(k, [k; 512]);
+    }
+    group.throughput(Throughput::Elements(1));
+    group.bench_function("big_value_clone_get_t1", |b| {
+        b.iter(|| {
+            let k = black_box(7u64);
+            black_box(big.get(&k));
+        })
+    });
+    group.throughput(Throughput::Elements(1024));
+    group.bench_function("persistent_pool_big_value_get_t4", |b| {
+        let pool = Arc::clone(&pool);
+        let big = Arc::clone(&big);
+        b.iter(move || {
+            let big = Arc::clone(&big);
+            pool_run_4_tasks(&pool, move |t| {
+                for i in 0..256u64 {
+                    let k = black_box(t as u64 * 256 + i);
+                    black_box(big.get(&k));
+                }
+            });
+        })
+    });
+
+    // ④ 线程创建成本对照锚（同 4 worker 形态、空闭包）：与①③持久池臂相减
+    //    可得池调度摊销上界；与本文件 thread_spawn_join_cost 臂互为印证。
+    group.throughput(Throughput::Elements(4));
+    group.bench_function("spawn_4_noop_cost", |b| {
+        b.iter(|| {
+            thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {});
+                }
+            })
+        })
+    });
+
+    pool.shutdown();
+    pool.join();
+    group.finish();
+}
+
+// ---- pools：池宇宙梯度 / 突发 / resize×in-flight / prune 回收 --------------
+
+fn pool_depth_matrix(c: &mut Criterion) {
+    let mut group = c.benchmark_group("pool_depth_matrix");
+    group.sample_size(20);
+    group.warm_up_time(Duration::from_millis(400));
+    group.measurement_time(Duration::from_secs(1));
+
+    // ①② 池宇宙梯度 × 8 线程：max16（每片配额极小 ⇒ 亲和片耗尽，强制跨片
+    //     miss 扫描）vs max1024（亲和命中主导）。
+    let small = Arc::new(ObjectPool::new(16, 8, || Vec::<u8>::with_capacity(256)));
+    let large = Arc::new(ObjectPool::new(1024, 512, || Vec::<u8>::with_capacity(256)));
+    group.throughput(Throughput::Elements(4096));
+    group.bench_function("round_trip_max16_t8", |b| {
+        b.iter(|| {
+            thread::scope(|s| {
+                for _ in 0..8 {
+                    let pool = Arc::clone(&small);
+                    s.spawn(move || {
+                        for _ in 0..512 {
+                            let buf = pool.acquire();
+                            black_box(&*buf);
+                            drop(buf);
+                        }
+                    });
+                }
+            })
+        })
+    });
+    group.bench_function("round_trip_max1024_t8", |b| {
+        b.iter(|| {
+            thread::scope(|s| {
+                for _ in 0..8 {
+                    let pool = Arc::clone(&large);
+                    s.spawn(move || {
+                        for _ in 0..512 {
+                            let buf = pool.acquire();
+                            black_box(&*buf);
+                            drop(buf);
+                        }
+                    });
+                }
+            })
+        })
+    });
+
+    // ③ 突发负载：单线程一次借出 64 件全持，再整批归还（突发形状 vs 单件
+    //    往返的既有臂）。
+    let burst = ObjectPool::new(128, 64, || Vec::<u8>::with_capacity(256));
+    group.throughput(Throughput::Elements(64));
+    group.bench_function("burst_acquire_64_t1", |b| {
+        b.iter(|| {
+            let held: Vec<_> = (0..64).map(|_| burst.acquire()).collect();
+            black_box(&held.len());
+            drop(held);
+        })
+    });
+
+    // ④ 长持有生命周期：3 件常驻在借（宇宙占用接近 idle 顶）时的第 4 件
+    //    往返——长生命周期借出对热路径的挤占。
+    let lifetime = ObjectPool::new(8, 4, || Vec::<u8>::with_capacity(256));
+    let long_holds: Vec<_> = (0..3).map(|_| lifetime.acquire()).collect();
+    black_box(long_holds.len());
+    group.throughput(Throughput::Elements(1));
+    group.bench_function("round_trip_near_full_t1", |b| {
+        b.iter(|| {
+            let buf = lifetime.acquire();
+            black_box(&*buf);
+            drop(buf);
+        })
+    });
+    drop(long_holds);
+
+    // ⑤ resize×in-flight：16 件在借时扩池（配额重分配 vs 在借占用的核对
+    //    成本；计时 = resize 调用本身）。
+    group.bench_function("resize_inflight_16", |b| {
+        b.iter_batched(
+            || {
+                let pool = Arc::new(ObjectPool::new(64, 32, || Vec::<u8>::with_capacity(256)));
+                // 在借件用 owned 形态（句柄自带池引用，可随元组整体搬移）。
+                let inflight: Vec<_> = (0..16).map(|_| pool.acquire_owned()).collect();
+                (pool, inflight)
+            },
+            |(pool, inflight)| {
+                pool.resize(ObjectPoolTuning {
+                    max: 128,
+                    idle_cap: 64,
+                })
+                .expect("resize ok");
+                (pool, inflight)
+            },
+            BatchSize::PerIteration,
+        )
+    });
+
+    // ⑥ prune 回收：64 件 idle 全量过期回收（计时 = prune_idle 调用）。
+    //    先批量借出再整批归还（借还交替会让 idle 恒只 1 件——复用即取走，
+    //    装置闸钉住回收数）；ZERO = 契约特判「释放全部 idle」。
+    group.throughput(Throughput::Elements(64));
+    group.bench_function("prune_idle_64", |b| {
+        b.iter_batched(
+            || {
+                let pool = ObjectPool::new(128, 128, || Vec::<u8>::with_capacity(256));
+                let held: Vec<_> = (0..64).map(|_| pool.acquire()).collect();
+                drop(held);
+                assert_eq!(pool.metrics().pruned, 0);
+                pool
+            },
+            |pool| {
+                let pruned =
+                    pool.prune_idle_with_clock(Duration::ZERO, &skeleton::clock::SystemClock);
+                assert_eq!(pruned, 64, "全量过期必须回收（装置闸）");
+                pool
+            },
+            BatchSize::PerIteration,
+        )
+    });
+
+    group.finish();
+}
+
+// ---- scheduler：墓碑密度 / deadline 分布 / 空转 tick（infra worker 面）----
+
+fn scheduler_depth(c: &mut Criterion) {
+    let mut group = c.benchmark_group("scheduler_depth");
+    group.sample_size(10);
+    group.warm_up_time(Duration::from_millis(500));
+    group.measurement_time(Duration::from_secs(2));
+    group.throughput(Throughput::Elements(1000));
+
+    // ①② 墓碑密度：1k 远期注册 ×10%/75% 取消后 tick——低密度不触发压实
+    //    （tick 带墓碑残留成本），高密度触发全量压实（重建成本入 tick）。
+    for (name, density) in [
+        ("cancel_density_10_1k", 100usize),
+        ("cancel_density_75_1k", 750),
+    ] {
+        group.bench_function(name, |b| {
+            b.iter_batched(
+                || Scheduler::new(Arc::new(skeleton::clock::MockClock::new())),
+                |sched| {
+                    let mut handles = Vec::with_capacity(1000);
+                    for _ in 0..1000 {
+                        handles.push(
+                            sched
+                                .try_after(Duration::from_secs(3600), || {})
+                                .expect("未关闸注册必成"),
+                        );
+                    }
+                    for h in &handles[..density] {
+                        assert!(h.cancel(), "首次取消必成");
+                    }
+                    drop(handles);
+                    let fired = sched.tick();
+                    assert_eq!(fired, 0, "远期 deadline ⇒ 零点火");
+                    sched
+                },
+                BatchSize::PerIteration,
+            )
+        });
+    }
+
+    // ③ deadline 对齐：1k 任务同一到期时刻 → 单次 tick 全量点火（堆同层
+    //    批量弹出形态；对照既有 fire_burst_1k 的逐条 ZERO 形态）。MockClock
+    //    由本线程持 Arc 推进（advance 在计时区段外不成立——本臂含推进）。
+    group.bench_function("deadline_aligned_1k", |b| {
+        b.iter_batched(
+            || {
+                let clock = Arc::new(skeleton::clock::MockClock::new());
+                let sched = Scheduler::new(Arc::clone(&clock) as Arc<dyn skeleton::clock::Clock>);
+                (sched, clock)
+            },
+            |(sched, clock)| {
+                for _ in 0..1000 {
+                    sched
+                        .try_after(Duration::from_secs(10), || {})
+                        .expect("未关闸注册必成")
+                        .detach();
+                }
+                assert!(sched.next_deadline().is_some());
+                clock.advance(Duration::from_secs(10));
+                let fired = sched.tick();
+                assert_eq!(fired, 1000, "同刻任务全量点火");
+                (sched, clock)
+            },
+            BatchSize::PerIteration,
+        )
+    });
+
+    // ④ deadline 分布：1k 任务 0..1000ms 均布，clock 推进到中点 → tick 只
+    //    点火到期的一半（deadline 分布影响点火批大小的形态）。
+    group.bench_function("deadline_spread_1k_half_fire", |b| {
+        b.iter_batched(
+            || {
+                let clock = Arc::new(skeleton::clock::MockClock::new());
+                let sched = Scheduler::new(Arc::clone(&clock) as Arc<dyn skeleton::clock::Clock>);
+                (sched, clock)
+            },
+            |(sched, clock)| {
+                for i in 0..1000u32 {
+                    sched
+                        .try_after(Duration::from_millis(i as u64), || {})
+                        .expect("未关闸注册必成")
+                        .detach();
+                }
+                clock.advance(Duration::from_millis(500));
+                let fired = sched.tick();
+                assert_eq!(
+                    fired, 501,
+                    "中点及之前任务点火（0..=500ms 共 501 条）、其余留存"
+                );
+                (sched, clock)
+            },
+            BatchSize::PerIteration,
+        )
+    });
+
+    // ⑤ 空转 tick：空调度器上的 tick（idle 唤醒/空转检查成本基线）。
+    let idle_sched = Scheduler::new(Arc::new(skeleton::clock::MockClock::new()));
+    group.bench_function("idle_tick_empty", |b| {
+        b.iter(|| {
+            assert_eq!(idle_sched.tick(), 0);
+        })
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
+    syncstore_drain_saturation,
+    thread_pool_scheduling,
+    thread_pool_resize,
+    thread_pool_retirement,
+    view_malformed_inputs,
+    journal_flush_replay_recovery,
+    cache_contention_persistent,
+    pool_depth_matrix,
+    scheduler_depth,
     cache_hit_miss_insert_evict_ttl,
     scheduler_register_cancel_tick,
     scheduler_worker_mode,
