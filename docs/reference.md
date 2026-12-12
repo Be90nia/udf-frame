@@ -2742,6 +2742,17 @@ fn child_fragment() -> impl FragmentInto<State = Parent, Action = PAct, Op = Inf
 
 可编译校验：`skeleton-infra/tests/migration_guide_examples.rs`（旧/新/桥三形态等义断言）。
 
+### 分支预算（`Buffered::with_branch_budget` / `Combine::with_branch_budget` / `BufferedMut::with_branch_budget`，issue#250）
+
+**opt-in**：预算不配（`Buffered::new` / 旧 `combine!`）则零改动零成本——无预算臂与恰界臂实测逐字节恒等（峰值与分配计数六格全等）。预算只对**旧缓冲路径**（`Buffered` 桥 / `combine!` 子缓冲）有意义：无预算时宽层子缓冲在父级转交决策前整份累积（实测 w=64 峰值 ≈2× 融合路径），预算把这层显式封顶。
+
+```rust
+Buffered::with_branch_budget(child, cap)   // cap = 该子件可预留的 credit 上限（字节面按 EffectBuf 容量计）
+Combine::with_branch_budget(combine, Some(cap))  // None 臂 = 现路径零改动
+```
+
+**溢出语义 = 拒绝**（全有或全无，经既有溢出传播通道上浮到根标记）——不做延迟、不做截断（静默丢禁用）。预算沿嵌套链**向下传播共享**，任一层超限即拒。**panic 安全**：子件填充/父决策/merge 转交任一环 panic，已预留 credit 全额释放、无半构建产物外泄（`tests/compose_branch_budget.rs` 三态+嵌套+panic 矩阵）。实测：预算收紧态 w=64 峰值 6,223 B（无预算同格 202,639 B，−97%）；预算热路径分配增量 0；稳态基准偏移 ≤3.4%（<15% 归因线）。
+
 ### 原地 reduce（`FragmentMut` / `combine_mut` / `transactional_reduce`，ADR 0012）
 
 **opt-in**：旧 `combine` / `combine_into` 零改动。原地路径的状态出参是 `&mut S`（本层只改自己的子切片），不是旧契约的 `&S -> S`。
