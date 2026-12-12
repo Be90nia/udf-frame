@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use skeleton::notify::{Notify, NotifySink};
-use skeleton::{Effect, EffectBuf, EffectRuntime, Reducer, Store as _};
+use skeleton::{Effect, EffectBuf, EffectRuntime, Reducer, Store as _, Subscription};
 use skeleton_infra::runtime::SyncStore as Store;
 
 // ── 固定装置：计数器 reducer + 空解释器 ─────────────────────────────────────
@@ -289,5 +289,182 @@ fn slow_consumer_does_not_block_dispatch() {
     assert!(
         ns < 5_000.0,
         "慢消费者传导进 dispatch：{ns}ns（重活进了排空环）"
+    );
+}
+
+// ── issue#255 契约面：lost-wakeup 窗口 / 取消清理 / 并发单调 / 回调内自注销 ──
+//
+// 确定性编排纪律：零 sleep——投递窗的「进行中」用会合通道（sync_channel(0)）
+// 造出并钉住：BlockingSink 的 publish 在投递环内与测试主线两次会合（进入/
+// 放行），主线据此在窗口内完成登记/注销再放行。Receiver/SyncSender 非 Sync，
+// 各以 Mutex 包裹满足 NotifySink: Sync。
+struct BlockingSink {
+    entered: Mutex<mpsc::SyncSender<()>>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl NotifySink for BlockingSink {
+    fn publish(&self, _version: u64) {
+        self.entered
+            .lock()
+            .unwrap()
+            .send(())
+            .expect("test main alive");
+        self.release.lock().unwrap().recv().expect("test main alive");
+    }
+}
+
+/// 计数投递口：只数调用次数（dead-slot 复查的观察面）。
+struct CountingSink(Arc<AtomicU64>);
+
+impl NotifySink for CountingSink {
+    fn publish(&self, _version: u64) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// 回调内自注销的投递口：publish 里 drop 自己的票据（取消清理面）。
+struct SelfRemovingSink {
+    ticket: Arc<Mutex<Option<Subscription<u64>>>>,
+    calls: Arc<AtomicU64>,
+}
+
+impl NotifySink for SelfRemovingSink {
+    fn publish(&self, _version: u64) {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        drop(self.ticket.lock().unwrap().take());
+    }
+}
+
+// 契约①（lost-wakeup 不存在）：登记返回之后**开拍**的 dispatch 必达。
+// 编排：A 的 publish 阻塞拍 1 的投递窗 → 主线在窗内完成 B 登记（收集窗已过，
+// B 不进本拍=线性化点语义）→ 放行 → B 收到的首个版本必是下一拍（2，无跳号）。
+#[test]
+fn beat_starting_after_subscribe_returns_is_delivered_no_lost_wakeup() {
+    let store = Arc::new(Store::new(Counter, NoFx));
+    let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(0);
+    let (release_tx, release_rx) = mpsc::sync_channel::<()>(0);
+    let ta = store.subscribe_notify(BlockingSink {
+        entered: Mutex::new(entered_tx),
+        release: Mutex::new(release_rx),
+    });
+    let worker_store = Arc::clone(&store);
+    let worker = std::thread::spawn(move || worker_store.dispatch(1));
+    entered_rx.recv().unwrap(); // 会合 1：拍 1 的投递窗已在 worker 内进行
+    let seen_b = Arc::new(Mutex::new(Vec::new()));
+    let _tb = store.subscribe_notify(RecordingSink(Arc::clone(&seen_b)));
+    release_tx.send(()).unwrap(); // 会合 2：放行，拍 1 完成
+    worker.join().unwrap();
+    assert!(
+        seen_b.lock().unwrap().is_empty(),
+        "收集窗之后完成的登记不进本拍（线性化点语义，不补发）"
+    );
+    drop(ta); // 先注销阻塞口：主线 dispatch(2) 不得撞上仍在等会合的 publish
+    store.dispatch(2);
+    assert_eq!(
+        *seen_b.lock().unwrap(),
+        vec![2],
+        "lost-wakeup 不存在：登记返回后开拍的下一拍必达，版本 1→2 衔接无跳号"
+    );
+    assert_eq!(store.notify_published(), 2, "A×1（拍 1）+ B×1（拍 2），逐口逐拍计成本");
+}
+
+// 契约②（取消清理）：投递窗进行中注销 B ⇒ 投递前 alive 复查跳过死槽
+// （issue#73 路径），闸计数恰回落一次——后续拍版本照常衔接、无下溢无卡死。
+#[test]
+fn ticket_drop_inside_delivery_window_skips_dead_slot_without_corruption() {
+    let store = Arc::new(Store::new(Counter, NoFx));
+    let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(0);
+    let (release_tx, release_rx) = mpsc::sync_channel::<()>(0);
+    let ta = store.subscribe_notify(BlockingSink {
+        entered: Mutex::new(entered_tx),
+        release: Mutex::new(release_rx),
+    });
+    let calls_b = Arc::new(AtomicU64::new(0));
+    let tb = store.subscribe_notify(CountingSink(Arc::clone(&calls_b)));
+    let worker_store = Arc::clone(&store);
+    let worker = std::thread::spawn(move || worker_store.dispatch(1));
+    entered_rx.recv().unwrap(); // 会合 1：A 在投递窗内
+    drop(tb); // 窗内注销 B：remove_sink（alive=false + 表 retain）
+    release_tx.send(()).unwrap(); // 会合 2：A 返回，循环推进到 B 槽位
+    worker.join().unwrap();
+    assert_eq!(
+        calls_b.load(Ordering::Relaxed),
+        0,
+        "投递前复查 alive：窗内注销的槽不再被调用"
+    );
+    assert_eq!(store.notify_published(), 1, "仅 A 的成功投递计成本");
+    drop(ta); // 先注销阻塞口：主线 dispatch(2) 不得撞上仍在等会合的 publish
+    let seen_c = Arc::new(Mutex::new(Vec::new()));
+    let _tc = store.subscribe_notify(RecordingSink(Arc::clone(&seen_c)));
+    store.dispatch(2);
+    assert_eq!(
+        *seen_c.lock().unwrap(),
+        vec![2],
+        "摘除后门控计数恰回落一次：版本水位照常衔接（无下溢无跳号）"
+    );
+    assert_eq!(store.notify_published(), 2, "A×1（拍 1）+ C×1（拍 2）");
+}
+
+// 契约③（并发版本单调）：200 个并发 dispatch 经排空租约串行化，逐拍投递
+// 顺序 = 版本序 ⇒ sink 收到严格的 1..=200（无跳号、无回退、无重投）。
+#[test]
+fn concurrent_dispatch_beats_deliver_strictly_monotonic_versions() {
+    let store = Arc::new(Store::new(Counter, NoFx));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let _t = store.subscribe_notify(RecordingSink(Arc::clone(&seen)));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let s = Arc::clone(&store);
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..50 {
+                s.dispatch(1);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let expected: Vec<u64> = (1..=200).collect();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        expected,
+        "并发拍版本严格单调：排空租约串行化 + 版本推进与投递同租约（M5 水位）"
+    );
+    assert_eq!(store.notify_published(), 200);
+}
+
+// 契约④（回调内自注销）：publish 里 drop 自己的票据合法——注销即时生效
+// （闸回落、表摘除），此后不再投递；版本冻结语义照旧（空窗不补涨）。
+#[test]
+fn unsubscribe_from_inside_publish_stops_delivery_without_underflow() {
+    let store = Arc::new(Store::new(Counter, NoFx));
+    let calls = Arc::new(AtomicU64::new(0));
+    let slot: Arc<Mutex<Option<Subscription<u64>>>> = Arc::new(Mutex::new(None));
+    let ticket = store.subscribe_notify(SelfRemovingSink {
+        ticket: Arc::clone(&slot),
+        calls: Arc::clone(&calls),
+    });
+    *slot.lock().unwrap() = Some(ticket); // 票据唯一持有权移交 sink 自身
+    store.dispatch(1);
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "首次投递内完成自注销"
+    );
+    store.dispatch(2);
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "注销后不再投递（门控回落恰一次，无下溢）"
+    );
+    assert_eq!(store.notify_published(), 1);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let _t2 = store.subscribe_notify(RecordingSink(Arc::clone(&seen)));
+    store.dispatch(3);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![2],
+        "空窗拍（拍 2）冻结不补涨：新口从版本 2 续走"
     );
 }

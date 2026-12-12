@@ -22,6 +22,15 @@
 //!   `subscriptions_after_close`）；store 提前 drop 后投递口随注册表消亡。
 //! - **异步档不救同步档**：同步订阅者的耗时照常计入 dispatch；两档并存，
 //!   实现方投递序为异步先行、同步随后（同步档内部既有顺序不动）。
+//! - **投递序与退订窗口**：每拍在册投递口**全量投递、同拍同版本**（登记序
+//!   遍历，无需公平轮转）。登记线性化点 = 实现方本拍的收集窗：其后完成的
+//!   登记自**下一拍**起收信号（不补发——无人订阅期间版本冻结，见下）。
+//!   票据 Drop 后不再开始新投递；**在途投递可在 Drop 返回后完成**（不承诺
+//!   quiescent 退订，同 [`Subscription`] 注销纪律）。
+//! - **消费侧防丢唤醒序**：**先登记、后取首帧快照**。反向顺序存在陈旧窗：
+//!   订阅前最后一拍不产生信号（无人订阅期间版本冻结、不补发），其间提交的
+//!   变化要等下一拍信号才被拉到——期间消费侧视图陈旧且版本比较不可检出。
+//!   正序下快照之后的一切提交必有信号，丢唤醒窗口不存在。
 
 use crate::Subscription;
 
@@ -92,6 +101,90 @@ pub trait NotifySink: Send + Sync + 'static {
 ///
 /// let toy = Toy;
 /// toy.subscribe_notify(Sink); // ERROR: unused `Subscription` that must be used——丢弃即死订阅
+/// ```
+///
+/// 消费侧防丢唤醒安全序（登记先于首帧快照）——契约层自含最小演示（真实
+/// 采用方用实现方的参考实现，如 `skeleton_infra` 的 `SyncStore`）：
+///
+/// ```
+/// use skeleton::notify::{Notify, NotifySink};
+/// use skeleton::{ActionSender, Effect, EffectBuf, EffectRuntime, Infallible, Reducer, Store, Subscription};
+/// use std::sync::atomic::{AtomicU64, Ordering};
+/// use std::sync::{Arc, Mutex};
+///
+/// struct Counter;
+/// impl Reducer for Counter {
+///     type State = u64;
+///     type Action = u64;
+///     type Op = Infallible;
+///     fn initial(&self) -> u64 { 0 }
+///     fn reduce(&self, s: &u64, a: u64, _: &mut EffectBuf<u64, Infallible>) -> u64 { s + a }
+/// }
+/// struct NoFx;
+/// impl EffectRuntime<u64, Infallible> for NoFx {
+///     fn run(&mut self, _: Effect<u64, Infallible>, _: &ActionSender<u64>) {}
+/// }
+///
+/// struct Latch(Arc<Mutex<Vec<u64>>>);
+/// impl NotifySink for Latch {
+///     fn publish(&self, v: u64) { self.0.lock().unwrap().push(v); }
+/// }
+///
+/// // 「六方法即全契约」的最小演示 store（真实参考实现见 skeleton_infra::runtime）。
+/// struct ToyStore {
+///     state: Mutex<u64>,
+///     version: AtomicU64,
+///     sinks: Arc<Mutex<Vec<Box<dyn NotifySink>>>>,
+/// }
+/// impl Store for ToyStore {
+///     type State = u64;
+///     type Action = u64;
+///     type Op = Infallible;
+///     fn dispatch(&self, a: u64) {
+///         let v = {
+///             *self.state.lock().unwrap() += a;
+///             self.version.fetch_add(1, Ordering::Relaxed) + 1
+///         };
+///         // 实现方义务的演示形：锁外逐口投递、同拍同版本。
+///         for s in self.sinks.lock().unwrap().iter() {
+///             s.publish(v);
+///         }
+///     }
+///     fn snapshot(&self) -> Arc<u64> { Arc::new(*self.state.lock().unwrap()) }
+///     fn subscribe(&self, _: impl FnMut(&u64) + Send + 'static) -> Subscription<u64> {
+///         Subscription::new(|| {})
+///     }
+///     fn sender(&self) -> ActionSender<u64> { ActionSender::new(|_| false) }
+///     fn close(&self) {}
+///     fn is_closed(&self) -> bool { false }
+/// }
+/// impl Notify<u64> for ToyStore {
+///     fn subscribe_notify(&self, sink: impl NotifySink) -> Subscription<u64> {
+///         self.sinks.lock().unwrap().push(Box::new(sink));
+///         let sinks = Arc::clone(&self.sinks);
+///         Subscription::new(move || sinks.lock().unwrap().clear())
+///     }
+/// }
+///
+/// let store = ToyStore {
+///     state: Mutex::new(0),
+///     version: AtomicU64::new(0),
+///     sinks: Arc::new(Mutex::new(Vec::new())),
+/// };
+/// // ① 先登记：票据绑定持有（裸调用会被 `#[must_use]` 拦下，见上例）。
+/// let seen = Arc::new(Mutex::new(Vec::new()));
+/// let ticket = store.subscribe_notify(Latch(Arc::clone(&seen)));
+/// // ② 后取首帧快照：快照之后的一切提交必有信号（防丢唤醒安全序）。
+/// assert_eq!(*store.snapshot(), 0);
+/// // ③ 提交 → 见版本变化 → 重取现态（版本跳跃 = 合并可检出）。
+/// store.dispatch(5);
+/// assert_eq!(*seen.lock().unwrap(), vec![1]);
+/// assert_eq!(*store.snapshot(), 5);
+/// // ④ 票据 Drop = 注销：此后不再投递。
+/// drop(ticket);
+/// store.dispatch(1);
+/// assert_eq!(*seen.lock().unwrap(), vec![1]);
+/// assert_eq!(*store.snapshot(), 6);
 /// ```
 pub trait Notify<S> {
     /// 登记投递口。票据 Drop = 注销（复用 `Subscription<S>` 语义：
