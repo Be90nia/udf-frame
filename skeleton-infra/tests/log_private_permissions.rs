@@ -139,6 +139,9 @@ fn preset_symlink_at_day_file_refused_by_private_check() {
     probe.write_all(b"probe\n").expect("soft path never errs");
     let day = only_file(&root);
     drop(probe);
+    // 探针已确认常规写路径；移除真实日文件再预置 symlink（否则 symlink
+    // AlreadyExists——CI linux/mac 实录）。
+    std::fs::remove_file(&day).expect("probe day file removable");
 
     // 非私有目标（0644）：组/其他可读。
     let victim = scratch.path().join("victim.log");
