@@ -1074,7 +1074,7 @@ pub async fn retry_if_async<T, E, F, Fut, P, S>( /* 同形 + retryable 判定 */
 
 - **政策显式**：次数/退避/预算构造期一次定死（`Copy`，运行期只读）。`new` Panics：`max_attempts == 0`（首试不是重试，零次执行请勿调用）、`base` 为零（零退避=忙等风暴）、**`max_delay` 为零**（零上限把每次重试延迟压成 0=忙等风暴；要立即重试请不睡眠）——构造期 fail-closed。
 - `max_attempts` 含首试。第 N 次失败后（且裁决放行）睡 `backoff_delay(N, base, max_delay)`；`base > max_delay` 合法（saturating 语义静默截平）。
-- `with_budget`：累计耗时（注入钟口径）≥ budget 即停（`OutOfBudget` 带 elapsed）。预算闸在每次退避睡眠**之前**检查；`budget = 0` 合法=失败即停。
+- `with_budget`：累计耗时（注入钟口径）≥ budget 即停（`OutOfBudget` 带 elapsed）。预算闸在每次退避睡眠**之前**检查；`budget = 0` 合法=失败即停。**预算投影**（#251）：「已耗时 + 即将睡眠 ≥ budget」即停——op 恒不越过预算线执行（修复「睡过线再跑一轮」），同步/异步同语义。
 - 判定器先于睡眠：`retryable` 为 false 的错误立即停（快路径零睡眠，`Exhausted.attempts` = 拒绝时的执行次数）。
 - 裁决序（每次失败后、睡眠前）：次数 → 可重试 → 预算。
 - **panic 非 error**：op panic 原样传播（不转 Err、不计次、不睡眠）。
@@ -1324,7 +1324,7 @@ assert_eq!(hits.load(Ordering::SeqCst), 1);
 assert_eq!(sched.tick(), 0); // 一次性任务不复火
 ```
 
-实测锚（2026-10-16 批 b3-scheduler，采集器 `examples/scheduler_multidim.rs`）：注册竞争下全局状态锁负扩展（~6.2M→2.9M ops/s @1→8 线程，源码 `ponytail:` 注——deadline 全序要求堆顶唯一，分片留待真实负载）；tick 确定性内核零 sleep 时间线逐毫秒断言（MockClock 语义）。
+实测锚（2026-10-16 批 b3-scheduler，采集器 `examples/scheduler_multidim.rs`）：注册竞争下全局状态锁负扩展（~6.2M→2.9M ops/s @1→8 线程，源码 `ponytail:` 注——deadline 全序要求堆顶唯一，分片留待真实负载）；tick 确定性内核零 sleep 时间线逐毫秒断言（MockClock 语义）。**墓碑上界（#251 验证）**：取消墓碑保留 ≤ 堆 25% + 16 + 突发余量，重建摘除 ≥1/4 ⇒ 摊还 O(4)/摘除、不随全寿命注册数增长；诊断读数 `heap_len()`（`tests/scheduler_tombstone_bound.rs` 2 万级上界测试；worker 停后重启=`tests/scheduler_worker_restart.rs`）。
 
 ---
 
@@ -1422,7 +1422,7 @@ pub struct ExceedsCapacity { pub requested: u32, pub capacity: f64 }
 - `acquire(0)` = 恒成功 no-op；`acquire(n>capacity)` 立即 `Err(ExceedsCapacity)`（等待也无法满足，禁静默无限等）。
 - 时间面只消费单调面 `now_instant`（回拨结构性排除）；测量与睡眠同钟（`Sleeper` 超 trait 绑 `Clock`）。
 - `new` Panics：`capacity`/`refill_rate` ≤0、NaN、inf（死桶/无限流不该经限流器表达）。数值域=任意**正有限**（不设最小速率门槛）；等待换算超出 `Duration` 表示范围时饱和到 `Duration::MAX`（不回绕、不 panic；`TryAcquireError::wait()` 原样返回饱和值）。
-- 公平性：多 acquirer 非 FIFO（无排队序）；活性保证——缺口单调收敛，有限 acquirer 集合内无永久饥饿。
+- 公平性：多 acquirer 非 FIFO（无排队序，**禁暗示 FIFO**）；活性保证——缺口单调收敛，有限 acquirer 集合内无永久饥饿。并发记账守恒与注入钟回拨确定性由 `tests/ratelimit.rs` 钉住（#251）。
 
 ```rust
 use std::sync::Arc;
@@ -1492,12 +1492,12 @@ impl<K: Eq + Hash + Clone, V> TtlCache<K, V> {
 - 双界交互：满时**先清过期再逐 LRU 尾**（过期条目永不把活条目挤出去，当清得动时）。
 - 惰性过期：触碰即回收 + `expired` 计数（fail-visible，过期不是静默 None）；`len()`=物理条数（回收前僵尸占容，如实声明）。
 - 时钟只消费单调面；**并发面：单线程 `&mut self` 面 + `SyncLruCache`/`SyncTtlCache` 并发薄包装（`&self`+内部 Mutex，可观察语义与单线程版一致；共享面另有**锁内用户代码边界**，见下四条；分片留待命中率证据）**。
-- **用户析构在锁外**（#71）：淘汰/过期/覆盖的 `V::drop`，以及 `remove`/`pop_lru`/`retain` 移除 map 条目或取走 arena 键时的 `K::drop`，**不在共享 mutex 内执行**——就**退休面**而言临界区内只做簿记与所有权转移（`HashMap::remove_entry` 取回 map 键，连同 arena 键/值装进退休批），解锁后按显式顺序（map 键 → arena 键 → 值）析构。退休批**零堆分配**（不破「覆盖插入不得分配」锚）。**本条只覆盖析构**——临界区内仍执行键的 `Hash`/`Eq` 与读侧 `V::clone`（见下两条）。
-- **poison 契约拆分**（#71）：**锁外**析构 panic **不投毒**缓存（析构发生在临界区之外，缓存状态未受损）；**临界区内** panic 仍投毒并 fail-fast 带因——**包括临界区内用户 trait 的 panic**（键 `Hash`/`Eq`、读侧 `V::clone`）⇒ 键/值实现须 panic-free。
-- **插入路径的 `K::clone` 在锁外**（#80）：`SyncLruCache::insert` / `SyncTtlCache::insert` 采**两阶段重验证插入**——先持锁查存在（存在则更新值与 recency，**不 clone**），不存在则**放锁**后 clone map 侧键副本（此刻无锁持有、未发生任何变更），再**重取锁重查**（第二次检查 = 线性化点），仍不存在才以已 clone 的键插入 ⇒ **锁内路径永不调 `K::clone`**。TTL 的第二次存在检查**早于**过期清扫/淘汰（panic 的 clone 不会造成部分变更）；「已有键重置过期且不 clone」保持；单线程 `LruCache` 路径不变。⚠️ 本条**只覆盖 `K::clone`**——锁内仍执行键的 `Hash`/`Eq` 与读路径的 `V::clone`。
-- **键 trait 在锁内**（#82，共享面的显式限制）：`K::Hash`、`K::Eq` 与借用键 `Q::Hash`/`Q::Eq` **可能在内部 mutex 下执行**——查表（`idx_of`→`HashMap::get`：`get`/`peek`/`contains`/`remove`/TTL 过期检查/插入存在性检查）、建表项（`map.get` + `map.insert`）、删除（`map.remove`）、以及 `HashMap` 扩容/rehash ⇒ 键实现须**快、不 panic、不得重入同一缓存**。这是「`HashMap` 作权威索引 + 单 mutex」的固有属性：真正的 lock-free 边界需要另一种索引协议（快照候选键 + 锁外哈希 + 槽位代次重验证），属架构重设计；**用指纹替代键身份被否决**（指纹不是等价关系，当身份会静默改 `Eq` 语义）。
+- **用户析构在锁外**（#71）：淘汰/过期/覆盖的 `V::drop`，以及 `remove`/`pop_lru`/`retain` 移除 map 条目或取走 arena 键时的 `K::drop`，**不在共享 mutex 内执行**——就**退休面**而言临界区内只做簿记与所有权转移（`HashMap::remove_entry` 取回 map 键，连同 arena 键/值装进退休批），解锁后按显式顺序（map 键 → arena 键 → 值）析构。退休批**零堆分配**（不破「覆盖插入不得分配」锚）。**本条只覆盖析构**——临界区内仍执行键的 `Eq` 与读侧 `V::clone`（`Hash` 已移出锁，#251，见下）。
+- **poison 契约拆分**（#71）：**锁外**析构 panic **不投毒**缓存（析构发生在临界区之外，缓存状态未受损）；**临界区内** panic 仍投毒并 fail-fast 带因——**包括临界区内用户 trait 的 panic**（键 `Eq`、读侧 `V::clone`；`Hash` 在锁外，#251）⇒ 键/值实现须 panic-free。
+- **`K::clone` 路径结构性消失**（#80 → #251 更强形式）：map 不再存键副本（索引=预哈希桶表，键身份由槽内指纹链承载）⇒ 两阶段重验证插入机制**整体删除**，任何路径不再调 `K::clone`；`K: Clone` bound 保留（公开 API 兼容）。`remove`/`pop_lru` 仍移动出 owned `(K, V)`。
+- **键 `Eq` 在锁内**（#82 剩余面，#251 收窄）：查询指纹在**取锁前**由调用方线程算好（每缓存种子化 FNV-1a 64 + 2^n 桶 + 槽内指纹链，无二次哈希层）⇒ **键 `Hash`/`Q::Hash` 全部移出锁**；锁内只剩指纹相等候选槽上的 `K::Eq`/`Q::Eq` 全键比较（指纹只做候选过滤、不当身份——`Eq` 语义未被静默改动）。键 `Hash` 重入同一缓存不再死锁（行为证明=`tests/cache_hash_reentrant.rs`，旧契约下必死锁）。`Eq`/读侧 `V::clone` 实现仍须**快、不 panic、不得重入同一缓存**。
 - **读路径 `V::clone` 在锁内**（#83，共享面的显式限制）：`get`/`peek` 返 owned ⇒ `V::clone` 在内部 mutex 下执行 ⇒ 值实现须**快、不 panic、不得重入同一缓存**。与 #71 的精确对照：**#71 移出锁的是退休值的析构；读侧 `Clone` 仍在锁内**。「锁外 clone + 重验证」不可安全实现（放锁后槽位可被替换/移除/淘汰/复用 ⇒ 锁外引用不安全），而 `Arc<V>` 存储会改所有权模型（`remove`/`pop_lru` 需新增 `V: Clone` 或改返回类型）⇒ 属公共兼容性决策，留待未来大版本。
-- **注入 `Clock` 在锁外**（#101）：`SyncTtlCache` 的全部 `now_instant` 取样都在 cache mutex **之外**——含满插清扫用的时间快照（第二阶段**取锁前**读取，锁内只消费该不可变值）⇒ 用户 `Clock` 实现可在 `now_instant` 内重入本缓存的读面（`len`/`contains`/`get`）而不自锁、panic 也不投毒。代价：取样与取锁之间刚过期的条目留到下次惰性访问/清扫（惰性 TTL 语义，不为更晚的纳秒快照把调用方注入依赖带进锁内）。⚠️ 本条与上三条**分开记**：Clock 在锁外；键 `Hash`/`Eq` 与读路径 `V::clone` **仍在锁内**。
+- **注入 `Clock` 在锁外**（#101）：`SyncTtlCache` 的全部 `now_instant` 取样都在 cache mutex **之外**——含满插清扫用的时间快照（第二阶段**取锁前**读取，锁内只消费该不可变值）⇒ 用户 `Clock` 实现可在 `now_instant` 内重入本缓存的读面（`len`/`contains`/`get`）而不自锁、panic 也不投毒。代价：取样与取锁之间刚过期的条目留到下次惰性访问/清扫（惰性 TTL 语义，不为更晚的纳秒快照把调用方注入依赖带进锁内）。⚠️ 本条与上各条**分开记**：Clock 在锁外；键 `Hash` 也在锁外（#251）；键 `Eq` 与读路径 `V::clone` **仍在锁内**。
 - **既有 API 属性未变**：`remove`/`pop_lru` 仍移动出 owned `V`、**不需要 `V: Clone`**。
 - **单线程面区分**：`LruCache`/`TtlCache` 无共享 mutex，但 `Hash`/`Eq` 仍在调用方栈上同步执行。
 - 构造签名类型强制「上限必填」（无默认无界构造，BoundedRegistry 同款）；满插入恒逐 LRU 尾（无 Reject 形）。
