@@ -124,3 +124,38 @@ fn existing_group_readable_day_file_rejected_before_any_byte() {
     );
     assert_eq!(mode_of(&day), 0o644, "拒绝不得静默 chmod 调用方文件");
 }
+
+/// #252 威胁模型钉死：当日落点被预置符号链接（指向非私有 0644 目标）——
+/// 打开穿透链接后的私有权限校验必须拒绝追加（软失败计数，零字节落盘，
+/// 链接目标不被污染）。`0600` 目标的穿透追加面=文档声明项（隐私边界=根
+/// 目录 ACL/权限收敛，见 src/logx.rs FileSink 文档）。
+#[test]
+fn preset_symlink_at_day_file_refused_by_private_check() {
+    let _s = serial();
+    let scratch = guard("symlink-day");
+    let root = scratch.path().join("logs");
+
+    let mut probe = FileSink::new(&root).expect("root creatable");
+    probe.write_all(b"probe\n").expect("soft path never errs");
+    let day = only_file(&root);
+    drop(probe);
+
+    // 非私有目标（0644）：组/其他可读。
+    let victim = scratch.path().join("victim.log");
+    std::fs::write(&victim, b"victim").expect("victim writable");
+    std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).expect("fixture");
+    std::os::unix::fs::symlink(&victim, &day).expect("preset symlink at day file");
+
+    let mut sink = FileSink::new(&root).expect("既有 0700 根仍私有");
+    assert_eq!(
+        sink.write(b"must-not-land\n")
+            .expect("soft path never errs"),
+        14
+    );
+    assert_eq!(sink.dropped_lines(), 1, "穿透链接后的非私有目标必须拒写");
+    assert_eq!(
+        std::fs::read(&victim).expect("victim readable"),
+        b"victim",
+        "链接目标零字节落盘（不被污染）"
+    );
+}

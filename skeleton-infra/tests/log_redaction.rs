@@ -191,6 +191,106 @@ fn raw_writer_preserves_secret_bytes_exactly() {
     );
 }
 
+// ⑤' #252 D-252-3 覆盖矩阵（正向）：真 formatter（tracing-subscriber fmt
+// 默认格式）端到端——结构化字段、嵌套 Debug 值、错误链都先被 formatter 渲染
+// 进整段事件缓冲，掩码作用在缓冲字节上 ⇒ 格式面选择（默认 fmt/LineFormat/
+// JSON）不改变覆盖。文件只此一处用 tracing 宏（with_default 不碰全局）。
+#[test]
+fn formatter_renders_structured_nested_and_error_chain_then_mask_covers_all() {
+    let scratch = guard("matrix");
+    let root = scratch.path().join("logs");
+    let sink = Arc::new(FileSink::new(&root).expect("root creatable"));
+    let writer = FileSinkWriter::with_secrets(Arc::clone(&sink), vec!["sk-live-123".to_string()]);
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(writer)
+        .finish();
+
+    /// 嵌套 Debug 值：密钥藏在深层字段与集合元素里（字段只为 Debug 渲染
+    /// 而存在，rustc 的 dead-code 分析看不见宏内渲染 ⇒ 显式豁免）。
+    #[derive(Debug)]
+    #[allow(dead_code)]
+    struct Inner {
+        token: &'static str,
+    }
+    #[derive(Debug)]
+    #[allow(dead_code)]
+    struct Nested {
+        inner: Inner,
+        list: Vec<&'static str>,
+    }
+    /// 错误链：Display 一次渲染出带密钥的多级链（真错误链的渲染形态）。
+    #[derive(Debug)]
+    struct ChainErr;
+    impl std::fmt::Display for ChainErr {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "outer: auth failed with sk-live-123 (caused by: inner sk-live-123)"
+            )
+        }
+    }
+
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::info!(
+            target: "app::worker",
+            token = "sk-live-123",
+            nested = ?Nested { inner: Inner { token: "sk-live-123" }, list: vec!["sk-live-123"] },
+            err = %ChainErr,
+            "plain sk-live-123 tail"
+        );
+    });
+
+    let content = String::from_utf8(only_file(&root)).expect("utf8 log");
+    assert!(
+        !content.contains("sk-live-123"),
+        "明文密钥不得出现在任何渲染路径；实际: {content:?}"
+    );
+    // 结构化字段值、嵌套 Debug 值、错误链、裸消息四处命中各至少一次。
+    assert!(
+        content.matches("***").count() >= 4,
+        "四处渲染面都要命中: {content:?}"
+    );
+}
+
+// ⑤'' #252 D-252-3 覆盖矩阵（负向）：掩码=精确子串匹配（#164 Round 2 契约）
+// ——未配置的编码等价形态与近似变体**不掩**（如实不谎称语义/编码归一）。
+#[test]
+fn unconfigured_encodings_and_lookalikes_pass_through_verbatim() {
+    let scratch = guard("negative");
+    let root = scratch.path().join("logs");
+    let sink = Arc::new(FileSink::new(&root).expect("root creatable"));
+    let writer = FileSinkWriter::with_secrets(Arc::clone(&sink), vec!["sk-live-123".to_string()]);
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(writer)
+        .finish();
+
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::info!(
+            target: "app::worker",
+            b64 = "c2stbGl2ZS0xMjM=",
+            hex = "736b2d6c6976652d313233",
+            prefix = "sk-live-12",
+            suffix = "k-live-123x",
+            "lookalike pass-through"
+        );
+    });
+
+    let content = String::from_utf8(only_file(&root)).expect("utf8 log");
+    assert!(
+        content.contains("c2stbGl2ZS0xMjM=")
+            && content.contains("736b2d6c6976652d313233")
+            && content.contains("sk-live-12")
+            && content.contains("k-live-123x"),
+        "负向面逐字保留（不掩编码等价/近似变体；各变体均不含精确子串）: {content:?}"
+    );
+    assert!(
+        !content.contains("sk-live-123") && !content.contains("***"),
+        "本事件不含精确子串 ⇒ 零命中零误掩（无假阳性）: {content:?}"
+    );
+}
+
 // ⑤ 端到端：#164 要求的显式红化初始化入口。本文件仅此一处触碰全局 logger。
 #[test]
 fn init_with_file_with_secrets_masks_the_file_sink() {

@@ -77,6 +77,37 @@
 //! 判定（无需重评 callsite）。两态显式：每条 emit 判定=投递或静默，静默
 //! 不计丢弃；投递写失败由 sink 自计数（`ChannelRegistry::dropped`/
 //! `ChannelRegistry::dropped_total` 可对账）。
+//!
+//! # 投递上界、溢出可观测与耐久词（#252 显式化收口）
+//!
+//! 本域**没有无界队列**——逐项枚举（上限面全部有测试钉住）：
+//!
+//! - **事件缓冲**（`FileSinkWriter`，`log` feature）：单事件上限
+//!   [`DEFAULT_MAX_LOG_EVENT_BYTES`]（[`FileSink::with_max_event_bytes`]
+//!   显式覆盖），超限=整段丢弃、计数恰好 +1、缓冲不再增长；
+//! - **扇出面**（`ChannelRegistry`）：无队列——emit 同步直写 sink；未注册
+//!   通道与级别过滤在写入前拦截（不计丢弃）；写失败由 sink 自计数
+//!   （[`ChannelSink::dropped_lines`]）；
+//! - **文件保留**（[`FileSink::with_retention`]）：opt-in 有界（age/字节两轴，
+//!   先 age 再 byte），默认零窗口=不删任何文件；删除量单列
+//!   [`FileSink::pruned_files`]。
+//!
+//! 溢出与丢弃全部可观测（`dropped_lines`/`pruned_files` 计数 + 至多一次
+//! 告警），禁静默丢失。指标面低基数：计数器=u64 原子（无按路径/按内容
+//! 标签维度）。
+//!
+//! **耐久词分级**（如实声明，不谎称持久化）：正常写入 = `write_all` + 每记录
+//! `flush` 到 OS 页缓存——**进程崩溃不丢**（数据已在 OS），掉电/宿主崩溃
+//! **可丢**；这是**诊断级**，不是 `sync_all` 级崩溃持久化。配置保存面
+//! （config 域经 std-ext fsx `atomic_write_with`）= 临时件 `sync_all` +
+//! rename = **持久级**（掉电序见 fsx atomic armor 头注）。需要更强耐久的
+//! 宿主在 [`FileSink`] 之上自管 sync 面。
+//!
+//! **失败上报递归屏障**（#252）：写失败 → 计数 + **至多一次**告警（`warned`
+//! 单向闸）——即便 `SoftFailureReporter` 实现把诊断写回同一个失败 sink，
+//! 告警闸使递归深度有界（报告自身的失败只递归计数、不再告警），无死锁、
+//! 无无限递归（测试钉死）。告警路径不持状态锁（锁外纪律）、不调用宿主
+//! 日志/订阅者代码（`SoftFailureReporter` 契约）。
 
 use skeleton::logpath::LogPathResolver;
 
@@ -669,6 +700,13 @@ impl RetentionPolicy {
 /// 写入已解除链接的文件（Windows share-delete/POSIX unlink 同构）——行入
 /// void 且 `dropped_lines` 不涨（写未失败）、目录不重建、直到换日才重走
 /// 打开路径。按天滚动天然限损 ≤1 天；需即时感知者自管根目录生命周期。
+///
+/// 落点被预置符号链接（#252 威胁模型声明项）：打开路径**会**穿透链接——
+/// Unix 上 `open` 后的私有权限校验拒绝非 `0600` 目标（软失败计数+一次
+/// 告警，不落任何字节；测试钉死）；目标是 `0600` 的链接或在 Windows
+/// （无权限位校验）上则会被穿透追加——日志根目录的写权限面即威胁边界
+/// （隐私策略见上，父 ACL 收敛是宿主责任；本域不做 O_NOFOLLOW 类平台
+/// 扩展，std 无此通道）。
 ///
 /// 时间戳/文件名恒 UTC（std 无本地时区 API，chrono 依赖判否）。
 ///

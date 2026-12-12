@@ -901,6 +901,49 @@ fn atomic_write_overwrites_existing_and_empty() {
     assert_no_atomic_residue(g.path());
 }
 
+/// #252 威胁模型钉死：目标路径被预置符号链接时，rename 替换的是**链接条目
+/// 本身**（不写穿链接目标）——预置链接既不能劫持写入，也不会被内容污染。
+#[test]
+fn atomic_write_over_symlinked_destination_replaces_link_not_target() {
+    let g = guard("atomic-symlink-dst");
+    let victim = g.path().join("victim.txt");
+    write_file(&victim, b"original");
+    let link = g.path().join("app.json");
+    if !try_file_link(&link, &victim) {
+        return;
+    }
+
+    atomic_write(&link, b"published").unwrap();
+    assert_eq!(fs::read(&link).unwrap(), b"published", "目标路径发布新内容");
+    assert_eq!(
+        fs::read(&victim).unwrap(),
+        b"original",
+        "链接目标不被写穿（rename 替换链接条目本身）"
+    );
+    assert!(
+        fs::symlink_metadata(&link)
+            .map(|m| !m.file_type().is_symlink())
+            .unwrap_or(true),
+        "发布后落点=常规文件，链接条目已被替换"
+    );
+    assert_no_atomic_residue(g.path());
+}
+
+/// #252 平台差异显式化：Windows 大小写折叠（`Logs` 与 `logs` 是同一条目）。
+/// 本域零归一，调用方的归属判定必须以解析后路径为准（文档威胁模型声明项）。
+#[cfg(windows)]
+#[test]
+fn windows_paths_fold_case_same_entry() {
+    let g = guard("casefold");
+    fs::create_dir(g.path().join("Logs")).unwrap();
+    // 大小写折叠下再建 `logs` = 同一条目已存在（显式 AlreadyExists，非静默双目录）
+    let err = fs::create_dir(g.path().join("logs")).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
+    // 经不同大小写写入同一文件可见同一内容（折叠面观察）
+    write_file(g.path().join("Logs").join("f.txt"), b"x");
+    assert_eq!(fs::read(g.path().join("logs").join("f.txt")).unwrap(), b"x");
+}
+
 #[test]
 fn atomic_write_failure_keeps_target_and_cleans_temp() {
     let g = guard("atomic-fail");
@@ -953,6 +996,8 @@ fn atomic_write_concurrent_same_target_last_wins_never_torn() {
 }
 
 // ── atomic_write 权限策略（#215：原子性与隐私分离，显式选择）──
+// （symlink 目标的替换语义测试在本节上方；temp 名的预置链接撞名面在
+// src/fsx/atomic.rs 单测 create_new_collision_with_symlink_touches_nothing）
 
 #[cfg(unix)]
 #[test]

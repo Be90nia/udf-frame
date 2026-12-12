@@ -50,6 +50,16 @@ use skeleton::config::ConfigError;
 #[cfg(feature = "config-json")]
 pub const DEFAULT_MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 
+/// 分层嵌套深度上限默认值：128（与 serde_json 解析层递归上限同刻度）。
+///
+/// depth 口径 = 值树最长路径上的**容器**层数（对象/数组各计 1，标量=0）。与
+/// serde_json 解析层同量级且**不更紧**（实测其放行 ≤127 层容器、128 层报
+/// `recursion limit exceeded`）⇒ 默认闸对文件面无假拒绝，两面一致性成立。
+/// 覆盖见 [`ConfigFile::max_layer_depth`]，闸点与两面统一语义见
+/// [`ConfigFile`] 文档合并节。
+#[cfg(feature = "config-json")]
+pub const DEFAULT_MAX_LAYER_DEPTH: usize = 128;
+
 /// 配置文件超读入上限的错误载荷（挂在 `ConfigError::File` 的 `source` 上，
 /// 路径由 `ConfigError::File::path` 给出）。
 ///
@@ -148,12 +158,18 @@ fn read_bounded(reader: impl Read, path: &Path, limit: usize) -> Result<Vec<u8>,
 ///
 /// # 合并语义（折叠序=层序）
 ///
-/// 递归深度两面（杠精盲审 2026-10-17 措辞统一）：**解析层**（文件/env 经
-/// `from_str`）受 serde_json 128 层上限约束，超深=可恢复 `Err`；**程序化
-/// `.layer()` 层**构造的 `Value` 不经解析器、无此上限，超深嵌套在
-/// `merge_over`/`from_value` 递归处为**栈溢出进程 abort**（实弹探针
-/// 2026-10-17，release exit 253，与 `serde_json::from_value` 同性质）——
-/// 非可恢复错误，程序化层深度的上限防控是采用方职责。
+/// 递归深度两面统一治理（#252，2026-12-12 收口）：**所有层**——程序化
+/// `.layer()`、文件层、`default_layer` 产物——在 [`ConfigFile::load`] 折叠
+/// 前过同一道嵌套深度闸（[`ConfigFile::max_layer_depth`]，默认
+/// [`DEFAULT_MAX_LAYER_DEPTH`]），校验是**迭代式**（显式工作栈零递归，
+/// 深度=最长路径容器层数、标量=0），超限报可恢复 `ConfigError::Invalid`
+/// ——`.layer()` 签名不变，装配面零 API 破坏。#252 实弹复现：50k 深程序化
+/// 层在闸缺位时 merge_over/from_value 递归栈溢出（STATUS_STACK_OVERFLOW，
+/// 进程 abort，非可恢复）。深度闸之后折叠与反序列化的递归深度有界（≤上限，
+/// 默认 128 帧），不再可达溢出。解析层另有更早的解析器闸：serde_json
+/// （实测放行 ≤127 层、128 层报 recursion limit exceeded）、toml_edit 80 层
+/// （RecursionGuard，实测 200 层内联数组=可恢复 Parse）——实例闸低于解析
+/// 闸时同样生效（例：limit 64 对 100 层文件层报 Invalid）。
 ///
 /// - 对象∩对象：递归合并，高层键覆盖/新增（同层内后键赢）；
 /// - 高层非对象（标量/数组/null）：整体替换——数组不按下标合并、null 是
@@ -170,7 +186,7 @@ fn read_bounded(reader: impl Read, path: &Path, limit: usize) -> Result<Vec<u8>,
 /// 实现口径：metadata 只作提前拒绝的优化（文件大小可能在 metadata 与读之间变化），
 /// 上限由**读入**强制——最多读 `limit + 1` 字节即停（`std::io::Read::take`，
 /// 无新依赖）。上限只管读入字节数，**不**约束解析后的值树规模，也不约束
-/// `.layer()` 的程序化合并深度（后者见上节）。
+/// `.layer()` 的合并深度（嵌套深度另有专门闸，见上节合并语义）。
 ///
 /// # 保存面
 ///
@@ -212,6 +228,8 @@ pub struct ConfigFile<C> {
     layers: Vec<serde_json::Value>,
     /// 文件层读入上限（字节；默认 [`DEFAULT_MAX_FILE_BYTES`]，构造器可覆盖）。
     max_file_bytes: usize,
+    /// 分层嵌套深度上限（层；默认 [`DEFAULT_MAX_LAYER_DEPTH`]，构造器可覆盖）。
+    max_layer_depth: usize,
     _marker: PhantomData<fn() -> C>,
 }
 
@@ -222,8 +240,17 @@ impl<C> ConfigFile<C> {
         Self {
             layers: Vec::new(),
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            max_layer_depth: DEFAULT_MAX_LAYER_DEPTH,
             _marker: PhantomData,
         }
+    }
+
+    /// 覆盖分层嵌套深度上限（层数）。折叠前逐层迭代校验（程序化/文件
+    /// 两面同闸），超限报 `ConfigError::Invalid`（reason 含层序号、观测
+    /// 深度与上限）。语义见 [`ConfigFile`] 文档合并节。
+    pub fn max_layer_depth(mut self, limit: usize) -> Self {
+        self.max_layer_depth = limit;
+        self
     }
 
     /// 覆盖文件层读入上限（字节）。只影响本实例后续的 `file_layer`/
@@ -248,6 +275,21 @@ impl<C> ConfigFile<C> {
     where
         C: serde::de::DeserializeOwned,
     {
+        // #252：折叠前逐层嵌套深度闸（程序化/文件/default 三路同闸）——超深
+        // 层若进 merge_over/from_value 递归即栈溢出 abort（#252 复现实锤），
+        // 必须在此之前以可恢复 Err 拒绝。校验自身迭代式（见 value_depth）。
+        for (index, layer) in self.layers.iter().enumerate() {
+            let depth = value_depth(layer);
+            if depth > self.max_layer_depth {
+                return Err(ConfigError::Invalid {
+                    key: "(config)".to_string(),
+                    reason: format!(
+                        "layer {index} nesting depth {depth} exceeds max_layer_depth {}",
+                        self.max_layer_depth
+                    ),
+                });
+            }
+        }
         let mut layers = self.layers.into_iter();
         // 空链=null 底起折叠（无 default/file 的显式起点，非静默兜底：
         // 折不出字段照样在反序列化处报 Parse）
@@ -269,6 +311,7 @@ impl<C> std::fmt::Debug for ConfigFile<C> {
         f.debug_struct("ConfigFile")
             .field("layers", &self.layers)
             .field("max_file_bytes", &self.max_file_bytes)
+            .field("max_layer_depth", &self.max_layer_depth)
             .finish()
     }
 }
@@ -395,8 +438,33 @@ pub fn save_toml<C: serde::Serialize>(
     })
 }
 
+/// 迭代式嵌套深度校验（#252）：返回值树最长路径上的容器层数（标量=0）。
+/// 显式工作栈、零递归——深度闸自身不得成为新的栈溢出点（它要拦的正是
+/// 深递归）。
+#[cfg(feature = "config-json")]
+fn value_depth(value: &serde_json::Value) -> usize {
+    use serde_json::Value;
+    let mut max = 0;
+    let mut stack: Vec<(&serde_json::Value, usize)> = vec![(value, 0)];
+    while let Some((current, depth)) = stack.pop() {
+        match current {
+            Value::Object(map) => {
+                max = max.max(depth + 1);
+                stack.extend(map.values().map(|child| (child, depth + 1)));
+            }
+            Value::Array(items) => {
+                max = max.max(depth + 1);
+                stack.extend(items.iter().map(|child| (child, depth + 1)));
+            }
+            _ => {}
+        }
+    }
+    max
+}
+
 /// 高层 `over` 折上低层 `base`（对象递归合并，非对象整体替换；语义见
-/// [`ConfigFile`] 文档合并节）。
+/// [`ConfigFile`] 文档合并节。递归深度经 load 的深度闸后有界=≤上限层数，
+/// 不再可达栈溢出）。
 #[cfg(feature = "config-json")]
 fn merge_over(base: serde_json::Value, over: serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
@@ -549,6 +617,20 @@ mod tests {
             }
             assert!(err.to_string().starts_with("config file "));
             assert!(std::error::Error::source(&err).is_some());
+        }
+
+        // 病理键（#252 Config 面）：空串/特殊字符键在合并里只是普通字符串键，
+        // 逐键递归合并语义不变（无键名魔法面）。
+        #[test]
+        fn merge_handles_empty_and_special_keys() {
+            let v: serde_json::Value = ConfigFile::new()
+                .layer(json!({ "": { "a": 1 }, "k.e y": 1 }))
+                .layer(json!({ "": { "b": 2 } }))
+                .load()
+                .unwrap();
+            assert_eq!(v[""]["a"], 1);
+            assert_eq!(v[""]["b"], 2, "空串键也是普通键：高层对象键递归合并");
+            assert_eq!(v["k.e y"], 1, "含点/空格键不做路径拆分");
         }
 
         #[test]
