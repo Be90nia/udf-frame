@@ -77,3 +77,33 @@
 - 基线分布：Corr 5-8 / Conc 5-8 / Perf 3-5 / Res 5-8 / API 6-8 / Obs 6-7 / Test 6-9 / Doc 6-8。
 - 最低分组：G37（journal，P0）、G38（view，O(N²)+分配放大）、G40/G41（logx，#252 族）、G50（size_class_pool，预算歧义）。
 - evidence-missing 主因：基准覆盖率（#245 未落地）与跨语言 golden vectors（#247-7）。
+
+## 终审改分（2026-12-12，#244 交付物 3；评审人=PM，证据=defects.md 台账 + 各票回执 + CI 绿 run 48913823475 及其后继绿 run）
+
+基线行保留作历史。下表只列**证据落地后改分**的组（未列组=基线分维持）。全部改分组对应的 defects.md 行已翻 confirmed-fixed（D-251-1 为 fixed-partial，G18 相应维度只升到有证据的高度）。
+
+| 组 | 改分（旧→新） | 证据锚 |
+|---|---|---|
+| G06 持久化端口 | Corr 7→8, Conc 6→7, Res 6→7 | D-246-1/2 confirmed-fixed：实现侧恢复耐久缺口消除（journal.rs 恢复事务+发布协议）；端口契约面本身未动 |
+| G18 缓存 | Corr 7→8, Conc 6→7, Perf 4→5, Res 5→6, Test 7→8, Doc 7→8 | D-251-1 fixed-partial：键 Hash 移出锁（预哈希桶索引）+K::clone 结构性消除+重入不死锁新证据；Eq/V::clone 锁内否决记录如实；无竞争配对 0.98-1.00，contention 臂 INCONCLUSIVE 如实（Perf 只升 1） |
+| G21 文件系统 | Corr 6→7, Test 7→8, Doc 7→8 | D-252-2 confirmed-fixed：威胁模型显式化（TOCTOU/大小写折叠声明面）+symlink/权限 3 测（unix 臂 CI 绿） |
+| G27 限流 | Corr 7→8, Conc 6→7, Test 7→8, Doc 7→8 | D-251-5 confirmed-fixed：并发记账守恒+钟回拨确定性测试；公平性显式化 |
+| G28 重试 | Corr 7→8, Test 7→8 | D-251-4 confirmed-fixed：预算投影修复（op 恒不越线） |
+| G29 定时调度器 | Corr 7→8, Conc 6→7, Obs 7→8 | D-251-2/3 confirmed-fixed：墓碑上界 O(4) 摊还证明+2 万级测试+heap_len() 诊断+worker 重启测试 |
+| G34 异步效果作用域 | Conc 6→8, Test 8→9 | D-249-1 confirmed-fixed：waker-seam 确定性复现红→五步线性化序修绿；准入×close 双线性化+watchdog 超时 panic 无残留 |
+| G37 JSONL 账本 | Corr 5→9, Conc 5→8, Res 6→8, Obs 5→7, Test 6→8, Doc 7→8 | D-246-1/2 confirmed-fixed（P0）：9 边界故障注入矩阵+恢复事务 sync 屏障+发布协议（unix 目录 sync/回收路径/mac-Win 弱保证显式）；journal_append_line −4.1% 噪声内；Perf 维持 5（口径=七 feature，#245 manifest 在案） |
+| G38 视图桥 | Corr 6→8, Perf 4→8, Res 6→7, Obs 6→7, Test 7→8, Doc 7→8 | D-247-1/2/3 confirmed-fixed：50k 中位 0.070×（9/9 臂同号 10 轮交替）；wire golden 字节钉住+TS 差分 15/15 |
+| G39 区域读器 | Corr 7→8, Perf 3→7, Test 6→8, Doc 7→8 | O(N) 扫描+RawValue 旁路（64KiB/1MiB 峰值 33×→≈1×，allocs 4→3）；越界矩阵+golden 夹具 |
+| G40 日志落盘面 | Corr 6→8, Res 5→7, Doc 7→8 | D-252-3/4 confirmed-fixed：脱敏正负矩阵+投递上界/溢出可观测/耐久词文档节 |
+| G41 日志门面绑定 | Corr 6→8, Conc 6→7, Res 5→7, Test 7→8, Doc 7→8 | D-252-5/6 confirmed-fixed：递归屏障（50 失败恰 1 告警）+sink panic 不毒锁位+静默面零分配计量 |
+| G44 内存池 | API 7→8, Obs 6→7, Doc 7→8 | D-248-2 confirmed-fixed：in_flight 读数+预留三态文档（快照语义保持未动） |
+| G48 对象池 | Corr 7→8, Conc 7→8, Res 6→8, Obs 6→7, Perf 5→6, Test 8→9 | D-248-1 addressed：D-248-1 lead 确定性证伪+last-hit 提示（快路径零开销，0.97x 8/8 轮）+shard_quotas 诊断+11 新测（含钩子 panic 零泄漏）；偏斜判定归 perf.yml（臂已入库） |
+| G50 尺寸分类池 | Res 5→7, API 6→8, Obs 6→7, Test 7→8, Doc 6→8 | D-248-2 confirmed-fixed：per_class_max 消歧+with_byte_budget 全局字节轴（opt-out 零成本证明） |
+| G51 静态组合器 | Corr 7→8, Res 6→8, Test 8→9, Doc 7→8 | D-250-1 confirmed-fixed：分支预算轴（溢出=拒绝三态+嵌套传播）+panic 矩阵×3+预算收紧态峰值 −97% |
+| G52 原地组合器 | Corr 7→8, Res 6→8, Test 7→8 | D-250-1（BufferedMut::with_branch_budget 同形） |
+| G53 停机编排 | Conc 7→8, Test 8→9 | #249 附带：watchdog 超时 panic 无残留/许可至真退役归还（shutdown_watchdog_bound 6 测） |
+| G54 配置文件读写 | Corr 6→9, Res 5→7, Test 7→9 | D-252-1 confirmed-fixed：50k 层 STATUS_STACK_OVERFLOW 实弹复现→深度闸 128（迭代式零递归）+12 测含判别力守卫 |
+
+**终审后分布**：Corr 7-9 / Conc 6-8 / Perf 5-8（G38/G39 有配对基准支撑升 7-8；无基准组维持 ≤5 纪律不变）/ Res 6-8 / API 7-8 / Obs 6-8 / Test 7-9 / Doc 7-8。
+**仍无 10/10**：Perf 10 门槛（全矩阵基准+#245 覆盖）仅 G38/G39 接近；Test 10 需变异验证全覆盖；诚实上限，不虚高。
+**遗留 evidence-missing**：G42 tracing 桥热路径、G13 notify 端到端、G35/G36 替身专项面、G22/G19 边界向量——不在本波 10 票范围，留待后续票。
