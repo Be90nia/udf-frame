@@ -1,6 +1,6 @@
 # 缺陷 / 设计债台账（defects）
 
-> 对应 GH issue #244 交付物 3。登记 #246–#253 八张专项 issue 的**全部 audit leads**，状态一律 `leads-unverified`：
+> 对应 GH issue #244 交付物 3。登记 #246–#253 专项审计线索。初始状态来自 Issue 提案；专项关闭后必须按当前 main 的源码、测试、CI 和可追踪文档重新裁决，不能继续把历史初始状态当作最终状态：
 > 本台账只登记不裁决——复现与确认归各专项票（issue 原文要求「Reproduce on current main」后方可动手）。
 > gh↔bd 映射来自 `verify/2026-12-11-roadmap/gh-to-bd.tsv`。
 > 列：severity / 可复现性 / 影响 / 根因 / owning issue / 依赖 / 验收证据（应补什么证据才算收口）。
@@ -27,14 +27,14 @@
 | D-252-4 | G40/G41 logx | 队列/保留/待投递上界与溢出可观测性未验证；buffered/flush/sync 耐久词未澄清 | P2 | 待复现（饱和投递） | 溢出静默丢失或无限堆积；耐久声明含糊 | 上界与溢出面未逐项验证 | gh-252 / udf-frame-vjr8 | 无 | 各队列/retention 上界测试 + 溢出可观测证据 + 耐久词文档化 | confirmed-fixed @ main（队列逐项枚举+诊断级 vs 持久级耐久词落 docs/reference.md logx「投递契约」节与模块 rustdoc；部分交付=logx_channels ⑤ 通道断言；部分失败=既有半写→恢复测试指认，未重复造轮子） |
 | D-252-5 | G41 logx | sink panic/失败路径可能递归触发同一失败 sink（failure reporting 递归风险） | P2 | 待复现（注入失败 sink） | 失败报告自身死循环/死锁 | 失败上报通道无递归屏障证据 | gh-252 / udf-frame-vjr8 | 无 | 失败 sink 注入测试：无死锁、无无限递归 | confirmed-fixed @ main（`tests/logx_sink_recursion.rs`：回写型 reporter 50 失败恰 1 告警=warned 单向闸不复位，10s 超时守卫；sink panic 面不打毒槽位锁，下一行照常路由） |
 | D-252-6 | G41 logx | disabled 路径开销与 enabled 路径分配未基准化 | P2 | 不适用（测量缺口） | 关日志时热路径隐性开销不可证 | 无基准 | gh-252 / udf-frame-vjr8 | #245 | disabled/enabled 两路基准 + 分配计数 | confirmed-fixed @ main（`tests/log_disabled_path_alloc.rs` 计数分配器：级别过滤/未注册通道/空掩码扇出零分配、1 规则每事件恰 1 分配 + disabled/enabled p50 打印；criterion 臂归专项票（manifest 既有注记口径），infra.rs 零臂新增） |
-| D-253-1 | 全局 | 公开面 semver/API diff 机制缺失：无 rustdoc JSON 基线比对门（本 inventory 为首个快照，静态手工维护） | P1 | 不适用（机制缺口） | 破坏性变更可能静默进入 | 无 CI 门 | gh-253 / udf-frame-8ktk | #244（本清单为基线） | CI 集成 cargo-semver-checks（或等效 rustdoc JSON diff）对基线跑通 | leads-unverified |
-| D-253-2 | 全局 | 默认依赖树与 README 承诺未系统验证；optional feature 泄漏（默认树进三方依赖）未逐 feature 验证 | P1 | 不适用（验证缺口） | 「默认零三方」承诺失效风险 | cargo tree 证明未固化为门 | gh-253 / udf-frame-8ktk | 无 | `cargo tree` 三 crate 默认树快照测试（反例：开 optional feature 后子树进树） | leads-unverified |
-| D-253-3 | 全局 | 外部采用方编译夹具未入库（verify/consumer-sim 为一次性夹具区，gitignored）：workspace 外视角的编译验证不在门内 | P2 | 不适用（覆盖缺口） | 采用方视角编译错误（E0423/E0004/E0277 类）逃过门 | 夹具一次性、不入库 | gh-253 / udf-frame-8ktk | 无 | 入库的 compile-only consumer fixtures（含反例）纳入 CI | leads-unverified |
-| D-253-4 | G01–G16 skeleton | trait 契约文档完备性未逐项核验（cancellation/blocking/ownership/reentrancy/ordering/error/durability 八项逐 trait 核对未做） | P2 | 不适用（审计缺口） | 隐性契约（未写明的限制）风险 | 未逐项核对 | gh-253 / udf-frame-8ktk | #244（清单为底稿） | 逐 trait 八项契约核对表 + 缺口补文档 | leads-unverified |
-| D-253-5 | 全局 | MSRV/target 矩阵验证面窄：rust-version=1.87 已声明、CI 三平台有 msrv job，但受支持 target 清单未显式声明并测试 | P2 | 不适用（验证缺口） | 声明外 target 编译失败无门 | target 矩阵未文档化 | gh-253 / udf-frame-8ktk | 无 | 受支持 target 显式清单 + 最小矩阵 CI | leads-unverified |
+| D-253-1 | 全局 | 公开面 semver/API diff 机制缺失 | P1 | 初始线索已复核 | 破坏性公开面变更可能静默进入 | 原无 CI 门 | gh-253 / udf-frame-8ktk | #253 | **confirmed-fixed @ main**：`.github/workflows/ci.yml` 的 `api-compat` job 使用 `cargo-semver-checks-action@v2`，显式 `baseline-rev: origin/main`、`feature-group: all-features`、Rust 1.96.0；commit `70546ba`；push CI run `48946224651` 成功。工具本地 3×208 checks 及隔离副本破坏性反例记录见 #253 最终回执。门只阻止未来未声明破坏，不追溯主分支既有 API。 | confirmed-fixed |
+| D-253-2 | 全局 | 默认依赖树与 README 零三方承诺未固化为自动门 | P1 | 已复核 | optional feature 依赖意外进入默认树 | 原无通用白名单门 | gh-253 / udf-frame-8ktk | #253 | **confirmed-fixed @ main**：`skeleton-infra/tests/dependency_tree_snapshot.rs` 对三 crate 默认树逐节点白名单断言，并以 infra `tokio` / std-ext `json` 双反向控制验证探测器确实能发现三方依赖；CI 着色解析问题由 `0f50de8` 加 `--color never` 与环境变量双保险修复；CI run `48946224651` 成功。 | confirmed-fixed |
+| D-253-3 | 全局 | 外部采用方编译夹具未入库、未进入 CI 的初始线索 | P2 | **证伪：历史登记已过期** | 外部消费者视角的编译/API 问题可能漏检 | 初始线索误把 `verify/` 临时目录等同于正式夹具缺失 | gh-253 / udf-frame-8ktk | #253 | **disproven-stale**：当前 `.github/workflows/ci.yml` 已有 `consumer-sim` job；`validation/consumer-sim`、`validation/consumer-sim/workflow`、`validation/consumer-sim/cli-host` 作为独立 workspace 夹具构建/测试/运行，并检查 sync-only 无 Tokio、async feature 反向控制有 Tokio。CI run `48946224651` 成功。不得再把该线索列作未解决缺陷。 | disproven-stale |
+| D-253-4 | G01–G16 skeleton | trait 契约文档完备性未逐项核验 | P2 | 部分交付，仓库证据不足 | 隐性契约（取消/阻塞/所有权/重入/顺序/错误/耐久）风险 | 核对表未纳入可复核的版本控制证据 | gh-253 / udf-frame-8ktk | #253 | #253 评论声称 `verify/2026-12-11-roadmap/wave3-253/trait-contract-audit.md` 硬缺口 0，但该路径未出现在交付 commit `70546ba` 的文件清单中，当前默认分支也无法读取；评论同时指出 Notify 是薄点候选。故**不能将审计声明等同于可复核交付**。状态改为 `validation-gap`：需将核对表提交入库，逐 trait 标注八项适用性与源码/文档锚点，并裁决 Notify 文档缺口。 | validation-gap |
+| D-253-5 | 全局 | 受支持 target 与 MSRV 支持边界未显式登记 | P2 | 已复核 | 声明外 target 容易被误认为受支持或测试过 | 原无明确支持矩阵 | gh-253 / udf-frame-8ktk | #253 | **confirmed-fixed @ main**：`docs/audit/inventory.md` 已列出 Windows x86_64、Linux x86_64、macOS aarch64 Tier 1 target 与 Rust 1.87 MSRV job；声明外 target 明确标注未支持、未测试；`.github/workflows/ci.yml` 提供三 OS 主矩阵和 MSRV 1.87 `--locked` job。交付 commit `70546ba`；CI run `48946224651` 成功。 | confirmed-fixed |
 
 ## 登记纪律
 
-- 本台账**不裁决**：`leads-unverified` = 登记自 issue 原文的审计线索，未经当前 main 复现确认。
+- 状态说明：`leads-unverified` 仅表示尚未复核的历史线索；`confirmed-fixed` 必须有当前 main 的实现/测试/CI 证据；`disproven-stale` 表示原始问题不成立或登记已过期；`validation-gap` 表示交付声明存在但可复核证据仍不完整。
 - 各专项票收口时：复现确认 → 改状态（confirmed-bug / contract-gap / perf-concern / design-tradeoff / validation-gap）→ 附验收证据与 commit/run 链接。
 - 已文档化取舍（如 D-248-2 的快照指标、D-251-1 的锁内读路径）仍登记在案：状态不为缺陷，但改分/改码前须按 issue 口径显式评审。
