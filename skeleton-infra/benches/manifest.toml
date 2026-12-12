@@ -134,6 +134,14 @@ criterion = "effect_compose_matrix"
 artifact = "syncstore/effect_compose_matrix.json"
 status = "implemented"
 
+# issue#250：compose 分支宽度预算稳态面（unbounded/budgeted 两臂）。
+[[benchmarks]]
+id = "syncstore/compose_branch_budget"
+domain = "syncstore"
+criterion = "compose_branch_budget"
+artifact = "syncstore/compose_branch_budget.json"
+status = "implemented"
+
 [[benchmarks]]
 id = "syncstore/dispatch_per_beat"
 domain = "syncstore"

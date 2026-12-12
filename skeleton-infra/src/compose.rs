@@ -8,7 +8,7 @@
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use skeleton::{Effect, EffectBuf, EffectSink, Fragment, FragmentInto, Infallible};
+use skeleton::{Effect, EffectBuf, EffectSink, Fragment, FragmentInto, Infallible, SinkLease};
 
 // 组合命名空间面（issue#163）：`combine!` 的 `namespaces:` 臂在**编译期**断言这里的
 // 校验函数；宏在采用方 crate 展开，故路径必须经 `$crate::compose::` 公开可达。
@@ -156,6 +156,7 @@ where
         child,
         lift_fx,
         route_miss: AtomicU64::new(0),
+        branch_cap: None,
         _slices: PhantomData,
     }
 }
@@ -501,6 +502,9 @@ pub struct Combine<PS, PA, PO, CS, CA, CO, G, Se, W, U, C, L> {
     /// 即 +1——miss 语义不变（状态克隆原样返回、零效果），只从「吞了没人
     /// 知道」变「吞了几次看得见」。miss 路径专属，命中路径零开销。
     route_miss: AtomicU64,
+    /// 宽度预算（issue#250）：`None` = 不限（现状，子缓冲全额借出父剩余额度）；
+    /// `Some(cap)` = 子缓冲只借出 min(剩余, cap)，见 [`Combine::with_branch_budget`]。
+    branch_cap: Option<usize>,
     _slices: PhantomData<(PS, PA, PO, CS, CA, CO)>,
 }
 
@@ -513,6 +517,20 @@ impl<PS, PA, PO, CS, CA, CO, G, Se, W, U, C, L> Combine<PS, PA, PO, CS, CA, CO, 
     /// 需要跨 dispatch 累计就把分片装配一次持有（闭包全 ZST，持有零成本）。
     pub fn route_misses(&self) -> u64 {
         self.route_miss.load(Ordering::Relaxed)
+    }
+
+    /// 宽度预算（issue#250，消费本产物）：限制**本层子分支**的子缓冲在父级转交
+    /// 决策前最多暂存 `cap` 条——子缓冲只从父缓冲借出 min(剩余, cap)（不再全额
+    /// 借出），单分支吃不满整段暂存预算（D-250-1：全额借出 ⇒ 宽度相关峰值，
+    /// 实测 w=64 广播下旧路径峰值 ≈ 2× 融合路径）。
+    ///
+    /// 溢出语义 = **拒绝（全有或全无）**：子缓冲到界即置溢出标志，沿父链传回根，
+    /// store 整次拒绝（不静默截断、不停放——停放归 runtime 回灌深度预算；
+    /// 条数界≠字节界，字节面归 caller-owned）。嵌套组合：每层独立设 cap，
+    /// 未设层沿用「全额借出」现状。不调用本方法 = 现状，命中路径零改动。
+    pub fn with_branch_budget(mut self, cap: usize) -> Self {
+        self.branch_cap = Some(cap);
+        self
     }
 }
 
@@ -547,19 +565,40 @@ where
         // 子缓冲空态零分配：子 action 实际产效果时才分配一次（稳态零新增分配纪律
         // 约束的是 store 效果转发路径，见 EffectBuf 头注；reducer 禁写共享态——
         // 本地缓冲进出即弃，不违纯函数契约）。
-        let mut lease = out.reserve_all_remaining();
+        //
+        // 宽度预算（issue#250）分两臂：`None` = 现状（全额借出，字节级不变）；
+        // `Some(cap)` = 部分租借（`SinkLease::upto`），子缓冲上限 = 借出量。
         let mut child_out = EffectBuf::new();
-        child_out.set_staging_cap(lease.capacity());
-        let child_next = self
-            .child
-            .reduce((self.get)(state), child_action, &mut child_out);
-        lease.release_unused(child_out.len());
-        lease.transfer_from(&mut child_out, |effect, out| match effect {
-            // Emit 回灌是子 action 上浮（wrap 的职责），核心代 lifted；
-            // Run/Cancel 交 lift_fx 显式上提词表（lift_fx 只会收到这两形）
-            Effect::Emit(a) => out.push(Effect::Emit((self.wrap)(a))),
-            effect => (self.lift_fx)(effect, out),
-        });
+        let child_next = match self.branch_cap {
+            None => {
+                let mut lease = out.reserve_all_remaining();
+                child_out.set_staging_cap(lease.capacity());
+                let next = self
+                    .child
+                    .reduce((self.get)(state), child_action, &mut child_out);
+                lease.release_unused(child_out.len());
+                lease.transfer_from(&mut child_out, |effect, out| match effect {
+                    // Emit 回灌是子 action 上浮（wrap 的职责），核心代 lifted；
+                    // Run/Cancel 交 lift_fx 显式上提词表（lift_fx 只会收到这两形）
+                    Effect::Emit(a) => out.push(Effect::Emit((self.wrap)(a))),
+                    effect => (self.lift_fx)(effect, out),
+                });
+                next
+            }
+            Some(cap) => {
+                let mut lease = SinkLease::upto(out, cap);
+                child_out.set_staging_cap(lease.capacity());
+                let next = self
+                    .child
+                    .reduce((self.get)(state), child_action, &mut child_out);
+                lease.release_unused(child_out.len());
+                lease.drain_map(&mut child_out, |effect, out| match effect {
+                    Effect::Emit(a) => out.push(Effect::Emit((self.wrap)(a))),
+                    effect => (self.lift_fx)(effect, out),
+                });
+                next
+            }
+        };
         let mut next = state.clone();
         (self.set)(&mut next, child_next);
         next

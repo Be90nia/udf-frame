@@ -111,6 +111,25 @@ where
         }
     }
 
+    /// 借出**不超过 `cap`** 条额度（部分租借；宽度预算，issue#250）：实际借出量 =
+    /// 父 sink 剩余额度与 `cap` 取小；父 sink 不限额度时借出 `cap`（记账空转）。
+    ///
+    /// 与 [`SinkLease::all`] 的差别只在借出量：宽度预算用它把「本分支子缓冲」的
+    /// 上限从全部剩余额度收紧到 `cap`——单个分支在父级转交决策前最多累积 `cap`
+    /// 条，不能吃掉整段暂存预算（D-250-1：子缓冲全额借出 ⇒ 宽度相关峰值）。
+    /// RAII 语义同 [`SinkLease::all`]：panic 展开也归还剩余 credits。
+    pub fn upto(sink: &'a mut S, cap: usize) -> Self {
+        let reserved = sink
+            .remaining()
+            .map(|r| sink.reserve_staging(r.min(cap)))
+            .unwrap_or(cap);
+        Self {
+            sink,
+            reserved: Some(reserved),
+            _e: core::marker::PhantomData,
+        }
+    }
+
     /// 借出的额度：子缓冲应以此为自己的上限（`None` = 不限、`Some(0)` = 精确零）。
     pub fn capacity(&self) -> Option<usize> {
         self.reserved
@@ -189,12 +208,28 @@ pub trait FragmentInto {
 /// （走「有界兼容缓冲」——子缓冲上限 = 父 sink 的剩余额度，溢出沿父链传回）。
 pub struct Buffered<F> {
     inner: F,
+    /// 宽度预算（issue#250）：`None` = 不限（现状）；`Some(cap)` = 子缓冲只借出
+    /// min(剩余, cap)，见 [`Buffered::with_branch_budget`]。
+    branch_cap: Option<usize>,
 }
 
 impl<F> Buffered<F> {
     /// 包装一个旧 fragment / reducer。
     pub fn new(inner: F) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            branch_cap: None,
+        }
+    }
+
+    /// 宽度预算（issue#250）：限制本分支子缓冲在父级转交决策前最多暂存 `cap`
+    /// 条（借出 min(剩余, cap)，不再全额借出）。超界 = 子缓冲溢出标志沿父链
+    /// 传回 ⇒ 整次转换被 store 按全有或全无拒绝（**拒绝语义**，不静默截断、
+    /// 不停放——停放归 runtime 回灌深度预算，条数界≠字节界）。不调用 =
+    /// 现状（全额借出，路径零改动）。
+    pub fn with_branch_budget(mut self, cap: usize) -> Self {
+        self.branch_cap = Some(cap);
+        self
     }
 
     /// 取回被包装的 fragment。
@@ -212,7 +247,11 @@ impl<F: Fragment> FragmentInto for Buffered<F> {
     where
         S: EffectSink<Effect<Self::Action, Self::Op>>,
     {
-        let mut lease = SinkLease::all(out);
+        // 宽度预算（issue#250）：None = 现状（全额借出）；Some = 部分租借。
+        let mut lease = match self.branch_cap {
+            None => SinkLease::all(out),
+            Some(cap) => SinkLease::upto(out, cap),
+        };
         let mut child: EffectBuf<Self::Action, Self::Op> = EffectBuf::new();
         child.set_staging_cap(lease.capacity());
         let next = self.inner.reduce(state, action, &mut child);

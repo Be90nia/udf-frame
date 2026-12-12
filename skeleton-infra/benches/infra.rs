@@ -2285,6 +2285,81 @@ fn effect_compose_matrix(c: &mut Criterion) {
     }
     group.finish();
 }
+// ---- compose 分支宽度预算：稳态 dispatch（issue#250）----
+//
+// unbudgeted（现状，opt-out）vs budgeted（`with_branch_budget`，cap = 每拍产出
+// 条数 = 恰界 accepted 路径）同形稳态 dispatch：差价 = `SinkLease::upto` 部分租借
+// 的记账成本；unbudgeted 臂同时是「不开预算不加任何操作」的成本证明
+// （配 tests/compose_branch_budget.rs 的分配次数恒等断言）。溢出/拒绝面在
+// 测试面板（全有或全无语义），不进计时。
+
+struct CompParentBudgeted {
+    per_action: u64,
+    /// 分支宽度预算（= 每拍产出条数 ⇒ 恰界，不触发拒绝）。
+    cap: usize,
+}
+
+impl skeleton::Reducer for CompParentBudgeted {
+    type State = CompState;
+    type Action = CompAction;
+    type Op = Beep;
+
+    fn initial(&self) -> CompState {
+        CompState { child: 0 }
+    }
+
+    fn reduce(
+        &self,
+        s: &CompState,
+        a: CompAction,
+        out: &mut skeleton::EffectBuf<CompAction, Beep>,
+    ) -> CompState {
+        skeleton_infra::combine!(
+            CompChild {
+                per_action: self.per_action,
+            },
+            CompState.child,
+            CompAction::Child,
+            lift: |effect: Effect<u64, Beep>,
+                   out: &mut skeleton::EffectBuf<CompAction, Beep>| {
+                if let Effect::Run { id, op } = effect {
+                    out.push(Effect::Run { id, op });
+                }
+            }
+        )
+        .with_branch_budget(self.cap)
+        .reduce(s, a, out)
+    }
+}
+
+fn compose_branch_budget(c: &mut Criterion) {
+    let mut group = c.benchmark_group("compose_branch_budget");
+    for k in [1u64, 16, 256] {
+        group.throughput(Throughput::Elements(k));
+        let plain = SyncStore::new(CompParentCompat { per_action: k }, CompFx);
+        for _ in 0..10 {
+            plain.dispatch(CompAction::Child(0));
+        }
+        group.bench_function(format!("unbounded/k{k}"), |b| {
+            b.iter(|| plain.dispatch(black_box(CompAction::Child(0))))
+        });
+        let budgeted = SyncStore::new(
+            CompParentBudgeted {
+                per_action: k,
+                cap: k as usize,
+            },
+            CompFx,
+        );
+        for _ in 0..10 {
+            budgeted.dispatch(CompAction::Child(0));
+        }
+        group.bench_function(format!("budgeted/k{k}"), |b| {
+            b.iter(|| budgeted.dispatch(black_box(CompAction::Child(0))))
+        });
+    }
+    group.finish();
+}
+
 // ---- 池维度⑤：分片偏斜 vs 均匀负载（issue#248 B）----
 //
 // 量「同池同负载、只变线程分布」的聚合吞吐：uniform = 各线程等量 churn；
@@ -2402,6 +2477,7 @@ criterion_group!(
     effect_push_forms,
     effect_compose_forms,
     effect_compose_matrix,
+    compose_branch_budget,
     dispatch_per_beat,
     notify_dispatch,
     object_pool_acquire_drop,

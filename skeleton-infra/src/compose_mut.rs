@@ -75,12 +75,28 @@ where
 #[derive(Clone, Copy)]
 pub struct BufferedMut<F> {
     inner: F,
+    /// 宽度预算（issue#250）：`None` = 不限（现状）；`Some(cap)` = 子缓冲只借出
+    /// min(剩余, cap)，见 [`BufferedMut::with_branch_budget`]。
+    branch_cap: Option<usize>,
 }
 
 impl<F> BufferedMut<F> {
     /// 包装一个旧 reducer / fragment。
     pub fn new(inner: F) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            branch_cap: None,
+        }
+    }
+
+    /// 宽度预算（issue#250）：限制本分支子缓冲在父级转交决策前最多暂存 `cap`
+    /// 条（借出 min(剩余, cap)，不再全额借出）。超界 = 子缓冲溢出标志沿父链
+    /// 传回 ⇒ 整次转换被 store 按全有或全无拒绝（**拒绝语义**，不静默截断、
+    /// 不停放——停放归 runtime 回灌深度预算，条数界≠字节界）。不调用 =
+    /// 现状（全额借出，路径零改动）。
+    pub fn with_branch_budget(mut self, cap: usize) -> Self {
+        self.branch_cap = Some(cap);
+        self
     }
 
     /// 取回被包装的件。
@@ -99,7 +115,11 @@ impl<F: Reducer> FragmentMut for BufferedMut<F> {
     where
         S: EffectSink<Effect<Self::Action, Self::Op>>,
     {
-        let mut lease = SinkLease::all(out);
+        // 宽度预算（issue#250）：None = 现状（全额借出）；Some = 部分租借。
+        let mut lease = match self.branch_cap {
+            None => SinkLease::all(out),
+            Some(cap) => SinkLease::upto(out, cap),
+        };
         let mut child: EffectBuf<Self::Action, Self::Op> = EffectBuf::new();
         child.set_staging_cap(lease.capacity());
         let next = Reducer::reduce(&self.inner, state, action, &mut child);
