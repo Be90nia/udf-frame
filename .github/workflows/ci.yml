@@ -413,3 +413,38 @@ jobs:
             fail=1
           fi
           exit "$fail"
+
+  # ── API 兼容闸（issue#253 / D-253-1）────────────────────────────
+  # cargo-semver-checks 对 git 基线做公开面 diff。关键口径：
+  # ① 本仓三 crate 均未发布 crates.io，注册表基线不存在 ⇒ 必须
+  #    `baseline-rev` 显式给 git 基线，否则工具会静默跳过该 crate
+  #   （hollow gate：永绿不设防）。
+  # ② 基线 = origin/main：push 到 main 时基线=自身 ⇒ 恒绿（语义正确：
+  #    main 即已接受基线，门抓未来 PR 的破坏，不追溯现状）；PR 时基线=
+  #    目标分支 ⇒ 破坏性公开面变更即红。
+  # ③ feature-group=all-features：feature 是加法的，all-features 面 ⊇
+  #    默认面，门控符号（journal/view/logx 等）由此入检，一次跑完不双倍计时。
+  # ④ rust-toolchain 钉 1.96.0：两侧 rustdoc JSON 必须同版本生成，
+  #    工具链漂移会把 JSON 格式差异误报成 API 变化。
+  # ⑤ release-type 刻意不设（默认推导）：版本不变 0.1.0→0.1.0 时工具按
+  #   「assume minor」= 全量检查模式（208 checks 全跑）；钉 major 反而
+  #    空心化（major 放行一切 ⇒ 0 checks 全 skip，实测证实）。0.x 语义下
+  #    「minor 升位即破坏声明」由版本号协商，门只抓未声明的破坏。
+  # ⑥ 独立 ubuntu job：与主闸并行 ⇒ 主闸时延增量 0；不进 feature 矩阵
+  #   （主闸一处）；运行期依赖由本仓 Cargo.toml 原样锁定，零新增 crate 依赖。
+  api-compat:
+    name: api compat (semver vs origin/main baseline)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # origin/main 必须存在才能作基线；浅克隆拿不到
+          fetch-depth: 0
+
+      - name: Semver gate (public API diff vs origin/main)
+        uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          baseline-rev: origin/main
+          feature-group: all-features
+          rust-toolchain: 1.96.0

@@ -92,6 +92,18 @@
 - `unsafe-evidence`：`runtime.rs` 内 `DrainExclusive` 差分对照变体（`MutexDrainExclusive`，`runtime/evidence.rs`），**无公开 API**，仅测试证据面（`tests/unsafe_evidence.rs`）。
 - std-ext 无 lib 根 re-export（`pub use` 仅骨架），所有公开项住模块内。
 
+## 受支持 target 显式清单（issue#253 / D-253-5）
+
+| tier | target | 证据闸 |
+|---|---|---|
+| 1（全量矩阵） | `x86_64-pc-windows-msvc` | ci.yml `udf-frame` job（windows-latest：fmt/test/bench/clippy/docs 全量） |
+| 1（全量矩阵） | `x86_64-unknown-linux-gnu` | ci.yml `udf-frame` job（ubuntu-latest，全量） |
+| 1（全量矩阵） | `aarch64-apple-darwin` | ci.yml `udf-frame` job（macos-latest = arm64 runner，全量） |
+| MSRV 面（上列三 target @ rustc 1.87） | — | ci.yml `msrv` job（1.87 `--locked`：check workspace + test skeleton/std-ext + check infra all-features）；锁文件参与校验 ⇒「依赖抬高 MSRV」确定性红 |
+
+- 声明外 target（i686 / aarch64-windows / wasm 及一切未列 target）= **未支持、未测试**：编译失败不属缺陷；升级为受支持须先入本表并补证据闸。
+- 平台条件代码（如 `paths::simplify` windows 双定义、logx Unix mode 位）由 tier1 三 OS 矩阵按平台实编译覆盖。
+
 ## 核对方式
 
 任意抽行 → 打开「源码路径」→ 检查「公开项」列符号以 `pub` 声明存在、门控标记与 `#[cfg(feature)]`/`Cargo.toml [features]` 一致。
