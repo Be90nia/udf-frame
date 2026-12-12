@@ -32,7 +32,10 @@ fn cargo() -> Command {
 /// 运行 `cargo tree`，返回全部节点名（顺序保留）。
 fn tree_package_names(package: &str, extra: &[&str]) -> Vec<String> {
     let output = cargo()
-        .args(["tree", "-p", package, "-e", "normal"])
+        // --color never：CI（CARGO_TERM_COLOR=always 等）会给树形线加 ANSI
+        // 码，按行解析会拿到装饰字符而非包名（run 48945611173 实录）。
+        .args(["tree", "-p", package, "-e", "normal", "--color", "never"])
+        .env("CARGO_TERM_COLOR", "never")
         .args(extra)
         .output()
         .expect("spawn cargo tree");
