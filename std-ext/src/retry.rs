@@ -39,6 +39,7 @@
 //! | 不可重试错误重试 | 判定器先于睡眠，拒绝即停 |
 //! | 退避为零风暴 | base=0 与 max_delay=0 均构造期拒绝（上限为零把退避压成零，issue#114/#147） |
 //! | 只配次数不配预算=风暴面 | 文档红线（[`RetryPolicy::with_budget`]）；双闸先到先停（`deadline_and_attempts_both_bound_retries`） |
+//! | 重试越过预算 deadline（睡过线再跑一轮） | #251 预算投影：「已耗时 + 即将睡眠 ≥ budget」⇒ 不睡直接停，op 恒不越线开跑（`no_attempt_after_budget_deadline` + `async_no_attempt_after_budget_deadline`） |
 //! | 无 jitter 同步节拍→重试风暴 | full jitter 内建禁关、源=RandomState 派生（`full_jitter_within_half_open_range` + `retry_delays_are_jittered`） |
 //! | 取消后仍重试 | sleep 内联 await，外层 future drop 即全停（`dropped_retry_stops_entirely`）；sync 循环被次数/预算双闸强制有界 |
 //! | 真实 sleep 不可测 | [`Sleeper`] 注入，[`MockClock`] 实现=虚拟推进，时间线零 sleep 逐毫秒断言 |
@@ -219,10 +220,13 @@ impl RetryPolicy {
         }
     }
 
-    /// 总预算闸：累计耗时（注入钟口径）≥ `budget` 即停
-    /// （[`RetryError::OutOfBudget`]，带命中时实测 elapsed）。
+    /// 总预算闸：重试**永不越过** `budget` deadline（issue#251）。
     ///
-    /// 预算闸在每次退避睡眠**之前**检查——超预算不再白睡一觉才停。
+    /// 裁决在每次退避睡眠**之前**做投影：已超预算立即停；未超但「已耗时 +
+    /// 即将睡眠」会越过预算 ⇒ 同样停——不白睡一觉，也绝不让 op 在 deadline
+    /// 之后开跑（[`RetryError::OutOfBudget`]；`elapsed` = 停判时刻的实测累计
+    /// 耗时，恒 ≤ `budget`）。
+    ///
     /// `budget = 0` 合法且语义明确 = 失败即停（文档化退化形，不是错误）。
     ///
     /// # 红线
@@ -400,12 +404,24 @@ where
                     embed_event!(info, target: "skeleton::retry::verdict", attempt = attempts, decision = "stop_non_retryable");
                     return Err(err);
                 }
+                let delay = backoff_delay(attempts, policy.base, policy.max_delay);
+                // 抖动只采样一次：预算投影与实际睡眠必须同值（full_jitter 每次采样
+                // 不同，采样两次会把「投影未越线」与「实际睡过头」错开）。
+                let sleep_for = (policy.jitter)(delay);
+                // 预算闸（#251：重试永不越过 deadline）：已超预算立即停；未超但
+                // 「已耗时 + 即将睡眠」会越过预算 ⇒ 同样停——不白睡一觉，也绝不让
+                // op 在预算 deadline 之后开跑（旧实现会睡过线再跑一轮）。
                 if let Some(budget) = policy.budget {
                     let elapsed = sleeper
                         .now_instant()
                         .checked_duration_since(start)
                         .expect("单调钟上 start 恒不晚于 now（Sleeper: Clock 契约）");
-                    if elapsed >= budget {
+                    let stop = match elapsed.checked_add(sleep_for) {
+                        // 溢出 = 必然越线（fail-closed 侧：停）。
+                        None => true,
+                        Some(projected) => projected >= budget,
+                    };
+                    if stop {
                         let err = RetryError::OutOfBudget {
                             attempts,
                             last: e,
@@ -415,10 +431,9 @@ where
                         return Err(err);
                     }
                 }
-                let delay = backoff_delay(attempts, policy.base, policy.max_delay);
                 // 退避睡眠先落（调度好的重试不因遥测失败/阻塞被跳过），诊断在其后：
                 // 遥测耗时落在睡眠之外，不被当作退避等待（issue#204）。
-                sleeper.sleep((policy.jitter)(delay));
+                sleeper.sleep(sleep_for);
                 // 原 `skeleton::backoff` 的计算入参事件在这里补齐（issue#202：纯算术件不发事件，
                 // 观测面移到调用点；base/max/backoff 三者同处一条事件）。
                 embed_event!(warn, target: "skeleton::retry::verdict", attempt = attempts, decision = "retry", base_ms = telemetry_ms(policy.base), max_ms = telemetry_ms(policy.max_delay), backoff_ms = telemetry_ms(delay));
@@ -561,11 +576,23 @@ where
                     embed_event!(info, target: "skeleton::retry::verdict", attempt = attempts, decision = "stop_non_retryable");
                     return Err(err);
                 }
+                let delay = backoff_delay(attempts, policy.base, policy.max_delay);
+                // 抖动只采样一次：预算投影与实际睡眠必须同值（full_jitter 每次采样
+                // 不同，采样两次会把「投影未越线」与「实际睡过头」错开）。
+                let sleep_for = (policy.jitter)(delay);
+                // 预算闸（#251：重试永不越过 deadline，与同步面逐字同）：已超预算
+                // 立即停；未超但「已耗时 + 即将睡眠」会越过预算 ⇒ 同样停——不白
+                // await 一觉，也绝不让 op 在预算 deadline 之后开跑。
                 if let Some(budget) = policy.budget {
                     let elapsed = Instant::now()
                         .checked_duration_since(start)
                         .expect("单调钟上 start 恒不晚于 now（std Instant 单调契约）");
-                    if elapsed >= budget {
+                    let stop = match elapsed.checked_add(sleep_for) {
+                        // 溢出 = 必然越线（fail-closed 侧：停）。
+                        None => true,
+                        Some(projected) => projected >= budget,
+                    };
+                    if stop {
                         let err = RetryError::OutOfBudget {
                             attempts,
                             last: e,
@@ -575,11 +602,10 @@ where
                         return Err(err);
                     }
                 }
-                let delay = backoff_delay(attempts, policy.base, policy.max_delay);
                 // 取消安全锚点：sleep 内联 await，不 spawn 不装箱——外层
                 // future drop 即连带 drop 在途 sleep future，全停。
                 // 睡眠先于诊断：调度好的重试不因遥测失败/阻塞被跳过（issue#204）。
-                sleep.sleep((policy.jitter)(delay)).await;
+                sleep.sleep(sleep_for).await;
                 // 原 `skeleton::backoff` 的计算入参事件在这里补齐（issue#202：纯算术件不发事件，
                 // 观测面移到调用点；base/max/backoff 三者同处一条事件）。
                 embed_event!(warn, target: "skeleton::retry::verdict", attempt = attempts, decision = "retry", base_ms = telemetry_ms(policy.base), max_ms = telemetry_ms(policy.max_delay), backoff_ms = telemetry_ms(delay));

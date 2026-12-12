@@ -992,8 +992,8 @@ fn retry_stop_verdicts_are_info() {
         &["attempt=2", "decision=stop_max_attempts"],
     );
 
-    // 预算耗尽：带 elapsed 字段（退避线性 100+200=300ms 越过 150ms 预算，
-    // 第 3 次失败后停）。
+    // 预算耗尽：带 elapsed 字段（#251 投影：t=100 时「100+200 ≥ 150」⇒ 第 2 次
+    // 失败后停，不睡越线的一觉；elapsed=停判时刻实测，恒 ≤ budget）。
     let policy3 = RetryPolicy::new(10, Duration::from_millis(100), Duration::from_secs(10))
         .with_budget(Duration::from_millis(150))
         .with_jitter(|d| d); // bd 514 授权边界：恒等源保 elapsed_ms 确定断言
@@ -1002,7 +1002,7 @@ fn retry_stop_verdicts_are_info() {
     cap.assert_event(
         "skeleton::retry::verdict",
         Level::INFO,
-        &["decision=stop_out_of_budget", "elapsed_ms=300"],
+        &["decision=stop_out_of_budget", "elapsed_ms=100"],
     );
 }
 

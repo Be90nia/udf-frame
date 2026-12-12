@@ -2,8 +2,8 @@
 //!
 //! 契约（#71 `## Proposed design`）：共享面（`SyncLruCache`/`SyncTtlCache`）
 //! 的临界区内**只做簿记与所有权转移**——被覆盖/被淘汰/被过期回收/被摘除的
-//! **键（map 侧键副本 + arena 侧槽键）与值**的所有权保留到**解锁之后**才
-//! 析构（map 侧键用 `HashMap::remove_entry` 取回，不在锁内析构）。
+//! **键与值**的所有权保留到**解锁之后**才析构。#251 预哈希索引后 map 不再存
+//! 键副本 ⇒ 每键单所有权（arena 侧槽键），退休批只剩 arena 键与值。
 //!
 //! 断言口径（禁 sleep）：
 //! - **重入不死锁**：析构内回调 cache（`len()`）必须正常返回——锁内析构 =
@@ -11,12 +11,11 @@
 //!   （不挂死 CI）。
 //! - **锁确已释放**：析构进行中旁线程能取到同一把锁（确定性握手：析构方报
 //!   「我进了析构」→ 旁线程取锁 → 取到即证明临界区已释放）。
-//! - **恰好一次**：每份所有权（map 键副本 / arena 键 / 值）各析构一次——
+//! - **恰好一次**：每份所有权（arena 键 / 值 / 未采用的传入键）各析构一次——
 //!   计数精确值钉死泄漏与双析构。
 //!
-//! 已知缺口（#71 只覆盖析构面，另票跟踪）：`LruCore::insert` 的 `k.clone()`
-//! （map 侧键副本的**克隆**）仍在锁内执行——`K::clone` 是用户代码，重入同样会
-//! 自锁死。本文件不覆盖该面。
+//! 历史注：#80 曾把 map 侧键副本的 `K::clone` 移出锁；#251 索引化后克隆路径
+//! 结构性消失（见 cache_clone_outside_lock.rs），本文件只覆盖析构面。
 
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -99,7 +98,8 @@ impl Drop for KeyProbe {
 /// 析构握手闭包：进入析构时报信 + 等旁线程确认它取到了 cache 锁。
 ///
 /// 旁线程能在**析构进行中**取到同一把锁 ⇒ 临界区已释放（锁外析构）。
-/// 只跑一次（一个条目的键有两份所有权，第二份直接跳过，避免二次等待）。
+/// 只跑一次（once 守卫沿用 #251 前的两份所有权形态；现每键单所有权，
+/// 守卫仍保证多次析构回调不重复等待）。
 fn handshake_on_drop(
     exited: Arc<AtomicBool>,
     tx: Sender<()>,
@@ -207,7 +207,7 @@ fn removed_value_drop_reentering_cache_does_not_deadlock() {
 
 // ═══ SyncLruCache：键侧析构 ═══
 
-/// 容量淘汰：被逐键的析构重入 cache 不得死锁（键有两份所有权：map 副本 + arena 键）。
+/// 容量淘汰：被逐键的析构重入 cache 不得死锁（#251：键单份所有权）。
 #[test]
 fn evicted_key_drop_reentering_cache_does_not_deadlock() {
     let cache = Arc::new(SyncLruCache::new(1));
@@ -231,7 +231,7 @@ fn evicted_key_drop_reentering_cache_does_not_deadlock() {
     );
 }
 
-/// 摘除：键的两份所有权析构重入 cache 不得死锁。
+/// 摘除：键的析构重入 cache 不得死锁（#251：键单份所有权）。
 #[test]
 fn removed_key_drop_reentering_cache_does_not_deadlock() {
     let cache = Arc::new(SyncLruCache::new(4));
@@ -405,7 +405,7 @@ fn ttl_purge_expired_drops_key_outside_lock() {
 
 // ═══ 恰好一次：每份所有权各析构一次（钉死泄漏与双析构） ═══
 
-/// 淘汰/摘除/覆盖三路的析构计数：map 键副本 + arena 键各一次，值一次。
+/// 淘汰/摘除/覆盖三路的析构计数（#251 起 map 无键副本：每键单所有权）。
 #[test]
 fn retired_entries_are_destroyed_exactly_once() {
     let key_drops = Arc::new(AtomicUsize::new(0));
@@ -425,7 +425,7 @@ fn retired_entries_are_destroyed_exactly_once() {
         assert_eq!(key_drops.load(Ordering::SeqCst), 0, "插入不析构");
         assert_eq!(value_drops.load(Ordering::SeqCst), 0, "插入不析构");
 
-        // 满插 ⇒ 淘汰：键两份所有权（map 副本 + arena 键）+ 值各析构一次。
+        // 满插 ⇒ 淘汰：键单份所有权（#251：map 无键副本）+ 值各析构一次。
         // 新条目挂「计数值」——下一步覆盖它即验证覆盖路径的析构计数。
         let vd2 = value_drops.clone();
         cache.insert(
@@ -436,19 +436,24 @@ fn retired_entries_are_destroyed_exactly_once() {
         );
         assert_eq!(
             key_drops.load(Ordering::SeqCst),
-            2,
-            "被淘汰键的两份所有权各析构一次（map 副本 + arena 键）"
+            1,
+            "被淘汰键的单份所有权析构一次（#251：map 无键副本）"
         );
         assert_eq!(value_drops.load(Ordering::SeqCst), 1, "被淘汰值析构一次");
 
-        // 覆盖 ⇒ 旧值析构一次（键不析构：仍在缓存里）。
+        // 覆盖 ⇒ 旧值析构一次（缓存里的键不析构）；未被采用的传入键析构一次
+        //（传入键的 on_drop 为空闭包，不进计数 ⇒ 计数不变）。
         cache.insert(KeyProbe::new(2, || {}), ValueProbe::noop());
         assert_eq!(
             value_drops.load(Ordering::SeqCst),
             2,
             "被覆盖旧值析构一次（累计）"
         );
-        assert_eq!(key_drops.load(Ordering::SeqCst), 2, "覆盖不析构键");
+        assert_eq!(
+            key_drops.load(Ordering::SeqCst),
+            1,
+            "覆盖不析构缓存里的键（计数维持：传入键 on_drop 为空闭包不计数）"
+        );
     }
     // 缓存析构（作用域末）后计数继续增长——本断言只覆盖「退休批」路径。
 }

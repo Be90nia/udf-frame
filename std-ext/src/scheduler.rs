@@ -617,6 +617,16 @@ impl Scheduler {
         self.shared.live.load(AtomicOrd::SeqCst)
     }
 
+    /// 物理堆条目数（**含惰性墓碑**；#251 诊断面）：`heap_len() -
+    /// live_registrations()` = 墓碑 GC 债——阈值清扫（#52：绝对下限
+    /// 16 + 占比 1/4）回收前后的观察口。保留上界的机制与摊还论证见模块头注
+    /// 「惰性墓碑 + 阈值清扫」节：稳态墓碑 ≤ 堆 1/4（每次清扫按真实占比
+    /// 重建）+ 绝对下限 16 + 距上次驱动的取消突发；重建把堆缩到只含
+    /// PENDING 条目，摘除批在状态锁外析构。
+    pub fn heap_len(&self) -> usize {
+        lock(&self.shared.state).heap.len()
+    }
+
     /// 因容量上界被拒的注册次数（issue#58 诊断面；累计；闸关拒发不计入）。
     pub fn rejected_registrations(&self) -> u64 {
         self.shared.rejected.load(AtomicOrd::SeqCst)

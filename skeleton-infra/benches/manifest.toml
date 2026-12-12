@@ -54,13 +54,13 @@ note = "仅 rejection 臂；scheduling/resize/retirement 基准随专项票补"
 
 [domains.scheduler]
 title = "Scheduler register/cancel/tick and worker mode"
-status = "missing"
-note = "scheduler 域随批 5-2 拆至 udf-std-ext，skeleton-infra 无对应 bench 目标；待专项票在 std-ext 建 bench 后回填本表"
+status = "implemented"
+note = "issue 251 补 infra 臂：register_cancel_burst_1k（注册+取消+阈值压实）/fire_burst_1k（注册+全量点火）/enqueue_with_live_worker_1k（活 worker 竞争面）；std-ext 自有 bench 另有 register/cancel/cancel_reclaim/pending_control 1k/10k/100k 档"
 
 [domains.cache]
 title = "Cache hit/miss/insert/eviction/TTL expiry and same-key contention"
-status = "missing"
-note = "cache 域随批 5-2 拆至 udf-std-ext，skeleton-infra 无对应 bench 目标；待专项票补"
+status = "implemented"
+note = "issue 251 补 infra 臂：hit_u32_t1（命中）/insert_evict_t1（满插淘汰）/ttl_hit_t1（TTL 惰性过期）/expensive_key_get_t1+expensive_key_get_t4（昂贵 Hash 键 contention 对比臂）"
 
 [domains.pools]
 title = "ObjectPool/MemoryPool/SizeClassPool acquire/release/resize/shard skew"
@@ -280,23 +280,23 @@ status = "implemented"
 [[benchmarks]]
 id = "scheduler/register_cancel_tick"
 domain = "scheduler"
-criterion = ""
+criterion = "scheduler_register_cancel_tick"
 artifact = "scheduler/register_cancel_tick.json"
-status = "missing"
+status = "implemented"
 
 [[benchmarks]]
 id = "scheduler/worker_mode"
 domain = "scheduler"
-criterion = ""
+criterion = "scheduler_worker_mode"
 artifact = "scheduler/worker_mode.json"
-status = "missing"
+status = "implemented"
 
 [[benchmarks]]
 id = "cache/hit_miss_insert_evict_ttl"
 domain = "cache"
-criterion = ""
+criterion = "cache_hit_miss_insert_evict_ttl"
 artifact = "cache/hit_miss_insert_evict_ttl.json"
-status = "missing"
+status = "implemented"
 
 [[benchmarks]]
 id = "config/merge_load_save"

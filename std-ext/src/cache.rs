@@ -31,11 +31,13 @@
 //! - BTreeMap 键序退化：get=touch 需重组键（recency 进键），同样逃不掉
 //!   `K: Clone` 且 O(log n)——被 arena 严格支配，不取。
 //!
-//! `K: Clone` 的来源：std `HashMap` 键单一所有权（map 与 arena 槽各需一份），
-//! clone 仅发生在 `insert` 写路径一次（moka 同约定）；**单线程面 get 热路径
-//! 零 clone 零分配**（`map.get(&k)` 借用查询 + u32 链操作，读面返 `&V`）。
-//! 共享面读面返 owned ⇒ 读路径有 `V::clone`，且该 clone 在 cache 锁内执行
-//! （见下方「锁边界契约」）。
+//! `K: Clone` bound 的历史来源：std `HashMap` 键单一所有权（map 与 arena 槽各
+//! 需一份）。**#251 预哈希索引后 clone 路径已结构性消失**——索引只存 64 位
+//! 指纹（`HashMap<u64, u32>` + 槽内冲突链，#251），arena 槽持有唯一键所有权，
+//! 任何路径都不再调 `K::clone`（bound 保留：移除属 API 放宽，留待破坏性窗口，
+//! 本 rustdoc 如实声明）。**单线程面 get 热路径零 clone 零分配**；共享面读面
+//! 返 owned ⇒ 读路径有 `V::clone`，且该 clone 在 cache 锁内执行（Arc 化移锁外
+//! 已评估并否决，见下方「锁边界契约」）。
 //!
 //! # 语义拍板
 //!
@@ -50,65 +52,82 @@
 //! | 并发 | 单线程面 [`LruCache`]/[`TtlCache`]（`&mut self`）；共享面
 //!   [`SyncLruCache`]/[`SyncTtlCache`]（内部 `Mutex` 短临界区 + 原子计数，
 //!   poison fail-fast，无后台线程） | 契约收窄 + 并发批（issue#1-3）兑现 |
-//! | 锁边界 | 共享面临界区内**仍跑用户代码**：键的 `Hash`/`Eq`（含借用键
-//!   `Q::Hash`/`Q::Eq`）与读路径的 `V::clone` ⇒ 须**快、不 panic、不得重入
-//!   同一个缓存**；#71 只把**退休值析构**移出锁、#80 只把**插入路径的
-//!   `K::clone`** 移出锁 ⇒ 二者**不**使上述两类变成无锁 | 显式限制文档化
-//!   （issue#82/#83；`HashMap<K,_>` 作权威索引 + 单 mutex 的固有属性，
-//!   真锁外化属架构重设计） |
+//! | 锁边界 | 共享面：键 `Hash` 在**锁外**（#251 预哈希索引：查询指纹在取锁
+//!   前算好；删除路径用槽存指纹，零用户 Hash）；临界区内仍跑的用户代码只剩
+//!   **`Eq`**（指纹命中候选的全键比较）与读路径 **`V::clone`** ⇒ 须**快、
+//!   不 panic、不得重入同一个缓存** | 显式限制文档化（issue#82/#83；Eq 与
+//!   值克隆的锁外化需 Arc 存储/乐观读，均与「remove/pop_lru 移动出 owned V
+//!   且不需 Clone」的公开契约冲突——否决记录见「锁边界契约」节） |
 //!
-//! # 锁边界契约（共享面 = 用户代码**仍在锁内**）
+//! # 锁边界契约（共享面：`Hash` 已出锁，`Eq`/`V::clone` 仍在锁内）
 //!
-//! 共享面用**一把 `Mutex` 串行化全部状态变更** ⇒ 临界区内执行的**用户代码**
-//! 由两类 trait（键/值）与一个注入点（`Clock`）构成。**不是「所有用户代码都在
-//! 锁外」**——#71 只把**退休值析构**移出锁，#80 只把**插入路径的 `K::clone`**
-//! 移出锁，#101 只把**注入 `Clock` 的取样**移出锁；三者都不使 `Hash`/`Eq` 或
-//! 读侧 `Clone` 变成无锁。逐条边界如下（issue#82/#83/#101）。
+//! 共享面用**一把 `Mutex` 串行化全部状态变更**。#251 把**键 `Hash` 全部移出
+//! 锁**（预哈希索引：查询指纹在取锁前由调用方线程算好，`Eq` 只在指纹相等
+//! 的候选上做全键比较；删除路径消费槽存指纹，零用户 Hash、零用户代码）；
+//! 此前 #71 已把**退休值析构**移出锁、#101 已把**注入 `Clock` 的取样**移出
+//! 锁。逐条边界如下（issue#82/#83/#101/#251）。
 //!
-//! ## 键 trait 在锁内（issue#82）
+//! ## 键 `Hash` 在锁外（issue#251 预哈希索引）
 //!
-//! `HashMap<K, u32>` 作权威索引 ⇒ 键哈希/比较在锁内发生。调用点清单：
+//! 索引 = `HashMap<u64, u32>`（指纹 → 槽号头）+ 槽内 `h64`/`h_next` 同指纹
+//! 冲突链。查询流程：**取锁前**用每缓存随机种子的 FNV-1a 64 折叠器算查询
+//! 指纹（用户 `K::Hash`/`Q::Hash` 在调用方栈上执行，多线程天然并行）→ 锁内
+//! 沿冲突链做全键 `Eq` 比较。插入/覆盖/删除：
 //!
-//! - **查表**：`idx_of` → `HashMap::get` —— 覆盖 `get`/`peek`/`contains`/
-//!   `remove`/TTL 过期检查/插入存在性检查；
-//! - **插入**：`LruCore::insert` → `map.get(&k)`（存在性查表）+ `map.insert`
-//!   （建表项的哈希）；
-//! - **删除**：`pop_lru`/`remove`/`retain` → `map.remove(&key)`；
-//! - **扩容/rehash**：`HashMap` 增长时可能在锁内重新哈希既有键。
+//! - **插入/覆盖**：指纹在取锁前算好随值传入；链头插 O(1)；
+//! - **删除**（`remove`/`pop_lru`/`retain`/淘汰/清扫）：消费**槽存指纹**，
+//!   链摘除 O(链长)——链长 = 同指纹的真实碰撞数（诚实声明：恶意同指纹键
+//!   使链退化线性；种子随机化对齐 std `HashMap` 的 HashDoS 姿态，指纹非
+//!   密码学面）；
+//! - **指纹一致性**靠 `Hash`/`Borrow` 契约（`k == q ⇒ hash(k) == hash(q)`，
+//!   与 std `HashMap` 的 `Borrow<Q>` 查表同一保证）；
+//! - 索引 rehash 只搬整数，**零用户代码**。
 //!
-//! ⇒ **键契约**：`K::Hash`、`K::Eq` 与借用键 `Q::Hash`/`Q::Eq`（`Borrow<Q>`
-//! 路径，由调用方控制）**可能在内部 mutex 下执行** ⇒ 必须**快、不 panic、
-//! 不得重入同一个缓存**（重入 = 非重入 mutex 自死锁；panic = 投毒锁，
-//! 后续访问全部 fail-fast）。
+//! ## 键 `Eq` 仍在锁内（issue#82 剩余面）
 //!
-//! ## 读路径 `V::clone` 在锁内（issue#83）
+//! 指纹相等的候选槽上做全键比较：`K::Eq`/`Q::Eq`（`Borrow<Q>` 路径）**在
+//! 内部 mutex 下执行**（每槽一次，命中即停；不同指纹的键零比较）⇒ 必须
+//! **快、不 panic、不得重入同一个缓存**（重入 = 非重入 mutex 自死锁；
+//! panic = 投毒锁，后续访问全部 fail-fast）。
+//!
+//! ## 读路径 `V::clone` 仍在锁内（issue#83；Arc 化否决记录）
 //!
 //! 读族返回 owned 值 ⇒ 克隆在锁内发生。四个调用点：
 //!
-//! - [`SyncLruCache::get`]：`g.get_mut(k).map(|v| v.clone())`；
-//! - [`SyncLruCache::peek`]：`self.lock_core().peek(k).cloned()`；
+//! - [`SyncLruCache::get`]：`get_mut_prehashed(..).map(|v| v.clone())`；
+//! - [`SyncLruCache::peek`]：`peek_prehashed(..)` 后 `.cloned()`；
 //! - [`SyncTtlCache::get`]：过期检查 + LRU touch 之后 `e.value.clone()`；
 //! - [`SyncTtlCache::peek`]：过期检查之后 `e.value.clone()`。
 //!
 //! ⇒ **值契约**：`V::clone` **在内部 mutex 下执行** ⇒ 必须**快、不 panic、
 //! 不得重入同一个缓存**。
 //!
-//! ## 与 #71 / #80 的精确对照（两句并列，勿互相误读）
+//! **「clone outside lock after pinning/Arc storage」否决记录（#251 评估）**：
+//! 槽值改存 `Arc<V>` 后读路径确可出锁克隆，但
+//! [`SyncLruCache::remove`](crate::cache::SyncLruCache::remove)/
+//! [`SyncLruCache::pop_lru`](crate::cache::SyncLruCache::pop_lru)
+//! 的公开契约是「移动出 owned `V`、**不需要 `V: Clone`**」——并发读者持
+//! `Arc` 克隆期间 `try_unwrap` 必失败，无 `V: Clone` 就无法交还值（阻塞/自旋/
+//! 改签名都属破坏契约）。乐观读（世代校验后无锁克隆）同理与该契约冲突。
+//! 故 `V::clone` 保持锁内 + 本显式契约，文档如实不假装已修。
 //!
-//! - #71 移出锁的是**退休值的析构**（`K::drop`/`V::drop`）；
-//! - 读侧 **`Clone` 仍在锁内**（本节）。
+//! ## `K::clone` 路径消失（#251，比 #80 更强）
 //!
-//! #71 与 #80 **都没有**让 `Hash`/`Eq` 或读侧 `Clone` 变成无锁执行。
+//! #80 曾用两阶段插入把 map 侧键副本的 `K::clone` 移出锁；#251 预哈希索引
+//! 后 map 不再存键副本 ⇒ **任何路径都不调 `K::clone`**（插入直接把传入键
+//! 放进 arena 槽）。`K: Clone` bound 保留（移除属 API 放宽，留待破坏性窗口）。
+//! 两阶段插入机制随之删除：共享面 `insert` 回到单临界区（指纹预算 + 锁内
+//! 直插），线性化点不变（临界区内回填后判定通过那一刻）。
 //!
 //! ## 注入 `Clock` 在锁外（issue#101）
 //!
 //! [`SyncTtlCache`] 的全部 `Clock::now_instant` 取样都在 cache mutex **之外**——
-//! 含满插清扫用的时间快照（第二阶段**取锁前**读取，锁内只消费该不可变值）。
+//! 含满插清扫用的时间快照（取锁前读取，锁内只消费该不可变值）。
 //! ⇒ 自定义 `Clock` 可在 `now_instant` 内重入本缓存读面（`len`/`contains`/`get`）
 //! 而不自锁、panic 也不投毒 cache。代价：取样与取锁之间刚过期的条目留到下次
 //! 惰性访问/清扫（惰性 TTL 语义，不为更晚的纳秒快照把注入依赖带进锁内）。
 //!
-//! ⚠️ 与上面两条**分开记**：**`Clock` 在锁外**；键 `Hash`/`Eq` 与读路径
+//! ⚠️ 三类边界**分开记**：**`Clock` 与键 `Hash` 在锁外**；键 `Eq` 与读路径
 //! `V::clone` **仍在锁内**。
 //!
 //! ## 既有 API 属性（未被本契约改动）
@@ -120,8 +139,8 @@
 //!
 //! ## 单线程面区分
 //!
-//! [`LruCache`]/[`TtlCache`] **无共享 mutex** ⇒ 不存在上述锁内用户代码问题；
-//! 但 `Hash`/`Eq` 仍在**调用方栈上同步执行**（调用方自担慢/重入/panic 后果，
+//! [`LruCache`]/[`TtlCache`] **无共享 mutex** ⇒ 不存在锁内用户代码问题；
+//! `Hash`/`Eq` 在**调用方栈上同步执行**（调用方自担慢/重入/panic 后果，
 //! 与锁无关）。
 //!
 //! # Examples
@@ -158,8 +177,8 @@
 //! ```
 
 use std::borrow::Borrow;
-use std::collections::HashMap;
-use std::hash::Hash;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -169,23 +188,88 @@ use skeleton::clock::Clock;
 /// 链尾哨兵：`u32::MAX` 不可能成为槽号（构造期 `cap <= u32::MAX - 1` 断言）。
 const NONE: u32 = u32::MAX;
 
-/// map→live 槽不变量（所有 mutator 共同维护：free 槽不入 map、live 槽键值恒存在）。
-const INV_LIVE: &str = "cache 不变量：map 索引恒指向 live 槽（键值恒存在）";
+/// 索引→live 槽不变量（所有 mutator 共同维护：桶表只指 live 槽、live 槽键值
+/// 恒存在、live 槽必在其指纹所在桶的链上）。
+const INV_LIVE: &str = "cache 不变量：桶表恒指向 live 槽（键值恒存在且在桶链上）";
+
+/// fibonacci 乘数的奇化半值（`0x9E37_79B9_7F4A_7C15 >> 1`）：桶号混淆用。
+const FIBONACCI_HALF: u64 = 0x4F1B_BDCB_D5C3_DA0B;
+
+/// 桶号混淆（fibonacci 乘法 + 高低异或折叠）：把用户指纹映射进 2^n 桶。
+/// FNV-1a 输出的高位弱位面靠折叠补偿；纯整数运算，零用户代码。
+#[inline]
+fn bucket_of(h64: u64, mask: usize) -> usize {
+    let folded = h64 ^ (h64 >> 32);
+    (folded.wrapping_mul(FIBONACCI_HALF) as usize) & mask
+}
+
+/// ≥n 的最小 2 的幂（桶表容量；下限 16 桶）。
+fn next_pow2(n: usize) -> usize {
+    n.checked_next_power_of_two()
+        .map(|cap| cap.max(16))
+        .expect("桶表容量溢出 usize（cap 断言已排除 u32::MAX-1 槽，不可达）")
+}
+
+/// FNV-1a 64 的素数（RFC 9923 同族；与 `hash::stable64` 同一算法族）。
+const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// 每缓存随机种子（#251 预哈希索引）：std `RandomState`（SipHash 随机键）派生，
+/// 跨缓存互异 ⇒ 指纹碰撞面与 std `HashMap` 的随机化姿态同级（非密码学面）。
+/// 种子只进折叠器初值；迭代/清扫/recency 全走 arena 与链，索引序不外泄 ⇒
+/// 种子不可被外部观察。
+fn fresh_seed() -> u64 {
+    RandomState::new().hash_one(0x251_u64)
+}
+
+/// 预哈希指纹器（#251）：把用户 `Hash` 写入的字节流折叠成 64 位指纹
+///（FNV-1a 64，种子作初值）。确定性、零分配、全栈上执行——共享面在**取锁
+/// 前**调用，用户 `K::Hash`/`Q::Hash` 因此不进 cache 临界区。
+struct KeyHasher {
+    state: u64,
+}
+
+impl KeyHasher {
+    #[inline]
+    fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+}
+
+impl Hasher for KeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.state ^= u64::from(b);
+            self.state = self.state.wrapping_mul(FNV64_PRIME);
+        }
+    }
+}
+
+/// 一次性指纹：`seed` 种子 + 用户 `Hash` 折叠（查询/插入共入口，保证同值同
+/// 指纹；`Borrow` 契约下 `K` 与其 `Q` 投影产生同指纹）。
+#[inline]
+fn hash_with_seed<Q: Hash + ?Sized>(seed: u64, key: &Q) -> u64 {
+    let mut h = KeyHasher::new(seed);
+    key.hash(&mut h);
+    h.finish()
+}
 
 /// 退休批（issue#71）：已从 cache 摘除、但**尚未析构**的用户键值所有权。
 ///
 /// 共享面（[`SyncLruCache`]/[`SyncTtlCache`]）的临界区内就**本批退休面**而言只做
 /// 簿记与所有权转移——本批在**解锁之后**才析构：用户 `K::drop`/`V::drop` 不再跑在
-/// cache 锁内（重入析构不再自锁死；析构 panic 也不投毒 cache）。**本条只覆盖
-/// 析构**：临界区内仍跑用户键 trait 与读侧 `V::clone`（见模块文档「锁边界契约」）。
+/// cache 锁内（重入析构不再自锁死；析构 panic 也不投毒 cache）。
 ///
-/// 三件套各自至多一件（单次 mutator 的退休面）：
-/// - `map_key`：map 侧键副本（`HashMap::remove_entry` 取回，未析构）；共享面
-///   插入竞态落败时也含「备好但未被采用」的 map 侧键副本（issue#80）；
-/// - `slot_key`：arena 侧槽键；覆盖路径也含「未被采用」的传入键副本（issue#80）；
+/// 两件各自至多一件（单次 mutator 的退休面；#251 起 map 不再存键副本，
+/// 退休面只有 arena 键与值）：
+/// - `slot_key`：arena 侧槽键；覆盖路径也含「未被采用」的传入键；
 /// - `value`：值（覆盖旧值 / 淘汰值 / 清扫回收值）。
 struct Retired<K, V> {
-    map_key: Option<K>,
     slot_key: Option<K>,
     value: Option<V>,
 }
@@ -194,37 +278,20 @@ impl<K, V> Retired<K, V> {
     /// 空批（本次 mutator 无退休件）。
     const fn empty() -> Self {
         Self {
-            map_key: None,
             slot_key: None,
             value: None,
         }
     }
 
-    /// 退休件析构（共享面在**解锁之后**调用）：顺序固定 = map 键 → arena 键 → 值。
+    /// 退休件析构（共享面在**解锁之后**调用）：顺序固定 = arena 键 → 值。
     ///
-    /// 显式拆走三件套再析构（不靠字段自动 drop 的隐式顺序）：析构顺序写在
+    /// 显式拆走两件套再析构（不靠字段自动 drop 的隐式顺序）：析构顺序写在
     /// 代码里，且「所有权已转移、析构时机由调用方掌控」是本类型的全部语义。
     fn retire(self) {
-        let Self {
-            map_key,
-            slot_key,
-            value,
-        } = self;
-        drop(map_key);
+        let Self { slot_key, value } = self;
         drop(slot_key);
         drop(value);
     }
-}
-
-/// 共享面插入的**阶段 1** 结果（issue#80 两阶段插入）。
-///
-/// - `Replaced`：键已存在 ⇒ 临界区内已完成覆盖（值 + touch，**不 clone**）；
-///   退休批交还调用方在解锁后析构。
-/// - `Absent`：键不存在 ⇒ 调用方**出锁**备 map 侧键副本（锁外 `K::clone`），
-///   再进阶段 2（重取锁 + 重查 = 线性化点）。
-enum InsertPhase1<K, V> {
-    Replaced(Retired<K, V>),
-    Absent(K, V),
 }
 
 /// arena 槽：键值取 `Option` 承载「腾位」（零 unsafe 下键值出槽的占位代价，
@@ -236,13 +303,29 @@ struct Slot<K, V> {
     /// recency 链：prev/next 槽号（`NONE`=边界）。
     prev: u32,
     next: u32,
+    /// 预哈希指纹（#251）：入槽时由调用方算好存住 ⇒ 删除路径（pop_lru/
+    /// remove/retain/淘汰/清扫）零用户 `Hash`；同桶槽经 `h_next` 成链。
+    h64: u64,
+    /// 同桶链的下一槽号（`NONE`=链尾）。链内槽先比槽存 `h64`（整数）再全键
+    /// `Eq`——不同指纹的槽零用户代码、零比较成本。
+    h_next: u32,
 }
 
-/// O(1) LRU 内核（私有）：`HashMap<K, u32>` + arena + 双向链 + free list。
-/// head=最新，tail=最旧；`len` 以 map 为权威（free 槽不入 map）。
+/// O(1) LRU 内核（私有）：预哈希桶表（`Vec<u32>` 开放寻址分桶头，桶 =
+/// fibonacci 混淆(槽存 h64) & mask）+ arena + 双向链 + free list。
+/// head=最新，tail=最旧；`len` 以槽账为权威（live = slots - free）。
+/// #251：查询指纹由调用方在锁外（共享面）或栈上（单线程面）算好传入；
+/// 删除路径消费槽存指纹 ⇒ 内核任何路径零用户 `Hash`、零二次哈希（桶号直接
+/// 由槽存 h64 整数运算得出，无 std HashMap 再哈希层），锁内只剩 `Eq`。
 #[derive(Debug)]
 struct LruCore<K, V> {
-    map: HashMap<K, u32>,
+    /// 桶表：每桶存该桶链的头槽号（`NONE`=空桶）；容量 2 的幂，负载因子
+    /// ≤2（超过即重建，重建只重挂整数头，零用户代码）。
+    buckets: Vec<u32>,
+    /// `buckets.len() - 1`（位与取桶号；buckets 空时无读者——重建先行）。
+    bucket_mask: usize,
+    /// 每缓存随机种子（折叠器初值；`fresh_seed` 派生，不外泄）。
+    seed: u64,
     slots: Vec<Slot<K, V>>,
     free: Vec<u32>,
     head: u32,
@@ -251,7 +334,35 @@ struct LruCore<K, V> {
 }
 
 impl<K: Eq + Hash + Clone, V> LruCore<K, V> {
+    /// live 槽数（slots 账面 - free 池）。
+    fn live_count(&self) -> usize {
+        self.slots.len() - self.free.len()
+    }
+
+    /// 桶表重建/扩容（整数重挂，零用户代码）：容量 = max(16, 2 的幂)，
+    /// 负载因子收敛 ≤2。遍历全部槽账（含 free 槽跳过——`key.is_none()`）。
+    fn rebuild_buckets(&mut self) {
+        let target = next_pow2((self.live_count() + 1) * 2);
+        self.buckets = vec![NONE; target];
+        self.bucket_mask = target - 1;
+        for idx in 0..self.slots.len() {
+            if self.slots[idx].key.is_none() {
+                continue;
+            }
+            let idx32 = idx as u32;
+            let b = bucket_of(self.slots[idx].h64, self.bucket_mask);
+            self.slots[idx32 as usize].h_next = self.buckets[b];
+            self.buckets[b] = idx32;
+        }
+    }
+}
+
+impl<K: Eq + Hash + Clone, V> LruCore<K, V> {
     fn new(cap: usize) -> Self {
+        Self::with_seed(cap, fresh_seed())
+    }
+
+    fn with_seed(cap: usize, seed: u64) -> Self {
         assert!(
             cap > 0 && cap <= (u32::MAX - 1) as usize,
             "cache::new: cap 必须 >0 且 <= u32::MAX-1（槽号 u32 哨兵 NONE=u32::MAX）"
@@ -261,7 +372,9 @@ impl<K: Eq + Hash + Clone, V> LruCore<K, V> {
         // 与实际条目数无关（`LruCache::new(65535)` 实测 7.63 MB 构造即驻留）。
         // 惰性增长：只在真正插入时按几何扩容，满载后仍收敛到同一上界。
         Self {
-            map: HashMap::new(),
+            buckets: Vec::new(),
+            bucket_mask: 0,
+            seed,
             slots: Vec::new(),
             free: Vec::new(),
             head: NONE,
@@ -271,21 +384,72 @@ impl<K: Eq + Hash + Clone, V> LruCore<K, V> {
     }
 
     fn len(&self) -> usize {
-        self.map.len()
+        self.live_count()
     }
 
     fn capacity(&self) -> usize {
         self.cap
     }
 
-    /// 键→槽号（只读查找，不 touch、不分配；`K: Borrow<Q>` 让 `String` 键可用
-    /// `&str` 直查，零分配）。
-    fn idx_of<Q>(&self, k: &Q) -> Option<u32>
+    /// 键→指纹（用户 `Hash` 在调用方上下文执行：共享面取锁前、单线程面栈上；
+    /// 只读、不分配）。
+    #[inline]
+    fn hash_query<Q>(&self, k: &Q) -> u64
+    where
+        Q: Hash + ?Sized,
+    {
+        hash_with_seed(self.seed, k)
+    }
+
+    /// 指纹→槽号（桶链内先比槽存指纹再全键比较；`Q::Eq` 是锁内剩余的用户
+    /// 代码，显式契约；不同指纹的槽零用户代码零比较）。
+    fn lookup<Q>(&self, h64: u64, q: &Q) -> Option<u32>
     where
         K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
+        Q: Eq + ?Sized,
     {
-        self.map.get(k).copied()
+        // 空桶表（首次插入前的冷态）零读者：直接 miss——重建闸在 insert_new。
+        if self.buckets.is_empty() {
+            return None;
+        }
+        let mut cur = self.buckets[bucket_of(h64, self.bucket_mask)];
+        while cur != NONE {
+            let s = &self.slots[cur as usize];
+            if s.h64 == h64 && s.key.as_ref().expect(INV_LIVE).borrow() == q {
+                return Some(cur);
+            }
+            cur = s.h_next;
+        }
+        None
+    }
+
+    /// 链头插（新槽挂到其指纹所在桶的链头；扩容判定归
+    /// [`Self::rebuild_buckets`]，由 `insert_new` 在链接前调用）。
+    fn index_link(&mut self, h64: u64, idx: u32) {
+        let b = bucket_of(h64, self.bucket_mask);
+        self.slots[idx as usize].h_next = self.buckets[b];
+        self.buckets[b] = idx;
+    }
+
+    /// 链摘除（消费槽存指纹定位；O(桶链长)，期望 O(1+负载)）。
+    fn index_unlink(&mut self, idx: u32) {
+        let h64 = self.slots[idx as usize].h64;
+        let b = bucket_of(h64, self.bucket_mask);
+        let mut cur = self.buckets[b];
+        if cur == idx {
+            self.buckets[b] = self.slots[idx as usize].h_next;
+        } else {
+            loop {
+                let next = self.slots[cur as usize].h_next;
+                debug_assert_ne!(next, NONE, "桶链断裂：待摘槽必在链上");
+                if next == idx {
+                    self.slots[cur as usize].h_next = self.slots[idx as usize].h_next;
+                    break;
+                }
+                cur = next;
+            }
+        }
+        self.slots[idx as usize].h_next = NONE;
     }
 
     /// 链摘除（prev/next 复位 NONE；head/tail 边界同步）。
@@ -331,10 +495,8 @@ impl<K: Eq + Hash + Clone, V> LruCore<K, V> {
         }
     }
 
-    /// 逐 LRU 尾（最旧）：返回 (键, 值)；空链 `None`。map 条目同步清除。
-    ///
-    /// map 侧键副本用 `remove_entry` **取回**（不析构）——map 键与 arena 键是
-    /// 两份所有权，map 那份进退休批（共享面解锁后才析构，issue#71）。
+    /// 逐 LRU 尾（最旧）：返回 (键, 值)；空链 `None`。索引条目同步清除
+    ///（消费槽存指纹，零用户 `Hash`——#251）。
     fn pop_lru(&mut self) -> (Option<(K, V)>, Retired<K, V>) {
         let idx = self.tail;
         if idx == NONE {
@@ -348,12 +510,11 @@ impl<K: Eq + Hash + Clone, V> LruCore<K, V> {
                 slot.value.take().expect(INV_LIVE),
             )
         };
-        let map_key = self.map.remove_entry::<K>(&key).map(|(mk, _)| mk);
+        self.index_unlink(idx);
         self.free.push(idx);
         (
             Some((key, value)),
             Retired {
-                map_key,
                 slot_key: None,
                 value: None,
             },
@@ -375,41 +536,43 @@ impl<K: Eq + Hash + Clone, V> LruCore<K, V> {
     }
 
     /// 存在即覆盖（更新值 + touch；len 不变、不触发淘汰）；**不存在则原样退回**
-    /// `(键, 值)` 交还调用方。
+    /// `(指纹, 键, 值)` 交还调用方。
     ///
-    /// 退回而非就地处理：共享面需在**出锁**状态下备 map 侧键副本（issue#80：
-    /// 用户 `K::clone` 不得在 cache 锁内跑）。键与值在临界区内不得析构 ⇒
-    /// 不存在时所有权原样退回（调用方仍握有它们）。
-    fn overwrite_if_present(&mut self, k: K, v: V) -> Result<Retired<K, V>, (K, V)> {
-        let idx = self.map.get(&k).copied();
+    /// 存在性判定走预哈希指纹 + 链上 `K::Eq`（传入键的 `K::Hash` 由调用方在
+    /// 本方法之前完成——#251：内核路径零用户 `Hash`）。覆盖路径**不调
+    /// `K::clone`**（#251 起任何路径都不 clone）。
+    fn overwrite_if_present(&mut self, h64: u64, k: K, v: V) -> Result<Retired<K, V>, (u64, K, V)> {
+        let idx = self.lookup(h64, &k);
         match idx {
             Some(idx) => {
                 let old = self.slots[idx as usize].value.replace(v);
                 self.move_to_front(idx);
                 Ok(Retired {
-                    map_key: None,
                     // 传入键未被采用（缓存里存的是旧键）⇒ 退休（解锁后析构）。
                     slot_key: Some(k),
                     value: old,
                 })
             }
-            None => Err((k, v)),
+            None => Err((h64, k, v)),
         }
     }
 
-    /// 新键插入（map 侧键副本**已备好** ⇒ 锁内不调 `K::clone`）。
+    /// 新键插入（指纹已由调用方算好传入 ⇒ 内核零用户 `Hash`，#251）。
     ///
-    /// 容量淘汰 → 取槽 → map 侧用备好的键副本 → 挂链。退休批（被逐键值）
-    /// 交还调用方在解锁后析构（issue#71）。
-    fn insert_new(&mut self, k: K, map_key: K, v: V) -> (bool, Retired<K, V>) {
+    /// 容量淘汰 → 取槽（存指纹）→ 索引链头插 → 挂 recency 链。退休批（被逐
+    /// 键值）交还调用方在解锁后析构（issue#71）。
+    fn insert_new(&mut self, h64: u64, k: K, v: V) -> (bool, Retired<K, V>) {
         let mut evicted = false;
         let mut retired = Retired::empty();
-        if self.map.len() >= self.cap {
+        if self.live_count() >= self.cap {
             retired = self.evict_tail();
             evicted = true;
         }
         let idx = match self.free.pop() {
-            Some(i) => i,
+            Some(i) => {
+                self.slots[i as usize].h64 = h64;
+                i
+            }
             None => {
                 let i = self.slots.len();
                 assert!(
@@ -421,11 +584,18 @@ impl<K: Eq + Hash + Clone, V> LruCore<K, V> {
                     value: None,
                     prev: NONE,
                     next: NONE,
+                    h64,
+                    h_next: NONE,
                 });
                 i as u32
             }
         };
-        self.map.insert(map_key, idx);
+        // 桶表容量闸：负载因子收敛 ≤2（重建 = 整数重挂，零用户代码——
+        // 新键扩容路径才触发，稳态 get/覆盖插入零重建零分配）。
+        if (self.live_count() + 1) * 2 > self.buckets.len() {
+            self.rebuild_buckets();
+        }
+        self.index_link(h64, idx);
         let slot = &mut self.slots[idx as usize];
         slot.key = Some(k);
         slot.value = Some(v);
@@ -433,78 +603,55 @@ impl<K: Eq + Hash + Clone, V> LruCore<K, V> {
         (evicted, retired)
     }
 
-    /// 插入/覆盖（map 侧键副本**已备好** ⇒ **锁内永不调 `K::clone`**，issue#80）。
+    /// 插入/覆盖（**任何路径不调 `K::clone`**——#251 预哈希索引后 map 无键
+    /// 副本；`K::Hash` 由调用方在临界区外完成后随键传入）。
     ///
-    /// 键已存在（竞态：另一线程在阶段 1 与阶段 2 之间插入了它）⇒ 走普通覆盖
-    /// 路径；**未被采用**的传入键与备好的键副本都进退休批（解锁后析构，
-    /// issue#71）。键不存在 ⇒ 新键插入（[`Self::insert_new`]）。
-    fn insert_with_map_key(&mut self, k: K, map_key: K, v: V) -> (bool, Retired<K, V>) {
-        match self.overwrite_if_present(k, v) {
-            Ok(mut retired) => {
-                // 备好的键副本未被采用（键已被他人插入）⇒ 一并退休（解锁后析构）。
-                retired.map_key = Some(map_key);
-                (false, retired)
-            }
-            Err((k, v)) => self.insert_new(k, map_key, v),
+    /// 键已存在 ⇒ 覆盖（传入键作为「未被采用」进退休批，解锁后析构）；不
+    /// 存在 ⇒ 新键插入（[`Self::insert_new`]）。
+    fn insert(&mut self, h64: u64, k: K, v: V) -> (bool, Retired<K, V>) {
+        match self.overwrite_if_present(h64, k, v) {
+            Ok(retired) => (false, retired),
+            Err((h64, k, v)) => self.insert_new(h64, k, v),
         }
     }
 
-    /// 不 touch 读（只读借用面）。
-    fn peek(&self, k: &K) -> Option<&V> {
-        let idx = self.idx_of(k)?;
+    /// 不 touch 读（只读借用面；指纹已算好，#251）。
+    fn peek_prehashed(&self, h64: u64, k: &K) -> Option<&V> {
+        let idx = self.lookup(h64, k)?;
         self.slots[idx as usize].value.as_ref()
     }
 
-    /// 不 touch 写值面（「更新值不刷新 recency」语义的唯一入口）。
-    fn peek_mut<Q>(&mut self, k: &Q) -> Option<&mut V>
+    /// 不 touch 写值面（「更新值不刷新 recency」语义的唯一入口；指纹已算好）。
+    fn peek_mut_prehashed<Q>(&mut self, h64: u64, k: &Q) -> Option<&mut V>
     where
         K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
+        Q: Eq + ?Sized,
     {
-        let idx = self.idx_of(k)?;
+        let idx = self.lookup(h64, k)?;
         self.slots[idx as usize].value.as_mut()
     }
 
-    /// touch 读 + 可变面（get=touch 语义的本体）。
-    fn get_mut<Q>(&mut self, k: &Q) -> Option<&mut V>
+    /// touch 读 + 可变面（get=touch 语义的本体；指纹已算好）。
+    fn get_mut_prehashed<Q>(&mut self, h64: u64, k: &Q) -> Option<&mut V>
     where
         K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
+        Q: Eq + ?Sized,
     {
-        let idx = self.idx_of(k)?;
+        let idx = self.lookup(h64, k)?;
         self.move_to_front(idx);
         self.slots[idx as usize].value.as_mut()
     }
 
-    /// 插入/覆盖：已存在=更新值+touch（len 不变，不触发淘汰——BoundedRegistry
-    /// 同款语义）；新键满=先逐 LRU 尾再插。返回 (是否容量淘汰, 退休批)。
+    /// 摘除（返回值；不判过期不 touch——物理面；指纹已算好，零用户 `Hash`）。
     ///
-    /// 退休批（覆盖旧值 / 淘汰键值）**不在本方法内析构**——共享面解锁后才析构
-    /// （issue#71）。
-    ///
-    /// 覆盖路径**不调 `K::clone`**（现有可观察语义）；新键才 clone 一份 map 侧
-    /// 键副本（单线程面无共享锁 ⇒ clone 不在临界区内；共享面走
-    /// [`Self::insert_with_map_key`]——锁内永不 clone，issue#80）。
-    fn insert(&mut self, k: K, v: V) -> (bool, Retired<K, V>) {
-        match self.overwrite_if_present(k, v) {
-            Ok(retired) => (false, retired),
-            Err((k, v)) => {
-                let map_key = k.clone();
-                self.insert_new(k, map_key, v)
-            }
-        }
-    }
-
-    /// 摘除（返回值；不判过期不 touch——物理面）。
-    ///
-    /// 返回 (值, 退休批)：键的两份所有权（arena 键 + map 键副本）进退休批，
-    /// 值交还调用方。
-    fn remove<Q>(&mut self, k: &Q) -> (Option<V>, Retired<K, V>)
+    /// 返回 (值, 退休批)：arena 键进退休批，值交还调用方（#251：map 无键副本，
+    /// 每键单所有权）。
+    fn remove_prehashed<Q>(&mut self, h64: u64, k: &Q) -> (Option<V>, Retired<K, V>)
     where
         K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
+        Q: Eq + ?Sized,
     {
-        let Some(idx) = self.idx_of(k) else {
+        let Some(idx) = self.lookup(h64, k) else {
             return (None, Retired::empty());
         };
         self.unlink(idx);
@@ -515,12 +662,11 @@ impl<K: Eq + Hash + Clone, V> LruCore<K, V> {
                 slot.value.take().expect(INV_LIVE),
             )
         };
-        let map_key = self.map.remove_entry::<K>(&key).map(|(mk, _)| mk);
+        self.index_unlink(idx);
         self.free.push(idx);
         (
             Some(value),
             Retired {
-                map_key,
                 slot_key: Some(key),
                 value: None,
             },
@@ -553,11 +699,10 @@ impl<K: Eq + Hash + Clone, V> LruCore<K, V> {
                         slot.value.take().expect(INV_LIVE),
                     )
                 };
-                let map_key = self.map.remove_entry::<K>(&key).map(|(mk, _)| mk);
+                self.index_unlink(idx32);
                 self.free.push(idx32);
                 purged += 1;
                 retired.push(Retired {
-                    map_key,
                     slot_key: Some(key),
                     value: Some(value),
                 });
@@ -611,8 +756,12 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
 
     /// 插入/覆盖。已存在键=更新值+touch（len 不变，不触发淘汰）；
     /// 新键满=先逐 LRU 尾再插（被逐者静默丢弃，需要看见用 [`Self::pop_lru`]）。
+    ///
+    /// 任何路径不调 `K::clone`（#251 预哈希索引：`K::Hash` 在调用方栈上，
+    /// arena 槽持唯一键所有权）。
     pub fn insert(&mut self, k: K, v: V) {
-        let (evicted, retired) = self.core.insert(k, v);
+        let h64 = self.core.hash_query(&k);
+        let (evicted, retired) = self.core.insert(h64, k, v);
         retired.retire();
         if evicted {
             embed_event!(
@@ -629,31 +778,36 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     /// [`Self::peek`]。
     #[must_use]
     pub fn get(&mut self, k: &K) -> Option<&V> {
-        self.core.get_mut(k).map(|v| &*v)
+        let h64 = self.core.hash_query(k);
+        self.core.get_mut_prehashed(h64, k).map(|v| &*v)
     }
 
     /// 读（不 touch，只读借用）。判定「在不在、值多少」而不扰动淘汰序。
     #[must_use]
     pub fn peek(&self, k: &K) -> Option<&V> {
-        self.core.peek(k)
+        let h64 = self.core.hash_query(k);
+        self.core.peek_prehashed(h64, k)
     }
 
     /// 可变读（**不 touch**：更新值不刷新 recency——该语义的显式面）。
     #[must_use]
     pub fn peek_mut(&mut self, k: &K) -> Option<&mut V> {
-        self.core.peek_mut(k)
+        let h64 = self.core.hash_query(k);
+        self.core.peek_mut_prehashed(h64, k)
     }
 
     /// 物理存在判定（不 touch）。
     #[must_use]
     pub fn contains(&self, k: &K) -> bool {
-        self.core.idx_of(k).is_some()
+        let h64 = self.core.hash_query(k);
+        self.core.lookup(h64, k).is_some()
     }
 
     /// 摘除并返回值。
     #[must_use]
     pub fn remove(&mut self, k: &K) -> Option<V> {
-        let (value, retired) = self.core.remove(k);
+        let h64 = self.core.hash_query(k);
+        let (value, retired) = self.core.remove_prehashed(h64, k);
         retired.retire();
         value
     }
@@ -765,9 +919,10 @@ impl<K: Eq + Hash + Clone, V> TtlCache<K, V> {
         let expires = now.checked_add(ttl).expect(
             "TtlCache::insert: now + ttl 溢出 Instant 表示范围（fail-closed，clock armor 同款）",
         );
+        let h64 = self.core.hash_query(&k);
         let mut purged = 0usize;
         let mut evicted = false;
-        if self.core.idx_of(&k).is_none() && self.core.len() >= self.core.capacity() {
+        if self.core.lookup(h64, &k).is_none() && self.core.len() >= self.core.capacity() {
             // 双界拍板：先过期先淘汰（单次 now 快照判定，确定性），仍满再逐 LRU 尾。
             let now = self.clock.now_instant();
             let (count, purge_retired) = self.core.retain(|_, e| e.expires > now);
@@ -781,7 +936,7 @@ impl<K: Eq + Hash + Clone, V> TtlCache<K, V> {
             }
             drop(purge_retired);
         }
-        let (_, retired) = self.core.insert(k, TtlEntry { expires, value: v });
+        let (_, retired) = self.core.insert(h64, k, TtlEntry { expires, value: v });
         retired.retire();
         // 埋点在**收尾提交之后**（issue#203）：诊断 panic/阻塞不得切断一次插入的
         // 中间提交（旧值已逐、新值未插）。零僵尸路径由容量淘汰事件承载。
@@ -811,7 +966,8 @@ impl<K: Eq + Hash + Clone, V> TtlCache<K, V> {
         if self.expire_if_due(k, now) {
             return None;
         }
-        self.core.get_mut(k).map(|e| &e.value)
+        let h64 = self.core.hash_query(k);
+        self.core.get_mut_prehashed(h64, k).map(|e| &e.value)
     }
 
     /// 读（不 touch + 惰性过期；需 `&mut self`：过期回收是突变）。
@@ -821,7 +977,8 @@ impl<K: Eq + Hash + Clone, V> TtlCache<K, V> {
         if self.expire_if_due(k, now) {
             return None;
         }
-        self.core.peek(k).map(|e| &e.value)
+        let h64 = self.core.hash_query(k);
+        self.core.peek_prehashed(h64, k).map(|e| &e.value)
     }
 
     /// 可变读（不 touch + 惰性过期）。
@@ -831,20 +988,23 @@ impl<K: Eq + Hash + Clone, V> TtlCache<K, V> {
         if self.expire_if_due(k, now) {
             return None;
         }
-        self.core.peek_mut(k).map(|e| &mut e.value)
+        let h64 = self.core.hash_query(k);
+        self.core.peek_mut_prehashed(h64, k).map(|e| &mut e.value)
     }
 
     /// 物理存在判定（**含僵尸**：过期未回收条目也算在——不 touch 不判定过期，
-    /// 纯 map 查询）。活性判定走 [`Self::peek`]。
+    /// 纯索引查询）。活性判定走 [`Self::peek`]。
     #[must_use]
     pub fn contains(&self, k: &K) -> bool {
-        self.core.idx_of(k).is_some()
+        let h64 = self.core.hash_query(k);
+        self.core.lookup(h64, k).is_some()
     }
 
     /// 摘除并返回值（物理面：不判过期）。
     #[must_use]
     pub fn remove(&mut self, k: &K) -> Option<V> {
-        let (value, retired) = self.core.remove(k);
+        let h64 = self.core.hash_query(k);
+        let (value, retired) = self.core.remove_prehashed(h64, k);
         retired.retire();
         value.map(|e| e.value)
     }
@@ -905,9 +1065,10 @@ impl<K: Eq + Hash + Clone, V> TtlCache<K, V> {
 
     /// 惰性过期判定：到期则回收+计数，返回是否回收（满插入自动清共用）。
     fn expire_if_due(&mut self, k: &K, now: Instant) -> bool {
-        let due = matches!(self.core.peek_mut(k), Some(e) if e.expires <= now);
+        let h64 = self.core.hash_query(k);
+        let due = matches!(self.core.peek_mut_prehashed(h64, k), Some(e) if e.expires <= now);
         if due {
-            let (value, mut retired) = self.core.remove(k);
+            let (value, mut retired) = self.core.remove_prehashed(h64, k);
             // 值（含用户 V）一并进退休批 ⇒ 析构时机归调用方（issue#71）。
             retired.value = value;
             retired.retire();
@@ -935,37 +1096,34 @@ impl<K: Eq + Hash + Clone, V> TtlCache<K, V> {
 /// - **析构在锁外**（issue#71）：就**退休面**而言临界区内只做簿记与所有权转移
 ///   ——被覆盖/被淘汰/被摘除的键值所有权在**解锁之后**才析构（用户 `K::drop`/
 ///   `V::drop` 可能很慢、可能重入、可能 panic：跑在锁内 = 重入析构自锁死 +
-///   析构 panic 投毒 cache）。**本条只覆盖析构**——锁内仍跑用户键 trait 与读侧
+///   析构 panic 投毒 cache）。**本条只覆盖析构**——锁内仍跑键 `Eq` 与读侧
 ///   `V::clone`（见下节「锁内用户代码契约」）；
 /// - **poison = fail-fast panic 带因**（拍板）：**临界区内的内部簿记** panic
 ///   （不变量破坏）后 LRU 链可能已破，`into_inner` 静默续跑 = 破链读写放大，禁
 ///   （与 logx 的 `into_inner` 先例区分——cache 不变量耦合度高）；用户析构 panic
 ///   发生在解锁之后 ⇒ **不投毒**（用户代码的锅不牵连 cache 不变量）。
 ///
-/// # 锁内用户代码契约（issue#82/#83）
+/// # 锁内用户代码契约（issue#82/#83/#251）
 ///
-/// 上述「析构在锁外」「`K::clone` 在锁外」**只覆盖那两条边界**——共享面仍有
-/// 用户代码跑在内部 mutex 下：
+/// #251 预哈希索引把**键 `Hash` 全部移出锁**（查询指纹在取锁前算好；删除
+/// 路径消费槽存指纹，零用户 `Hash`），`K::clone` 路径随之消失（map 不再存
+/// 键副本）。共享面仍在内部 mutex 下执行的用户代码只剩两类：
 ///
-/// - **键 trait 在锁内**（issue#82）：`HashMap<K, u32>` 作权威索引 ⇒
-///   `K::Hash`、`K::Eq` 与借用键 `Q::Hash`/`Q::Eq`（`Borrow<Q>` 路径）**可能
-///   在内部 mutex 下执行**（查表 `idx_of`→`HashMap::get`、插入 `map.get`/
-///   `map.insert`、删除 `map.remove`、`HashMap` 扩容/rehash）⇒ 键实现必须
-///   **快、不 panic、不得重入同一个缓存**（重入 = 非重入 mutex 自死锁；panic
-///   = 投毒锁 ⇒ 后续访问全部 fail-fast）。
-/// - **读路径 `V::clone` 在锁内**（issue#83）：[`Self::get`]（`g.get_mut(k)
-///   .map(|v| v.clone())`）与 [`Self::peek`]（`self.lock_core().peek(k)
-///   .cloned()`）返 owned 值 ⇒ `V::clone` **在内部 mutex 下执行** ⇒ 值实现
-///   必须**快、不 panic、不得重入同一个缓存**。
-/// - **与 #71 的精确对照**（两句并列，勿互相误读）：#71 移出锁的是**退休值的
-///   析构**；读侧 **`Clone` 仍在锁内**。#71/#80 **都没有**让 `Hash`/`Eq` 或
-///   读侧 `Clone` 变成无锁执行。
+/// - **键 `Eq` 在锁内**（issue#82 剩余面）：指纹相等候选槽上的全键比较
+///   `K::Eq`/`Q::Eq`（`Borrow<Q>` 路径）⇒ 必须**快、不 panic、不得重入同一
+///   个缓存**（重入 = 非重入 mutex 自死锁；panic = 投毒锁 ⇒ 后续访问全部
+///   fail-fast）。
+/// - **读路径 `V::clone` 在锁内**（issue#83）：[`Self::get`] 与 [`Self::peek`]
+///   返 owned 值 ⇒ `V::clone` **在内部 mutex 下执行** ⇒ 值实现必须**快、
+///   不 panic、不得重入同一个缓存**。Arc 化移锁外已评估并否决（与 remove/
+///   pop_lru「移动出 owned V、不需 Clone」契约冲突，详见模块文档）。
 /// - **遥测不在锁内**（issue#203）：淘汰/过期/purge 事件在**解锁且退休批已
 ///   析构之后**才发（锁内只收集计数与决策布尔）⇒ 订阅者可重入、可 panic、可
-///   阻塞，均不牵连缓存不变量，也不为诊断多跑一次用户 `K::Hash`。
+///   阻塞，均不牵连缓存不变量。
 /// - **既有 API 属性未被改动**：[`Self::remove`]/[`Self::pop_lru`] 仍**移动出
 ///   owned `V`**、**不需要 `V: Clone`**；只有返回 owned 值的 `get`/`peek`
-///   要求 `V: Clone`。
+///   要求 `V: Clone`。`K: Clone` bound 保留（clone 路径已消失；移除属 API
+///   放宽，留待破坏性窗口）。
 ///
 /// 计数：命中（get 触碰命中）/淘汰（满插逐尾）各一个 `AtomicU64` 单点，锁内
 /// 无第二套计数；`Relaxed` 序（诊断面，等价性断言由线程 join 同步保证，见
@@ -979,6 +1137,8 @@ impl<K: Eq + Hash + Clone, V> TtlCache<K, V> {
 ///（dashmap/moka 分面路线），不预造。
 #[derive(Debug)]
 pub struct SyncLruCache<K, V> {
+    /// 指纹种子（与内核同一份，#251）：放锁外供「取锁前算查询指纹」。
+    seed: u64,
     core: Mutex<LruCore<K, V>>,
     hits: AtomicU64,
     evictions: AtomicU64,
@@ -988,8 +1148,10 @@ impl<K: Eq + Hash + Clone, V> SyncLruCache<K, V> {
     /// 构造。`cap == 0` 构造期 panic（同 [`LruCache::new`]）。
     #[must_use]
     pub fn new(cap: usize) -> Self {
+        let seed = fresh_seed();
         Self {
-            core: Mutex::new(LruCore::new(cap)),
+            seed,
+            core: Mutex::new(LruCore::with_seed(cap, seed)),
             hits: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
         }
@@ -1010,41 +1172,18 @@ impl<K: Eq + Hash + Clone, V> SyncLruCache<K, V> {
     /// 临界区内只做簿记与所有权转移：被覆盖/被淘汰的键值所有权在**解锁之后**
     /// 才析构（用户 `K::drop`/`V::drop` 不在 cache 锁内跑，issue#71）。
     ///
-    /// **用户 `K::clone` 在锁外**（issue#80）：两阶段插入——① 持锁查存在，存在
-    /// 即更新值 + touch（**不 clone**，覆盖语义不变）；② 不存在 ⇒ **放锁** →
-    /// clone map 侧键副本（此刻无锁、无任何变更 ⇒ clone panic 不投毒 cache）→
-    /// **重取锁再查**（第二次锁定检查 = 本操作的线性化点）：仍不存在则用备好的
-    /// 键副本插入（锁内不调 `K::clone`）；已存在（竞态）则走普通覆盖路径，
-    /// **未被采用**的候选键在**解锁之后**才析构。
-    ///
-    /// ⚠️ 本条**只覆盖 `K::clone`**：锁内仍会执行键的 `Hash`/`Eq`（查表/建表
-    /// 项/删除/rehash）与读路径的 `V::clone` ⇒ 见类型文档「锁内用户代码契约」
-    /// （issue#82/#83）。
+    /// **单临界区直插（#251）**：`K::Hash` 在取锁前完成（预哈希索引），map 不
+    /// 再存键副本 ⇒ 两阶段插入（issue#80）随之删除——**任何路径不调
+    /// `K::clone`**，插入线性化点 = 临界区内判定通过那一刻。锁内仍会执行键的
+    /// `Eq`（指纹命中候选）与读路径的 `V::clone` ⇒ 见类型文档「锁内用户代码
+    /// 契约」（issue#82/#83）。
     pub fn insert(&self, k: K, v: V) {
-        // 阶段 1：持锁查存在 —— 存在即更新值 + touch（**不 clone**）。
-        let phase1 = {
-            let mut g = self.lock_core();
-            match g.overwrite_if_present(k, v) {
-                Ok(retired) => InsertPhase1::Replaced(retired),
-                Err((k, v)) => InsertPhase1::Absent(k, v),
-            }
-        };
-        let (k, v) = match phase1 {
-            InsertPhase1::Replaced(retired) => {
-                retired.retire();
-                return;
-            }
-            InsertPhase1::Absent(k, v) => (k, v),
-        };
-        // 锁外 clone map 侧键副本：此刻**无 cache 锁持有、未发生任何变更**
-        // ⇒ clone panic 在此展开（不投毒 cache，issue#80）。
-        let map_key = k.clone();
-        // 阶段 2：重取锁 + 重查（**第二次锁定检查 = 线性化点**）⇒ 锁内不调
-        // `K::clone`；竞态落败（键已被他人插入）⇒ 走普通覆盖路径，未被采用的
-        // 候选键**解锁后**才析构（issue#71/#80）。
+        // 用户 `K::Hash` 在**取锁前**执行（调用方线程栈上，多线程天然并行——
+        // #251：昂贵 Hash 不再串行化全体缓存用户）。
+        let h64 = hash_with_seed(self.seed, &k);
         let (evicted, retired) = {
             let mut g = self.lock_core();
-            g.insert_with_map_key(k, map_key, v)
+            g.insert(h64, k, v)
         };
         retired.retire();
         if evicted {
@@ -1064,15 +1203,16 @@ impl<K: Eq + Hash + Clone, V> SyncLruCache<K, V> {
     /// 读（**touch**：命中刷新 recency 并计入 [`Self::hits`]）。返 owned
     ///（引用不可跨锁，moka 同款）；不扰动淘汰序的读面用 [`Self::peek`]。
     ///
-    /// ⚠️ 锁内用户代码（issue#83）：`V::clone`（`g.get_mut(k).map(|v| v.clone())`）
-    /// 与键的 `Hash`/`Eq`（查表）**都在内部 mutex 下执行** ⇒ `V` 与 `K` 的
-    /// 实现必须快、不 panic、不得重入同一个缓存。
+    /// ⚠️ 键 `Hash` 在**锁外**（#251：取锁前算指纹）；锁内用户代码（issue#83）
+    /// 只剩 `V::clone` 与键 `Eq`（指纹命中候选）⇒ `V` 与 `K`/`Q` 的实现必须
+    /// 快、不 panic、不得重入同一个缓存。
     pub fn get(&self, k: &K) -> Option<V>
     where
         V: Clone,
     {
+        let h64 = hash_with_seed(self.seed, k);
         let mut g = self.lock_core();
-        let hit = g.get_mut(k).map(|v| v.clone());
+        let hit = g.get_mut_prehashed(h64, k).map(|v| v.clone());
         if hit.is_some() {
             self.hits.fetch_add(1, Ordering::Relaxed);
         }
@@ -1081,31 +1221,34 @@ impl<K: Eq + Hash + Clone, V> SyncLruCache<K, V> {
 
     /// 读（不 touch、不计数，纯读面）。
     ///
-    /// ⚠️ 锁内用户代码（issue#83）：`V::clone`（`self.lock_core().peek(k)
-    /// .cloned()`）与键的 `Hash`/`Eq`（查表）**都在内部 mutex 下执行** ⇒ `V`
-    /// 与 `K` 的实现必须快、不 panic、不得重入同一个缓存。
+    /// ⚠️ 键 `Hash` 在**锁外**（#251）；锁内用户代码只剩 `V::clone` 与键 `Eq`
+    ///（指纹命中候选）⇒ 必须快、不 panic、不得重入同一个缓存。
     #[must_use]
     pub fn peek(&self, k: &K) -> Option<V>
     where
         V: Clone,
     {
-        self.lock_core().peek(k).cloned()
+        let h64 = hash_with_seed(self.seed, k);
+        self.lock_core().peek_prehashed(h64, k).cloned()
     }
 
     /// 物理存在判定（不 touch）。
     #[must_use]
     pub fn contains(&self, k: &K) -> bool {
-        self.lock_core().idx_of(k).is_some()
+        let h64 = hash_with_seed(self.seed, k);
+        self.lock_core().lookup(h64, k).is_some()
     }
 
     /// 摘除并返回值。
     ///
-    /// 摘除的两份键所有权在**解锁之后**才析构（issue#71）；值交还调用方。
+    /// 摘除的键所有权在**解锁之后**才析构（issue#71）；值交还调用方。键
+    /// `Hash` 在锁外（#251），删除路径消费槽存指纹（零用户 `Hash`）。
     #[must_use]
     pub fn remove(&self, k: &K) -> Option<V> {
+        let h64 = hash_with_seed(self.seed, k);
         let (value, retired) = {
             let mut g = self.lock_core();
-            g.remove(k)
+            g.remove_prehashed(h64, k)
         };
         retired.retire();
         value
@@ -1168,46 +1311,45 @@ impl<K: Eq + Hash + Clone, V> SyncLruCache<K, V> {
 ///
 /// 析构在锁外（issue#71，同 [`SyncLruCache`]）：就**退休面**而言临界区内只做簿记
 /// 与所有权转移，被清扫/被淘汰/被摘除的键值所有权在解锁之后才析构（用户析构
-/// panic 不投毒 cache）。**本条只覆盖析构**——锁内仍跑用户键 trait 与读侧
+/// panic 不投毒 cache）。**本条只覆盖析构**——锁内仍跑键 `Eq` 与读侧
 /// `V::clone`（见下节「锁内用户代码契约」）。
 ///
-/// # 注入 Clock 在锁外（issue#101）
+/// # 注入 Clock 在锁外（issue#101）与键 Hash 在锁外（#251）
 ///
 /// 全部 `Clock::now_instant` 调用都在 cache mutex **之外**取样——含满插清扫
-/// 所用的时间快照（第二阶段取锁**前**读取，锁内只消费该不可变值）。用户
-/// `Clock` 实现因此不会在这把锁下执行 ⇒ 其重入本缓存的读面（`len`/
-/// `contains`/`get`）不自锁、panic 不投毒。三类边界**分开记**，勿互相误读：
+/// 所用的时间快照（取锁**前**读取，锁内只消费该不可变值）；#251 起查询键
+/// 指纹也在取锁前算好（预哈希索引）。用户 `Clock` 实现与键 `Hash` 因此都不
+/// 会在这把锁下执行。三类边界**分开记**，勿互相误读：
 ///
-/// - **`Clock` 在锁外**（本条）：注入时钟实现无需了解本类型的私有锁序；
-/// - **键 `Hash`/`Eq` 仍在锁内**（issue#82）；
-/// - **读路径 `V::clone` 仍在锁内**（issue#83）。
+/// - **`Clock` 与键 `Hash` 在锁外**（本条 + #251）：注入时钟/键哈希实现无需
+///   了解本类型的私有锁序；删除路径消费槽存指纹，零用户 `Hash`；
+/// - **键 `Eq` 仍在锁内**（issue#82 剩余面：指纹相等候选上的全键比较）；
+/// - **读路径 `V::clone` 仍在锁内**（issue#83；Arc 化否决记录见模块文档）。
 ///
-/// # 锁内用户代码契约（issue#82/#83）
+/// # 锁内用户代码契约（issue#82/#83/#251）
 ///
-/// 「析构在锁外」「`K::clone` 在锁外」**只覆盖那两条边界**——共享面仍有用户
-/// 代码跑在内部 mutex 下：
+/// #251 预哈希索引把**键 `Hash` 全部移出锁**、`K::clone` 路径消失（map 不再
+/// 存键副本，两阶段插入随之删除）——共享面仍在内部 mutex 下执行的用户代码：
 ///
-/// - **键 trait 在锁内**（issue#82）：`HashMap<K, u32>` 作权威索引 ⇒
-///   `K::Hash`、`K::Eq` 与借用键 `Q::Hash`/`Q::Eq`（`Borrow<Q>` 路径，由调用方
-///   控制）**可能在内部 mutex 下执行**（查表 `idx_of`→`HashMap::get`、插入
-///   `map.get`/`map.insert`、删除 `map.remove`、`HashMap` 扩容/rehash）⇒ 键实现
-///   必须**快、不 panic、不得重入同一个缓存**（重入 = 非重入 mutex 自死锁；
-///   panic = 投毒锁 ⇒ 后续访问全部 fail-fast）。
+/// - **键 `Eq` 在锁内**（issue#82 剩余面）：指纹相等候选槽上的全键比较
+///   `K::Eq`/`Q::Eq`（`Borrow<Q>` 路径，由调用方控制）⇒ 键实现必须**快、
+///   不 panic、不得重入同一个缓存**（重入 = 非重入 mutex 自死锁；panic =
+///   投毒锁 ⇒ 后续访问全部 fail-fast）。
 /// - **读路径 `V::clone` 在锁内**（issue#83）：[`Self::get`]（过期检查 + LRU
 ///   touch 之后 `e.value.clone()`）与 [`Self::peek`]（过期检查之后
 ///   `e.value.clone()`）返 owned 值 ⇒ `V::clone` **在内部 mutex 下执行** ⇒ 值
 ///   实现必须**快、不 panic、不得重入同一个缓存**。
-/// - **与 #71 的精确对照**（两句并列，勿互相误读）：#71 移出锁的是**退休值的
-///   析构**；读侧 **`Clone` 仍在锁内**。#71/#80 **都没有**让 `Hash`/`Eq` 或
-///   读侧 `Clone` 变成无锁执行。
 /// - **遥测不在锁内**（issue#203）：淘汰/过期/purge 事件在**解锁且退休批已
 ///   析构之后**才发（锁内只收集计数与决策布尔）⇒ 订阅者可重入、可 panic、可
-///   阻塞，均不牵连缓存不变量，也不为诊断多跑一次用户 `K::Hash`。
+///   阻塞，均不牵连缓存不变量。
 /// - **既有 API 属性未被改动**：[`Self::remove`]/[`Self::pop_lru`] 仍**移动出
 ///   owned `V`**、**不需要 `V: Clone`**；只有返回 owned 值的 `get`/`peek`
-///   要求 `V: Clone`。
+///   要求 `V: Clone`。`K: Clone` bound 保留（clone 路径已消失；移除属 API
+///   放宽，留待破坏性窗口）。
 pub struct SyncTtlCache<K, V> {
     clock: Arc<dyn Clock>,
+    /// 指纹种子（与内核同一份，#251）：放锁外供「取锁前算查询指纹」。
+    seed: u64,
     core: Mutex<LruCore<K, TtlEntry<V>>>,
     expired: AtomicU64,
     hits: AtomicU64,
@@ -1240,9 +1382,11 @@ impl<K: Eq + Hash + Clone, V> SyncTtlCache<K, V> {
     /// 测试 [`skeleton::clock::MockClock`]）。`cap == 0` panic。
     #[must_use]
     pub fn new(clock: Arc<dyn Clock>, cap: usize) -> Self {
+        let seed = fresh_seed();
         Self {
             clock,
-            core: Mutex::new(LruCore::new(cap)),
+            seed,
+            core: Mutex::new(LruCore::with_seed(cap, seed)),
             expired: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
@@ -1266,24 +1410,17 @@ impl<K: Eq + Hash + Clone, V> SyncTtlCache<K, V> {
     /// 临界区内只做簿记与所有权转移：被清扫/被淘汰/被覆盖的键值所有权在
     /// **解锁之后**才析构（issue#71）。
     ///
-    /// **用户 `K::clone` 在锁外**（issue#80）：与 [`SyncLruCache::insert`] 同款
-    /// 两阶段插入——① 持锁查存在，存在即更新值 + 重置过期 + touch（**不
-    /// clone**）；② 不存在 ⇒ **放锁** → clone map 侧键副本（此刻无锁、无任何
-    /// 变更 ⇒ clone panic 不投毒 cache）→ **重取锁再查**（第二次锁定检查 =
-    /// 线性化点，且**早于过期清扫/淘汰**：panic 的 clone 不得造成部分清扫/变更）
-    /// → 仍不存在才走「先过期先淘汰」政策并用备好的键副本插入（锁内不调
-    /// `K::clone`）；已存在（竞态）则走普通覆盖路径，未被采用的候选键**解锁
-    /// 之后**才析构。
-    ///
-    /// ⚠️ 本条**只覆盖 `K::clone`**：锁内仍会执行键的 `Hash`/`Eq`（查表/建表
-    /// 项/删除/rehash）与读路径的 `V::clone` ⇒ 见类型文档「锁内用户代码契约」
-    /// （issue#82/#83）。
+    /// **单临界区直插（#251）**：`K::Hash` 在取锁前完成（预哈希索引），map 不
+    /// 再存键副本 ⇒ 两阶段插入（issue#80）随之删除——**任何路径不调
+    /// `K::clone`**；竞态（键在判定后被他人插入）由内核 `insert` 的覆盖路径
+    /// 兜底（未被采用的传入键解锁后析构）。锁内仍会执行键的 `Eq`（指纹命中
+    /// 候选）与读路径的 `V::clone` ⇒ 见类型文档「锁内用户代码契约」。
     ///
     /// **注入 `Clock` 在锁外**（issue#101）：两次取样都在 cache mutex 之外——
-    /// 第一次算 `expires`（阶段 1 取锁前），第二次是满插清扫用的不可变时间
-    /// 快照（阶段 2 取锁**前**读取，锁内不再调 `Clock`）。自定义 `Clock` 因此可
-    /// 在 `now_instant` 内重入本缓存而不自锁、panic 也不投毒；快照 = 阶段 2
-    /// 尝试开始的时刻，取样与拿锁之间刚过期的条目留到下次惰性访问/清扫。
+    /// 第一次算 `expires`，第二次是满插清扫用的不可变时间快照（均在**取锁前**
+    /// 读取，锁内不再调 `Clock`）。自定义 `Clock` 因此可在 `now_instant` 内重入
+    /// 本缓存而不自锁、panic 也不投毒；快照 = 本次插入尝试开始的时刻，取样与
+    /// 拿锁之间刚过期的条目留到下次惰性访问/清扫。
     pub fn insert(&self, k: K, v: V, ttl: Duration) {
         assert!(
             !ttl.is_zero(),
@@ -1293,39 +1430,19 @@ impl<K: Eq + Hash + Clone, V> SyncTtlCache<K, V> {
         let expires = now.checked_add(ttl).expect(
             "TtlCache::insert: now + ttl 溢出 Instant 表示范围（fail-closed，clock armor 同款）",
         );
-        // 阶段 1：持锁查存在 —— 存在即更新值 + 重置过期 + touch（**不 clone**）。
-        let phase1 = {
-            let mut g = self.lock_core();
-            match g.overwrite_if_present(k, TtlEntry { expires, value: v }) {
-                Ok(retired) => InsertPhase1::Replaced(retired),
-                Err((k, entry)) => InsertPhase1::Absent(k, entry),
-            }
-        };
-        let (k, entry) = match phase1 {
-            InsertPhase1::Replaced(retired) => {
-                retired.retire();
-                return;
-            }
-            InsertPhase1::Absent(k, entry) => (k, entry),
-        };
-        // 锁外 clone map 侧键副本：此刻**无 cache 锁持有、未发生任何变更**
-        // ⇒ clone panic 在此展开（不投毒 cache，issue#80）。
-        let map_key = k.clone();
-        // 阶段 2 的时间快照：注入 Clock 在**取锁前**取样（issue#101）——临界区
-        // 内只消费这个不可变值，用户 Clock 实现不得在 cache mutex 下执行（锁内
-        // 重入本缓存会自锁，panic 会投毒）。快照 = 第二阶段尝试开始的时刻：取样
-        // 与拿锁之间刚过期的条目留到下次惰性访问/清扫（惰性 TTL 语义，不为更晚
-        // 的纳秒快照把调用方注入依赖带进锁内）。
+        // 用户 `K::Hash`（#251）与注入 `Clock` 的第二次取样（issue#101）都在
+        // **取锁前**：临界区内只消费不可变值，用户代码不在 cache mutex 下执行
+        //（锁内重入会自锁，panic 会投毒）。快照 = 本次插入尝试开始的时刻：取样
+        // 与拿锁之间刚过期的条目留到下次惰性访问/清扫（惰性 TTL 语义）。
+        let h64 = hash_with_seed(self.seed, &k);
         let purge_now = self.clock.now_instant();
-        // 阶段 2：重取锁 + 重查（**第二次锁定检查 = 线性化点**；重查**早于**
-        // 过期清扫/淘汰 ⇒ panic 的 clone 不会造成部分清扫/变更）。
         let (purge_retired, evict_retired, insert_retired, purged, evicted) = {
             let mut g = self.lock_core();
             let mut purge_retired = Vec::new();
             let mut evict_retired = Retired::empty();
             let mut purged = 0usize;
             let mut evicted = false;
-            if g.idx_of(&k).is_none() && g.len() >= g.capacity() {
+            if g.lookup(h64, &k).is_none() && g.len() >= g.capacity() {
                 // 双界拍板：先过期先淘汰（单次锁外 now 快照判定，确定性），仍满再逐 LRU 尾。
                 let (count, retired) = g.retain(|_, e| e.expires > purge_now);
                 purged = count;
@@ -1338,9 +1455,9 @@ impl<K: Eq + Hash + Clone, V> SyncTtlCache<K, V> {
                     self.evictions.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            // 锁内不调 `K::clone`（备好的键副本直接用）；竞态落败（键已被他人
-            // 插入）⇒ 走普通覆盖路径，未被采用的候选键**解锁后**才析构。
-            let (_, retired) = g.insert_with_map_key(k, map_key, entry);
+            // 竞态落败（键刚被他人插入）⇒ 内核走普通覆盖路径，未被采用的候选
+            // 键**解锁后**才析构。
+            let (_, retired) = g.insert(h64, k, TtlEntry { expires, value: v });
             (purge_retired, evict_retired, retired, purged, evicted)
         };
         drop(purge_retired);
@@ -1374,24 +1491,25 @@ impl<K: Eq + Hash + Clone, V> SyncTtlCache<K, V> {
     ///
     /// 过期回收的键值所有权在**解锁之后**才析构（issue#71）。
     ///
-    /// ⚠️ 锁内用户代码（issue#83）：过期检查 + LRU touch 之后的 `V::clone`
-    /// （`e.value.clone()`）与键的 `Hash`/`Eq`（查表；借用键面由调用方控制
-    /// `Q::Hash`/`Q::Eq`）**都在内部 mutex 下执行** ⇒ `V` 与 `K`/`Q` 的实现
-    /// 必须快、不 panic、不得重入同一个缓存。
+    /// ⚠️ 键 `Hash` 在**锁外**（#251：取锁前算指纹）；锁内用户代码（issue#83）
+    /// 只剩过期检查 + LRU touch 之后的 `V::clone`（`e.value.clone()`）与键
+    /// `Eq`（指纹命中候选；借用键面 `Q::Eq` 由调用方控制）⇒ `V` 与 `K`/`Q` 的
+    /// 实现必须快、不 panic、不得重入同一个缓存。
     pub fn get<Q>(&self, k: &Q) -> Option<V>
     where
         V: Clone,
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
+        let h64 = hash_with_seed(self.seed, k);
         let now = self.clock.now_instant();
         let (hit, retired, due) = {
             let mut g = self.lock_core();
-            let (due, retired) = Self::expire_if_due(&mut g, &self.expired, k, now);
+            let (due, retired) = Self::expire_if_due(&mut g, &self.expired, h64, k, now);
             if due {
                 (None, retired, true)
             } else {
-                let hit = g.get_mut(k).map(|e| e.value.clone());
+                let hit = g.get_mut_prehashed(h64, k).map(|e| e.value.clone());
                 if hit.is_some() {
                     self.hits.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1414,22 +1532,27 @@ impl<K: Eq + Hash + Clone, V> SyncTtlCache<K, V> {
     ///
     /// 过期回收的键值所有权在**解锁之后**才析构（issue#71）。
     ///
-    /// ⚠️ 锁内用户代码（issue#83）：过期检查之后的 `V::clone`（`e.value.clone()`）
-    /// 与键的 `Hash`/`Eq`（查表）**都在内部 mutex 下执行** ⇒ `V` 与 `K` 的实现
-    /// 必须快、不 panic、不得重入同一个缓存。
+    /// ⚠️ 键 `Hash` 在**锁外**（#251）；锁内用户代码只剩过期检查之后的
+    /// `V::clone`（`e.value.clone()`）与键 `Eq`（指纹命中候选）⇒ `V` 与 `K` 的
+    /// 实现必须快、不 panic、不得重入同一个缓存。
     #[must_use]
     pub fn peek(&self, k: &K) -> Option<V>
     where
         V: Clone,
     {
+        let h64 = hash_with_seed(self.seed, k);
         let now = self.clock.now_instant();
         let (hit, retired, due) = {
             let mut g = self.lock_core();
-            let (due, retired) = Self::expire_if_due(&mut g, &self.expired, k, now);
+            let (due, retired) = Self::expire_if_due(&mut g, &self.expired, h64, k, now);
             if due {
                 (None, retired, true)
             } else {
-                (g.peek(k).map(|e| e.value.clone()), retired, false)
+                (
+                    g.peek_prehashed(h64, k).map(|e| e.value.clone()),
+                    retired,
+                    false,
+                )
             }
         };
         retired.retire();
@@ -1445,20 +1568,23 @@ impl<K: Eq + Hash + Clone, V> SyncTtlCache<K, V> {
     }
 
     /// 物理存在判定（**含僵尸**：过期未回收条目也算在——不 touch 不判定过期）。
-    /// 活性判定走 [`Self::peek`]。
+    /// 活性判定走 [`Self::peek`]。键 `Hash` 在锁外（#251）。
     #[must_use]
     pub fn contains(&self, k: &K) -> bool {
-        self.lock_core().idx_of(k).is_some()
+        let h64 = hash_with_seed(self.seed, k);
+        self.lock_core().lookup(h64, k).is_some()
     }
 
     /// 摘除并返回值（物理面：不判过期）。
     ///
-    /// 摘除的两份键所有权在**解锁之后**才析构（issue#71）。
+    /// 摘除的键所有权在**解锁之后**才析构（issue#71）。键 `Hash` 在锁外（#251），
+    /// 删除路径消费槽存指纹（零用户 `Hash`）。
     #[must_use]
     pub fn remove(&self, k: &K) -> Option<V> {
+        let h64 = hash_with_seed(self.seed, k);
         let (value, retired) = {
             let mut g = self.lock_core();
-            g.remove(k)
+            g.remove_prehashed(h64, k)
         };
         retired.retire();
         value.map(|e| e.value)
@@ -1539,23 +1665,24 @@ impl<K: Eq + Hash + Clone, V> SyncTtlCache<K, V> {
 
     /// 惰性过期判定（语义同单线程版 [`TtlCache`]）：到期则回收+计数，返回
     /// 是否回收。计数走 [`AtomicU64`] 单点（free fn 形：guard 与计数分属
-    /// 结构体字段，借参避免跨字段借用冲突）。
+    /// 结构体字段，借参避免跨字段借用冲突）。指纹已算好（零用户 `Hash`，#251）。
     ///
     /// 返回 (是否回收, 退休批)：被回收条目的键值所有权交还调用方，由共享面
     /// 在**解锁之后**才析构（issue#71）。
     fn expire_if_due<Q>(
         g: &mut LruCore<K, TtlEntry<V>>,
         expired: &AtomicU64,
+        h64: u64,
         k: &Q,
         now: Instant,
     ) -> (bool, Retired<K, TtlEntry<V>>)
     where
         K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
+        Q: Eq + ?Sized,
     {
-        let due = matches!(g.peek_mut(k), Some(e) if e.expires <= now);
+        let due = matches!(g.peek_mut_prehashed(h64, k), Some(e) if e.expires <= now);
         if due {
-            let (value, mut retired) = g.remove(k);
+            let (value, mut retired) = g.remove_prehashed(h64, k);
             // 值（含用户 V）一并进退休批 ⇒ 解锁后才析构（issue#71）。
             retired.value = value;
             expired.fetch_add(1, Ordering::Relaxed);
@@ -1566,9 +1693,10 @@ impl<K: Eq + Hash + Clone, V> SyncTtlCache<K, V> {
     }
 }
 
-/// 锁边界探针（issue#82/#83）：证明「用户 `Hash`/`Eq`/`V::clone` **确实在共享
-/// cache 的内部 mutex 下执行**」——这是**实现边界的回归测试**，不是「mutex 必须
-/// 永远是实现方式」的公共承诺：若将来索引协议改为锁外执行 Hash/Eq/Clone，本组
+/// 锁边界探针（issue#82/#83/#251）：钉住「哪类用户 trait 在共享 cache 的内部
+/// mutex 下/外执行」——**实现边界的回归测试**，不是「mutex 必须永远是实现方式」
+/// 的公共承诺。#251 起 `Hash` 已移出锁（探针断言 `Acquired`），`Eq` 与
+/// `V::clone` 仍在锁内（探针断言 `WouldBlock`）；将来任一类边界再移动，本组
 /// 测试会失败（届时应同步复核契约与文档）。
 ///
 /// 手法（维护者拍板形态，确定性、无 sleep、无子进程）：探针态用
@@ -1638,6 +1766,21 @@ mod lock_boundary_probe {
         assert!(
             hits.iter().all(|h| *h == ProbeOutcome::WouldBlock),
             "{what}: 期望用户 trait 在内部 mutex 下执行（try_lock = WouldBlock），实际 = {hits:?}"
+        );
+    }
+
+    /// 断言（#251 反向面）：本次操作期间用户 trait **至少被调用一次**，且每次
+    /// 都在内部 mutex **之外**执行（`try_lock` = `Acquired`）——键 `Hash` 已
+    /// 移出临界区的回归锚。
+    fn assert_ran_outside_core_mutex(what: &str) {
+        let hits = PROBE_HITS.with(|h| h.borrow_mut().drain(..).collect::<Vec<_>>());
+        assert!(
+            !hits.is_empty(),
+            "{what}: 探针未被触发（该用户 trait 未在本次操作中被调用）"
+        );
+        assert!(
+            hits.iter().all(|h| *h == ProbeOutcome::Acquired),
+            "{what}: 期望用户 trait 在内部 mutex 外执行（try_lock = Acquired），实际 = {hits:?}"
         );
     }
 
@@ -1770,9 +1913,10 @@ mod lock_boundary_probe {
         }
     }
 
-    /// #82：共享面查表路径（`get`）——键的 `Hash` 在内部 mutex 下执行。
+    /// #251：共享面查表路径（`get`）——键的 `Hash` 在**取锁前**执行（预哈希
+    /// 索引；旧契约「Hash 在锁内」随 #251 反转）。
     #[test]
-    fn lru_get_hashes_key_under_core_mutex() {
+    fn lru_get_hashes_key_outside_core_mutex() {
         let cache = Arc::new(SyncLruCache::<HashProbeKey, u32>::new(8));
         cache.insert(HashProbeKey(1), 1); // 播种阶段探针未装 ⇒ 无命中记录
         install_probe(lru_probe(&cache));
@@ -1780,12 +1924,12 @@ mod lock_boundary_probe {
         uninstall_probe();
 
         assert_eq!(got, Some(1));
-        assert_ran_under_core_mutex("SyncLruCache::get 的键 Hash");
+        assert_ran_outside_core_mutex("SyncLruCache::get 的键 Hash");
     }
 
-    /// #82：共享面查表路径（`peek`）——键的 `Hash` 在内部 mutex 下执行。
+    /// #251：共享面查表路径（`peek`）——键的 `Hash` 在取锁前执行。
     #[test]
-    fn lru_peek_hashes_key_under_core_mutex() {
+    fn lru_peek_hashes_key_outside_core_mutex() {
         let cache = Arc::new(SyncLruCache::<HashProbeKey, u32>::new(8));
         cache.insert(HashProbeKey(1), 1);
         install_probe(lru_probe(&cache));
@@ -1793,12 +1937,12 @@ mod lock_boundary_probe {
         uninstall_probe();
 
         assert_eq!(got, Some(1));
-        assert_ran_under_core_mutex("SyncLruCache::peek 的键 Hash");
+        assert_ran_outside_core_mutex("SyncLruCache::peek 的键 Hash");
     }
 
-    /// #82：共享面存在性判定（`contains`）——键的 `Hash` 在内部 mutex 下执行。
+    /// #251：共享面存在性判定（`contains`）——键的 `Hash` 在取锁前执行。
     #[test]
-    fn lru_contains_hashes_key_under_core_mutex() {
+    fn lru_contains_hashes_key_outside_core_mutex() {
         let cache = Arc::new(SyncLruCache::<HashProbeKey, u32>::new(8));
         cache.insert(HashProbeKey(1), 1);
         install_probe(lru_probe(&cache));
@@ -1806,7 +1950,7 @@ mod lock_boundary_probe {
         uninstall_probe();
 
         assert!(has);
-        assert_ran_under_core_mutex("SyncLruCache::contains 的键 Hash");
+        assert_ran_outside_core_mutex("SyncLruCache::contains 的键 Hash");
     }
 
     /// #82：共享面相等判定——键的 `Eq` 在内部 mutex 下执行（查表命中即比较）。
@@ -1822,10 +1966,10 @@ mod lock_boundary_probe {
         assert_ran_under_core_mutex("SyncLruCache::get 的键 Eq");
     }
 
-    /// #82：共享面变更路径（`insert` 新键 + `remove`）——键的 `Hash` 在内部
-    /// mutex 下执行（覆盖路径同样先查表 ⇒ 命中）。
+    /// #251：共享面变更路径（`insert` 新键 + `remove`）——键的 `Hash` 在取锁
+    /// 前执行；`remove` 消费槽存指纹（探针零命中，由 insert 臂覆盖「至少一次」）。
     #[test]
-    fn lru_mutation_hashes_key_under_core_mutex() {
+    fn lru_mutation_hashes_key_outside_core_mutex() {
         let cache = Arc::new(SyncLruCache::<HashProbeKey, u32>::new(8));
         install_probe(lru_probe(&cache));
         cache.insert(HashProbeKey(1), 1);
@@ -1834,13 +1978,13 @@ mod lock_boundary_probe {
         uninstall_probe();
 
         assert_eq!(removed, Some(1));
-        assert_ran_under_core_mutex("SyncLruCache::insert/remove 的键 Hash");
+        assert_ran_outside_core_mutex("SyncLruCache::insert/remove 的键 Hash");
     }
 
-    /// #82：TTL 共享面查表路径（`get`）——键的 `Hash` 在内部 mutex 下执行
-    /// （过期检查同样走查表）。
+    /// #251：TTL 共享面查表路径（`get`）——键的 `Hash` 在**取锁前**执行
+    /// （过期检查消费同一指纹）。
     #[test]
-    fn ttl_get_hashes_key_under_core_mutex() {
+    fn ttl_get_hashes_key_outside_core_mutex() {
         let clock = Arc::new(skeleton::clock::MockClock::new());
         let cache = Arc::new(SyncTtlCache::<HashProbeKey, u32>::new(clock, 8));
         cache.insert(HashProbeKey(1), 1, std::time::Duration::from_secs(60));
@@ -1849,13 +1993,14 @@ mod lock_boundary_probe {
         uninstall_probe();
 
         assert_eq!(got, Some(1));
-        assert_ran_under_core_mutex("SyncTtlCache::get 的键 Hash");
+        assert_ran_outside_core_mutex("SyncTtlCache::get 的键 Hash");
     }
 
-    /// #82：借用查询面（`K: Borrow<Q>`）——**调用方**的 `Q::Hash`/`Q::Eq` 在内部
-    /// mutex 下执行（`Q` 侧实现由调用方完全控制）。
+    /// #82+#251：借用查询面（`K: Borrow<Q>`）——调用方的 `Q::Hash` 在取锁前
+    /// 执行（`Acquired`），`Q::Eq` 仍在内部 mutex 下执行（`WouldBlock`）；一次
+    /// `get` 内两者都发生 ⇒ 混合结论按「两类都出现且无第三态」判定。
     #[test]
-    fn ttl_borrowed_lookup_runs_caller_key_traits_under_core_mutex() {
+    fn ttl_borrowed_lookup_hash_outside_eq_under_core_mutex() {
         let clock = Arc::new(skeleton::clock::MockClock::new());
         let cache = Arc::new(SyncTtlCache::<OwnedBorrowKey, u32>::new(clock, 8));
         cache.insert(
@@ -1870,7 +2015,16 @@ mod lock_boundary_probe {
         uninstall_probe();
 
         assert_eq!(got, Some(1));
-        assert_ran_under_core_mutex("SyncTtlCache::get 借用查询面的 Q::Hash/Q::Eq");
+        let hits = PROBE_HITS.with(|h| h.borrow_mut().drain(..).collect::<Vec<_>>());
+        assert!(
+            hits.contains(&ProbeOutcome::Acquired) && hits.contains(&ProbeOutcome::WouldBlock),
+            "借用查询面：Q::Hash 须在锁外（Acquired）、Q::Eq 须在锁内（WouldBlock），实际 = {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .all(|h| matches!(h, ProbeOutcome::Acquired | ProbeOutcome::WouldBlock)),
+            "探针出现 Poisoned = 锁被投毒（异常）：{hits:?}"
+        );
     }
 
     /// #83：`SyncLruCache` 读路径——`V::clone` 在内部 mutex 下执行（`get`/`peek`）。

@@ -39,6 +39,9 @@ use std::time::{Duration, Instant};
 use criterion::{BatchSize, Criterion, Throughput, black_box, criterion_group, criterion_main};
 use serde::{Deserialize, Serialize};
 
+use std_ext::cache::{SyncLruCache, SyncTtlCache};
+use std_ext::scheduler::Scheduler;
+
 use skeleton::notify::{Notify as _, NotifySink};
 use skeleton::view::{BindingDecl, IntentMap, PayloadTag, ViewMap};
 use skeleton::{Effect, EffectBuf, Fragment, Infallible, Reducer, Store as _};
@@ -2468,8 +2471,210 @@ fn size_class_acquire_drop(c: &mut Criterion) {
     group.finish();
 }
 
+// ---- issue#251：cache/scheduler 域基准（manifest 回填三组）--------------
+//
+// 口径同既有臂：CountingAllocator 全局分配器在位（计时含分配原子开销，与
+// 本 bench 其余组一致）。昂贵 Hash 键的 contention 对比（修前/修后）走
+// `expensive_key_get_t1`（无竞争基线）vs `expensive_key_get_t4`（4 线程）。
+
+/// 昂贵 Hash 探针键（#251）：Hash 做 512 轮乘加混合（~µs 级），入口
+/// black_box 防 LLVM 对载荷做常量折叠。
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct SlowHashKey(u64);
+
+impl std::hash::Hash for SlowHashKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let mut x = black_box(self.0) ^ 0x9E37_79B9_7F4A_7C15;
+        for i in 0..512u64 {
+            x = x.wrapping_mul(0x100_0000_01b3).wrapping_add(i);
+        }
+        x.hash(state);
+    }
+}
+
+fn cache_hit_miss_insert_evict_ttl(c: &mut Criterion) {
+    let mut group = c.benchmark_group("cache_hit_miss_insert_evict_ttl");
+
+    // ① 普通键命中（无竞争基线）：u64 键预播满一窗，get=touch。
+    let lru: SyncLruCache<u64, u64> = SyncLruCache::new(1024);
+    for k in 0..1024u64 {
+        lru.insert(k, k);
+    }
+    group.throughput(Throughput::Elements(1));
+    group.bench_function("hit_u32_t1", |b| {
+        b.iter(|| {
+            let k = black_box(7u64);
+            black_box(lru.get(&k));
+        })
+    });
+
+    // ② 满插淘汰（容量语义）：恒满窗口内滚动新键 ⇒ 每插必逐 LRU 尾。
+    group.throughput(Throughput::Elements(64));
+    group.bench_function("insert_evict_t1", |b| {
+        b.iter_batched(
+            || 0u64,
+            |seed| {
+                for i in 0..64u64 {
+                    lru.insert(seed + 10_000 + i, i);
+                }
+            },
+            BatchSize::PerIteration,
+        )
+    });
+
+    // ③ TTL 命中：SyncTtlCache 惰性过期检查 + touch（SystemClock 真实取样的
+    //    生产口径）。
+    let ttl: SyncTtlCache<u64, u64> = SyncTtlCache::new(
+        Arc::new(skeleton::clock::SystemClock) as Arc<dyn skeleton::clock::Clock>,
+        1024,
+    );
+    for k in 0..1024u64 {
+        ttl.insert(k, k, Duration::from_secs(3600));
+    }
+    group.bench_function("ttl_hit_t1", |b| {
+        b.iter(|| {
+            let k = black_box(7u64);
+            black_box(ttl.get(&k));
+        })
+    });
+
+    // ④⑤ 昂贵 Hash 键 contention：键 Hash ~µs 级，t1 = 无竞争基线，t4 = 4 线程
+    //   并发查询（各查各键：只哈希+取锁，无 Eq 竞争）。#251 修前 Hash 在锁内
+    //   （t4 串行化塌缩），修后 Hash 在锁外（t4 并行）；配对协议见 wave3 回执。
+    let slow: Arc<SyncLruCache<SlowHashKey, u64>> = Arc::new(SyncLruCache::new(1024));
+    for k in 0..1024u64 {
+        slow.insert(SlowHashKey(k), k);
+    }
+    group.throughput(Throughput::Elements(1));
+    group.bench_function("expensive_key_get_t1", |b| {
+        // 单次 get/iter：µs 级臂，criterion 内部批量摊薄计时开销。
+        b.iter(|| {
+            let k = SlowHashKey(black_box(7));
+            black_box(slow.get(&k));
+        })
+    });
+    // 每线程 256 次连续查询：摊薄线程创建的一次性开销（~百 µs/iter），让
+    // 「Hash 是否串行化」主导读数（256×~2µs Hash ≫ spawn 开销）。
+    group.throughput(Throughput::Elements(1024));
+    group.bench_function("expensive_key_get_t4", |b| {
+        b.iter(|| {
+            thread::scope(|s| {
+                for t in 0..4u64 {
+                    let slow = Arc::clone(&slow);
+                    s.spawn(move || {
+                        for i in 0..256u64 {
+                            let k = SlowHashKey(black_box(t + i));
+                            black_box(slow.get(&k));
+                        }
+                    });
+                }
+            })
+        })
+    });
+
+    group.finish();
+}
+
+fn scheduler_register_cancel_tick(c: &mut Criterion) {
+    let mut group = c.benchmark_group("scheduler_register_cancel_tick");
+    // 重 workload：样本 10、测量窗 2s（std-ext bench 同口径；机械盘纪律）。
+    group.sample_size(10);
+    group.warm_up_time(Duration::from_secs(1));
+    group.measurement_time(Duration::from_secs(2));
+    group.throughput(Throughput::Elements(1000));
+
+    // ① 注册+取消+清扫：1k 远期任务注册 → 全量取消（O(1) 惰性墓碑）→ tick
+    //   触发阈值压实（墓碑 ×4 ≥ 堆条目 ⇒ 全量重建）。
+    group.bench_function("register_cancel_burst_1k", |b| {
+        b.iter_batched(
+            || Scheduler::new(Arc::new(skeleton::clock::MockClock::new())),
+            |sched| {
+                let mut handles = Vec::with_capacity(1000);
+                for _ in 0..1000 {
+                    handles.push(
+                        sched
+                            .try_after(Duration::from_secs(3600), || {})
+                            .expect("未关闸注册必成"),
+                    );
+                }
+                for h in &handles {
+                    assert!(h.cancel(), "首次取消必成");
+                }
+                drop(handles);
+                let fired = sched.tick();
+                assert_eq!(fired, 0, "远期 deadline ⇒ 零点火");
+                assert_eq!(sched.live_registrations(), 0, "取消即退役");
+                assert!(
+                    sched.next_deadline().is_none(),
+                    "全墓碑 ⇒ 一次压实清空（对修前/修后二进制同代码可编）"
+                );
+            },
+            BatchSize::PerIteration,
+        )
+    });
+
+    // ② 注册+点火：1k 零延迟任务注册 → tick 全量点火（回调空体）。
+    group.bench_function("fire_burst_1k", |b| {
+        b.iter_batched(
+            || Scheduler::new(Arc::new(skeleton::clock::MockClock::new())),
+            |sched| {
+                for _ in 0..1000 {
+                    sched
+                        .try_after(Duration::ZERO, || {})
+                        .expect("未关闸注册必成")
+                        .detach();
+                }
+                let fired = sched.tick();
+                assert_eq!(fired, 1000, "零延迟任务全量点火");
+                assert!(
+                    sched.next_deadline().is_none(),
+                    "点火即出堆（对修前/修后二进制同代码可编）"
+                );
+            },
+            BatchSize::PerIteration,
+        )
+    });
+
+    group.finish();
+}
+
+fn scheduler_worker_mode(c: &mut Criterion) {
+    let mut group = c.benchmark_group("scheduler_worker_mode");
+    group.sample_size(10);
+    group.warm_up_time(Duration::from_secs(1));
+    group.measurement_time(Duration::from_secs(2));
+    group.throughput(Throughput::Elements(1000));
+
+    // 活 worker 面注册：1k 短延迟任务注册（worker 在后台真实点火，竞争
+    // 状态锁的面）——生产形态「注册打在运行中的调度器上」的吞吐口径。
+    group.bench_function("enqueue_with_live_worker_1k", |b| {
+        b.iter_batched(
+            || {
+                let sched = Arc::new(Scheduler::new(Arc::new(skeleton::clock::SystemClock)));
+                let worker = sched.spawn_worker();
+                (sched, worker)
+            },
+            |(sched, _worker)| {
+                for _ in 0..1000 {
+                    sched
+                        .try_after(Duration::from_millis(1), || {})
+                        .expect("未关闸注册必成")
+                        .detach();
+                }
+                // 常规句柄随例行返回值在计时区段外析构（停本 worker，不 join）。
+            },
+            BatchSize::PerIteration,
+        )
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
+    cache_hit_miss_insert_evict_ttl,
+    scheduler_register_cancel_tick,
+    scheduler_worker_mode,
     fxscope_spawn_join,
     journal_append_line,
     effect_steady_state,

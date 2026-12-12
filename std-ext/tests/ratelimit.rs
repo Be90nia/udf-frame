@@ -56,6 +56,120 @@ fn offset_of(clock: &CountingSleeper) -> Duration {
     clock.clock.unix_offset()
 }
 
+/// 顺序时钟：按序吐出预置的 `Instant` 样本（耗尽后停在最后一个）。
+/// 时钟回拨（now < last）与跨步前进都可用它确定性构造（MockClock 类型层
+/// 禁后退 ⇒ 注入自定义 Clock 是唯一通路）。
+struct ScriptedClock {
+    samples: Mutex<Vec<Instant>>,
+}
+
+impl ScriptedClock {
+    fn new(samples: Vec<Instant>) -> Arc<Self> {
+        Arc::new(Self {
+            samples: Mutex::new(samples),
+        })
+    }
+}
+
+impl Clock for ScriptedClock {
+    fn now_instant(&self) -> Instant {
+        let mut s = self.samples.lock().expect("脚本钟锁未毒化");
+        match s.len() {
+            0 => Instant::now(),
+            // 耗尽后停在最后一个样本（后续结算恒同一时刻，elapsed=0）。
+            1 => s[0],
+            _ => {
+                let t = s[0];
+                s.remove(0);
+                t
+            }
+        }
+    }
+
+    fn now_system(&self) -> SystemTime {
+        SystemTime::UNIX_EPOCH
+    }
+}
+
+impl Sleeper for ScriptedClock {
+    fn sleep(&self, _d: Duration) {}
+}
+
+// ═══ issue#251（D-251-5）：并发记账守恒 + 时钟回拨 ═══
+
+/// 并发 refill/consume 记账守恒压测：多线程快路径抽数，成功总数必须 ≤
+/// 「容量 + 速率 × 实测窗长 + 采样容差」——记账多发的实现（并发重排下倒退
+/// last 或重复入账）会显著越界，本测试即红。真实时钟短窗（500ms）。
+#[test]
+fn concurrent_refill_consume_conserves_tokens() {
+    const CAPACITY: f64 = 100.0;
+    const RATE: f64 = 1000.0; // 个/秒
+    const THREADS: usize = 4;
+    const OPS_PER_THREAD: usize = 2_000;
+
+    let bucket = Arc::new(TokenBucket::new(Arc::new(SystemClock), CAPACITY, RATE));
+    let ok = Arc::new(AtomicU32::new(0));
+    let start = Instant::now();
+    thread::scope(|s| {
+        for _ in 0..THREADS {
+            let bucket = bucket.clone();
+            let ok = ok.clone();
+            s.spawn(move || {
+                for _ in 0..OPS_PER_THREAD {
+                    if bucket.try_acquire(1).is_ok() {
+                        ok.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    let elapsed = start.elapsed();
+
+    let issued = ok.load(Ordering::Relaxed);
+    // 守恒上界：桶启动满 + 结算窗内按速率回填。采样容差 100ms 吸收「样本略晚
+    // 于窗口终点」的重排面（settle 在锁外取样，issue#101——保守方向是少发）。
+    let bound = CAPACITY + RATE * (elapsed.as_secs_f64() + 0.1);
+    assert!(
+        f64::from(issued) <= bound,
+        "记账守恒：发放 {issued} 超过上界 {bound}（capacity+rate×窗长）⇒ 并发多发/倒退 last"
+    );
+    // 下界锚（防恒真）：满桶 100 + 窗内回填远大于单线程消费速率 ⇒ 必有发放。
+    assert!(
+        issued > 0,
+        "满桶启动 + 高速率下零发放 ⇒ 测试失效（恒真断言）"
+    );
+}
+
+/// 时钟回拨（now < last）：并发重排下旧样本晚提交——本轮 elapsed 记 0、
+/// **不倒退 `last`**、不重复入账。脚本钟依次给 [T0, T0-1s, T0+1.5s]：
+/// 回拨样本零入账；后续前进样本从 `last=T0` 起算 1.5s ⇒ 1.5 个令牌
+///（若实现把 last 倒退到 T0-1s，则入账 2.5 ⇒ 封顶 2 ⇒ try_acquire(2) 会成功，
+/// 本测试红）。
+#[test]
+fn clock_sample_regression_never_rewinds_or_overissues() {
+    let t0 = Instant::now();
+    let clock = ScriptedClock::new(vec![
+        t0,
+        t0 - Duration::from_secs(1),
+        t0 + Duration::from_millis(1500),
+    ]);
+    let bucket = TokenBucket::new(clock.clone() as Arc<dyn Sleeper>, 2.0, 1.0);
+
+    // 样本 2 = T0-1s（回拨）：elapsed 记 0，桶保持满，取 2 成功。
+    bucket.try_acquire(2).expect("回拨样本不得影响满桶");
+    // 样本 3 = T0+1.5s：从 last=T0 入账 1.5 ⇒ 1.5 < 2 → 拒绝并报缺 0.5s。
+    match bucket.try_acquire(2) {
+        Err(TryAcquireError::Insufficient { available, wait }) => {
+            assert!(
+                (available - 1.5).abs() < 1e-9,
+                "入账必须恰为 last=T0 起的 1.5s×1/s：实际 {available}"
+            );
+            assert_eq!(wait, Duration::from_millis(500), "缺口 0.5s ÷ 1/s");
+        }
+        other => panic!("回拨不得多入账（last 倒退会让 try_acquire(2) 意外成功）：{other:?}"),
+    }
+}
+
 /// 可控阻塞的虚拟 Sleeper：进入 sleep 后通知测试线程，等待显式放行再推进 MockClock。
 /// 用于确定性验证锁外等待，不依赖真实 50ms 时间窗口。
 struct BlockingSleeper {

@@ -228,16 +228,40 @@ fn budget_stop_reports_exact_elapsed() {
             last,
             elapsed,
         }) => {
-            // 时间线：t=0 败→睡 delay(1)=100；t=100 败→睡 delay(2)=200；t=300 败时
-            // elapsed=300 ≥ 250 命中（线性退避 ×attempt，非平推）。
-            assert_eq!(attempts, 3);
+            // 时间线（#251 预算投影）：t=0 败→投影 0+delay(1)=100 < 250 → 睡；
+            // t=100 败→投影 100+delay(2)=300 ≥ 250 ⇒ 不睡直接停（旧实现会睡到
+            // t=300 越线后再跑一轮）。elapsed=停判时刻实测，恒 ≤ budget。
+            assert_eq!(attempts, 2);
             assert_eq!(last, "e");
-            assert_eq!(elapsed, Duration::from_millis(300));
+            assert_eq!(elapsed, Duration::from_millis(100));
         }
         other => panic!("预期 OutOfBudget，实得 {other:?}"),
     }
-    assert_eq!(calls_of(&calls), 3);
-    assert_eq!(clock.unix_offset(), Duration::from_millis(300));
+    assert_eq!(calls_of(&calls), 2);
+    assert_eq!(clock.unix_offset(), Duration::from_millis(100));
+}
+
+// 预算 deadline 投影（issue#251）：「已耗时 + 即将睡眠」会越过预算 ⇒ 不睡、
+// 不让 op 越线开跑。时间线：t=0 败→投影 0+100=100 < 150 → 睡；t=100 败→投影
+// 100+200=300 ≥ 150 ⇒ 停。op 执行次数 2（第 3 次从未发生——若实现睡过线再跑，
+// 调用数会到 3 且时钟到 300ms，本测试红）。
+#[test]
+fn no_attempt_after_budget_deadline() {
+    let clock = MockClock::new();
+    let policy = RetryPolicy::new(10, BASE, CAP)
+        .with_budget(Duration::from_millis(150))
+        .with_jitter(identity);
+    let (op, calls) = scripted(vec![Err("e"); 5]);
+    match retry(op, &policy, &clock) {
+        Err(RetryError::OutOfBudget { attempts: 2, .. }) => {}
+        other => panic!("预期 OutOfBudget{{attempts:2}}，实得 {other:?}"),
+    }
+    assert_eq!(calls_of(&calls), 2, "op 不得在预算 deadline 之后开跑");
+    assert_eq!(
+        clock.unix_offset(),
+        Duration::from_millis(100),
+        "不白睡越线的一觉（虚拟钟停在最后实际睡眠后）"
+    );
 }
 
 // 预算边界：budget=0 语义明确 = 失败即停（文档化退化形，不静默歧义）。
@@ -405,7 +429,8 @@ fn retry_delays_are_jittered() {
 // armor「只设次数无 deadline（长尾挂死）或反之」：双闸先到先停。
 #[test]
 fn deadline_and_attempts_both_bound_retries() {
-    // 预算先到：次数宽松、预算紧 → OutOfBudget（恒等源确定时间线 100+200）。
+    // 预算先到：次数宽松、预算紧 → OutOfBudget（#251 投影时间线：0+100<150
+    // 睡一笔，100+200≥150 停 ⇒ attempts=2、钟停在 100ms）。
     let clock = MockClock::new();
     let tight = RetryPolicy::new(10, BASE, CAP)
         .with_budget(Duration::from_millis(150))
@@ -413,10 +438,10 @@ fn deadline_and_attempts_both_bound_retries() {
     let (op, calls) = scripted(vec![Err("e"); 5]);
     assert!(matches!(
         retry(op, &tight, &clock),
-        Err(RetryError::OutOfBudget { attempts: 3, .. })
+        Err(RetryError::OutOfBudget { attempts: 2, .. })
     ));
-    assert_eq!(calls_of(&calls), 3);
-    assert_eq!(clock.unix_offset(), Duration::from_millis(300));
+    assert_eq!(calls_of(&calls), 2);
+    assert_eq!(clock.unix_offset(), Duration::from_millis(100));
 
     // 次数先到：预算宽松 → Exhausted{attempts:3}。
     let clock2 = MockClock::new();
@@ -515,6 +540,31 @@ fn async_non_retryable_stops_without_sleep() {
     ));
     assert_eq!(calls_of(&calls), 1);
     assert!(recorder.delays().is_empty(), "判定拒绝必须零睡眠");
+}
+
+// 异步面预算 deadline 投影（issue#251，与同步面逐字同）：RecordingSleeper 即刻
+// 就绪 ⇒ 真实墙钟 elapsed≈0，投影=「≈0 + 即将睡眠」。budget=150ms：t≈0 败→
+// 投影 0+100 < 150 → 睡（记录 100ms）；败→投影 ~0+200 ≥ 150 ⇒ 不睡直接停。
+// 睡眠记录恒 [100ms]——若实现睡过线，记录会多出 200ms 一笔且 calls=3，本测试红。
+#[test]
+fn async_no_attempt_after_budget_deadline() {
+    let policy = RetryPolicy::new(10, BASE, CAP)
+        .with_budget(Duration::from_millis(150))
+        .with_jitter(identity);
+    let (op, calls) = scripted_async(vec![Err("e"); 5]);
+    let recorder = RecordingSleeper::default();
+    let driver = recorder.clone();
+    let res = run_to_ready(retry_async(&policy, op, driver));
+    assert!(matches!(
+        res,
+        Err(RetryError::OutOfBudget { attempts: 2, .. })
+    ));
+    assert_eq!(calls_of(&calls), 2, "op 不得在预算 deadline 之后开跑");
+    assert_eq!(
+        recorder.delays(),
+        vec![BASE],
+        "不白睡越线的一觉（第二笔 200ms 从不调度）"
+    );
 }
 
 // 异步面预算闸（真实墙钟口径，见 retry_async 文档）：budget=0 = 失败即停，

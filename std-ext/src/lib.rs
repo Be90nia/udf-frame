@@ -33,24 +33,25 @@
 //! | （常驻，零 feature） | `id`：UUIDv7 确定性变体时间有序 id（RFC 9562 §5.7 布局；指纹+挂钟毫秒→同指纹严格递增/跨毫秒时间序/回拨停走；同毫秒 4096 配额耗尽 fail-closed；指纹派生推荐 `crate::hash::stable64`）；凭据级 `RandomId`（UUIDv4，OS CSPRNG 直通 fail-closed 禁弱熵回退）在 `random` 门后 |
 //! | `log-embed` | 行为域 tracing 埋点（七域 49 调用点：fsx 6/iter 2/scheduler 14/ratelimit 4/retry 12/cache 11；口径=`embed_event!` 宏调用点，排除宏定义/文档注释/`#[cfg(test)]` 之后内容；默认关=宏消除零依赖零开销；target 沿用 `skeleton::<domain>[::<phase>]` 稳定观测契约） |
 //!
-//! ## cache 域锁边界契约（共享面 = 用户代码**仍在锁内**）
+//! ## cache 域锁边界契约（共享面 = 键 `Hash` 在锁外，`Eq`/`V::clone` 仍在锁内）
 //!
 //! `cache` 域共享面（[`cache::SyncLruCache`]/[`cache::SyncTtlCache`]）用**一把
-//! `Mutex`** 串行化状态变更 ⇒ 临界区内**仍执行用户代码**。**不是「所有用户代码
-//! 都在缓存锁外」**——issue#71 只把**退休值析构**移出锁、issue#80 只把**插入
-//! 路径的 `K::clone`** 移出锁，二者都**不**使下列两类变成无锁：
+//! `Mutex`** 串行化状态变更。#251 预哈希索引（`HashMap<u64, u32>` + 槽内冲突
+//! 链）把**键 `Hash` 全部移出锁**：查询指纹在取锁前由调用方线程算好（每缓存
+//! 随机种子 FNV-1a 64），删除路径消费槽存指纹（零用户 `Hash`、零用户代码）；
+//! `K::clone` 路径随之**结构性消失**（map 不再存键副本，issue#80 的目标以更强
+//! 形式达成；`K: Clone` bound 保留）。仍在临界区内执行的用户代码两类，实现
+//! 必须**快、不 panic、不得重入同一个缓存**：
 //!
-//! - **键 trait 在锁内**（issue#82）：`K::Hash`、`K::Eq` 与借用键 `Q::Hash`/
-//!   `Q::Eq`（`Borrow<Q>` 路径）**可能在内部 mutex 下执行**（查表
-//!   `idx_of`→`HashMap::get`、插入 `map.get`/`map.insert`、删除 `map.remove`、
-//!   `HashMap` 扩容/rehash）⇒ 键实现必须**快、不 panic、不得重入同一个缓存**。
+//! - **键 `Eq` 在锁内**（issue#82 剩余面）：`K::Eq`/`Q::Eq`（`Borrow<Q>` 路径）
+//!   在指纹相等候选槽上做全键比较；
 //! - **读路径 `V::clone` 在锁内**（issue#83）：`get`/`peek` 返 owned 值 ⇒
-//!   `V::clone` **在内部 mutex 下执行** ⇒ 值实现必须**快、不 panic、不得重入
-//!   同一个缓存**。
+//!   `V::clone` 在内部 mutex 下执行（Arc 化移锁外与「remove/pop_lru 移动出
+//!   owned `V`、不需 `V: Clone`」的公开契约冲突，否决记录见模块文档）。
 //!
 //! 既有 API 属性未被改动：`remove`/`pop_lru` 仍**移动出 owned `V`**、**不需要
 //! `V: Clone`**。单线程面（[`cache::LruCache`]/[`cache::TtlCache`]）**无共享
-//! mutex** ⇒ 无上述锁内问题，但 `Hash`/`Eq` 仍在调用方栈上同步执行。逐条细则见
+//! mutex** ⇒ 无锁内问题，`Hash`/`Eq` 在调用方栈上同步执行。逐条细则见
 //! `cache` 模块文档「锁边界契约」。
 
 // ── log-embed 埋点宏（feature 门控唯一通道；文本作用域，先于全部模块声明）──
