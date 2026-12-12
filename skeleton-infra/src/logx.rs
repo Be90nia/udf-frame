@@ -87,7 +87,7 @@
 //!   显式覆盖），超限=整段丢弃、计数恰好 +1、缓冲不再增长；
 //! - **扇出面**（`ChannelRegistry`）：无队列——emit 同步直写 sink；未注册
 //!   通道与级别过滤在写入前拦截（不计丢弃）；写失败由 sink 自计数
-//!   （[`ChannelSink::dropped_lines`]）；
+//!   （`ChannelSink::dropped_lines`，`log` feature 面）；
 //! - **文件保留**（[`FileSink::with_retention`]）：opt-in 有界（age/字节两轴，
 //!   先 age 再 byte），默认零窗口=不删任何文件；删除量单列
 //!   [`FileSink::pruned_files`]。
