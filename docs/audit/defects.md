@@ -1,7 +1,7 @@
 # 缺陷 / 设计债台账（defects）
 
 > 对应 GH issue #244 交付物 3。登记 #246–#253 专项审计线索。初始状态来自 Issue 提案；专项关闭后必须按当前 main 的源码、测试、CI 和可追踪文档重新裁决，不能继续把历史初始状态当作最终状态：
-> 本台账只登记不裁决——复现与确认归各专项票（issue 原文要求「Reproduce on current main」后方可动手）。
+> 本台账记录当前 main 的裁决状态；每条状态必须附可追踪的实现、测试、文档或 CI 证据。未复核线索不得自动结案，部分交付和 INCONCLUSIVE 必须保留。
 > gh↔bd 映射来自 `verify/2026-12-11-roadmap/gh-to-bd.tsv`。
 > 列：severity / 可复现性 / 影响 / 根因 / owning issue / 依赖 / 验收证据（应补什么证据才算收口）。
 
