@@ -191,7 +191,7 @@ impl<T: 'static> SizeClassPool<T> {
     /// **对象不跨档，字节额度跨档**。
     ///
     /// opt-out = [`Self::new`]：不配字节预算的组合**字节轴零原子**（借还路径
-    /// 不触碰任何计数，[`ObjectPool::budget_admits`] 的 `None` 短路）——
+    /// 不触碰任何计数，`ObjectPool::budget_admits` 的 `None` 短路）——
     /// 「可选全局预算不把全局原子强加给不需要它的用户」由该构造器分界兑现。
     ///
     /// `weight` 计量钩子全档同份（按对象当前真实驻留字节计，`Vec` 类 =

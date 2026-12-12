@@ -451,7 +451,7 @@ impl<A, S> JsonlJournal<A, S> {
     /// `sync_all` 父目录项，失败回收本次发布链接并清临时——create 失败 ⇒ 目标不
     /// 存在+零临时残留；④ 句柄退场 → 删临时名 → 重开目标续写（Windows 上打开着
     /// 的句柄删不掉 `.tmp`）。macOS/Windows 无可靠目录 sync 面：弱保证=数据已
-    /// `sync_all`，目录项耐久交卷层（见 [`sync_parent_dir`]）。
+    /// `sync_all`，目录项耐久交卷层（见 `sync_parent_dir`，平台门控私有面）。
     pub fn create_with_limit(
         path: impl AsRef<Path>,
         max_record_bytes: usize,
