@@ -1533,6 +1533,10 @@ assert_eq!(t.expired(), 1);
 
 **feature**：常驻，零 feature 门。**依赖面**：纯 std。对标 walkdir（惰性遍历形）/fs_extra（树复制）/tempfile（RAII 临时目录）各取其形，坑面装甲自有。
 
+### 威胁模型（#252，显式声明面）
+
+fsx **不是沙箱**。承诺面 = 独占创建原语（`create_new` 形不覆盖既有名）与 `atomic_write` 的替换语义（覆盖 symlink 目标名 = 替换链接条目本身，不写穿目标文件）。**明确不承诺**：① 路径检查与 open 之间存在 TOCTOU 窗口（检查后符号被替换的竞态不设防）；② 文件打开后其权限/指向变化不受控；③ Windows 大小写折叠（`Log.TXT` 与 `log.txt` 同名）按平台语义如实放行。调用方若以安全边界为目标，必须在自身信任边界内处理路径来源。
+
 ### walk — 惰性目录遍历
 
 ```rust
@@ -2583,6 +2587,12 @@ let r = skeleton_infra::logx::DefaultPathResolver::new("agentwiki")
     .expect("debug 构建不解析 home，恒 Ok；release 构建需 home 可解析");
 // debug 构建下 r.log_root() == <本 crate 工程目录>/log（编译期锚）
 ```
+
+### 投递契约、递归屏障与静默面（#252）
+
+- **部分交付与部分失败**：多 sink 扇出（logx_channels ⑤ 通道）按通道独立交付——单通道满/关不影响其余通道（部分交付=逐通道记账，`dropped_lines` 只归通道自身）；写失败按 FileSink 降级梯（主文件 → recovery → fail-stop）处理，半行恢复面=重启后新行不追认旧半行（既有 `半写→恢复` 测试钉住）。
+- **失败上报递归屏障**：`SoftFailureReporter` 回写型实现（reporter 自己也打日志）被失败风暴打回同一 sink 时，**50 次失败恰 1 条告警**（warned 单向闸，不复位）；sink panic 不打毒锁位——锁位与句柄状态在 panic 前已一致化，下一行照常路由（`tests/logx_sink_recursion.rs`）。
+- **静默面=零分配**：级别过滤/未注册通道/空掩码扇出路径计数分配为零；1 条启用规则每事件恰 1 次分配（`tests/log_disabled_path_alloc.rs`，计数分配器计量）。disabled/enabled p50 打印见该测试输出。
 
 ### 实测锚（2026-10-16 批 C / 2026-10-17 log-file，源码 doc 口径）
 
