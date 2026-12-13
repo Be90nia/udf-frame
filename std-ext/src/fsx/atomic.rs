@@ -108,6 +108,31 @@ pub fn atomic_write_with(
     atomic_write_named(path.as_ref(), bytes, policy, || unique_temp_name("atomic-"))
 }
 
+/// 写入临时件 payload。测试构建可在已写入前半段后注入失败，生产构建仍是单次
+/// write_all。partial-write 注入点前读回临时件（#272 验收①）：断言前半
+/// payload 已真实落盘后才注入失败。
+// `temp` 只被 cfg(test) 读回 seam 使用；非 test 构建（集成测试链接面）无此分支。
+#[cfg_attr(not(test), allow(unused_variables))]
+fn write_payload(file: &mut fs::File, temp: &Path, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(test)]
+    if bytes.len() > 1 {
+        let split = bytes.len() / 2;
+        file.write_all(&bytes[..split])?;
+        if let Err(err) = fault::check("partial-write") {
+            // 注入点前读回验证：write_all 已返回 ⇒ 前半 payload 必须已在临时件上
+            let landed = fs::read(temp).expect("注入点读回临时件");
+            assert_eq!(
+                landed.len(),
+                split,
+                "注入点前临时件必须已含前半 payload（{split} 字节）"
+            );
+            return Err(err);
+        }
+        return file.write_all(&bytes[split..]);
+    }
+    file.write_all(bytes)
+}
+
 /// [`atomic_write_with`] 本体（临时件名注入仅供单测构造 `create_new` 撞名）。
 fn atomic_write_named(
     path: &Path,
@@ -138,10 +163,14 @@ fn atomic_write_named(
     let mut file = opts.open(&tmp)?;
     // 至此拥有 tmp：守卫在写/同步/rename 任一步失败时只清这一条
     let mut owned = TempPathGuard::new(tmp);
-    file.write_all(bytes)?;
+    write_payload(&mut file, owned.path(), bytes)?;
     // fsync 数据+元数据先于 rename（掉电序：临时件先于目录项持久）
+    #[cfg(test)]
+    fault::check("sync")?;
     file.sync_all()?;
     drop(file);
+    #[cfg(test)]
+    fault::check("rename")?;
     fs::rename(owned.path(), path)?;
     owned.disarm();
     sync_parent_best_effort(parent);
@@ -225,6 +254,30 @@ fn sync_parent_best_effort(parent: &Path) {
 fn sync_parent_best_effort(_parent: &Path) {}
 
 #[cfg(test)]
+mod fault {
+    use std::cell::Cell;
+    use std::io;
+
+    thread_local! {
+        static ARMED: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn arm(stage: &'static str) {
+        ARMED.with(|armed| armed.set(Some(stage)));
+    }
+
+    pub(super) fn check(stage: &'static str) -> io::Result<()> {
+        if ARMED.with(Cell::get) == Some(stage) {
+            ARMED.with(|armed| armed.set(None));
+            return Err(io::Error::other(format!(
+                "injected atomic-write fault: {stage}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod ownership_tests {
     use super::*;
 
@@ -237,6 +290,105 @@ mod ownership_tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         root
+    }
+
+    /// #272：在 payload 中段、临时件 sync、rename 三个阶段分别注入失败。
+    /// 每个阶段都必须保留旧目标内容，并只清理本调用创建的临时件。
+    #[test]
+    fn partial_write_sync_and_rename_failures_preserve_old_target_and_clean_temp() {
+        for stage in ["partial-write", "sync", "rename"] {
+            let dir = scratch(&format!("fault-{stage}"));
+            let target = dir.join("app.json");
+            fs::write(&target, b"old-complete-payload").unwrap();
+
+            fault::arm(stage);
+            let err = atomic_write_named(
+                &target,
+                b"new-payload-that-is-long-enough-to-split",
+                AtomicWritePolicy::Inherit,
+                || "atomic-fault-temp".to_owned(),
+            )
+            .unwrap_err();
+
+            assert!(
+                err.to_string().contains(stage),
+                "stage {stage}: expected injected error, got {err}"
+            );
+            assert_eq!(
+                fs::read(&target).unwrap(),
+                b"old-complete-payload",
+                "stage {stage}: old target must remain byte-for-byte intact"
+            );
+            let entries: Vec<_> = fs::read_dir(&dir).unwrap().collect();
+            assert_eq!(
+                entries.len(),
+                1,
+                "stage {stage}: owned temp must be removed"
+            );
+            assert_eq!(
+                entries[0].as_ref().unwrap().file_name(),
+                "app.json",
+                "stage {stage}: no temp artifact may remain"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #272 矩阵：目标原本不存在 × partial-write 注入——失败路径不得发布目标，
+    /// 且只清本调用拥有的临时件（零残留）。
+    #[test]
+    fn partial_write_failure_leaves_absent_target_absent() {
+        let dir = scratch("fault-partial-absent");
+        let target = dir.join("app.json");
+
+        fault::arm("partial-write");
+        let err = atomic_write_named(
+            &target,
+            b"new-payload-that-is-long-enough-to-split",
+            AtomicWritePolicy::Inherit,
+            || "atomic-fault-temp".to_owned(),
+        )
+        .unwrap_err();
+
+        assert!(
+            err.to_string().contains("partial-write"),
+            "expected injected error, got {err}"
+        );
+        assert!(!target.exists(), "原本不存在的目标不得被发布");
+        let entries: Vec<_> = fs::read_dir(&dir).unwrap().collect();
+        assert!(entries.is_empty(), "临时件必须自清（零残留）: {entries:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #272：故障一次性——命中即自动解除，同线程下一次调用不被污染（重试面
+    /// 干净：正常发布新内容且零残留）。
+    #[test]
+    fn fault_is_one_shot_next_write_succeeds() {
+        let dir = scratch("fault-one-shot");
+        let target = dir.join("app.json");
+
+        fault::arm("rename");
+        let _ = atomic_write_named(
+            &target,
+            b"first-payload",
+            AtomicWritePolicy::Inherit,
+            || "atomic-fault-temp".to_owned(),
+        )
+        .unwrap_err();
+
+        // 不再装填：重试成功并发布新内容
+        atomic_write_named(
+            &target,
+            b"second-payload",
+            AtomicWritePolicy::Inherit,
+            || "atomic-fault-temp".to_owned(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"second-payload");
+        let entries: Vec<_> = fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(entries.len(), 1, "零残留且目标已发布: {entries:?}");
+        assert_eq!(entries[0].as_ref().unwrap().file_name(), "app.json");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     // `create_new` 撞上既有同名条目 ⇒ 该条目非本调用创建，必须原样保留，
