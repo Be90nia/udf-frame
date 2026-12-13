@@ -2326,7 +2326,7 @@ mod tests {
     fn recovery_truncate_positive_path_reaches_sync_barrier_once() {
         let dir = case_dir("truncate-sync-positive");
         let path = dir.join("j.jsonl");
-        write_tailed(&path, "{\\"t\\":\\"a\\",\\"id\\":3,\\"label\\":\\"c\\"}");
+        write_tailed(&path, "{\"t\":\"a\",\"id\":3,\"label\":\"c\"}");
         fault::reset_truncate_sync_hits();
 
         let journal = JsonlJournal::<Act, St>::open(&path, 1).unwrap();
