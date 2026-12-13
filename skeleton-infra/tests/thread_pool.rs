@@ -1157,7 +1157,7 @@ mod resize_event_timing {
         let seen = seen.lock().expect("seen");
         assert_eq!(seen.len(), 1, "一次成功 resize 恰一次 Resized 回调");
         assert_eq!(
-            seen[0].0,
+            seen[0],
             (2, 8),
             "回调必须看到外层已提交的 core/max（不得是 base 新值 + worker 旧目标）"
         );
