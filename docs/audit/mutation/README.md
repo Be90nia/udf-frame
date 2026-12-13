@@ -10,6 +10,7 @@ The canonical runner is the mutation-audit.yml workflow in .github/workflows.
   - Journal: package udf-skeleton-infra, file skeleton-infra/src/journal.rs, feature journal.
   - Fx: package udf-skeleton-infra, file skeleton-infra/src/fx.rs, feature tokio.
   - Scheduler: package udf-std-ext, file std-ext/src/scheduler.rs, default feature face.
+- Function filters: Journal truncate_and_sync, Fx settle_deadline, Scheduler reclaim_cancelled. These are regex filters against cargo-mutants' full mutant names, layered on exact package and source-file selection.
 - Mutant test timeout: 120 seconds; build timeout: 120 seconds; two concurrent mutant workers.
 - Full G01-G54 sweep: manually dispatch the workflow with full_matrix=true; it uses all workspace packages and all features with 180-second mutant/build timeouts.
 
