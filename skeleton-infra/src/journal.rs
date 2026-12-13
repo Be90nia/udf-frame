@@ -94,10 +94,7 @@ impl RecoverySyncFile for std::fs::File {
     }
 }
 
-fn truncate_and_sync(
-    file: &mut impl RecoverySyncFile,
-    complete_end: u64,
-) -> std::io::Result<()> {
+fn truncate_and_sync(file: &mut impl RecoverySyncFile, complete_end: u64) -> std::io::Result<()> {
     file.set_len(complete_end)?;
     #[cfg(test)]
     fault::check("truncate-sync")?;
