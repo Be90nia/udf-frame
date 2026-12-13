@@ -310,7 +310,11 @@ impl NotifySink for BlockingSink {
             .unwrap()
             .send(())
             .expect("test main alive");
-        self.release.lock().unwrap().recv().expect("test main alive");
+        self.release
+            .lock()
+            .unwrap()
+            .recv()
+            .expect("test main alive");
     }
 }
 
@@ -366,7 +370,11 @@ fn beat_starting_after_subscribe_returns_is_delivered_no_lost_wakeup() {
         vec![2],
         "lost-wakeup 不存在：登记返回后开拍的下一拍必达，版本 1→2 衔接无跳号"
     );
-    assert_eq!(store.notify_published(), 2, "A×1（拍 1）+ B×1（拍 2），逐口逐拍计成本");
+    assert_eq!(
+        store.notify_published(),
+        2,
+        "A×1（拍 1）+ B×1（拍 2），逐口逐拍计成本"
+    );
 }
 
 // 契约②（取消清理）：投递窗进行中注销 B ⇒ 投递前 alive 复查跳过死槽
@@ -447,11 +455,7 @@ fn unsubscribe_from_inside_publish_stops_delivery_without_underflow() {
     });
     *slot.lock().unwrap() = Some(ticket); // 票据唯一持有权移交 sink 自身
     store.dispatch(1);
-    assert_eq!(
-        calls.load(Ordering::Relaxed),
-        1,
-        "首次投递内完成自注销"
-    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1, "首次投递内完成自注销");
     store.dispatch(2);
     assert_eq!(
         calls.load(Ordering::Relaxed),
