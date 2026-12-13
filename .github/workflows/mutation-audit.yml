@@ -61,6 +61,7 @@ jobs:
           if [[ -n "$FEATURES" ]]; then
             args+=(--features "$FEATURES")
           fi
+          mkdir -p ".mutation-artifacts/$TARGET"
           cargo mutants "${args[@]}"
       - name: Summarize and enforce targeted results
         if: always()
@@ -87,6 +88,7 @@ jobs:
         run: cargo install --locked cargo-mutants --version 27.1.0
       - name: Run full workspace mutation audit
         run: |
+          mkdir -p .mutation-artifacts/full
           cargo mutants --no-config --workspace --all-features \
             --timeout 180 --build-timeout 180 --jobs 2 \
             --caught --unviable --output .mutation-artifacts/full
