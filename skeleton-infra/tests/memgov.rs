@@ -714,3 +714,70 @@ mod perf_anchor_alloc {
         );
     }
 }
+// ── Weak/Arc 存活形态的泄漏断言边界（G43 validation-gap 收口，issue#259）──
+
+/// Weak 存活形态：强引用全释放但 Weak 仍在 ⇒ 分配账仍计活（ArcInner 弱计数块
+/// 未还）。泄漏判据是「分配账」不是「可达引用」账——armed 窗口内悬置 Weak 的
+/// 代码会被判泄漏（误报形态）；Weak 全部释放后账面回基线（非泄漏）。调用方在
+/// armed 窗口内须自行清 Weak，本测把这条边界语义钉死。
+#[test]
+fn weak_kept_alive_counts_as_live_until_weak_drops() {
+    let _g = serial();
+    settle();
+    let a0 = CountingAllocator::live_allocs();
+    let b0 = CountingAllocator::live_bytes();
+
+    let arc = std::sync::Arc::new(Vec::<u8>::with_capacity(256));
+    let weak = std::sync::Arc::downgrade(&arc);
+    assert_eq!(
+        CountingAllocator::live_allocs(),
+        a0 + 2,
+        "Vec 缓冲 + ArcInner 各一次分配"
+    );
+
+    drop(arc); // 强引用归零、Weak 悬置：数据析构，弱计数块仍在账上
+    assert_eq!(CountingAllocator::live_allocs(), a0 + 1);
+    assert!(
+        CountingAllocator::live_bytes() > b0,
+        "Weak 悬置期间字节账未清零"
+    );
+    drop(weak);
+    assert_eq!(
+        CountingAllocator::live_allocs(),
+        a0,
+        "Weak 全释放后账面回基线"
+    );
+    assert_eq!(CountingAllocator::live_bytes(), b0);
+
+    // LeakGuard 视角同一边界：Weak 悬置 = Err（误报形态），清掉 Weak = Ok。
+    let guard = LeakGuard::arm();
+    assert!(guard.is_enabled());
+    let arc = std::sync::Arc::new(7u32);
+    let weak = std::sync::Arc::downgrade(&arc);
+    drop(arc);
+    assert!(
+        guard.check().is_err(),
+        "Weak 悬置期间判据报泄漏（分配账非引用账）"
+    );
+    drop(weak);
+    assert!(guard.check().is_ok(), "Weak 全释放后判据回 Ok");
+}
+
+/// Arc 常规形态（无 Weak 悬置）：armed 窗口内创建并全释放 ⇒ 判据回 Ok——
+/// Arc 引用计数结构本身不构成泄漏断言的误报源。
+#[test]
+fn arc_strong_only_form_returns_to_baseline() {
+    let _g = serial();
+    settle();
+    let guard = LeakGuard::arm();
+    assert!(guard.is_enabled());
+
+    let shared = std::sync::Arc::new(vec![0u8; 512]);
+    assert_eq!(std::sync::Arc::strong_count(&shared), 1);
+    drop(shared);
+
+    assert!(
+        guard.check().is_ok(),
+        "无 Weak 悬置的 Arc 释放后判据必须回 Ok"
+    );
+}

@@ -1267,7 +1267,8 @@ pub trait Store {
     ///   （**自建** sender 的语义由实现方决定，见 [`ActionSender`] 类型文档「两种
     ///   来源，语义不同」——不可假定框架提供的 sender 的任一条路径语义。框架**无法**检测宿主侧的跨线程
     ///   join ⇒ 本契约只规定**义务与规避路径**，**不提供**框架侧防护或超时；复现
-    ///   与场景矩阵见 `verify/2026-11-20-residual-join-risk/`。）
+    ///   与场景矩阵见 `verify/2026-11-20-residual-join-risk/`（该路径**本地留存、
+    ///   未入库**——`verify/` 是本仓 gitignored 一次性夹具区，矩阵要点已摘入本节）。）
     fn dispatch(&self, action: Self::Action);
     /// 谁存储：拉取式值语义快照（快照一致性承诺见类型文档②）。
     fn snapshot(&self) -> std::sync::Arc<Self::State>;
@@ -1418,9 +1419,11 @@ pub trait JournalPort<A> {
     /// 动作追加（真相源的增量单位）。`Ok` = 记录已被本实现接受（参考实现=
     /// 进入写缓冲），**不是**已持久（契约①）。
     ///
-    /// payload 契约：`A` 序列化结果**必须是 JSON object**（实现层按
-    /// `#[serde(tag)]` 事件行校验）——unit variant 序列化为裸字符串，
-    /// 运行时 `Err`（fail-visible）；给 enum 挂 `#[serde(tag = "t")]` 即免。
+    /// payload 契约是**参考实现的约束，不是本端口对实现方的契约**（行格式归
+    /// 实现方自定，见类型文档）：JSONL 参考实现按 `#[serde(tag)]` 事件行校验，
+    /// 要求 `A` 序列化结果为 JSON object——unit variant 序列化为裸字符串时
+    /// 该实现返回 `Err`（fail-visible）；给 enum 挂 `#[serde(tag = "t")]` 即免。
+    /// 替代后端（SQLite/网络等）按自身行格式定义等价校验，不要求 JSON object。
     fn append(&mut self, action: &A) -> Result<(), Self::Err>;
     /// 持久化位：把此前 [`Self::append`] 已接受的记录推过实现的持久化边界
     /// （参考实现=`BufWriter` flush + `sync_all`，掉电真持久）。
