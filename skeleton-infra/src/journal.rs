@@ -2367,6 +2367,31 @@ mod tests {
         assert_eq!(file.events, vec!["set_len", "sync_all"]);
     }
 
+    /// sync_all 的失败必须原样向上传播；不能因恢复路径已完成 set_len 就误报成功。
+    #[test]
+    fn truncate_and_sync_propagates_sync_all_error() {
+        struct FailingSyncFile {
+            events: Vec<&'static str>,
+        }
+
+        impl RecoverySyncFile for FailingSyncFile {
+            fn set_len(&mut self, _len: u64) -> std::io::Result<()> {
+                self.events.push("set_len");
+                Ok(())
+            }
+
+            fn sync_all(&mut self) -> std::io::Result<()> {
+                self.events.push("sync_all");
+                Err(std::io::Error::other("injected sync_all failure"))
+            }
+        }
+
+        let mut file = FailingSyncFile { events: Vec::new() };
+        let err = truncate_and_sync(&mut file, 42).unwrap_err();
+        assert_eq!(err.to_string(), "injected sync_all failure");
+        assert_eq!(file.events, vec!["set_len", "sync_all"]);
+    }
+
     /// #246 矩阵④（D-246-1）：截断后的 sync 失败 ⇒ open Err，**永不返回可写账本**
     /// ——修复前（main）无 sync 屏障，open 成功返回可写句柄=缺陷本体；下一次干净
     /// 重开必须幂等恢复出完整前缀。
