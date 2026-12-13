@@ -57,21 +57,21 @@ jobs:
           set -uo pipefail
           args=(--no-config --package "$PACKAGE" --file "$SOURCE_FILE"
                 --timeout 120 --build-timeout 120 --jobs 2
-                --caught --unviable --output ".mutation-artifacts/$TARGET")
+                --caught --unviable --output "mutation-artifacts/$TARGET")
           if [[ -n "$FEATURES" ]]; then
             args+=(--features "$FEATURES")
           fi
-          mkdir -p ".mutation-artifacts/$TARGET"
+          mkdir -p "mutation-artifacts/$TARGET"
           cargo mutants "${args[@]}"
       - name: Summarize and enforce targeted results
         if: always()
-        run: python3 scripts/mutation/summarize.py .mutation-artifacts
+        run: python3 scripts/mutation/summarize.py mutation-artifacts
       - name: Upload raw mutation evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: mutation-audit-${{ matrix.target }}-${{ github.run_id }}
-          path: .mutation-artifacts/
+          path: mutation-artifacts/
           if-no-files-found: warn
           retention-days: 90
 
@@ -88,18 +88,18 @@ jobs:
         run: cargo install --locked cargo-mutants --version 27.1.0
       - name: Run full workspace mutation audit
         run: |
-          mkdir -p .mutation-artifacts/full
+          mkdir -p mutation-artifacts/full
           cargo mutants --no-config --workspace --all-features \
             --timeout 180 --build-timeout 180 --jobs 2 \
-            --caught --unviable --output .mutation-artifacts/full
+            --caught --unviable --output mutation-artifacts/full
       - name: Summarize full workspace results
         if: always()
-        run: python3 scripts/mutation/summarize.py .mutation-artifacts
+        run: python3 scripts/mutation/summarize.py mutation-artifacts
       - name: Upload full mutation evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: mutation-audit-full-${{ github.run_id }}
-          path: .mutation-artifacts/
+          path: mutation-artifacts/
           if-no-files-found: warn
           retention-days: 90
