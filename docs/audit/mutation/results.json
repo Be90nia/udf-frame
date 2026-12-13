@@ -1,0 +1,293 @@
+{
+  "meta": {
+    "report": "docs/audit/mutation/report-2026-12-13.md",
+    "manifest": "docs/audit/mutation/mutants.json",
+    "runner": "scripts/mutation-runner.sh v1.0.0",
+    "toolchain": "1.96.0",
+    "engine": "git-archive 隔离副本 + 精确文本单点变异 + 指定测试集红/绿两相",
+    "issue": "gh-270 / bd udf-frame-t4sv（#260 可复现化）",
+    "io_policy": "串行构建、共享独立 CARGO_TARGET_DIR（濒危盘低 IO）",
+    "timeout_default_s": 900,
+    "raw_log_policy": "原始日志留本地 gitignored verify/（2026-12-13-wave2/logs/ 与 verify/mutation-work/logs/）；本文件与报告内含完整红/绿记录，不依赖本地文件即可复核"
+  },
+  "summary": {
+    "total": 9,
+    "killed": 6,
+    "survived": 3,
+    "kill_rate": "6/9 (67%)",
+    "unexplained_survivors": 0,
+    "equivalent_mutants": 0,
+    "note": "三只 survivor 均为非等价变异（盲区型），kill-patch 验证红→绿齐（见 survivor_kill_verification）；补测 PR #263/#264/#265 合并后 expected 翻 killed"
+  },
+  "matrix_2026_12_13": {
+    "base_sha": "b98a741",
+    "protocol": "每变异：git archive 新鲜副本 → 单文件变异 → 目标测试集（预期红）→ 还原 + touch → 同命令复跑（rc=0 对照）",
+    "mutants": [
+      {
+        "id": "M-journal-01",
+        "wave2_id": "J1",
+        "file": "skeleton-infra/src/journal.rs",
+        "line_at_write": 627,
+        "symbol": "JsonlJournal::open_with_limit（恢复事务尾部段）",
+        "mutation_type": "error-swallow（fail-open）",
+        "original": "barrier.map_err(|e| io_err(path, e))?;",
+        "mutated": "let _ = barrier;",
+        "test": {
+          "package": "udf-skeleton-infra",
+          "features": "journal",
+          "targets": ["--lib", "--test", "journal_recovery", "--test", "journal_hardening"]
+        },
+        "verdict": "killed",
+        "killers": ["journal::tests::j246_sync_after_truncate_failure_never_returns_writable_journal"],
+        "evidence": {
+          "red": "rc=101：115 passed / 1 failed（j246_sync_after_truncate_failure_never_returns_writable_journal FAILED）",
+          "green": "rc=0：136 全绿（116+11+9）",
+          "raw_log": "verify/2026-12-13-wave2/logs/J1-{red,green}.log（本地）"
+        }
+      },
+      {
+        "id": "M-journal-02",
+        "wave2_id": "J2",
+        "file": "skeleton-infra/src/journal.rs",
+        "line_at_write": 618,
+        "symbol": "JsonlJournal::open_with_limit（残尾截断条件）",
+        "mutation_type": "comparison-flip（<→>，永不截断）",
+        "original": "if complete_end < size {",
+        "mutated": "if complete_end > size {",
+        "test": {
+          "package": "udf-skeleton-infra",
+          "features": "journal",
+          "targets": ["--lib", "--test", "journal_recovery", "--test", "journal_hardening"]
+        },
+        "verdict": "killed",
+        "killers": [
+          "journal::tests::crash_residual_line_truncated_on_open",
+          "journal::tests::j246_repeated_recovery_cycles_are_idempotent",
+          "journal::tests::j246_sync_after_truncate_failure_never_returns_writable_journal",
+          "journal::tests::j246_truncate_fault_fails_open_and_leaves_file_untouched",
+          "journal::tests::j246_valid_json_without_final_newline_is_crash_residue"
+        ],
+        "evidence": {
+          "red": "rc=101：111 passed / 5 failed（上列五条 FAILED——截断留痕+幂等+反测试三面冗余）",
+          "green": "rc=0：136 全绿",
+          "raw_log": "verify/2026-12-13-wave2/logs/J2-{red,green}.log（本地）"
+        }
+      },
+      {
+        "id": "M-journal-03",
+        "wave2_id": "J3",
+        "file": "skeleton-infra/src/journal.rs",
+        "line_at_write": 625,
+        "symbol": "JsonlJournal::open_with_limit（truncate-sync 屏障调用）",
+        "mutation_type": "call-elision（sync_all 空转，注入点保留）",
+        "original": "let barrier = fault::check(\"truncate-sync\").and_then(|()| file.sync_all());",
+        "mutated": "let barrier = fault::check(\"truncate-sync\").and_then(|()| Ok(()));",
+        "test": {
+          "package": "udf-skeleton-infra",
+          "features": "journal",
+          "targets": ["--lib", "--test", "journal_recovery", "--test", "journal_hardening"]
+        },
+        "verdict": "survived",
+        "survival_reason": "盲区：#246 矩阵只钉「屏障失败⇒fail-closed Err」，无测试正向断言截断后 sync_all 真的被调用；进程内测试原理上观测不了掉电回卷。非等价变异：生产面少一次 fsync，掉电可回卷出复活残尾（D-246-1 本体）",
+        "kill_patch": {
+          "pr": 265,
+          "patch_snapshot": "docs/audit/mutation/patches/pr265.patch",
+          "expected_killer": "truncate_and_sync_calls_sync_all_after_set_len / truncate_and_sync_propagates_sync_all_error / recovery_truncate_positive_path_reaches_sync_barrier_once"
+        }
+      },
+      {
+        "id": "M-fx-01",
+        "wave2_id": "F1",
+        "file": "skeleton-infra/src/fx.rs",
+        "line_at_write": 1230,
+        "symbol": "DrainOwner::begin_drain（Open 臂停机序）",
+        "mutation_type": "order-swap（close 移出 watch 临界区，取消先于关闸可观测）",
+        "original": "DrainState::Open 臂内 self.close();（临界区内相邻两步）→ cancel_owned_source 在 if won 内其后",
+        "mutated": "Open 臂去 self.close()，移到 cancel_owned_source() 之后",
+        "test": {
+          "package": "udf-skeleton-infra",
+          "features": "tokio",
+          "targets": ["--test", "fx_close_order", "--test", "fx_cancel_and_shutdown_owner", "--test", "fx_lifecycle", "--test", "fx_self_shutdown"]
+        },
+        "verdict": "killed",
+        "killers": ["fx_close_order::cancellation_notification_implies_gate_closed"],
+        "evidence": {
+          "red": "rc=101：fx_close_order 2 passed / 1 failed（cancellation_notification_implies_gate_closed FAILED；WindowWaker 同步内联阻塞钉死窗口，确定性、无 sleep）",
+          "green": "rc=0：24 全绿",
+          "raw_log": "verify/2026-12-13-wave2/logs/F1-{red,green}.log（本地）"
+        }
+      },
+      {
+        "id": "M-fx-02",
+        "wave2_id": "F2",
+        "file": "skeleton-infra/src/fx.rs",
+        "line_at_write": 720,
+        "symbol": "DrainOwner::publish（发布载荷）",
+        "mutation_type": "payload-forgery（report.clone()→default()）",
+        "original": ".send_replace(DrainState::Settled(report.clone()));",
+        "mutated": ".send_replace(DrainState::Settled(ShutdownReport::default()));",
+        "test": {
+          "package": "udf-skeleton-infra",
+          "features": "tokio",
+          "targets": ["--test", "fx_close_order", "--test", "fx_cancel_and_shutdown_owner", "--test", "fx_lifecycle", "--test", "fx_self_shutdown"]
+        },
+        "verdict": "killed",
+        "killers": [
+          "fx_cancel_and_shutdown_owner::overlapping_waiter_shares_canonical_report",
+          "fx_cancel_and_shutdown_owner::dropping_drain_owner_wakes_all_waiters_with_interrupted_outcome",
+          "fx_cancel_and_shutdown_owner::timed_out_owner_publishes_deadline_report_to_waiters"
+        ],
+        "evidence": {
+          "red": "rc=101：5 passed / 3 failed（上列三条 FAILED——canonical 报告三路等待者全有钉）",
+          "green": "rc=0：24 全绿",
+          "raw_log": "verify/2026-12-13-wave2/logs/F2-{red,green}.log（本地）"
+        }
+      },
+      {
+        "id": "M-fx-03",
+        "wave2_id": "F3",
+        "file": "skeleton-infra/src/fx.rs",
+        "line_at_write": 703,
+        "symbol": "DrainOwner::settle_deadline（截止计数时机）",
+        "mutation_type": "statement-reorder（timed_out 快照移到收割后）",
+        "original": "self.report.timed_out = self.set.len();（收割 try_join_next 循环之前）",
+        "mutated": "该行移到收割循环之后、still_running 赋值之前",
+        "test": {
+          "package": "udf-skeleton-infra",
+          "features": "tokio",
+          "targets": ["--test", "fx_join_timeout_semantics", "--test", "fx_cancel_and_shutdown_owner"]
+        },
+        "verdict": "survived",
+        "survival_reason": "盲区：现有超时测试在截止时刻全部仍在运行（或已收割），「截止触发前恰好终局但 join_next 未收割」窗口无确定性构造。非等价变异：ShutdownReport 五桶语义破坏（timed_out 少报、still_running 多报），宿主停机报告可感知",
+        "kill_patch": {
+          "pr": 264,
+          "patch_snapshot": "docs/audit/mutation/patches/pr264.patch",
+          "expected_killer": "deadline_snapshot_counts_completed_unreaped_before_synchronous_reap（lib tests）"
+        }
+      },
+      {
+        "id": "M-cache-01",
+        "wave2_id": "C1",
+        "file": "std-ext/src/cache.rs",
+        "line_at_write": 1215,
+        "symbol": "SyncLruCache::get（键 Hash 锁边界）",
+        "mutation_type": "order-swap（hash_with_seed 移入 lock_core 之后）",
+        "original": "let h64 = hash_with_seed(self.seed, k); → let mut g = self.lock_core();",
+        "mutated": "let mut g = self.lock_core(); → let h64 = hash_with_seed(self.seed, k);",
+        "test": {
+          "package": "udf-std-ext",
+          "features": "",
+          "targets": ["--lib", "--test", "cache_hash_reentrant", "--test", "cache", "--test", "cache_clone_outside_lock", "--test", "cache_drop_outside_lock"]
+        },
+        "verdict": "killed",
+        "killers": ["cache::lock_boundary_probe::lru_get_hashes_key_outside_core_mutex"],
+        "evidence": {
+          "red": "rc=101：205 passed / 1 failed（lock_boundary_probe try_lock 判定，0.33s 确定性红，非超时兜底）",
+          "green": "rc=0：256 全绿（206+34+3+11+2）",
+          "raw_log": "verify/2026-12-13-wave2/logs/C1-{red,green}.log（本地）"
+        }
+      },
+      {
+        "id": "M-scheduler-01",
+        "wave2_id": "C2",
+        "file": "std-ext/src/scheduler.rs",
+        "line_at_write": 898,
+        "symbol": "reclaim_cancelled（墓碑扫描触发下界）",
+        "mutation_type": "comparison-flip（<→<=，恰 16 次取消不触发扫描）",
+        "original": "if snapshot.wrapping_sub(s.scanned_epoch) < TOMBSTONE_FLOOR as u64 {",
+        "mutated": "if snapshot.wrapping_sub(s.scanned_epoch) <= TOMBSTONE_FLOOR as u64 {",
+        "test": {
+          "package": "udf-std-ext",
+          "features": "",
+          "targets": ["--lib", "--test", "scheduler_tombstone_bound", "--test", "scheduler"]
+        },
+        "verdict": "killed",
+        "killers": ["scheduler::tests::cancellation_racing_compaction_scan_forces_next_scan"],
+        "evidence": {
+          "red": "rc=101：205 passed / 1 failed（#109 停靠探针构造的恰-16 边界被钉；探针自带 10s 等待上限）",
+          "green": "rc=0：232 全绿（206+24+2）",
+          "raw_log": "verify/2026-12-13-wave2/logs/C2-{red,green}.log（本地）"
+        }
+      },
+      {
+        "id": "M-scheduler-02",
+        "wave2_id": "C3",
+        "file": "std-ext/src/scheduler.rs",
+        "line_at_write": 911,
+        "symbol": "reclaim_cancelled（墓碑占比阈值等值点）",
+        "mutation_type": "comparison-flip（<→<=，墓碑×4==堆条目数时不重建）",
+        "original": "if resident < TOMBSTONE_FLOOR || resident.saturating_mul(TOMBSTONE_RATIO) < total {",
+        "mutated": "if resident < TOMBSTONE_FLOOR || resident.saturating_mul(TOMBSTONE_RATIO) <= total {",
+        "test": {
+          "package": "udf-std-ext",
+          "features": "",
+          "targets": ["--lib", "--test", "scheduler_tombstone_bound", "--test", "scheduler"]
+        },
+        "verdict": "survived",
+        "survival_reason": "盲区：全部既有测试的清扫触发点都落在严格不等区（墓碑×4 严格大于堆条目数），等值点从未被构造。非等价变异：等值点上「重建/不重建」分叉，压实摊还上界在等值输入下退化",
+        "kill_patch": {
+          "pr": 263,
+          "patch_snapshot": "docs/audit/mutation/patches/pr263.patch",
+          "expected_killer": "compaction_threshold_reclaims_when_ratio_is_exactly_four_to_one"
+        }
+      }
+    ]
+  },
+  "survivor_kill_verification": {
+    "date": "2026-12-13",
+    "runner_version": "1.0.0",
+    "protocol": "runner 对 kill_patch 条目自动：新鲜解压 → 应用补测 PR 快照 → 变异 → 杀手测试集（预期红）→ 全新解压 + 补丁（去变异）→ 复跑（预期绿）。红绿同树、只差变异",
+    "runs": [
+      {
+        "id": "M-journal-03",
+        "base_sha": "60ed9b59860495fca25062f21620d885d597030d",
+        "patch": "docs/audit/mutation/patches/pr265.patch",
+        "command": "bash scripts/mutation-runner.sh --only M-journal-03",
+        "test_command": "cargo +1.96.0 test -p udf-skeleton-infra --features journal --lib --test journal_recovery --test journal_hardening",
+        "red": {
+          "rc": 101,
+          "detail": "lib tests：117 passed / 2 failed——journal::tests::truncate_and_sync_calls_sync_all_after_set_len FAILED（ProbeFile 事件序 [\"set_len\"]≠[\"set_len\",\"sync_all\"]）+ journal::tests::truncate_and_sync_propagates_sync_all_error FAILED（sync_all 被删后 unwrap_err panic）；integration targets 11+9 全绿",
+          "note": "recovery_truncate_positive_path_reaches_sync_barrier_once 在变异下仍过（它计数 check 边界而非 sync_all 本体）——直接杀手是 ProbeFile 两条单测"
+        },
+        "green": {
+          "rc": 0,
+          "detail": "119+11+9 全绿（补丁保留：119 = 116 原有 + 3 补丁新增，证明红绿同树只差变异）"
+        },
+        "raw_log": "verify/mutation-work/logs/M-journal-03-{red,green}.log（本地）"
+      },
+      {
+        "id": "M-fx-03",
+        "base_sha": "dbcabbb5ebd96af913779d6f17beb77da102bf33",
+        "patch": "docs/audit/mutation/patches/pr264.patch",
+        "command": "bash scripts/mutation-runner.sh --only M-fx-03,M-scheduler-02",
+        "test_command": "cargo +1.96.0 test -p udf-skeleton-infra --features tokio --lib deadline_snapshot_counts_completed_unreaped_before_synchronous_reap -- --nocapture --test-threads=1",
+        "red": {
+          "rc": 124,
+          "detail": "确定性断言红 + 随后挂死（runner 240s timeout 收口）：thread 'fx::tests::deadline_snapshot_counts_completed_unreaped_before_synchronous_reap' panicked at skeleton-infra/src/fx.rs:1743:9 — assertion `left == right` failed: 截止快照必须包含当时集合内全部条目，包括已终局未收割的 2 项 — left: 1, right: 3",
+          "hang_mechanism": "变异把 timed_out 计数移到收割后 ⇒ 断言必炸（1≠3）；panic 后测试脚手架的 hold 标志不复位，不可让渡 spinner 永不落 yield 点，搁浅每测试 runtime 的 drop ⇒ 进程不退出。--nocapture 使 panic 消息即时落日志，timeout 只影响进程收口不影响红证据。verdict 记 timeout（runner 分类），杀伤由 panic 消息钉死"
+        },
+        "green": {
+          "rc": 0,
+          "detail": "杀手测试单跑全绿（同树去变异）"
+        },
+        "raw_log": "verify/mutation-work/logs/M-fx-03-{red,green}.log（本地）"
+      },
+      {
+        "id": "M-scheduler-02",
+        "base_sha": "dbcabbb5ebd96af913779d6f17beb77da102bf33",
+        "patch": "docs/audit/mutation/patches/pr263.patch",
+        "command": "bash scripts/mutation-runner.sh --only M-fx-03,M-scheduler-02",
+        "test_command": "cargo +1.96.0 test -p udf-std-ext --lib --test scheduler_tombstone_bound --test scheduler",
+        "red": {
+          "rc": 101,
+          "detail": "lib 209 全过；scheduler target：25 passed / 1 failed——compaction_threshold_reclaims_when_ratio_is_exactly_four_to_one FAILED（16 墓碑×4==64 堆条目等值点必须触发重建，变异后 heap_len 停在 64）"
+        },
+        "green": {
+          "rc": 0,
+          "detail": "全绿（补丁保留、去变异）"
+        },
+        "raw_log": "verify/mutation-work/logs/M-scheduler-02-{red,green}.log（本地）"
+      }
+    ]
+  }
+}

@@ -11,6 +11,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # mutation 矩阵（gh-270）走手动档；仅本事件触发 mutation job，push/PR 零影响。
+  workflow_dispatch:
 
 jobs:
   udf-frame:
@@ -432,6 +434,38 @@ jobs:
   #    「minor 升位即破坏声明」由版本号协商，门只抓未声明的破坏。
   # ⑥ 独立 ubuntu job：与主闸并行 ⇒ 主闸时延增量 0；不进 feature 矩阵
   #   （主闸一处）；运行期依赖由本仓 Cargo.toml 原样锁定，零新增 crate 依赖。
+  # ── mutation 矩阵闸（gh-270 / bd udf-frame-t4sv，手动档）────────────
+  # issue 第 7 条两档制（PR 轻量 subset / 夜间完整）取「手动完整」档：
+  # workflow_dispatch 触发才跑（`if` 门是硬前提——无它本 job 会在每次
+  # push/PR 伴随触发），runner 引擎见 scripts/mutation-runner.sh（v1.0.0，
+  # git-archive 隔离副本 + targeted 9 变异，串行共享 CARGO_TARGET_DIR）。
+  # 不进常规 PR 闸的理由：变异矩阵是分钟级串行构建，塞进 PR 会把常态
+  # 6-9min 的主闸拖长一个量级；survivor 杀伤回归由常规测试闸承担，
+  # 本 job 供审计复跑与 #260 复现（run URL 可入报告证据链）。
+  mutation:
+    name: mutation matrix (manual, gh-270)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    if: github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.96.0 (pinned)
+        uses: dtolnay/rust-toolchain@1.96.0
+
+      - name: Run mutation matrix (9 mutants, serial)
+        run: bash scripts/mutation-runner.sh --all --work-dir "$RUNNER_TEMP/mutation-work"
+
+      - name: Upload mutation logs and results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutation-results
+          path: |
+            ${{ runner.temp }}/mutation-work/logs/
+            ${{ runner.temp }}/mutation-work/results.json
+          if-no-files-found: error
+
   api-compat:
     name: api compat (semver vs origin/main baseline)
     runs-on: ubuntu-latest
