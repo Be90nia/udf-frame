@@ -1,0 +1,103 @@
+name: mutation audit
+
+on:
+  pull_request:
+    paths:
+      - "skeleton-infra/src/journal.rs"
+      - "skeleton-infra/src/fx.rs"
+      - "std-ext/src/scheduler.rs"
+      - "scripts/mutation/**"
+      - ".github/workflows/mutation-audit.yml"
+  workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: "Run the full G01-G54 workspace mutation sweep"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  targeted:
+    name: targeted mutation / ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: journal
+            package: udf-skeleton-infra
+            file: skeleton-infra/src/journal.rs
+            features: journal
+          - target: fx
+            package: udf-skeleton-infra
+            file: skeleton-infra/src/fx.rs
+            features: tokio
+          - target: scheduler
+            package: udf-std-ext
+            file: std-ext/src/scheduler.rs
+            features: ""
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust 1.96.0
+        uses: dtolnay/rust-toolchain@1.96.0
+      - name: Install cargo-mutants 27.1.0
+        run: cargo install --locked cargo-mutants --version 27.1.0
+      - name: Run targeted mutation audit
+        env:
+          TARGET: ${{ matrix.target }}
+          PACKAGE: ${{ matrix.package }}
+          SOURCE_FILE: ${{ matrix.file }}
+          FEATURES: ${{ matrix.features }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          args=(--no-config --package "$PACKAGE" --file "$SOURCE_FILE"
+                --timeout 120 --build-timeout 120 --jobs 2
+                --caught --unviable --output ".mutation-artifacts/$TARGET")
+          if [[ -n "$FEATURES" ]]; then
+            args+=(--features "$FEATURES")
+          fi
+          cargo mutants "${args[@]}"
+      - name: Summarize and enforce targeted results
+        if: always()
+        run: python3 scripts/mutation/summarize.py .mutation-artifacts
+      - name: Upload raw mutation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutation-audit-${{ matrix.target }}-${{ github.run_id }}
+          path: .mutation-artifacts/
+          if-no-files-found: warn
+          retention-days: 90
+
+  full-workspace:
+    if: github.event_name == 'workflow_dispatch' && inputs.full_matrix
+    name: full workspace mutation sweep
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust 1.96.0
+        uses: dtolnay/rust-toolchain@1.96.0
+      - name: Install cargo-mutants 27.1.0
+        run: cargo install --locked cargo-mutants --version 27.1.0
+      - name: Run full workspace mutation audit
+        run: |
+          cargo mutants --no-config --workspace --all-features \
+            --timeout 180 --build-timeout 180 --jobs 2 \
+            --caught --unviable --output .mutation-artifacts/full
+      - name: Summarize full workspace results
+        if: always()
+        run: python3 scripts/mutation/summarize.py .mutation-artifacts
+      - name: Upload full mutation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutation-audit-full-${{ github.run_id }}
+          path: .mutation-artifacts/
+          if-no-files-found: warn
+          retention-days: 90
