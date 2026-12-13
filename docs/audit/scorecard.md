@@ -126,3 +126,15 @@
 | 调度器组 | scheduler_depth（墓碑密度 208/217µs、deadline 分布 179/237µs、空转 tick 40ns） | criterion/scheduler_depth/ |
 | G09/G54 配置域 | config_merge_load_save（merge 覆盖率 296/354µs、深层 39µs、load/save 288µs~2.76ms；并发读写显式 skip=契约无共享句柄；**基线新鲜度：三轮**（config-r1/r2/r3，跨轮 spread 0.9%~8.6%）；8 臂中 5 臂实为 G54 面（infra config.rs），G09 仅 merge/深层 3 臂） | criterion/config_merge_load_save/ |
 | G40/G41 日志 | observability_log（emit 五态/FileSink 128B 行/mask 两臂） | criterion/observability_log/ |
+
+## 批次 A 改分（2026-12-13，#267 P1 七格；评审=BatchA267 独立复认，PM 落分；证据=新测试实跑 + 缺口索引逐格对照）
+
+| 格 | 改分（旧→新） | 证据锚 |
+|---|---|---|
+| G03 效果解释 | Test 6→7 | `skeleton/tests/nofx_direct.rs` 2/2（编译期形态断言 3 词表全量泛型 + Cancel 空转）；10 缺变异①+判别矩阵，如实不上 8 |
+| G09 配置契约 | Test 6→8；Corr P4 扣分「Windows 非 UTF-8 env 实弹缺」消解 | `skeleton/src/config.rs` tests 9/9：MockEnv 字节精确+非 Unicode 双平台实弹（:358-389）+错误词表 4 变体 Display 逐字+source 链；10 缺变异①+env property⑥ |
+| G22 稳定哈希 | Test 6→8 | `std-ext/src/hash.rs` tests 12/12：RFC 9923 官方向量+Go stdlib 交叉锚+XXH64 发布锚+独立第二实现 16 档差分；10 缺冻结快照+变异① |
+| G45 归还闸 | Test 6→7 | `skeleton-infra/tests/return_gate.rs` 3/3（armed park→release 提交静止/负等待防旧痕迹/rearm 清位）；10 缺消费映射+变异① |
+| G18 缓存 | Res 6→7 | `std-ext/tests/cache_retained_bound.rs` 3/3：峰值上界实测（payload 主导面 0.98–1.00 贴合 cap×(val+160B)+64B 诚实界）+pop_lru 排空 ≥80% 回收断言；#271 裁决链已引（D-251-1 现状契约维持）；Conc⑦/Obs⑤ 面不动 |
+
+**新测试**：`skeleton/tests/logpath_contract.rs`（G12，hostile 8 形逐字透传+cfg(windows) 实弹+cfg(unix) 臂归 CI，变异红→绿 2/3 FAILED 抓归一）、`skeleton-infra/tests/parse_mock_contracts.rs`（G36，毒锁 fail-fast/恰耗一步/耗尽消息全表，期望级变异红→绿）、`std-ext/tests/cache_retained_bound.rs`（G18，上三行）。G12 Test 与 G36 Test 升分待其变异①（源级）落地后再议，本批不动。
