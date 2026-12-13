@@ -256,7 +256,9 @@ mod fault {
     pub(super) fn check(stage: &'static str) -> io::Result<()> {
         if ARMED.with(Cell::get) == Some(stage) {
             ARMED.with(|armed| armed.set(None));
-            return Err(io::Error::other(format!("injected atomic-write fault: {stage}")));
+            return Err(io::Error::other(format!(
+                "injected atomic-write fault: {stage}"
+            )));
         }
         Ok(())
     }
@@ -305,7 +307,11 @@ mod ownership_tests {
                 "stage {stage}: old target must remain byte-for-byte intact"
             );
             let entries: Vec<_> = fs::read_dir(&dir).unwrap().collect();
-            assert_eq!(entries.len(), 1, "stage {stage}: owned temp must be removed");
+            assert_eq!(
+                entries.len(),
+                1,
+                "stage {stage}: owned temp must be removed"
+            );
             assert_eq!(
                 entries[0].as_ref().unwrap().file_name(),
                 "app.json",
