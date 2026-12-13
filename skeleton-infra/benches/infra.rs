@@ -29,6 +29,7 @@
 //! 跑法（required-features 并集，见 Cargo.toml）：
 //! `cargo bench -p udf-skeleton-infra --all-features --bench infra`
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -48,6 +49,7 @@ use skeleton::view::region_layout::{
 };
 use skeleton::view::{BindingDecl, IntentMap, PayloadTag, ViewMap};
 use skeleton::{Effect, EffectBuf, Fragment, Infallible, Reducer, Store as _};
+use skeleton_infra::compose_mut::{FragmentMut, transactional_reduce};
 use skeleton_infra::fx::FxScope;
 use skeleton_infra::memgov::{CountingAllocator, MemoryPool};
 use skeleton_infra::objpool::{ByteBudget, ObjectPool};
@@ -3847,6 +3849,390 @@ fn scheduler_depth(c: &mut Criterion) {
     group.finish();
 }
 
+// ---- G01 契约/实现分层锚（issue#266 批次 1；总账 §3-G01-1）----
+//
+// 总账口径补钉：G01 的 Perf 证据主体在 **infra 层**（SyncStore 执行 skeleton
+// 契约），纯契约观察层此前只有 effect_compose_matrix 的 reduce_only 面。本组
+// 把「纯契约 beat」与「infra 执行 beat」同 run 相邻计时，臂名内嵌层边界：
+// `contract/*` = 裸 `Reducer::reduce` + 空 EffectBuf（无 store/队列/转发/解释器，
+// 输入/输出双 black_box 防折叠）；`infra/*` = 同形动作（零效果 reducer）过
+// `SyncStore::dispatch` 端到端。两臂之差 = 框架执行层的每拍成本（含
+// CountingAllocator 计量噪声，与本 bench 其余臂同口径）。
+fn g01_layer_boundary(c: &mut Criterion) {
+    let mut group = c.benchmark_group("g01_layer_boundary");
+    group
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(2))
+        .sample_size(50);
+
+    // 契约层锚：零效果 reducer（Hit）裸 reduce；预热一次兼作鉴别力闸（状态必须
+    // 真的推进，防折叠成空操作）。
+    let hit = Hit;
+    let mut out = EffectBuf::<u64, Beep>::new();
+    let mut state = 0u64;
+    state = Reducer::reduce(&hit, &state, 0u64, &mut out);
+    assert_eq!(state, 1, "契约层锚必须真的推进状态");
+    group.bench_function("contract/reduce_only_beat", |b| {
+        b.iter(|| {
+            state = Reducer::reduce(&hit, black_box(&state), black_box(0u64), &mut out);
+            black_box(&state);
+        })
+    });
+
+    // infra 层：同形动作（零效果）过 SyncStore::dispatch 端到端。
+    let store = SyncStore::new(Hit, NullFx);
+    for _ in 0..1000 {
+        store.dispatch(0u64);
+    }
+    group.bench_function("infra/dispatch_beat", |b| {
+        b.iter(|| store.dispatch(black_box(0u64)))
+    });
+    group.finish();
+}
+
+// ---- G52 原地组合器（compose_mut）深度/宽度梯度（issue#266 批次 1）----
+//
+// G52「原地路径零臂」补账：同一矩阵夹具（compose_matrix_fixture）只取 `Path::Mut`
+// 单态化（`with_root_mut!`，叶子 = `BufferedMut`、层 = `MutNode`、根 = `MutRoot`
+// 走 `transactional_reduce`），(d,w) ∈ {1,2,4}×{4,16} 梯度，o/f/s 钉基线
+// （d2w4o16f1s8）。两观察层同矩阵口径：`reduce_only` = 纯事务根 reduce（每拍唯一
+// 一次根快照 + 原地下推），`dispatch` = SyncStore 端到端稳态。baseline 档
+// （d2_w4）追加 fused/compat 相邻臂作同 run 漂移锚（与 G51 矩阵读数的可比性由
+// 同 run 相邻计时保证，不改写既有组的原始统计）。
+// **panic 路径不计入本组稳态**：原地事务的 panic/无部分提交语义在测试面
+// （tests/compose_mut.rs ②）钉死；展开成本若混进稳态梯度会污染样本统计，
+// 独立成组见 `compose_mut_panic_path`。
+fn compose_mut_gradient(c: &mut Criterion) {
+    use compose_matrix_fixture::*;
+
+    /// 梯度臂解释器：只吞效果（夹具 `Run` 无副作用）。
+    struct MutGradFx;
+
+    impl skeleton::EffectRuntime<Act, Op> for MutGradFx {
+        fn run(&mut self, _effect: Effect<Act, Op>, _back: &skeleton::ActionSender<Act>) {}
+    }
+
+    let mut group = c.benchmark_group("compose_mut_gradient");
+    group
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(2))
+        .sample_size(50);
+    for (tag, cfg) in [
+        (
+            "d1_w4",
+            Config {
+                d: 1,
+                ..Config::BASELINE
+            },
+        ),
+        ("d2_w4", Config::BASELINE),
+        (
+            "d4_w4",
+            Config {
+                d: 4,
+                ..Config::BASELINE
+            },
+        ),
+        (
+            "d1_w16",
+            Config {
+                d: 1,
+                w: 16,
+                ..Config::BASELINE
+            },
+        ),
+        (
+            "d2_w16",
+            Config {
+                w: 16,
+                ..Config::BASELINE
+            },
+        ),
+        (
+            "d4_w16",
+            Config {
+                d: 4,
+                w: 16,
+                ..Config::BASELINE
+            },
+        ),
+    ] {
+        assert!(cfg.fits(), "梯度配置超深尺寸硬界: {tag}");
+        group.throughput(Throughput::Elements(cfg.o as u64));
+        with_root_mut!(cfg, |root, initial| {
+            let act = Act::leaf(cfg, Target::First);
+            let mut out = EffectBuf::<Act, Op>::new();
+            let mut state = initial;
+            for _ in 0..100 {
+                state = Reducer::reduce(&root, &state, act, &mut out);
+                out.clear();
+            }
+            group.bench_function(format!("mut/reduce_only/{tag}"), |b| {
+                b.iter(|| {
+                    state = Reducer::reduce(&root, black_box(&state), black_box(act), &mut out);
+                    out.clear();
+                    black_box(&state);
+                })
+            });
+        });
+        with_root_mut!(cfg, |root, _initial| {
+            let act = Act::leaf(cfg, Target::First);
+            let store = SyncStore::new(root, MutGradFx);
+            for _ in 0..1000 {
+                store.dispatch(act);
+            }
+            group.bench_function(format!("mut/dispatch/{tag}"), |b| {
+                b.iter(|| store.dispatch(black_box(act)))
+            });
+            store.close();
+        });
+    }
+    // baseline 档漂移锚：旧路径（fused/compat）同 run 相邻计时。
+    for (path, name) in [(Path::Fused, "fused"), (Path::Compat, "compat")] {
+        with_root!(Config::BASELINE, path, Target::First, |root, _initial| {
+            let act = Act::leaf(Config::BASELINE, Target::First);
+            let store = SyncStore::new(root, MutGradFx);
+            for _ in 0..1000 {
+                store.dispatch(act);
+            }
+            group.bench_function(format!("{name}/dispatch/d2_w4"), |b| {
+                b.iter(|| store.dispatch(black_box(act)))
+            });
+            store.close();
+        });
+    }
+    group.finish();
+}
+
+// ---- G52 附属：原地事务 panic 路径（issue#266 批次 1）----
+//
+// **非稳态组**——panic 展开成本刻意不进 compose_mut_gradient 的稳态样本。本组
+// 量「panic_any（空载荷、no-op hook，无消息格式化噪声）+ catch_unwind + 事务根
+// 展开」的底价，读数不可与稳态梯度臂比较。无部分提交语义本体在
+// tests/compose_mut.rs ② 钉死（工作副本随展开丢弃、已提交状态不动）。
+#[derive(Debug)]
+struct PanicProbe;
+
+/// panic 注入 FragmentMut：进 reduce_mut 即 panic_any（无消息格式化）。
+struct BoomMut;
+
+impl FragmentMut for BoomMut {
+    type State = u64;
+    type Action = u64;
+    type Op = Beep;
+
+    fn reduce_mut<S>(&self, _state: &mut u64, _action: u64, _out: &mut S)
+    where
+        S: skeleton::EffectSink<Effect<u64, Beep>>,
+    {
+        std::panic::panic_any(PanicProbe);
+    }
+}
+
+fn compose_mut_panic_path(c: &mut Criterion) {
+    let mut group = c.benchmark_group("compose_mut_panic_path");
+    group.throughput(Throughput::Elements(1));
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let frag = BoomMut;
+    let committed = 7u64;
+    let mut out = EffectBuf::<u64, Beep>::new();
+    group.bench_function("catch_unwind/transactional_root", |b| {
+        b.iter(|| {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                transactional_reduce(&frag, black_box(&committed), black_box(0u64), &mut out)
+            }));
+            assert!(r.is_err(), "panic 路径臂必须真的 panic（鉴别力守卫）");
+            let _ = black_box(r);
+        })
+    });
+    std::panic::set_hook(default_hook);
+    group.finish();
+}
+
+// ---- G03 解释器面：forward 真实负载与 panic 传播（issue#266 批次 1）----
+//
+// #266 P0 明文两条：①解释器 panic/forward 分支负载臂；②禁把 toy loop 当真实
+// 负载。`work_sink/*`：每条效果做确定性 1 KiB×8 pass mix + 原子 sink 写回
+// （可观测副作用，O(1) 无队列增长）——对照同形 toy 吞效果面即「真实负载 vs
+// toy」差价。`panic/*`：**稳态可测**的 panic 形态——解释器在每拍**最后一条**
+// 效果处 panic（被中断的那条至多一次调用、后缀为空 ⇒ 每拍队列归零，不会无界
+// 增长）；panic 经 dispatch fail-visible 上浮，bench 内 catch_unwind，毒锁在
+// 下一拍首条转发处恢复并计入 runtime_panic_count。k=1 = 每拍纯 panic 传播；
+// k=16 = 15 次成功转发 + 1 次 panic 传播。
+struct WorkFx {
+    payload: Arc<[u8]>,
+    sink: Arc<AtomicU64>,
+}
+
+impl WorkFx {
+    fn mix(&self) -> u64 {
+        // 载荷取堆缓冲 + 结果 black_box：防 LLVM 常量折叠（#245 方法论）。
+        let bytes: &[u8] = black_box(&self.payload[..]);
+        let mut acc = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..8 {
+            for &byte in bytes {
+                acc = acc.rotate_left(7) ^ u64::from(byte).wrapping_add(acc);
+            }
+        }
+        black_box(acc)
+    }
+}
+
+impl skeleton::EffectRuntime<u64, Beep> for WorkFx {
+    fn run(&mut self, _effect: Effect<u64, Beep>, _back: &skeleton::ActionSender<u64>) {
+        let acc = self.mix();
+        self.sink.store(acc, Ordering::Relaxed);
+    }
+}
+
+/// 每拍最后一条效果处 panic 的解释器：`seen` 累计调用数，每逢 `every` 条
+/// panic（k 每拍恰产 `every` 条 ⇒ 每拍一次 panic 落在拍尾、队列每拍归零）。
+struct PanicLastFx {
+    every: u64,
+    seen: Cell<u64>,
+}
+
+impl skeleton::EffectRuntime<u64, Beep> for PanicLastFx {
+    fn run(&mut self, _effect: Effect<u64, Beep>, _back: &skeleton::ActionSender<u64>) {
+        let n = self.seen.get() + 1;
+        self.seen.set(n);
+        if n.is_multiple_of(self.every) {
+            std::panic::panic_any(PanicProbe);
+        }
+    }
+}
+
+fn effect_interpreter_faces(c: &mut Criterion) {
+    let mut group = c.benchmark_group("effect_interpreter_faces");
+    group
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(2))
+        .sample_size(50);
+    let payload: Arc<[u8]> = Arc::from(
+        (0..1024u32)
+            .map(|i| (i.wrapping_mul(31) % 251) as u8)
+            .collect::<Vec<u8>>()
+            .into_boxed_slice(),
+    );
+
+    for k in [1u64, 16] {
+        group.throughput(Throughput::Elements(k));
+        let store = SyncStore::new(
+            BatchProducer { per_action: k },
+            WorkFx {
+                payload: Arc::clone(&payload),
+                sink: Arc::new(AtomicU64::new(0)),
+            },
+        );
+        for _ in 0..4 {
+            store.dispatch(0u64);
+        }
+        group.bench_function(format!("work_sink/k{k}"), |b| {
+            b.iter(|| store.dispatch(black_box(0u64)))
+        });
+        store.close();
+    }
+
+    for (k, arm) in [(1u64, "panic/sole_effect"), (16u64, "panic/last_of_16")] {
+        group.throughput(Throughput::Elements(k));
+        let store = SyncStore::new(
+            BatchProducer { per_action: k },
+            PanicLastFx {
+                every: k,
+                seen: Cell::new(0),
+            },
+        );
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        // 鉴别力预热：每拍必 panic 且经 dispatch 上浮——毒锁恢复计数必须跟上
+        // （恢复滞后一拍：第 n 次 panic 在第 n+1 拍首条转发处恢复计数）。
+        let dispatched = 6u64;
+        for _ in 0..dispatched {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                store.dispatch(black_box(0u64))
+            }));
+            assert!(r.is_err(), "panic 臂预热必须每拍真的 panic（k={k}）");
+        }
+        let count = store.runtime_panic_count();
+        assert!(
+            count >= dispatched - 2,
+            "解释器 panic 毒锁恢复计数未跟上（count={count}）"
+        );
+        group.bench_function(arm, |b| {
+            b.iter(|| {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    store.dispatch(black_box(0u64))
+                }));
+                assert!(r.is_err(), "panic 臂每拍必须真的 panic");
+                let _ = black_box(r);
+            })
+        });
+        std::panic::set_hook(default_hook);
+    }
+    group.finish();
+}
+
+// ---- G03 fxscope spawn+join 并发 N 梯度（issue#266 批次 1）----
+//
+// 现有 fxscope_spawn_join 是单臂 toy 载荷（async { 1u8 }）；#266 P0 要求
+// in-flight N 梯度（N=1/2/4）且禁 toy loop 当真实负载：任务体做确定性
+// 1 KiB×8 pass mix（同 WorkFx 形态；结果跨任务 XOR 归并 + black_box 防折叠）。
+// 每 in-flight 一条 spawn_tracked + join（current_thread 运行时：mix 无 await
+// 不让出 ⇒ 任务逐个驱动到完成，N 梯度呈现 spawn/join/记账的边际成本）。
+fn fxscope_spawn_gradient(c: &mut Criterion) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("bench runtime");
+    let scope = FxScope::new();
+    let payload: Arc<[u8]> = Arc::from(
+        (0..1024u32)
+            .map(|i| (i.wrapping_mul(31) % 251) as u8)
+            .collect::<Vec<u8>>()
+            .into_boxed_slice(),
+    );
+    let mut group = c.benchmark_group("fxscope_spawn_gradient");
+    group
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(2))
+        .sample_size(50);
+    for n in [1usize, 2, 4] {
+        group.throughput(Throughput::Elements(n as u64));
+        group.bench_function(format!("spawn_join_n{n}"), |b| {
+            b.iter(|| {
+                rt.block_on(async {
+                    let mut handles = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        let payload = Arc::clone(&payload);
+                        handles.push(
+                            scope
+                                .spawn_tracked(async move {
+                                    let bytes: &[u8] = black_box(&payload[..]);
+                                    let mut acc = 0x9E37_79B9_7F4A_7C15u64;
+                                    for _ in 0..8 {
+                                        for &byte in bytes {
+                                            acc = acc.rotate_left(7)
+                                                ^ u64::from(byte).wrapping_add(acc);
+                                        }
+                                    }
+                                    black_box(acc)
+                                })
+                                .expect("scope open"),
+                        );
+                    }
+                    let mut merged = 0u64;
+                    for handle in handles {
+                        merged ^= handle.join().await.expect("task ok");
+                    }
+                    black_box(merged)
+                })
+            })
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     syncstore_drain_saturation,
@@ -3886,6 +4272,11 @@ criterion_group!(
     view_publish,
     view_notify,
     view_region_scan,
-    view_bytes_payload
+    view_bytes_payload,
+    compose_mut_gradient,
+    compose_mut_panic_path,
+    effect_interpreter_faces,
+    fxscope_spawn_gradient,
+    g01_layer_boundary
 );
 criterion_main!(benches);

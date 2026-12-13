@@ -18,6 +18,7 @@
 
 artifact 分层（本账引用格式）：
 - **A** = `verify/2026-12-13-wave2/criterion/<组>/`——2026-12-13 新鲜产物（commit 6ca6fcf，env 见 `env.json`/`run-context.txt`），14 组。
+- **A′** = `verify/2026-12-13-wave3/criterion/<组>/`——#266 批次 1 首轮（G52/G03/G01 补臂 + multi_producer×2 D 层补跑，7 组 67 臂，`summary.json` 解析器对账 7/7 全中；B 层同步落 `reports/2026-12-11-roadmap/baseline/syncstore/<组>.json`）。同会话漂移锚：dispatch_per_beat hit 254ns / effect_steady_state 271ns（历史注记 82ns 为异会话读数，Δ≈3× 属会话漂移非代码效应——本批次未动 src）。
 - **B** = `reports/2026-12-11-roadmap/baseline/<域>/<id>.json`——manifest baseline_root，runner 仅落盘过 3 组（journal_append_line / effect_steady_state / fxscope_spawn_join，含 rounds 多轮）。
 - **C** = `target/criterion/<组>/`——本机陈旧残留（约 2026-11-19～12-12 各波次，未跟踪、非权威、仅本机存在）。
 - **D** = 本地无 criterion 产物——证据 = bench 源码注册 + `--list` 对账（`verify/2026-12-13-wave2/reconciliation.json`，42/42 命中）+ 各波次日志/CI（如 view_region_scan 配对数据在 `verify/2026-12-11-roadmap/bench-247/{paired,old-r1-view_region_scan}`）。
@@ -35,9 +36,9 @@ artifact 分层（本账引用格式）：
 
 | id | 组 | manifest 逻辑 ID（criterion 组 @ 源码行） | artifact | feature 口径 | 测量层 | 规 并 生 竞 分 吞 缩 | 注记（缺口建议 / N-A 契约理由） |
 |---|---|---|---|---|---|---|---|
-| G01 | 核心状态契约 | effect_steady_state@infra.rs:145、dispatch_per_beat:336、multi_producer_admission/dispatch:见 D、syncstore_drain_saturation:2783、state_layout_update:1023(+scope:1073/retention:1126)、effect_compose_matrix:2299（reduce_only 层=纯 Reducer 面） | A+B+C+D | infra 七-feature 含计量 | **infra**（SyncStore 执行 skeleton 契约） | ✓ ✓ ✓ ✓ ✓ ✓ ✓ | 全维在 infra 层覆盖（p1..p32 为严格 2× 配比、k 梯度、留存窗口）。缺口：**契约面与实现面未分层立账**——reduce_only 臂是唯一纯契约观察层，multi_producer×2 与 effect_push/compose_forms 无本地 artifact（D）；建议按 §3-G01 补分层声明与补跑 |
+| G01 | 核心状态契约 | effect_steady_state@infra.rs:145、dispatch_per_beat:336、multi_producer_admission/dispatch:见 D、syncstore_drain_saturation:2783、state_layout_update:1023(+scope:1073/retention:1126)、effect_compose_matrix:2299（reduce_only 层=纯 Reducer 面）、g01_layer_boundary:contract/infra 分层锚（A′） | A+B+C+A′+D | infra 七-feature 含计量 | **infra**（SyncStore 执行 skeleton 契约；纯契约锚=g01_layer_boundary/contract 臂） | ✓ ✓ ✓ ✓ ✓ ✓ ✓ | 全维在 infra 层覆盖（p1..p32 为严格 2× 配比、k 梯度、留存窗口）。**fresh**：分层已立账——`g01_layer_boundary` 臂名内嵌层边界（contract/reduce_only_beat=裸 reduce+空 EffectBuf 双 black_box 1.2ns；infra/dispatch_beat=同形 dispatch 249.6ns，同 run 相邻计时，差=框架执行层每拍成本）；multi_producer×2 D 层 artifact 已补跑落盘（A′，21+21 臂）。effect_push/compose_forms 等 11 条 D 层缺口仍在 |
 | G02 | 效果词表 | syncstore/effect_push_forms:1990（push_range/batch_range/push_vec/batch_vec/push_fresh/batch_fresh × k1..1024）、effect_batch_forward:187 | D+C | infra 含计量 | infra（EffectBuf/Effect 经 SyncStore） | ✓ ✗ ＋ ✗ ✓ ✓ ＋ | k 梯度与 fresh（含 reserve/分配差分）在案。缺：EffectId 受控构造与 staging sibling 成本无臂（建议 EffectId::new + N-sibling staging 微臂，注意折叠纪律）；并发 staging 面缺 |
-| G03 | 效果解释 | syncstore/effect_steady_state:145、effect_batch_forward:187、fxscope_spawn_join:255 | B+C | infra 含计量 | infra（EffectRuntime 解释器 / NoFx 直通 / FxScope tokio） | ✓ ✗ ＋ ✗ ＋ ✓ ✗ | 缺（#266 P0 明文）：①解释器 **panic/forward 分支**负载臂；②fxscope spawn+join **并发 N 梯度**（N=1/2/4/16，现为单臂）；③真实负载形态效果（现臂均为 toy 吞效果夹具，#266 禁把 toy loop 当真实负载） |
+| G03 | 效果解释 | syncstore/effect_steady_state:145、effect_batch_forward:187、fxscope_spawn_join:255、effect_interpreter_faces:work_sink/panic 两面（A′）、fxscope_spawn_gradient:N=1/2/4（A′） | B+C+A′ | infra 含计量 | infra（EffectRuntime 解释器 / NoFx 直通 / FxScope tokio） | ✓ ✗ ＋ ✗ ＋ ✓ ✗ | **fresh**（#266 P0 三条已补）：①解释器 **panic/forward 分支**负载臂=effect_interpreter_faces（panic/sole_effect 9.3µs=每拍纯 panic 传播+毒锁恢复；panic/last_of_16 10.2µs=15 转发+1 panic；稳态可测形态：每拍拍尾 panic ⇒ 队列归零不无界增长）；②fxscope spawn+join **并发 N 梯度**=fxscope_spawn_gradient N=1/2/4（5.2/10.0/19.2µs，线性）；③真实负载形态=work_sink/k1 4.2µs、k16 62.4µs（每效果 1KiB×8pass mix+原子 sink 写回，任务体同形态——非 toy loop）。16 档与 watchdog/准入饱和臂仍缺 |
 | G04 | 回灌与订阅 | observability/notify_dispatch:371（no/one_subscriber）、multi_producer_* 的 causal_feedback_p4 臂 | C+D | infra 含计量 | infra（skeleton Notify/ActionSender 契约经 SyncStore） | ✗ ＋ ✗ ✗ ✓ ✓ ✗ | 稳态零净分配闸在案（infra.rs:386 断言）。缺：订阅者 N 梯度（1/8/64）、订阅建立/拆除（teardown）成本臂、闭门后 dispatch（「永无通知」语义）成本臂 |
 | G05 | Store/Driver | syncstore/dispatch_per_beat:336（hit/cancel_unknown_id）、multi_producer_dispatch（receipt 端到端 p1..p32）、syncstore_drain_saturation:2783（close_wait 竞争/空转） | C+D+A | infra 含计量 | infra（runtime.rs driver 闭门入口） | ＋ ✓ ✓ ✓ ＋ ✓ ✓ | p1..p32 严格 2× 配比；close 生命周期两态在案。缺：fail-visible 错误路径计时臂（robust_panic_recovery 仅测试）；pending_actions/快照读侧成本无臂 |
 | G06 | 持久化端口 | journal/journal_append_line:239、journal/journal_flush_replay_recovery:3274（7 臂） | B+C+A | infra 含计量 | **infra 参考实现**（JsonlJournal 实现 skeleton JournalPort；端口层零实现） | ＋ N/A ✓ N/A ✗ ✓ ✗ | 并发/竞争 **N/A**：JournalPort 契约为单写者顺序语义（append=缓冲接受、replay 顺序重放），并发面归宿主/实现。缺：①**sync 屏障独立臂**（现「flush 增量」=跨组差分 append_flush_small_hot − journal_append_line，非同组同形臂）；②记录大小梯度仅两档（small/large）；③文件规模 scaling（10 万条/MB 级 replay）；④分配计量臂 |
@@ -86,20 +87,20 @@ artifact 分层（本账引用格式）：
 | G49 | 池化线程池组合件 | —（相邻臂：cache_contention_persistent/spawn_4_noop_cost、thread_pool_scheduling/thread_spawn_join_cost） | A（相邻） | infra 含计量 | infra（pooled_thread_pool.rs 无直接臂） | ✗ ＋ ＋ ✗ ✗ ＋ ✗ | 缺：**PooledThreadPool 双池组合专用臂**（借池满×还池满×resize 交互饱和矩阵）；现仅持久池派发成本形态相邻证据（Windows 上 pool 派发≈spawn 成本 215µs，#256 诚实发现） |
 | G50 | 尺寸分类池 | pools/size_class_acquire_drop:2496（unbudgeted/budgeted 借还两臂） | D | infra 含计量 | infra（size_class_pool.rs） | ＋ ✗ ✗ ✗ ✓ ✓ ✗ | 本地无 artifact（scorecard 引注「首轮基线在案」未定位到本地文件，如实标注）。缺：多档并发 t4、类间不平衡负载、驱逐/涨大对象归还归档 perf 臂 |
 | G51 | 静态组合器 | syncstore/effect_compose_forms:2252（compat/legacy/fused × k1..1024；fused=combine_into 直写根）、effect_compose_matrix:2299（三路径×两观察层×13 配置=78 臂）、compose_branch_budget:2397（unbounded/budgeted × k1/16/256） | C+D | infra 含计量 | infra（compose.rs combine!/combine_into!） | ✓ ✗ ＋ ✗ ✓ ✓ ✓ | 深度/宽度 13 配置矩阵与分支预算记账差价在案；预算收紧态峰值 −97% 配对证据（D-250-1）。缺：嵌套深度>4 配置、并发（组合器本身单线程 N/A？——组合发生在 reduce 内，随 G01 并发面承载，此处不另设） |
-| G52 | 原地组合器 | —（**无臂**；effect_compose_forms 的 fused=combine_into 归 G51，勿混） | — | — | infra（compose_mut.rs） | ✗ ✗ ✗ ✗ ✗ ✗ ✗ | 全缺：建议 BufferedMut/with_branch_budget unbounded/budgeted 同形臂（对照 compose_branch_budget），现仅测试分配次数恒等断言在案 |
+| G52 | 原地组合器 | syncstore/compose_mut_gradient:(d,w)∈{1,2,4}×{4,16} 梯度×reduce_only/dispatch 两层+fused/compat 同 run 锚（A′）、compose_mut_panic_path:catch_unwind 事务根（A′，非稳态） | A′ | infra 七-feature 含计量 | infra（compose_mut.rs transactional_reduce/MutRoot/MutNode/BufferedMut） | ✗ ✗ ✗ ✗ ＋ ✗ ✓ | **fresh**（原全缺）：compose_mut_gradient 14 臂首轮落盘——reduce_only d1 391ns→d2w4 704ns→d4w4 6.9µs→d4w16 331µs（根快照 clone 随深度/宽度递增主导，符合 S(d,w) 递归 clone 结论）；同 run 锚 fused 1.0µs/compat 1.7µs/mut 1.3µs（baseline d2w4 dispatch 层相邻计时）。panic 面独立组 compose_mut_panic_path（panic_any+no-op hook+catch_unwind 2.9µs，显式不计入稳态组）。预算（with_branch_budget）同形臂未做 |
 | G53 | 停机编排 | —（相邻：syncstore_drain_saturation/close_wait 为 SyncStore close 面，非 shutdown.rs 编排器） | — | — | infra（shutdown.rs） | ✗ ✗ ✗ ✗ ✗ ✗ ✗ | 缺：编排器 N 任务顺序/watchdog 梯度臂（shutdown_multidim 是 example 非 criterion） |
 | G54 | 配置文件读写 | config/merge_load_save@infra_config.rs:50（load_json_512/2048、save_json_atomic_2048、load_toml_512、save_toml_512 5 臂归 G54 面） | A | infra_config 纯计时 | infra（config.rs；JSON/TOML 解析=serde host 底座） | ✓ N/A ＋ N/A ✗ ✓ ✗ | 并发/竞争 **N/A**：同 G09（一次性 builder 无共享句柄）。缺：分配/峰值计量臂（纯计时口径）、load/save 失败路径（corrupt 文件）成本、TOML/JSON 2048 键 save 对称臂 |
 
 ## 3. Perf=3 组逐组缺口清单（P0，七组）
 
 ### G01 核心状态契约（Perf=3）
-1. **契约/实现分层未立账**：全部读数来自 infra SyncStore；纯契约观察层仅 effect_compose_matrix 的 reduce_only 臂。建议：在 scorecard/总账显式声明「G01 Perf 证据 = infra 层执行契约面」，并为「纯 Reducer::reduce + 空 EffectBuf」补一组防折叠微臂（输入/输出双 black_box），作为契约层锚点。
-2. **D 层 artifact 补跑**：multi_producer_admission/dispatch、effect_push_forms、effect_compose_forms、view_publish/notify、scheduler_register_cancel_tick/worker_mode、cache_hit_miss_insert_evict_ttl、size_class_acquire_drop、object_pool_shard_skew（13 组）本地无 criterion 产物——建议 runner 对 manifest 全 42 条补一轮落盘 baseline_root（B 层现仅 3 组）。
+1. **契约/实现分层未立账**——**fresh（#266 批次 1）**：分层已立账，`g01_layer_boundary` 组臂名内嵌层边界（contract/*=裸 `Reducer::reduce`+空 EffectBuf 双 black_box；infra/*=同形动作 dispatch 端到端，同 run 相邻计时）；「G01 Perf 证据 = infra 层执行契约面」声明已入本账 G01 行测量层列与组头注（benches/infra.rs G01 节）。
+2. **D 层 artifact 补跑**——**G01 面 fresh（#266 批次 1）**：multi_producer_admission/dispatch 已补跑落盘（A′ criterion 快照 + baseline_root B 层 JSON，21+21 臂全对账）；其余 11 条（effect_push_forms、effect_compose_forms、view_publish/notify、view_bytes_payload、scheduler_register_cancel_tick/worker_mode、cache_hit_miss_insert_evict_ttl、size_class_acquire_drop、object_pool_shard_skew）仍缺，待后续批次。
 
 ### G03 效果解释（Perf=3）
-1. 解释器 **panic/forward 分支**负载臂（#266 P0 明文）：forward 路由成本、panic 传播代价（现仅测试面 effect_forward_panic）。
-2. **fxscope_spawn_join 并发 N 梯度**：N=1/2/4/16 in-flight spawn+join（现单臂）。
-3. **真实负载形态**：现臂全是吞效果 toy 夹具——按 #266「禁把 toy loop 当真实负载」，补 1–2 个贴近真实 workload 的效果形态臂（含副作用 sink 回灌）。
+1. 解释器 **panic/forward 分支**负载臂——**fresh（#266 批次 1）**：effect_interpreter_faces 的 panic/sole_effect（9.3µs，每拍纯 panic 传播+毒锁恢复）与 panic/last_of_16（10.2µs，15 次成功转发+1 次 panic）两稳态可测形态（每拍拍尾 panic ⇒ 队列每拍归零、不无界增长；鉴别力预热断言 runtime_panic_count 跟上、每拍必 panic）。
+2. **fxscope_spawn_join 并发 N 梯度**——**fresh（#266 批次 1）**：fxscope_spawn_gradient N=1/2/4（5.2/10.0/19.2µs，线性）；N=16 档未做。
+3. **真实负载形态**——**fresh（#266 批次 1）**：work_sink/k1 4.2µs、k16 62.4µs（每效果确定性 1KiB×8pass mix + 原子 sink 写回，非 toy loop）；fxscope_spawn_gradient 任务体同形态。
 
 ### G06 持久化端口（Perf=3）
 1. **sync 屏障独立成臂**：同组同形 append-with-flush vs append-without-flush（现 flush 增量靠跨组差分 journal_append_line − append_flush_small_hot，会话/轮次不可配对）。
@@ -138,7 +139,7 @@ artifact 分层（本账引用格式）：
 
 - **std-ext 工具组（G17/G19/G20/G22/G23/G24/G25/G26/G27/G28/G30）——系统性缺臂**：除 G17/G23/G28 有陈旧单点臂、G25 归 host 外，全部无 criterion 臂；且 std-ext bench 未入 manifest 对账（§6 F1）。建议按各自 API 选 1–2 个 N 梯度臂（folding 纪律：输入+输出双 black_box / fake clock），并入 manifest 或显式声明非对账面。
 - **订阅/通知/词汇族（G02/G04/G07/G13/G15/G16）**：单线程热路径有臂或相邻面，缺的是**并发 N 梯度与生命周期**（订阅者 N、teardown、staging 上限溢出、weight 借还梯度、并发 publish）。建议每族补 1 个 N 梯度臂 + 1 个生命周期臂。
-- **infra 尾组（G33/G43/G44/G46/G49/G51/G52/G53）**：G33 缺并发/事件体梯度；G43/G44 缺 resize×in-flight 与并发 t4（MemoryPool 侧）；G46 缺 on/off 对拍；G49 缺双池组合专用臂；G52 **原地路径零臂**（与 G51 不对称，最优先）；G53 缺编排器梯度臂。G51 覆盖最好（矩阵+预算配对），仅缺并发嵌套深档。
+- **infra 尾组（G33/G43/G44/G46/G49/G51/G52/G53）**：G33 缺并发/事件体梯度；G43/G44 缺 resize×in-flight 与并发 t4（MemoryPool 侧）；G46 缺 on/off 对拍；G49 缺双池组合专用臂；G52 原地路径——**fresh（#266 批次 1 已补）**：compose_mut_gradient 梯度矩阵 + compose_mut_panic_path（非稳态 panic 面）首轮落盘（A′）；G53 缺编排器梯度臂。G51 覆盖最好（矩阵+预算配对），仅缺并发嵌套深档。
 - **替身/测试面（G35/G36/G45）**：N/A 成立（契约理由见表），无缺口。
 
 ## 5. 已有配对组回归守护（G38/G39/G48）

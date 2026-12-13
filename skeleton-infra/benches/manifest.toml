@@ -148,6 +148,51 @@ criterion = "compose_branch_budget"
 artifact = "syncstore/compose_branch_budget.json"
 status = "implemented"
 
+# issue#266 批次 1（G52）：原地组合器（compose_mut）深度/宽度梯度——MutRoot/
+# MutNode/BufferedMut 事务根链（夹具 Path::Mut 单态化），(d,w)∈{1,2,4}×{4,16}，
+# reduce_only/dispatch 两观察层 + baseline 档 fused/compat 同 run 漂移锚。
+[[benchmarks]]
+id = "syncstore/compose_mut_gradient"
+domain = "syncstore"
+criterion = "compose_mut_gradient"
+artifact = "syncstore/compose_mut_gradient.json"
+status = "implemented"
+
+# issue#266 批次 1（G52 附属）：原地事务 panic 路径（非稳态组，不与梯度臂比较）。
+[[benchmarks]]
+id = "syncstore/compose_mut_panic_path"
+domain = "syncstore"
+criterion = "compose_mut_panic_path"
+artifact = "syncstore/compose_mut_panic_path.json"
+status = "implemented"
+
+# issue#266 批次 1（G03）：解释器 forward 真实负载（mix+sink 写回 k1/k16）与
+# panic 传播两稳态可测形态（sole_effect / last_of_16）。
+[[benchmarks]]
+id = "syncstore/effect_interpreter_faces"
+domain = "syncstore"
+criterion = "effect_interpreter_faces"
+artifact = "syncstore/effect_interpreter_faces.json"
+status = "implemented"
+
+# issue#266 批次 1（G03）：fxscope spawn+join in-flight N 梯度（N=1/2/4，真实
+# 负载任务体，禁 toy loop）。
+[[benchmarks]]
+id = "syncstore/fxscope_spawn_gradient"
+domain = "syncstore"
+criterion = "fxscope_spawn_gradient"
+artifact = "syncstore/fxscope_spawn_gradient.json"
+status = "implemented"
+
+# issue#266 批次 1（G01）：契约/实现分层锚——臂名内嵌层边界（contract/*=纯
+# Reducer::reduce+空 EffectBuf 双 black_box；infra/*=同形动作 dispatch 端到端）。
+[[benchmarks]]
+id = "syncstore/g01_layer_boundary"
+domain = "syncstore"
+criterion = "g01_layer_boundary"
+artifact = "syncstore/g01_layer_boundary.json"
+status = "implemented"
+
 [[benchmarks]]
 id = "syncstore/dispatch_per_beat"
 domain = "syncstore"
