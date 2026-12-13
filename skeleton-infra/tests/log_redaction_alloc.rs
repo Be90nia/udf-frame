@@ -45,6 +45,8 @@ impl ChannelSink for NullSink {
 
 /// 每次测量的迭代数（足够摊掉首迭代的缓存冷启动，又不至于跑几十秒）。
 const ITERATIONS: usize = 1_000;
+/// 重复完整的构造/首 emit/稳态 emit 阶段，防止单次通过掩盖平台偶发冷启动分配。
+const STABILITY_REPEATS: usize = 20;
 
 fn registry_with(secrets: Vec<String>) -> ChannelRegistry {
     let registry = ChannelRegistry::new();
@@ -105,19 +107,35 @@ fn precompiled_mask_cost_does_not_grow_with_secret_count() {
     let large = message(4 * 1024, true);
 
     // ── 分配面（确定性判据）────────────────────────────────────────────
-    let construction_before = CountingAllocator::total_allocs();
-    let none = registry_with(Vec::new());
-    let construction_allocs = CountingAllocator::total_allocs() - construction_before;
-    let first_emit_allocs = allocs_for_one(&none, &small);
-    let steady_emit_allocs = allocs_for(&none, &small);
-    println!(
-        "empty-mask allocation phases: construction={construction_allocs}, first_emit={first_emit_allocs}, next_emit={steady_emit_allocs}"
-    );
-    assert_eq!(
-        first_emit_allocs, 0,
-        "空掩码表：构造完成后的首个 emit 也必须零分配"
-    );
-    assert_eq!(steady_emit_allocs, 0, "空掩码表：稳态扇出路径每事件零分配");
+    let mut none = None;
+    for repeat in 0..STABILITY_REPEATS {
+        let construction_before = CountingAllocator::total_allocs();
+        let registry = registry_with(Vec::new());
+        let construction_allocs = CountingAllocator::total_allocs() - construction_before;
+        let first_emit_allocs = allocs_for_one(&registry, &small);
+        let steady_emit_allocs = allocs_for(&registry, &small);
+        println!(
+            "empty-mask allocation phases repeat={}: construction={}, first_emit={}, steady_emit_per_1000={}",
+            repeat + 1,
+            construction_allocs,
+            first_emit_allocs,
+            steady_emit_allocs
+        );
+        assert_eq!(
+            first_emit_allocs, 0,
+            "空掩码表：第 {} 次构造后的首个 emit 必须零分配",
+            repeat + 1
+        );
+        assert_eq!(
+            steady_emit_allocs, 0,
+            "空掩码表：第 {} 次稳态 1000 emit 必须零分配",
+            repeat + 1
+        );
+        if repeat + 1 == STABILITY_REPEATS {
+            none = Some(registry);
+        }
+    }
+    let none = none.expect("20 次稳定性循环必须保留最后一个 registry");
 
     let one = registry_with(secrets(1));
     let eight = registry_with(secrets(8));
