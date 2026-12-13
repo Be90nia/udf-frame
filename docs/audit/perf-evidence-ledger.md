@@ -1,0 +1,167 @@
+# 性能证据总账（GH #266 Phase A / bd udf-frame-v8ck 前置）
+
+> 编制：2026-12-13，Ledger266（只读测绘；本文件为本次唯一写入的 docs 产物）。
+> 输入：`docs/audit/scorecard.md`（G01–G54）、`skeleton-infra/benches/manifest.toml`（42 条逻辑 ID / 21 个 criterion 组 / 9 域全 implemented）、`verify/2026-12-13-wave2/`（#256 首轮基线与 criterion 原始目录）、bench 源码（`skeleton-infra/benches/{infra,infra_config,infra_observability}.rs`、`std-ext/benches/std_ext.rs`）。
+> 每组源码范围与测试证据不在此重复，见 scorecard 证据列；本账只回答「Perf 维证据在哪一层、覆盖了什么维度、缺什么」。
+
+## 0. 测量口径与 artifact 分层
+
+三个 bench target（`skeleton-infra/Cargo.toml:117-143`）：
+
+| target | required-features | 分配器口径 | 说明 |
+|---|---|---|---|
+| `infra` | tokio,journal,memgov,testing,pool,view,compose | **CountingAllocator**（计时恒含每分配 2 次 Relaxed 原子加；分配计量恒开） | manifest 对账正典面 |
+| `infra_config` | config-json,config-toml | 系统全局分配器（**纯计时**，无分配计量） | #256 新增 |
+| `infra_observability` | runtime,log-fs,log,tracing | 系统全局分配器（**纯计时**，无分配计量） | #256 新增 |
+
+另有 `std-ext` 自有 bench target `std_ext`（`std-ext/Cargo.toml:78-79`，无 required-features；`random_id_v4`/`random_fill_8x8` 两臂 `#[cfg(feature="random")]`）。**该 target 不在 manifest 对账范围内**（见 §6 发现 F1）。
+
+artifact 分层（本账引用格式）：
+- **A** = `verify/2026-12-13-wave2/criterion/<组>/`——2026-12-13 新鲜产物（commit 6ca6fcf，env 见 `env.json`/`run-context.txt`），14 组。
+- **B** = `reports/2026-12-11-roadmap/baseline/<域>/<id>.json`——manifest baseline_root，runner 仅落盘过 3 组（journal_append_line / effect_steady_state / fxscope_spawn_join，含 rounds 多轮）。
+- **C** = `target/criterion/<组>/`——本机陈旧残留（约 2026-11-19～12-12 各波次，未跟踪、非权威、仅本机存在）。
+- **D** = 本地无 criterion 产物——证据 = bench 源码注册 + `--list` 对账（`verify/2026-12-13-wave2/reconciliation.json`，42/42 命中）+ 各波次日志/CI（如 view_region_scan 配对数据在 `verify/2026-12-11-roadmap/bench-247/{paired,old-r1-view_region_scan}`）。
+
+环境元数据（A/B 层）：i9-9900K ×16 逻辑核 / Windows 10.0.26200 / rustc-cargo 1.96.0 / x86_64-pc-windows-msvc（`verify/2026-12-13-wave2/env.json`）。
+
+## 1. 维度图例与覆盖标记
+
+七个 workload 维度（对齐 #266 Phase A 第 2 条）：
+**规**=输入规模梯度；**并**=并发/超额订阅；**生**=生命周期（cold/steady/resize/close/recovery）；**竞**=竞争与偏斜；**分**=分配/峰值内存/保留量；**吞**=延迟分位与吞吐；**缩**=N/2N/4N scaling。
+
+标记：**✓** 有臂覆盖；**＋** 单点/单层覆盖（不成梯度）；**✗** missing（建议 workload 见注记或 §3/§4）；**N/A** 不适用（契约理由见注记）。
+
+## 2. 主表（G01–G54 逐组）
+
+| id | 组 | manifest 逻辑 ID（criterion 组 @ 源码行） | artifact | feature 口径 | 测量层 | 规 并 生 竞 分 吞 缩 | 注记（缺口建议 / N-A 契约理由） |
+|---|---|---|---|---|---|---|---|
+| G01 | 核心状态契约 | effect_steady_state@infra.rs:145、dispatch_per_beat:336、multi_producer_admission/dispatch:见 D、syncstore_drain_saturation:2783、state_layout_update:1023(+scope:1073/retention:1126)、effect_compose_matrix:2299（reduce_only 层=纯 Reducer 面） | A+B+C+D | infra 七-feature 含计量 | **infra**（SyncStore 执行 skeleton 契约） | ✓ ✓ ✓ ✓ ✓ ✓ ✓ | 全维在 infra 层覆盖（p1..p32 为严格 2× 配比、k 梯度、留存窗口）。缺口：**契约面与实现面未分层立账**——reduce_only 臂是唯一纯契约观察层，multi_producer×2 与 effect_push/compose_forms 无本地 artifact（D）；建议按 §3-G01 补分层声明与补跑 |
+| G02 | 效果词表 | syncstore/effect_push_forms:1990（push_range/batch_range/push_vec/batch_vec/push_fresh/batch_fresh × k1..1024）、effect_batch_forward:187 | D+C | infra 含计量 | infra（EffectBuf/Effect 经 SyncStore） | ✓ ✗ ＋ ✗ ✓ ✓ ＋ | k 梯度与 fresh（含 reserve/分配差分）在案。缺：EffectId 受控构造与 staging sibling 成本无臂（建议 EffectId::new + N-sibling staging 微臂，注意折叠纪律）；并发 staging 面缺 |
+| G03 | 效果解释 | syncstore/effect_steady_state:145、effect_batch_forward:187、fxscope_spawn_join:255 | B+C | infra 含计量 | infra（EffectRuntime 解释器 / NoFx 直通 / FxScope tokio） | ✓ ✗ ＋ ✗ ＋ ✓ ✗ | 缺（#266 P0 明文）：①解释器 **panic/forward 分支**负载臂；②fxscope spawn+join **并发 N 梯度**（N=1/2/4/16，现为单臂）；③真实负载形态效果（现臂均为 toy 吞效果夹具，#266 禁把 toy loop 当真实负载） |
+| G04 | 回灌与订阅 | observability/notify_dispatch:371（no/one_subscriber）、multi_producer_* 的 causal_feedback_p4 臂 | C+D | infra 含计量 | infra（skeleton Notify/ActionSender 契约经 SyncStore） | ✗ ＋ ✗ ✗ ✓ ✓ ✗ | 稳态零净分配闸在案（infra.rs:386 断言）。缺：订阅者 N 梯度（1/8/64）、订阅建立/拆除（teardown）成本臂、闭门后 dispatch（「永无通知」语义）成本臂 |
+| G05 | Store/Driver | syncstore/dispatch_per_beat:336（hit/cancel_unknown_id）、multi_producer_dispatch（receipt 端到端 p1..p32）、syncstore_drain_saturation:2783（close_wait 竞争/空转） | C+D+A | infra 含计量 | infra（runtime.rs driver 闭门入口） | ＋ ✓ ✓ ✓ ＋ ✓ ✓ | p1..p32 严格 2× 配比；close 生命周期两态在案。缺：fail-visible 错误路径计时臂（robust_panic_recovery 仅测试）；pending_actions/快照读侧成本无臂 |
+| G06 | 持久化端口 | journal/journal_append_line:239、journal/journal_flush_replay_recovery:3274（7 臂） | B+C+A | infra 含计量 | **infra 参考实现**（JsonlJournal 实现 skeleton JournalPort；端口层零实现） | ＋ N/A ✓ N/A ✗ ✓ ✗ | 并发/竞争 **N/A**：JournalPort 契约为单写者顺序语义（append=缓冲接受、replay 顺序重放），并发面归宿主/实现。缺：①**sync 屏障独立臂**（现「flush 增量」=跨组差分 append_flush_small_hot − journal_append_line，非同组同形臂）；②记录大小梯度仅两档（small/large）；③文件规模 scaling（10 万条/MB 级 replay）；④分配计量臂 |
+| G07 | 效果汇 | —（无臂；相邻面仅 effect_push_forms 的 EffectBuf push，非 sink/staging） | — | — | — | ✗ ✗ ✗ ✗ ✗ ✗ ✗ | 全缺：建议 staging sink N-sibling × 满载（Buffered 上限溢出）push 臂 + 多 sibling 组合臂（bounded_staging_compose 测试面为正确性锚） |
+| G08 | 时间源 | —（经 scheduler/retry/ratelimit 消费面间接计时） | — | — | 契约（零依赖 trait） | N/A N/A N/A N/A N/A N/A N/A | **整组 N/A**：契约直通调用，无状态、零分配、零 IO——独立微臂必然被 LLVM 折叠（#245 方法论），性能语义由消费面（G27/G28/G29 bench）承载 |
+| G09 | 配置契约 | config/merge_load_save@infra_config.rs:50（仅 merge_disjoint/overlap_2layer、merge_deep_8layer 3 臂归 G09 面；load/save 5 臂实为 G54 面） | A | infra_config 纯计时 | infra（ConfigFile::merge 执行 skeleton config 契约） | ✓ N/A ✗ N/A ✗ ✓ ＋ | 并发/竞争 **N/A**：ConfigFile 一次性 builder 契约无共享句柄（manifest 显式 skip，非静默缺）。缺：分配计量（纯计时口径无 allocs/op）、2048 键级 merge 梯度 |
+| G10 | 可观测字段 | — | — | — | — | ✗ ✗ ✗ ✗ ✗ ✗ ✗ | alloc 证据（fields_alloc，O(1) 克隆）在案非基准。缺：字段数 N 梯度构造/克隆吞吐臂（可同时钉 O(1) 声明） |
+| G11 | lint 阶段表 | — | — | — | — | ✗ ✗ ✗ ✗ ✗ ✗ ✗ | 稳态零堆分配测试在案。缺：规则数×层数 N 梯度 lint 扫描吞吐臂 |
+| G12 | 日志路径契约 | —（observability_log 是 G40/G41 面，不含 skeleton logpath resolver） | — | — | — | ✗ ✗ ✗ ✗ ✗ ✗ ✗ | 小面（单 trait）。缺：resolver/验证调用 N 级路径深度梯度臂（轻量） |
+| G13 | 变更通知 | observability/notify_dispatch:371 | C | infra 含计量 | infra（skeleton notify 契约经 SyncStore subscribe_notify/Latest） | ✗ ✗ ✗ ✗ ✓ ✓ ✗ | 缺：订阅者 N 梯度、订阅增删生命周期、跨线程投递臂（#266 P2 亦列 notify 端到端） |
+| G14 | 解析端口 | — | — | — | 契约（端口零实现） | N/A N/A N/A N/A N/A N/A N/A | **整组 N/A**：skeleton/src/parse.rs 只有契约类型，仓内无 Rust 参考解析器；任何基准测的都是宿主解析器或替身（G36），不能冒充端口语义。若后续引入参考解析器，按 #266 P0 清单补成功/失败/边界/大小梯度/分配峰值臂 |
+| G15 | 池契约 | pools/object_pool_acquire_drop:409 | C | infra 含计量 | infra（ObjectPool 实现 skeleton pool 契约） | ✗ ✓ ＋ ✓ ＋ ✓ ✗ | 缺：对象大小/权重借还梯度（weight hook 开销臂）、审计票据投递成本臂（Res 维语义） |
+| G16 | 视图契约 | viewbridge/view_publish:1893、view_notify:1909 | D | infra 含计量 | infra（ViewBridge 序列化 + skeleton region_layout） | ✓ ✗ ✗ ✗ ＋ ✓ ＋ | changed 1/16/256、all/filtered 1..256 梯度在案（--list 注册；本地无产物）。缺：并发 publish（多写者桥）臂；D-247-2 分配放大修复已有配对（归 G38 守护） |
+| G17 | 退避延迟 | —（std-ext bench retry_async_first_attempt@std_ext.rs:134 未入 manifest） | C | std_ext 无门控 | std-ext | ✗ ✗ ✗ ✗ ✓ ＋ ✗ | 缺：backoff N 步序列（1/2/4/…饱和）、溢出饱和路径、deadline 截断成本臂（fake clock，folding 纪律） |
+| G18 | 缓存 | cache/hit_miss_insert_evict_ttl:2554（hit_u32_t1/insert_evict_t1/ttl_hit_t1/expensive_key_get_t1+t4）、cache/cache_contention_persistent:3523（6 臂）；另有 std-ext sync_cache@std_ext.rs:64 | D+A+C | infra 含计量 | **std-ext**（SyncLru/SyncTtl 在 infra bench 内测） | ✗ ✓ ＋ ✓ ✓ ✓ ✗ | 容量 N 梯度缺（256/4k/64k 条臂）。**INCONCLUSIVE 保持显式**：Eq 锁内归因（slow_eq_get_t1=59ns 为 LLVM 折叠，#256 如实标注；重做探针需 data-dependent 长链，另立票）；V::clone 锁内串行化 t4 3.5× 成立 |
+| G19 | 时间格式化 | — | — | — | std-ext | ✗ ✗ ✗ ✗ ✗ ✗ ✗ | dev-dep humantime 对照基线在 Cargo.toml 但无臂。缺：rfc3339 format/parse 吞吐 × 大时长梯度臂（含对照） |
+| G20 | 编码 | — | — | — | std-ext | ✗ ✗ ✗ ✗ ✗ ✗ ✗ | 缺：encode 吞吐 × 输入规模 + BOM/UTF-16 病态输入矩阵臂 |
+| G21 | 文件系统 | —（唯一间接单点：config save_json_atomic 走 fsx 原子写） | A（间接） | infra_config 纯计时 | **std-ext**（fsx 适配层；host FS 责任在宿主 OS） | ✗ N/A ✗ N/A ✗ ✗ ✗ | #266 P0 组。缺：路径规范化 N 深度、元数据/权限/symlink 检查负载、热/冷缓存对比、行大小梯度。并发/竞争 **N/A**：原子写为 fail-visible 单写者语义，TOCTOU 安全边界不以吞吐换正确性（D-252-2 已显式化）。平台分层（unix 臂）归 CI |
+| G22 | 稳定哈希 | — | — | — | std-ext | ✗ ✗ ✗ ✗ ✗ ✗ ✗ | 缺：吞吐 × 输入 1B/1KiB/1MiB 梯度臂（输出 black_box 防折叠） |
+| G23 | ID 生成 | —（std-ext bench random_id_v4:153 / random_fill_8x8:158，#[cfg(feature="random")]） | C | std-ext + feature=random | std-ext | ✗ ✗ ✗ ✗ ＋ ＋ ✗ | 生成吞吐单点在案（陈旧）。缺：并发生成 t4 臂（熵源竞争面） |
+| G24 | 迭代器扩展 | — | — | — | std-ext | ✗ ✗ ✗ ✗ ✗ ✗ ✗ | 纯函数微基准易被折叠（#245 注明）。缺：大输入多维迭代臂（输入+输出双 black_box） |
+| G25 | JSON 双模解码 | — | — | — | std-ext（底座=serde_json） | ✗ ✗ ✗ ✗ ✗ ＋ ✗ | serde_json 底座吞吐 **N/A 归 host**。缺：本仓借用/持有双模与 MAX_INPUT_BYTES 上限路径负载臂（512KiB 级输入） |
+| G26 | 路径工具 | — | — | — | std-ext | ✗ ✗ ✗ ✗ ✗ ✗ ✗ | alloc 证据（paths_alloc）在案。缺：规范化吞吐 × 路径深度/长度梯度臂 |
+| G27 | 限流 | — | — | — | std-ext | ✗ ✗ ✗ ✗ ✗ ✗ ✗ | 缺：refill/consume 并发 t4、时钟回拨路径成本、waiter 有界性面（D-251-5 修复后有正确性测试，无计时臂） |
+| G28 | 重试 | —（std-ext bench retry_async_first_attempt:134） | C | std-ext 无门控 | std-ext | ✗ ✗ ✗ ✗ ✓ ＋ ✗ | 首次尝试热路径+alloc 探针在案。缺：N 步重试序列、deadline 中断路径臂 |
+| G29 | 定时调度器 | scheduler/scheduler_depth:3747（5 臂）、scheduler/register_cancel_tick:2637（register_cancel_burst_1k/fire_burst_1k）、scheduler/worker_mode:2700（enqueue_with_live_worker_1k）；另有 std-ext scheduler@std_ext.rs:376（register/cancel/cancel_reclaim/pending_control × 1k/10k/100k） | A+D+C | infra 含计量；std-ext 无门控 | **std-ext**（Scheduler）+ infra（worker 面） | ✓ ✓ ✗ ✓ ＋ ✓ ✓ | 1k/10k/100k scaling 与墓碑密度/deadline 分布在案。缺：worker 重启/停机生命周期臂（lifecycle 维空）；严格 N/2N/4N 配比档（现 10×/100× 跳档） |
+| G30 | 文本工具 | — | — | — | std-ext | ✗ ✗ ✗ ✗ ✗ ✗ ✗ | 缺：normalize/indent 类大输入梯度臂（folding 纪律） |
+| G31 | 埋点观测计数 | —（std-ext bench 内 alloc 探针输出 std_ext.rs:695-706，非 Criterion 臂） | — | — | std-ext | ✗ ✗ ✗ ✗ ✓ ✗ ✗ | 零分配断言以探针形式在案。缺：带/不带埋点对拍臂（增量成本量化） |
+| G32 | 同步运行时核心 | syncstore/effect_steady_state:145、dispatch_per_beat:336、multi_producer_admission/dispatch、syncstore_drain_saturation:2783、effect_batch_forward:187 | A+B+C+D | infra 含计量 | infra（runtime.rs） | ✓ ✓ ✓ ✓ ✓ ✓ ✓ | 最全覆盖面：p1..p32 2× 配比、bounded_saturated/slow_reducer/causal_feedback、满队排空/关闭竞争、k1..4096 批转发。缺：p>32 超额订阅臂（轻）；DeferredResume 宽度预算记账面已由 compose_branch_budget 覆盖 |
+| G33 | 审计事件流 | observability/audit_faces@infra_observability.rs:72（audit_off/on_one_subscriber/take_history_256/ring_saturated_take_64） | A | infra_observability 纯计时 | infra（SyncStore 事件环，audit.rs 面） | ＋ ✗ ✓ ✗ ✗ ✓ ✗ | 关/开/环排空/环饱和（cap 64 vs 4096 两档）在案。缺：多订阅回调 N、事件体大小梯度、分配计量（纯计时口径） |
+| G34 | 异步效果作用域 | syncstore/fxscope_spawn_join:255 | B+C | infra 含计量 | infra（fx.rs，tokio） | ✗ ✗ ＋ ✗ ＋ ＋ ✗ | 缺：in-flight N 梯度（N=1/4/64 并发 fx）、watchdog 超时臂、fx 面准入 bounded 饱和臂（测试在案无计时） |
+| G35 | 脚本化测试替身 | — | — | — | 测试替身 | N/A N/A N/A N/A N/A N/A N/A | **整组 N/A**：替身是测试注入面，自身无性能语义（scorecard 明文「替身自身无基准需求」）；其承载的组合路径已由 effect_compose_forms/matrix（compat 臂）覆盖 |
+| G36 | 解析测试替身 | — | — | — | 测试替身 | N/A N/A N/A N/A N/A N/A N/A | **整组 N/A**：同 G35；解析端口语义零实现见 G14，替身测速只会误导 |
+| G37 | JSONL 账本 | journal/journal_append_line:239、journal/journal_flush_replay_recovery:3274（flush 含 sync 屏障 1.38ms/replay 小大/残尾恢复/超限拒绝/冷文件） | B+C+A | infra 含计量 | infra 参考实现（真实文件 IO） | ＋ N/A ✓ N/A ✗ ✓ ✗ | 并发 **N/A**：单写者顺序契约（同 G06）。缺：①**OLD↔NEW 配对对象**（首次基线无对比，升分硬门槛）；②replay 大文件 scaling（10 万条/MB 级）；③flush 批量梯度（100→10k）；④分配计量臂；⑤unix/mac fsync 语义差异归 CI |
+| G38 | 视图桥 | viewbridge/view_publish:1893、view_notify:1909、view_malformed_inputs:3148（7 臂）、view_bytes_payload:1966 | A+D+bench-247 | infra 含计量 | infra（view.rs 桥 + skeleton region_layout） | ✓ ✗ ＋ ✗ ✓ ✓ ✓ | 配对证据在案（见 §5）。缺：并发 publish 臂（多写者）；其余维度配对后覆盖良好 |
+| G39 | 区域读器 | viewbridge/region_scan:1938（dense/sparse/hostile × 1k/10k/50k）、view_malformed_inputs:3148、view_bytes_payload:1966 | bench-247+A+D | infra 含计量 | infra（view/read.rs，RawValue 旁路） | ✓ ✗ ＋ ✗ ✓ ✓ ✓ | 配对证据在案（64KiB/1MiB 峰值 33×→≈1×）。缺：并发读写面（读器×写者同时）臂 |
+| G40 | 日志落盘面 | observability/log_faces@infra_observability.rs:235-308（filesink_write_line_128b、mask 两臂、emit 面见 G41） | A | infra_observability 纯计时 | infra 参考实现（logx log-fs 面，真实文件行） | ＋ ✗ ✗ ✗ ✗ ✓ ✗ | #266 P0 组，缺口清单见 §3-G40 |
+| G41 | 日志门面绑定 | observability/log_faces@infra_observability.rs:235-308（emit_unregistered/filtered/noop/overloaded） | A | infra_observability 纯计时 | infra（logx Channel/Registry/ChannelSink） | ✗ ✗ ✗ ✗ ✗ ✓ ✗ | #266 P0 组，缺口清单见 §3-G41 |
+| G42 | tracing 桥 | observability/tracing_bridge@infra_observability.rs:154（bridge_no_subscriber/bridge_sink_subscriber） | A | infra_observability 纯计时 | infra（tracingx.rs 兴趣缓存桥） | ✗ ✗ ✗ ✗ ✗ ＋ ✗ | 无订阅早退/有订阅者（fmt+io::sink 隔离 IO）两臂在案（单轮 obs-r1）。缺：无配对数据（≤5 纪律维持）、高频事件饱和、格式化字段数梯度 |
+| G43 | 内存治理 | pools/memory_pool_acquire_drop:431（idle_hit/empty_pool_create）、alloc_atomics:1761 | C | infra 含计量 | infra（memgov.rs） | ✗ ✗ ＋ ✗ ✓ ✓ ✗ | 缺：MemoryPool resize×in-flight、class 大小梯度、并发 t4 臂 |
+| G44 | 内存池 | pools/memory_pool_acquire_drop:431 | C | infra 含计量 | infra（memgov.rs memory_pool） | ✗ ✗ ＋ ✗ ✓ ✓ ✗ | 缺：resize×in-flight（ObjectPool 侧已由 pool_depth_matrix/resize_inflight_16 量，MemoryPool 侧无）、多 class 预算压力梯度、并发 t4。指标快照语义 N/A 维持（#248 文档化，不得误改） |
+| G45 | 归还闸 | — | — | — | 测试面（[memgov+pool+testing]） | N/A N/A N/A N/A N/A N/A N/A | **整组 N/A**：testing-only gate，无生产热路径（scorecard 明文「测试专用面」） |
+| G46 | 分配位点 | pools/alloc_atomics:1761（relaxed_rmw=计量原子开销隔离臂） | C | infra 含计量 | infra（alloc_site.rs/CountingAllocator） | ✗ ✗ ✗ ✗ ✓ ＋ ✗ | 计量开销隔离在案。缺：alloc_sites! 开关 on/off 对拍臂（注册位点增量成本） |
+| G47 | 线程池 | threadpool/thread_pool_reject:513（abort/caller_runs/discard/discard_oldest 四策略）、thread_pool_scheduling:2920（idle/busy/saturating_batch_256/thread_spawn_join_cost）、thread_pool_resize:2997（idle/busy×扩缩 2×2）、thread_pool_retirement:3089（idle/drained） | A | infra 含计量 | infra（pool.rs） | ✓ ✓ ✓ ＋ ＋ ✓ ＋ | 全策略拒绝、resize 2×2、retirement 两态、线程创建成本单列（102µs/215µs×4 形态）在案。缺：队列深度梯度、worker N 梯度（臂固定形态） |
+| G48 | 对象池 | pools/object_pool_acquire_drop:409、object_pool_shard_skew:2449（uniform_t1/t8/skew_2hot_hold6_t8）、byte_budget_contention:599（unbudgeted/budgeted × t1/t4）、pool_depth_matrix:3626（6 臂） | C+D+A | infra 含计量 | infra（objpool.rs） | ＋ ✓ ✓ ✓ ✓ ✓ ＋ | 配对证据在案（见 §5）。缺：对象大小梯度（64B→1MiB）、weight hook 开销臂 |
+| G49 | 池化线程池组合件 | —（相邻臂：cache_contention_persistent/spawn_4_noop_cost、thread_pool_scheduling/thread_spawn_join_cost） | A（相邻） | infra 含计量 | infra（pooled_thread_pool.rs 无直接臂） | ✗ ＋ ＋ ✗ ✗ ＋ ✗ | 缺：**PooledThreadPool 双池组合专用臂**（借池满×还池满×resize 交互饱和矩阵）；现仅持久池派发成本形态相邻证据（Windows 上 pool 派发≈spawn 成本 215µs，#256 诚实发现） |
+| G50 | 尺寸分类池 | pools/size_class_acquire_drop:2496（unbudgeted/budgeted 借还两臂） | D | infra 含计量 | infra（size_class_pool.rs） | ＋ ✗ ✗ ✗ ✓ ✓ ✗ | 本地无 artifact（scorecard 引注「首轮基线在案」未定位到本地文件，如实标注）。缺：多档并发 t4、类间不平衡负载、驱逐/涨大对象归还归档 perf 臂 |
+| G51 | 静态组合器 | syncstore/effect_compose_forms:2252（compat/legacy/fused × k1..1024；fused=combine_into 直写根）、effect_compose_matrix:2299（三路径×两观察层×13 配置=78 臂）、compose_branch_budget:2397（unbounded/budgeted × k1/16/256） | C+D | infra 含计量 | infra（compose.rs combine!/combine_into!） | ✓ ✗ ＋ ✗ ✓ ✓ ✓ | 深度/宽度 13 配置矩阵与分支预算记账差价在案；预算收紧态峰值 −97% 配对证据（D-250-1）。缺：嵌套深度>4 配置、并发（组合器本身单线程 N/A？——组合发生在 reduce 内，随 G01 并发面承载，此处不另设） |
+| G52 | 原地组合器 | —（**无臂**；effect_compose_forms 的 fused=combine_into 归 G51，勿混） | — | — | infra（compose_mut.rs） | ✗ ✗ ✗ ✗ ✗ ✗ ✗ | 全缺：建议 BufferedMut/with_branch_budget unbounded/budgeted 同形臂（对照 compose_branch_budget），现仅测试分配次数恒等断言在案 |
+| G53 | 停机编排 | —（相邻：syncstore_drain_saturation/close_wait 为 SyncStore close 面，非 shutdown.rs 编排器） | — | — | infra（shutdown.rs） | ✗ ✗ ✗ ✗ ✗ ✗ ✗ | 缺：编排器 N 任务顺序/watchdog 梯度臂（shutdown_multidim 是 example 非 criterion） |
+| G54 | 配置文件读写 | config/merge_load_save@infra_config.rs:50（load_json_512/2048、save_json_atomic_2048、load_toml_512、save_toml_512 5 臂归 G54 面） | A | infra_config 纯计时 | infra（config.rs；JSON/TOML 解析=serde host 底座） | ✓ N/A ＋ N/A ✗ ✓ ✗ | 并发/竞争 **N/A**：同 G09（一次性 builder 无共享句柄）。缺：分配/峰值计量臂（纯计时口径）、load/save 失败路径（corrupt 文件）成本、TOML/JSON 2048 键 save 对称臂 |
+
+## 3. Perf=3 组逐组缺口清单（P0，七组）
+
+### G01 核心状态契约（Perf=3）
+1. **契约/实现分层未立账**：全部读数来自 infra SyncStore；纯契约观察层仅 effect_compose_matrix 的 reduce_only 臂。建议：在 scorecard/总账显式声明「G01 Perf 证据 = infra 层执行契约面」，并为「纯 Reducer::reduce + 空 EffectBuf」补一组防折叠微臂（输入/输出双 black_box），作为契约层锚点。
+2. **D 层 artifact 补跑**：multi_producer_admission/dispatch、effect_push_forms、effect_compose_forms、view_publish/notify、scheduler_register_cancel_tick/worker_mode、cache_hit_miss_insert_evict_ttl、size_class_acquire_drop、object_pool_shard_skew（13 组）本地无 criterion 产物——建议 runner 对 manifest 全 42 条补一轮落盘 baseline_root（B 层现仅 3 组）。
+
+### G03 效果解释（Perf=3）
+1. 解释器 **panic/forward 分支**负载臂（#266 P0 明文）：forward 路由成本、panic 传播代价（现仅测试面 effect_forward_panic）。
+2. **fxscope_spawn_join 并发 N 梯度**：N=1/2/4/16 in-flight spawn+join（现单臂）。
+3. **真实负载形态**：现臂全是吞效果 toy 夹具——按 #266「禁把 toy loop 当真实负载」，补 1–2 个贴近真实 workload 的效果形态臂（含副作用 sink 回灌）。
+
+### G06 持久化端口（Perf=3）
+1. **sync 屏障独立成臂**：同组同形 append-with-flush vs append-without-flush（现 flush 增量靠跨组差分 journal_append_line − append_flush_small_hot，会话/轮次不可配对）。
+2. 记录大小梯度补档（现仅 small/large 两档）。
+3. 文件规模 scaling：replay 10 万条/MB 级文件（现 replay 1k）。
+4. 分配/峰值计量臂（infra 含计量口径已具备，仅缺报告 allocs/op）。
+5. 端口层本体 N/A（零实现）——已按契约理由声明，不补基准。
+
+### G14 解析端口（Perf=3）
+- **整组 N/A 成立**：端口零实现、无 Rust 参考解析器；替身（G36）测速不能冒充端口语义。#266 P0 的 workload 清单（成功/失败/边界/大小梯度/分配峰值）仅在引入参考解析器后适用——届时按清单补，并显式区分「Rust 参考面」与「宿主实现面」。
+
+### G21 文件系统（Perf=3）
+1. 路径规范化/检查负载 × N 深度梯度臂（fsx 纯 CPU 面）。
+2. 元数据/权限/symlink 检查负载臂（unix 臂归 CI 平台矩阵）。
+3. 热/冷缓存对比（同路径重复 vs 新路径首查）。
+4. 原子写大小梯度（复用 config save_json_atomic 形态，512B/64KiB/1MiB）。
+5. 并发面 N/A（单写者 fail-visible 契约）已声明。
+
+### G40 日志落盘面（Perf=3）
+1. **文件轮转（retention rotate）成本臂**——现零覆盖。
+2. **flush/sync 周期策略对比**：每行 sync vs 批量 flush（耐久语义与性能成本分账，#266 P0 明文）。
+3. 行大小梯度（128B→4KiB；现单档 128B 小窗）。
+4. 持续满载吞吐（emit_sink_overloaded 是单点丢弃，无持续满载吞吐臂）。
+5. 并发 emit t4（现单线程）。
+6. 脱敏嵌套字段/错误链成本臂（D-252-3 修复后 perf 面）。
+7. 分配计量（纯计时口径无 allocs/op——需含计量口径变体）。
+
+### G41 日志门面绑定（Perf=3）
+1. **多 sink 扇出梯度**（1/4 sink；现单 sink 面）。
+2. 递归失败屏障 perf 臂（50 失败恰 1 告警路径的成本，D-252-5 修复后）。
+3. disabled 路径 criterion 级臂（现「静默面零分配」为测试计量非基准臂，D-252-6）。
+4. 锁竞争臂（log_channel_locking 测试面无计时对应）。
+5. 分配计量（同 G40 口径问题）。
+
+## 4. Perf=4 组缺口摘要（30 组，按主题）
+
+- **std-ext 工具组（G17/G19/G20/G22/G23/G24/G25/G26/G27/G28/G30）——系统性缺臂**：除 G17/G23/G28 有陈旧单点臂、G25 归 host 外，全部无 criterion 臂；且 std-ext bench 未入 manifest 对账（§6 F1）。建议按各自 API 选 1–2 个 N 梯度臂（folding 纪律：输入+输出双 black_box / fake clock），并入 manifest 或显式声明非对账面。
+- **订阅/通知/词汇族（G02/G04/G07/G13/G15/G16）**：单线程热路径有臂或相邻面，缺的是**并发 N 梯度与生命周期**（订阅者 N、teardown、staging 上限溢出、weight 借还梯度、并发 publish）。建议每族补 1 个 N 梯度臂 + 1 个生命周期臂。
+- **infra 尾组（G33/G43/G44/G46/G49/G51/G52/G53）**：G33 缺并发/事件体梯度；G43/G44 缺 resize×in-flight 与并发 t4（MemoryPool 侧）；G46 缺 on/off 对拍；G49 缺双池组合专用臂；G52 **原地路径零臂**（与 G51 不对称，最优先）；G53 缺编排器梯度臂。G51 覆盖最好（矩阵+预算配对），仅缺并发嵌套深档。
+- **替身/测试面（G35/G36/G45）**：N/A 成立（契约理由见表），无缺口。
+
+## 5. 已有配对组回归守护（G38/G39/G48）
+
+| 组 | 配对证据 | 守护指针 |
+|---|---|---|
+| G38 视图桥 | 50k 中位 **0.070×**（9/9 臂同号，10 轮 OLD↔NEW 交替，D-247-1/2/3 收口） | `verify/2026-12-11-roadmap/bench-247/{paired/,old-r1-view_region_scan/,old-baseline-full.txt,run_paired.py}` + #247 收尾评论；原始统计不得被单轮复测覆盖 |
+| G39 区域读器 | 64KiB/1MiB 峰值 **33×→≈1×**（allocs 4→3，O(N) 扫描+RawValue 旁路） | 同上 bench-247 配对档 + view_malformed_inputs 判别 assert（计时区段外）纪律 |
+| G48 对象池 | D-248-1 确定性证伪 + last-hit 提示 **0.97×（8/8 轮同号，快路径零开销）** | #248 收尾评论与报告；偏斜判定归 perf.yml（object_pool_shard_skew 臂已入库）；pool_depth_matrix 梯度差 17.6% spread 保持 **INCONCLUSIVE** |
+
+守护纪律（#266 Phase C）：三组原始报告保留，回归守护以 perf.yml 滚动基线 + 上述配对档为准；任何单轮复测不得改写原始统计结论。
+
+## 6. 总账级发现（Phase A 附带产出）
+
+- **F1（manifest 覆盖缺口）**：std-ext bench `std_ext` 的 5 个组/单点（sync_cache、retry_async_first_attempt、random_id_v4、random_fill_8x8、scheduler 1k/10k/100k）不在 manifest 42 条对账内——G17/G18(std-ext 面)/G23/G28/G29(std-ext 梯度) 的证据无 manifest 逻辑 ID 与 artifact 恒等路径。建议：manifest 增补 std-ext 条目或在头注声明「std_ext target 非对账面」。
+- **F2（artifact 缺口）**：manifest 42 条 implemented 中 **13 条本地无 criterion 产物**（multi_producer×2、effect_push_forms、effect_compose_forms、view_publish、view_notify、view_bytes_payload、scheduler_register_cancel_tick、scheduler_worker_mode、cache_hit_miss_insert_evict_ttl、size_class_acquire_drop、object_pool_shard_skew；view_region_scan 有 bench-247 配对档）；B 层 baseline_root 仅 3 组。建议 runner 补跑落盘（Phase A 第 4 条「artifact 追踪」的硬缺口）。
+- **F3（口径性 M 维缺口）**：infra_config / infra_observability 两个 target 为系统分配器纯计时口径 ⇒ G09/G33/G40/G41/G42/G54 的分配/峰值维度系统性无读数。建议：为 P0 组（G40/G41）补含计量口径变体臂，其余组按需。
+- **F4（INCONCLUSIVE 保持显式）**：G18 Eq 锁内归因（LLVM 折叠，探针重做另立票）；G48 pool_depth_matrix 池宇宙梯度（跨轮 spread 17.6%）。两项在 scorecard/本账均为显式状态，不因本账关闭而改分。
+- **F5（占位口径更正）**：派单文所称 manifest「21 组基准+4 显式占位」为 #245 时点旧态；当前 HEAD 实态 = **42 条逻辑 ID（21 个 criterion 组）/ 9 域全 implemented / status=missing 清零**（#256 后），4 处显式 skip/占位以注记形式存在（如 config 并发读写显式 skip）。
+
+## 7. 环境与追踪元数据
+
+- A 层产物：commit `6ca6fcf051af038877e7d4d357f20be39a6d1cb2`（wave2 运行时 HEAD）、env `verify/2026-12-13-wave2/env.json`、--list 对账 `reconciliation.json`（42/42）。
+- 本账编制时工作树 HEAD：`b2f76ce`（#256 后续 docs 波次）。
+- 本机纪律：机械盘（ST2000LM015）低 IO——所有本地 artifact 只读测绘，未重跑任何基准。
+- 本账为只读测绘产物，不改 manifest/代码/scorecard；改分与派单归 #266 Phase B/C（PM 主导）。
