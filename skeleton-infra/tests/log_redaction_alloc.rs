@@ -105,15 +105,20 @@ fn precompiled_mask_cost_does_not_grow_with_secret_count() {
     let large = message(4 * 1024, true);
 
     // ── 分配面（确定性判据）────────────────────────────────────────────
+    let construction_before = CountingAllocator::total_allocs();
     let none = registry_with(Vec::new());
+    let construction_allocs = CountingAllocator::total_allocs() - construction_before;
+    let first_emit_allocs = allocs_for_one(&none, &small);
+    let steady_emit_allocs = allocs_for(&none, &small);
+    println!(
+        "empty-mask allocation phases: construction={construction_allocs}, first_emit={first_emit_allocs}, next_emit={steady_emit_allocs}"
+    );
     assert_eq!(
-        allocs_for_one(&none, &small),
-        0,
+        first_emit_allocs, 0,
         "空掩码表：构造完成后的首个 emit 也必须零分配"
     );
     assert_eq!(
-        allocs_for(&none, &small),
-        0,
+        steady_emit_allocs, 0,
         "空掩码表：稳态扇出路径每事件零分配"
     );
 
