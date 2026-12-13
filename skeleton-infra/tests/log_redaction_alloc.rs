@@ -70,6 +70,12 @@ fn message(len: usize, with_hit: bool) -> String {
     text
 }
 
+fn allocs_for_one(registry: &ChannelRegistry, message: &str) -> usize {
+    let before = CountingAllocator::total_allocs();
+    registry.emit(Channel::General, log::Level::Info, "app::t", message);
+    CountingAllocator::total_allocs() - before
+}
+
 fn allocs_for(registry: &ChannelRegistry, message: &str) -> usize {
     let before = CountingAllocator::total_allocs();
     for _ in 0..ITERATIONS {
@@ -101,9 +107,14 @@ fn precompiled_mask_cost_does_not_grow_with_secret_count() {
     // ── 分配面（确定性判据）────────────────────────────────────────────
     let none = registry_with(Vec::new());
     assert_eq!(
+        allocs_for_one(&none, &small),
+        0,
+        "空掩码表：构造完成后的首个 emit 也必须零分配"
+    );
+    assert_eq!(
         allocs_for(&none, &small),
         0,
-        "空掩码表：扇出路径每事件零分配"
+        "空掩码表：稳态扇出路径每事件零分配"
     );
 
     let one = registry_with(secrets(1));
