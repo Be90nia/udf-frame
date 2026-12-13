@@ -1167,6 +1167,13 @@ mod resize_event_timing {
     /// 并发 resize（`_serial` 串行化 base+inner 成对写）：每个回调读到的
     /// `(core.max, idle_cap)` 必须成对来自某次提交（禁撕裂），且最后发射的事件
     /// 描述最终提交配置。
+    ///
+    /// 注意：此处不做 `resize_locks_free` 探针——三锁探针观测的是全池锁态，
+    /// 另一 resizer 合法处于 `resize` 的 resizing+inner 提交闸内时，本线程
+    /// 回调里的探针必然读到 false，读数无法归因到发射者。发射在锁外由结构
+    /// 钉死（`resize` 闸释放后才 `emit_resize`），运行时证明归串行测试
+    /// `resized_callback_observes_committed_config_and_can_acquire`（无并发
+    /// 污染源，探针读数可归因到发射者自身）。
     #[test]
     fn concurrent_resizes_never_expose_a_torn_config() {
         let p = shared_pool(4, 2);
@@ -1179,12 +1186,11 @@ mod resize_event_timing {
                     return;
                 }
                 let Some(inner) = weak.upgrade() else { return };
-                let locks = inner.resize_locks_free();
                 let m = inner.metrics();
                 observed
                     .lock()
                     .expect("observed")
-                    .push(((m.core.max, m.idle_cap), locks));
+                    .push((m.core.max, m.idle_cap));
             })
         };
 
@@ -1206,17 +1212,16 @@ mod resize_event_timing {
 
         let observed = observed.lock().expect("observed");
         assert!(!observed.is_empty(), "并发 resize 至少一个提交者发事件");
-        for ((max, idle_cap), locks) in observed.iter() {
+        for (max, idle_cap) in observed.iter() {
             assert!(
                 (*max, *idle_cap) == (6, 3) || (*max, *idle_cap) == (5, 4),
                 "回调读到撕裂的 base/inner 配置：({max}, {idle_cap})"
             );
-            assert_eq!(*locks, (true, true, true), "回调运行时不得持有内部锁");
         }
         let m = p.metrics();
         let last = observed.last().expect("非空");
         assert_eq!(
-            last.0,
+            *last,
             (m.core.max, m.idle_cap),
             "最后发射的事件必须描述最终提交配置"
         );
