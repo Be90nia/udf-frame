@@ -50,6 +50,8 @@
 | D-259-G54-save | G54 配置文件读写 | save 写入失败注入缺（`assert_no_atomic_residue` 守卫已有，中途态未注入） | P3 | 已复现（本票钉死「目标被目录占据」跨平台形态） | save 失败路径现场保持无证据 | 中途失败注入需产品码 seam | gh-259 / udf-frame-pre8 | fsx `atomic_write` 失败回滚（已有测） | `tests/config.rs` +1 测（目标为目录 ⇒ typed Err + 既有目标原样 + 零 atomic-* 残留）；磁盘满/权限拒绝中途态需故障注入 seam（禁改码），归后续票 | fixed-partial @ main（issue#259 本票收口可构造形态） |
 | D-259-scorecard-notes | 全局（台账核对） | 四处 scorecard 行与当前 main 证据不符（G47「D-248 族风险面」备注部分过期；G53「并发 shutdown 共享报告测试待补」已过期可翻正；G54 #256 补录「单轮」标签与三轮数据不符；G44/G50 有臂覆盖按「Perf 记 5」口径现分 4） | — | 已复核 | scorecard 评分口径滞后于证据 | 终审/#256 补录后行未随翻 | gh-259 / udf-frame-pre8 | PM 独立评审（scorecard 本票禁碰） | PM 按四点复核改分（audit D 切片缺口总表 #5/#11/#13/#14 行） | routed-to-PM（本票登记不改分） |
 
+| D-MUT-1 | Phase3 变异测试 | 三只存活变异=测试盲区（非等价变异、非主干缺陷）：① journal sync 屏障「真执行」无正例（仅失败传播面）② fx timed_out 计数「已终局未收割」窗无确定性构造 ③ 墓碑占比 `≤` 等值点无构造 | P2 | 报告 verify/2026-12-13-wave2/mutation-report.md（9 变异 killed 6/survived 3） | 主干判别力已证（67%），盲区=补测建议 | 报告逐条建议在案 | gh-260 / udf-frame-ug6v | #254 Phase3 | 三只转 killed（cfg(test) fault-spy / 白盒 seam / MockClock 构造测） | validation-gap |
+
 ## 登记纪律
 
 - 状态说明：`leads-unverified` 仅表示尚未复核的历史线索；`confirmed-fixed` 必须有当前 main 的实现/测试/CI 证据；`disproven-stale` 表示原始问题不成立或登记已过期；`validation-gap` 表示交付声明存在但可复核证据仍不完整。
