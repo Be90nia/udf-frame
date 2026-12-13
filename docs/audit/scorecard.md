@@ -107,3 +107,21 @@
 **终审后分布**：Corr 7-9 / Conc 6-8 / Perf 5-8（G38/G39 有配对基准支撑升 7-8；无基准组维持 ≤5 纪律不变）/ Res 6-8 / API 7-8 / Obs 6-8 / Test 7-9 / Doc 7-8。
 **仍无 10/10**：Perf 10 门槛（全矩阵基准+#245 覆盖）仅 G38/G39 接近；Test 10 需变异验证全覆盖；诚实上限，不虚高。
 **遗留 evidence-missing**：G42 tracing 桥热路径、G13 notify 端到端、G35/G36 替身专项面、G22/G19 边界向量——不在本波 10 票范围，留待后续票。
+
+## Perf 证据补录（#256 首轮基线，2026-12-13）
+
+纪律：本轮**全部为首次基线、无 OLD↔NEW 配对**——按「无配对数据的组不得升至 10」，下表各组 **Perf 维持现有分值**，仅把证据面从 `evidence-missing(perf)` 升级为下列落点。数据落 `verify/2026-12-13-wave2/`（gitignored，随附 criterion 原始目录名供重跑定位）。
+
+| 组 | 新证据（组/臂） | 落点 |
+|---|---|---|
+| G32 | syncstore_drain_saturation（满队排空 69µs/关闭竞争 168µs/空转 123ns） | criterion/syncstore_drain_saturation/ |
+| G33 | observability_audit（关/开/历史环/环饱和） | criterion/observability_audit/ |
+| G13/G34 | notify_dispatch 既有 + observability_tracing 桥接面 | criterion/observability_tracing/ |
+| G35+/G48 | pool_depth_matrix（宇宙梯度/突发/长持有/resize×in-flight/prune；梯度差 INCONCLUSIVE 如实） | criterion/pool_depth_matrix/ |
+| 线程池组 | thread_pool_scheduling/resize/retirement + reject discard 两臂 + 线程创建单列 102µs | criterion/thread_pool_*/ |
+| G37 | journal_flush_replay_recovery（flush 含 sync 屏障 1.38ms/replay/残尾恢复 913µs/故障注入 819ns/冷文件 6.3ms） | criterion/journal_flush_replay_recovery/ |
+| G38/G39 | view_malformed_inputs（失败路径 7 臂 8ns~54µs vs valid 基线 105µs；判别 assert 在计时区段外） | criterion/view_malformed_inputs/ |
+| G18 | cache_contention_persistent（持久池竞争 237µs/1024get；V::clone 锁内串行化可见 110ns→382ns/get；Eq 边界 **INCONCLUSIVE**——LLVM 折叠，禁当达标证据） | criterion/cache_contention_persistent/ |
+| 调度器组 | scheduler_depth（墓碑密度 208/217µs、deadline 分布 179/237µs、空转 tick 40ns） | criterion/scheduler_depth/ |
+| G09 配置域 | config_merge_load_save（merge 覆盖率 296/354µs、深层 39µs、load/save 288µs~2.76ms；并发读写显式 skip=契约无共享句柄；**基线新鲜度：单轮**） | criterion/config_merge_load_save/ |
+| G40/G41 日志 | observability_log（emit 五态/FileSink 128B 行/mask 两臂） | criterion/observability_log/ |
