@@ -32,14 +32,17 @@ jobs:
             package: udf-skeleton-infra
             file: skeleton-infra/src/journal.rs
             features: journal
+            examine_re: truncate_and_sync
           - target: fx
             package: udf-skeleton-infra
             file: skeleton-infra/src/fx.rs
             features: tokio
+            examine_re: settle_deadline
           - target: scheduler
             package: udf-std-ext
             file: std-ext/src/scheduler.rs
             features: ""
+            examine_re: reclaim_cancelled
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust 1.96.0
@@ -52,12 +55,13 @@ jobs:
           PACKAGE: ${{ matrix.package }}
           SOURCE_FILE: ${{ matrix.file }}
           FEATURES: ${{ matrix.features }}
+          EXAMINE_RE: ${{ matrix.examine_re }}
         shell: bash
         run: |
           set -uo pipefail
           args=(--no-config --package "$PACKAGE" --file "$SOURCE_FILE"
                 --timeout 120 --build-timeout 120 --jobs 2
-                --caught --unviable --output "mutation-artifacts/$TARGET")
+                --caught --unviable --re "$EXAMINE_RE" --output "mutation-artifacts/$TARGET")
           if [[ -n "$FEATURES" ]]; then
             args+=(--features "$FEATURES")
           fi
