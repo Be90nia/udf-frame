@@ -1103,8 +1103,14 @@ fn resize_rollback_must_not_retire_core_workers_via_stale_shrink_token() {
 //
 // 旧实现先 `base.resize`（同步发 `Resized`）再领 epoch ⇒ 回调内重入 resize 的
 // 目标会被外层迟到代次覆盖（「最后发起的目标生效」反转），回调也能看到 base
-// 新值 + worker 旧目标。以下测试用 `feature = "testing"` 的锁探针与一次性代次
-// 钩子确定性复现（禁 sleep 控交错）。
+// 新值 + worker 旧目标。以下测试用回调内重入与一次性代次钩子确定性复现
+//（禁 sleep 控交错）；不以全池 try_lock 读数推断调用栈锁归属。
+//
+// 同类教训三例（wave6 clock / ef0b21b memory_pool resize / 本例 thread_pool，
+// CI run 49066446864 ubuntu 实锤）：全池 try_lock 探针只证明「探测瞬间无人
+// 持锁」，不能证明发射调用栈未持锁——worker 应用目标或另一 resizer 可在同一
+// 瞬间合法持锁，读数无法归因到发射者。回调不自锁由「回调内重入 resize 成功」
+// 证明；锁外发射由结构钉死（resize 释放内部锁后才 emit_resize）。
 
 #[cfg(feature = "testing")]
 mod resize_event_timing {
@@ -1128,11 +1134,8 @@ mod resize_event_timing {
                     return;
                 }
                 let Some(inner) = weak.upgrade() else { return };
-                let (inner_free, core_free) = inner.resize_locks_free();
                 let m = inner.metrics();
-                seen.lock()
-                    .expect("seen")
-                    .push(((m.core, m.shape.max), inner_free && core_free));
+                seen.lock().expect("seen").push((m.core, m.shape.max));
                 // 后发起的内层目标：必须赢过外层的迟到代次。
                 nested
                     .lock()
@@ -1160,11 +1163,10 @@ mod resize_event_timing {
         let seen = seen.lock().expect("seen");
         assert_eq!(seen.len(), 1, "一次成功 resize 恰一次 Resized 回调");
         assert_eq!(
-            seen[0].0,
+            seen[0],
             (2, 8),
             "回调必须看到外层已提交的 core/max（不得是 base 新值 + worker 旧目标）"
         );
-        assert!(seen[0].1, "回调运行时调度锁与 base 账本锁均须空闲");
         drop(seen);
         let nested = nested.lock().expect("nested results");
         assert!(nested[0].is_ok(), "内层 resize 必须成功：{nested:?}");
@@ -1245,8 +1247,7 @@ mod resize_event_timing {
                     return;
                 }
                 let Some(inner) = weak.upgrade() else { return };
-                let (inner_free, core_free) = inner.resize_locks_free();
-                seen.lock().expect("seen").push(inner_free && core_free);
+                seen.lock().expect("seen").push(());
                 nested
                     .lock()
                     .expect("nested results")
@@ -1277,7 +1278,6 @@ mod resize_event_timing {
         );
         let seen = seen.lock().expect("seen");
         assert_eq!(seen.len(), 1, "拒绝路径恰一次 ResizeRejected 回调");
-        assert!(seen[0], "Rejected 回调运行时调度锁与 base 账本锁均须空闲");
         drop(seen);
         let nested = nested.lock().expect("nested results");
         assert!(
