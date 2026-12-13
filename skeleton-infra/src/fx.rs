@@ -1688,8 +1688,18 @@ mod tests {
     async fn deadline_snapshot_counts_completed_unreaped_before_synchronous_reap() {
         let scope = FxScope::new();
 
+        let mut completed = Vec::new();
         for expected in 0..2u8 {
-            let handle = scope.spawn_tracked(async move { expected }).unwrap();
+            completed.push((
+                expected,
+                scope.spawn_tracked(async move { expected }).unwrap(),
+            ));
+        }
+        wait_until("两个 JoinSet 任务均已终局", || {
+            completed.iter().all(|(_, handle)| handle.is_finished())
+        })
+        .await;
+        for (expected, handle) in completed {
             assert_eq!(handle.join().await, Ok(expected));
         }
         wait_until("两个任务体均已终局", || scope.in_flight() == 0).await;
