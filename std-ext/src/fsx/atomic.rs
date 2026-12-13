@@ -108,6 +108,18 @@ pub fn atomic_write_with(
     atomic_write_named(path.as_ref(), bytes, policy, || unique_temp_name("atomic-"))
 }
 
+/// 写入临时件 payload。测试构建可在已写入前半段后注入失败，生产构建仍是单次 write_all。
+fn write_payload(file: &mut fs::File, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(test)]
+    if bytes.len() > 1 {
+        let split = bytes.len() / 2;
+        file.write_all(&bytes[..split])?;
+        fault::check("partial-write")?;
+        return file.write_all(&bytes[split..]);
+    }
+    file.write_all(bytes)
+}
+
 /// [`atomic_write_with`] 本体（临时件名注入仅供单测构造 `create_new` 撞名）。
 fn atomic_write_named(
     path: &Path,
@@ -138,10 +150,14 @@ fn atomic_write_named(
     let mut file = opts.open(&tmp)?;
     // 至此拥有 tmp：守卫在写/同步/rename 任一步失败时只清这一条
     let mut owned = TempPathGuard::new(tmp);
-    file.write_all(bytes)?;
+    write_payload(&mut file, bytes)?;
     // fsync 数据+元数据先于 rename（掉电序：临时件先于目录项持久）
+    #[cfg(test)]
+    fault::check("sync")?;
     file.sync_all()?;
     drop(file);
+    #[cfg(test)]
+    fault::check("rename")?;
     fs::rename(owned.path(), path)?;
     owned.disarm();
     sync_parent_best_effort(parent);
@@ -225,6 +241,28 @@ fn sync_parent_best_effort(parent: &Path) {
 fn sync_parent_best_effort(_parent: &Path) {}
 
 #[cfg(test)]
+mod fault {
+    use std::cell::Cell;
+    use std::io;
+
+    thread_local! {
+        static ARMED: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn arm(stage: &'static str) {
+        ARMED.with(|armed| armed.set(Some(stage)));
+    }
+
+    pub(super) fn check(stage: &'static str) -> io::Result<()> {
+        if ARMED.with(Cell::get) == Some(stage) {
+            ARMED.with(|armed| armed.set(None));
+            return Err(io::Error::other(format!("injected atomic-write fault: {stage}")));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod ownership_tests {
     use super::*;
 
@@ -237,6 +275,44 @@ mod ownership_tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         root
+    }
+
+    /// #272：在 payload 中段、临时件 sync、rename 三个阶段分别注入失败。
+    /// 每个阶段都必须保留旧目标内容，并只清理本调用创建的临时件。
+    #[test]
+    fn partial_write_sync_and_rename_failures_preserve_old_target_and_clean_temp() {
+        for stage in ["partial-write", "sync", "rename"] {
+            let dir = scratch(&format!("fault-{stage}"));
+            let target = dir.join("app.json");
+            fs::write(&target, b"old-complete-payload").unwrap();
+
+            fault::arm(stage);
+            let err = atomic_write_named(
+                &target,
+                b"new-payload-that-is-long-enough-to-split",
+                AtomicWritePolicy::Inherit,
+                || "atomic-fault-temp".to_owned(),
+            )
+            .unwrap_err();
+
+            assert!(
+                err.to_string().contains(stage),
+                "stage {stage}: expected injected error, got {err}"
+            );
+            assert_eq!(
+                fs::read(&target).unwrap(),
+                b"old-complete-payload",
+                "stage {stage}: old target must remain byte-for-byte intact"
+            );
+            let entries: Vec<_> = fs::read_dir(&dir).unwrap().collect();
+            assert_eq!(entries.len(), 1, "stage {stage}: owned temp must be removed");
+            assert_eq!(
+                entries[0].as_ref().unwrap().file_name(),
+                "app.json",
+                "stage {stage}: no temp artifact may remain"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     // `create_new` 撞上既有同名条目 ⇒ 该条目非本调用创建，必须原样保留，
