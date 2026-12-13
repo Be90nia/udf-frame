@@ -1129,9 +1129,7 @@ mod resize_event_timing {
                 }
                 let Some(inner) = weak.upgrade() else { return };
                 let m = inner.metrics();
-                seen.lock()
-                    .expect("seen")
-                    .push((m.core, m.shape.max));
+                seen.lock().expect("seen").push((m.core, m.shape.max));
                 // 后发起的内层目标：必须赢过外层的迟到代次。
                 nested
                     .lock()
