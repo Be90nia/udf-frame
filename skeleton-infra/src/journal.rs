@@ -77,6 +77,33 @@ const LINE_BUF_SHRINK_ABOVE: usize = 1024 * 1024;
 /// 行缓冲回收后的保留容量（常态记录远小于它，回收后不再抖动）。
 const LINE_BUF_KEEP: usize = 8 * 1024;
 
+/// 恢复截断的耐久屏障抽象：生产实现委托给 File::sync_all；测试实现可精确记录
+/// 「截断后确实调用 sync_all」的顺序，避免只测 fault-check 而漏掉实际屏障调用。
+trait RecoverySyncFile {
+    fn set_len(&mut self, len: u64) -> std::io::Result<()>;
+    fn sync_all(&mut self) -> std::io::Result<()>;
+}
+
+impl RecoverySyncFile for std::fs::File {
+    fn set_len(&mut self, len: u64) -> std::io::Result<()> {
+        std::fs::File::set_len(self, len)
+    }
+
+    fn sync_all(&mut self) -> std::io::Result<()> {
+        std::fs::File::sync_all(self)
+    }
+}
+
+fn truncate_and_sync(
+    file: &mut impl RecoverySyncFile,
+    complete_end: u64,
+) -> std::io::Result<()> {
+    file.set_len(complete_end)?;
+    #[cfg(test)]
+    fault::check("truncate-sync")?;
+    file.sync_all()
+}
+
 /// 版本头字节（create 写出、open/replay 校验的唯一定义点；`v` 升级时同步改）。
 const HEADER_LINE: &[u8] = b"{\"v\":1}\n";
 
@@ -620,12 +647,7 @@ impl<A, S> JsonlJournal<A, S> {
                     let file = reader.get_mut();
                     #[cfg(test)]
                     fault::check("truncate").map_err(|e| io_err(path, e))?;
-                    file.set_len(complete_end).map_err(|e| io_err(path, e))?;
-                    #[cfg(test)]
-                    let barrier = fault::check("truncate-sync").and_then(|()| file.sync_all());
-                    #[cfg(not(test))]
-                    let barrier = file.sync_all();
-                    barrier.map_err(|e| io_err(path, e))?;
+                    truncate_and_sync(file, complete_end).map_err(|e| io_err(path, e))?;
                 }
             }
         }
@@ -1309,6 +1331,8 @@ mod fault {
     thread_local! {
         /// 待触发的故障点；命中一次即解除（重试路径不被连带打断）。
         static ARMED: Cell<Option<&'static str>> = const { Cell::new(None) };
+        /// 成功经过 truncate-sync 前置故障边界的次数（仅当前测试线程）。
+        static TRUNCATE_SYNC_HITS: Cell<usize> = const { Cell::new(0) };
     }
 
     /// 武装一个故障点（下一个命中该 stage 的检查返回 Err）。
@@ -1319,11 +1343,24 @@ mod fault {
     /// 命中已武装的 stage ⇒ 模拟一次 IO 失败。
     pub(super) fn check(stage: &'static str) -> std::io::Result<()> {
         let armed = ARMED.with(Cell::get);
-        if armed != Some(stage) {
-            return Ok(());
+        if armed == Some(stage) {
+            ARMED.with(|a| a.set(None));
+            return Err(std::io::Error::other(format!("injected fault: {stage}")));
         }
-        ARMED.with(|a| a.set(None));
-        Err(std::io::Error::other(format!("injected fault: {stage}")))
+        if stage == "truncate-sync" {
+            TRUNCATE_SYNC_HITS.with(|hits| hits.set(hits.get() + 1));
+        }
+        Ok(())
+    }
+
+    /// 清零正向路径计数（测试专用）。
+    pub(super) fn reset_truncate_sync_hits() {
+        TRUNCATE_SYNC_HITS.with(|hits| hits.set(0));
+    }
+
+    /// 读取当前测试线程经过 truncate-sync 边界的次数。
+    pub(super) fn truncate_sync_hits() -> usize {
+        TRUNCATE_SYNC_HITS.with(Cell::get)
     }
 }
 
@@ -2281,6 +2318,56 @@ mod tests {
         let got: Vec<Act> = rep(&j).map(Result::unwrap).collect();
         assert_eq!(got.len(), 2, "完整前缀精确可见");
         assert_eq!(got[1].id, 2);
+    }
+
+    /// 正向恢复证据：open 遇到残尾时必须经过 truncate-sync 边界一次，
+    /// 并由 RecoverySyncFile 的可替身测试证明该边界确实调用 sync_all。
+    #[test]
+    fn recovery_truncate_positive_path_reaches_sync_barrier_once() {
+        let dir = case_dir("truncate-sync-positive");
+        let path = dir.join("j.jsonl");
+        write_tailed(&path, "{\\"t\\":\\"a\\",\\"id\\":3,\\"label\\":\\"c\\"}");
+        fault::reset_truncate_sync_hits();
+
+        let journal = JsonlJournal::<Act, St>::open(&path, 1).unwrap();
+        assert_eq!(
+            fault::truncate_sync_hits(),
+            1,
+            "残尾恢复必须实际经过 truncate-sync 屏障边界一次"
+        );
+        assert!(journal.truncated_tail > 0, "残尾必须被截断");
+        let got: Vec<Act> = rep(&journal).map(Result::unwrap).collect();
+        assert_eq!(got.len(), 2, "完整前缀保留");
+        drop(journal);
+
+        let reopened = JsonlJournal::<Act, St>::open(&path, 1).unwrap();
+        assert_eq!(reopened.truncated_tail, 0, "再次打开不重复恢复");
+        assert_eq!(rep(&reopened).count(), 2);
+    }
+
+    /// helper 单测将 sync_all 作为可观察的 trait 调用：删掉/跳过该调用时必须红。
+    #[test]
+    fn truncate_and_sync_calls_sync_all_after_set_len() {
+        #[derive(Default)]
+        struct ProbeFile {
+            events: Vec<&'static str>,
+        }
+
+        impl RecoverySyncFile for ProbeFile {
+            fn set_len(&mut self, _len: u64) -> std::io::Result<()> {
+                self.events.push("set_len");
+                Ok(())
+            }
+
+            fn sync_all(&mut self) -> std::io::Result<()> {
+                self.events.push("sync_all");
+                Ok(())
+            }
+        }
+
+        let mut file = ProbeFile::default();
+        truncate_and_sync(&mut file, 42).unwrap();
+        assert_eq!(file.events, vec!["set_len", "sync_all"]);
     }
 
     /// #246 矩阵④（D-246-1）：截断后的 sync 失败 ⇒ open Err，**永不返回可写账本**
