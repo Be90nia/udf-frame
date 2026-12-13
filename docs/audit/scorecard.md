@@ -16,7 +16,7 @@
 | G05 | Store/Driver（skeleton） | 8 | 8 | 4 | 7 | 8 | 7 | 8 | 8 | `skeleton/src/lib.rs`（闭门入口对照表/fail-visible 七条）；infra `tests/driver_port.rs`、`tests/conformance_lifecycle.rs`、`tests/robust_panic_recovery.rs`、`tests/store_behavior_gaps.rs` | Perf 无基准；快照一致性语义依赖实现方 | baseline |
 | G06 | 持久化端口（skeleton） | 7 | 6 | 3 | 6 | 8 | 6 | 7 | 8 | `skeleton/src/lib.rs`（JournalPort 五条语义契约）；infra `tests/journal_port.rs` | 端口语义（append=缓冲接受）依赖实现方兑现；实现层恢复耐久缺口见 D-246-1/2（P0 在案） | baseline |
 | G07 | 效果汇（skeleton） | 7 | 7 | 4 | 7 | 8 | 6 | 7 | 7 | `skeleton/src/sink.rs`；`skeleton/tests/staging_multi_sibling.rs`；infra `tests/bounded_staging_compose.rs` | Perf 无基准；Buffered 上限语义由实现方参数化 | baseline; evidence-missing(perf) |
-| G08 | 时间源（skeleton） | 8 | 8 | 4 | 7 | 8 | 6 | 6 | 8 | `skeleton/src/clock.rs`；std-ext scheduler/retry/ratelimit 消费面测试间接覆盖 | 无 clock 专项测试文件（零依赖小面）；Perf 无基准 | baseline; evidence-missing(perf,test) |
+| G08 | 时间源（skeleton） | 8 | 8 | 4 | 7 | 8 | 6 | 7 | 8 | `skeleton/src/clock.rs`（11 内联测 + doctest，含 `advance_overflow_fails_closed` :256）；std-ext scheduler/retry/ratelimit 消费面测试间接覆盖 | 「无 clock 专项测试文件」注记已过期（终审实锤，9545902 漏此行）；Perf 无基准维持 | baseline→终审复核 |
 | G09 | 配置契约（skeleton） | 7 | 7 | 5 | 6 | 8 | 6 | 6 | 7 | `skeleton/src/config.rs`；infra `tests/config.rs`（契约侧） | D-252-1 已 confirmed-fixed；Perf 3→5=首轮基线在案（补录表，三轮，无配对维持 ≤5 上限） | baseline→Phase2 复核 |
 | G10 | 可观测字段（skeleton） | 8 | 8 | 5 | 8 | 8 | 8 | 8 | 8 | `skeleton/src/fields.rs`；`skeleton/tests/fields.rs`、`tests/fields_alloc.rs`（有分配证据） | 克隆 O(1) 声明有 alloc 测试佐证，无吞吐基准 | baseline |
 | G11 | 配置 lint 阶段表（skeleton） | 8 | 8 | 5 | 7 | 8 | 7 | 8 | 8 | `skeleton/src/lint.rs`；`skeleton/tests/lint.rs`、`tests/lint_alloc.rs` | 稳态零堆分配有 alloc 测试；无并发规模基准 | baseline |
@@ -24,7 +24,7 @@
 | G13 | 变更通知（skeleton） | 7 | 7 | 4 | 6 | 8 | 7 | 7 | 8 | `skeleton/src/notify.rs`；infra `tests/async_notify.rs` | 丢拍可检出的端到端证据主要在实现侧；Perf 无基准 | baseline; evidence-missing(perf) |
 | G14 | 解析端口（skeleton） | 7 | 7 | 3 | 6 | 8 | 6 | 7 | 7 | `skeleton/src/parse.rs`；infra `tests/`（parse_mock 消费面）+ doctest | 端口本身零实现；替身测试面在 G36 计分 | baseline; evidence-missing(perf) |
 | G15 | 池契约（skeleton） | 8 | 8 | 4 | 7 | 8 | 7 | 8 | 8 | `skeleton/src/pool.rs`；`skeleton/tests/pool.rs`；infra `tests/pool_audit_concurrent_delivery.rs`、`tests/pool_weight_hook_cross_pool.rs` | 审计票据投递的丢弃可见性依赖实现方 | baseline |
-| G16 | 视图契约（skeleton） | 8 | 7 | 4 | 7 | 8 | 6 | 7 | 8 | `skeleton/src/view.rs`（PROTOCOL_VERSION/BindingDecl）；infra `tests/view_region_wire.rs`（wire 契约） | 跨语言 golden vectors 缺失见 D-247-3 | baseline |
+| G16 | 视图契约（skeleton） | 8 | 7 | 4 | 7 | 8 | 6 | 7 | 8 | `skeleton/src/view.rs`（PROTOCOL_VERSION/BindingDecl）；infra `tests/view_region_wire.rs`（wire 契约） | golden vectors + TS 差分已落地（D-247-3 confirmed-fixed，终审复跑 15/15） | baseline→终审复核 |
 | G17 | 退避延迟（std-ext） | 8 | 8 | 4 | 8 | 8 | 6 | 7 | 7 | `std-ext/src/backoff.rs`；infra `tests/`（retry 消费面）+ doctest | 溢出/饱和边界无专项测试见 D-251-4；Perf 无基准 | baseline; evidence-missing(perf) |
 | G18 | 缓存（std-ext） | 7 | 6 | 4 | 5 | 7 | 6 | 7 | 7 | `std-ext/src/cache.rs`；`std-ext/tests/cache.rs`、`tests/cache_clone_outside_lock.rs`、`tests/cache_drop_outside_lock.rs`、`tests/alloc_anchors.rs` | 读路径 Hash/Eq/V::clone 在共享锁内（D-251-1，已文档化限制）；LRU 线性化下并发规模基准缺失 | baseline |
 | G19 | 时间格式化（std-ext） | 8 | 8 | 4 | 8 | 8 | 6 | 7 | 7 | `std-ext/src/clock.rs`、`clock/rfc3339.rs`；dev-dep humantime 对照基线（Cargo.toml） | 大时长/浮点边界证据薄；Perf 无基准 | baseline; evidence-missing(perf) |
@@ -50,7 +50,7 @@
 | G39 | 区域读器（infra） | 7 | 7 | 3 | 6 | 7 | 6 | 6 | 7 | `skeleton-infra/src/view/read.rs`（+ `docs/` TS 镜像读器，typed 结局以 Rust 参考为准） | 大区域线性扩展与越界矩阵见 #247 测试矩阵（未跑）；无基准 | baseline; evidence-missing(perf) |
 | G40 | 日志落盘面（infra） | 6 | 7 | 3 | 5 | 7 | 7 | 8 | 7 | `skeleton-infra/src/logx.rs`（log-fs 面）；tests：`log_file.rs`、`log_redaction.rs`、`log_redaction_alloc.rs`、`log_retention.rs`、`log_event_framing.rs`、`log_path_validation.rs`、`logx_soft_failure.rs` | 脱敏对结构化嵌套字段/错误链覆盖未验证（D-252-3）；retention/队列上界与溢出可观测性未证（D-252-4） | baseline; leads-unverified(#252) |
 | G41 | 日志门面绑定（infra） | 6 | 6 | 3 | 5 | 7 | 7 | 7 | 7 | `skeleton-infra/src/logx.rs`（log 面）；tests：`logx_channels.rs`、`log_channel_locking.rs`、`log_private_permissions.rs`、`log_root_ownership.rs` | sink panic/failure 递归触发同一 sink 未证（D-252-5）；disabled 路径开销未基准化（D-252-6） | baseline; leads-unverified(#252) |
-| G42 | tracing 桥（infra） | 7 | 7 | 3 | 6 | 7 | 7 | 6 | 7 | `skeleton-infra/src/tracingx.rs`；消费面 doctest | 桥的热路径分配/失真证据缺失（issue 明文「diagnostics without hot-path distortion」未证） | baseline; evidence-missing(perf,test) |
+| G42 | tracing 桥（infra） | 7 | 7 | 5 | 6 | 7 | 7 | 8 | 7 | `skeleton-infra/src/tracingx.rs`；tests：`tracingx_bridge_branches.rs`（六分支桥级）、`tracingx_bridge_alloc.rs`（计量）；criterion/observability_tracing/ | 热路径失真已由三臂计量部分收口（桥面稳态零分配 on==off 硬断言）；余「无配对数据」（≤5 纪律） | baseline→#257+终审复核 |
 | G43 | 内存治理（infra） | 8 | 8 | 4 | 8 | 8 | 7 | 8 | 7 | `skeleton-infra/src/memgov.rs`；tests：`memgov.rs`；examples：`alloc_site_multidim.rs` | 泄漏报告的误报/漏报边界（Weak 存活形态）无专项测试；Perf 无基准 | baseline |
 | G44 | 内存池（infra） | 7 | 7 | 5 | 7 | 7 | 6 | 7 | 7 | `memgov.rs` 内联 `memory_pool` 模块；tests：`memory_pool.rs`；examples：`memory_pool_profile.rs` | 指标为快照非原子、resize 与在途 reservation 竞态为**已文档化语义**（#248 要求不得误改）；per-class/全局预算歧义 D-248-2 已 fixed；Perf 4→5=pool_depth_matrix 首轮基线在案（无配对 ≤5 上限） | baseline→Phase2 复核 |
 | G45 | 归还闸（infra） | 8 | 8 | 4 | 8 | 8 | 6 | 6 | 7 | `memgov.rs` L1003（[memgov+pool+testing]）；`memory_pool.rs` 消费面 | 测试专用面；无独立证据文件 | baseline; evidence-missing(test) |
@@ -104,7 +104,7 @@
 | G53 停机编排 | Conc 7→8, Test 8→9 | #249 附带：watchdog 超时 panic 无残留/许可至真退役归还（shutdown_watchdog_bound 6 测） |
 | G54 配置文件读写 | Corr 6→9, Res 5→7, Test 7→9 | D-252-1 confirmed-fixed：50k 层 STATUS_STACK_OVERFLOW 实弹复现→深度闸 128（迭代式零递归）+12 测含判别力守卫 |
 
-**终审后分布**：Corr 7-9 / Conc 6-8 / Perf 5-8（G38/G39 有配对基准支撑升 7-8；无基准组维持 ≤5 纪律不变）/ Res 6-8 / API 7-8 / Obs 6-8 / Test 7-9 / Doc 7-8。
+**终审后分布**：Corr 7-9 / Conc 7-8 / Perf 3-8（G38/G39 有配对基准支撑升 7-8；首轮基线组 ≤5；无配对不升 10）/ Res 6-8 / API 7-8 / Obs 6-8 / Test 6-9 / Doc 7-8。
 **仍无 10/10**：Perf 10 门槛（全矩阵基准+#245 覆盖）仅 G38/G39 接近；Test 10 需变异验证全覆盖；诚实上限，不虚高。
 **遗留 evidence-missing**：G42 tracing 桥热路径、G13 notify 端到端、G35/G36 替身专项面、G22/G19 边界向量——不在本波 10 票范围，留待后续票。
 
