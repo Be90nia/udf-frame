@@ -17,7 +17,7 @@
 | G06 | 持久化端口（skeleton） | 7 | 6 | 3 | 6 | 8 | 6 | 7 | 8 | `skeleton/src/lib.rs`（JournalPort 五条语义契约）；infra `tests/journal_port.rs` | 端口语义（append=缓冲接受）依赖实现方兑现；实现层恢复耐久缺口见 D-246-1/2（P0 在案） | baseline |
 | G07 | 效果汇（skeleton） | 7 | 7 | 4 | 7 | 8 | 6 | 7 | 7 | `skeleton/src/sink.rs`；`skeleton/tests/staging_multi_sibling.rs`；infra `tests/bounded_staging_compose.rs` | Perf 无基准；Buffered 上限语义由实现方参数化 | baseline; evidence-missing(perf) |
 | G08 | 时间源（skeleton） | 8 | 8 | 4 | 7 | 8 | 6 | 6 | 8 | `skeleton/src/clock.rs`；std-ext scheduler/retry/ratelimit 消费面测试间接覆盖 | 无 clock 专项测试文件（零依赖小面）；Perf 无基准 | baseline; evidence-missing(perf,test) |
-| G09 | 配置契约（skeleton） | 7 | 7 | 3 | 6 | 8 | 6 | 6 | 7 | `skeleton/src/config.rs`；infra `tests/config.rs`（契约侧） | 校验语义边界（深值/病态键）证据不足见 D-252-1 | baseline |
+| G09 | 配置契约（skeleton） | 7 | 7 | 5 | 6 | 8 | 6 | 6 | 7 | `skeleton/src/config.rs`；infra `tests/config.rs`（契约侧） | D-252-1 已 confirmed-fixed；Perf 3→5=首轮基线在案（补录表，三轮，无配对维持 ≤5 上限） | baseline→Phase2 复核 |
 | G10 | 可观测字段（skeleton） | 8 | 8 | 5 | 8 | 8 | 8 | 8 | 8 | `skeleton/src/fields.rs`；`skeleton/tests/fields.rs`、`tests/fields_alloc.rs`（有分配证据） | 克隆 O(1) 声明有 alloc 测试佐证，无吞吐基准 | baseline |
 | G11 | 配置 lint 阶段表（skeleton） | 8 | 8 | 5 | 7 | 8 | 7 | 8 | 8 | `skeleton/src/lint.rs`；`skeleton/tests/lint.rs`、`tests/lint_alloc.rs` | 稳态零堆分配有 alloc 测试；无并发规模基准 | baseline |
 | G12 | 日志路径契约（skeleton） | 8 | 8 | 4 | 7 | 8 | 6 | 6 | 8 | `skeleton/src/logpath.rs`；infra `tests/log_path_validation.rs`、`tests/log_resolver_home.rs` | 单 trait 小面；Perf 无基准 | baseline; evidence-missing(perf) |
@@ -52,17 +52,17 @@
 | G41 | 日志门面绑定（infra） | 6 | 6 | 3 | 5 | 7 | 7 | 7 | 7 | `skeleton-infra/src/logx.rs`（log 面）；tests：`logx_channels.rs`、`log_channel_locking.rs`、`log_private_permissions.rs`、`log_root_ownership.rs` | sink panic/failure 递归触发同一 sink 未证（D-252-5）；disabled 路径开销未基准化（D-252-6） | baseline; leads-unverified(#252) |
 | G42 | tracing 桥（infra） | 7 | 7 | 3 | 6 | 7 | 7 | 6 | 7 | `skeleton-infra/src/tracingx.rs`；消费面 doctest | 桥的热路径分配/失真证据缺失（issue 明文「diagnostics without hot-path distortion」未证） | baseline; evidence-missing(perf,test) |
 | G43 | 内存治理（infra） | 8 | 8 | 4 | 8 | 8 | 7 | 8 | 7 | `skeleton-infra/src/memgov.rs`；tests：`memgov.rs`；examples：`alloc_site_multidim.rs` | 泄漏报告的误报/漏报边界（Weak 存活形态）无专项测试；Perf 无基准 | baseline |
-| G44 | 内存池（infra） | 7 | 7 | 4 | 7 | 7 | 6 | 7 | 7 | `memgov.rs` 内联 `memory_pool` 模块；tests：`memory_pool.rs`；examples：`memory_pool_profile.rs` | 指标为快照非原子、resize 与在途 reservation 竞态为**已文档化语义**（#248 要求不得误改）；per-class/全局预算歧义见 D-248-2 | baseline; leads-unverified(#248) |
+| G44 | 内存池（infra） | 7 | 7 | 5 | 7 | 7 | 6 | 7 | 7 | `memgov.rs` 内联 `memory_pool` 模块；tests：`memory_pool.rs`；examples：`memory_pool_profile.rs` | 指标为快照非原子、resize 与在途 reservation 竞态为**已文档化语义**（#248 要求不得误改）；per-class/全局预算歧义 D-248-2 已 fixed；Perf 4→5=pool_depth_matrix 首轮基线在案（无配对 ≤5 上限） | baseline→Phase2 复核 |
 | G45 | 归还闸（infra） | 8 | 8 | 4 | 8 | 8 | 6 | 6 | 7 | `memgov.rs` L1003（[memgov+pool+testing]）；`memory_pool.rs` 消费面 | 测试专用面；无独立证据文件 | baseline; evidence-missing(test) |
 | G46 | 分配位点（infra） | 8 | 8 | 4 | 8 | 8 | 7 | 7 | 7 | `skeleton-infra/src/alloc_site.rs`（`alloc_sites!` 宏）；tests：`alloc_site.rs` | 全局开关的并发可见性测试薄；Perf 无基准 | baseline |
-| G47 | 线程池（infra） | 8 | 8 | 5 | 7 | 8 | 7 | 8 | 7 | `skeleton-infra/src/pool.rs`；tests：`thread_pool.rs`、`pool_base.rs`、`pool_reject_shutdown.rs`、`pool_self_join.rs`、`threadpool_resize_reservation.rs`、`pool_acquire_timeout_overflow.rs`；bench 池组臂 | shard/配额语义同 D-248 族风险面；resize 与拒绝策略交互的故障矩阵薄 | baseline |
+| G47 | 线程池（infra） | 8 | 8 | 5 | 7 | 8 | 7 | 8 | 7 | `skeleton-infra/src/pool.rs`；tests：`thread_pool.rs`、`pool_base.rs`、`pool_reject_shutdown.rs`、`pool_self_join.rs`、`threadpool_resize_reservation.rs`、`pool_acquire_timeout_overflow.rs`；bench 池组臂 | shard/配额语义 D-248 族已收口；resize×拒绝策略交互有 `threadpool_resize_reservation` 4 测在案（Phase2 复认；故障注入面仍薄，维持扣分） | baseline→Phase2 复核 |
 | G48 | 对象池（infra） | 7 | 7 | 5 | 6 | 7 | 6 | 8 | 7 | `skeleton-infra/src/objpool.rs`；tests：`object_pool.rs`、`byte_budget.rs`、`drop_contract_unwind.rs`；examples：`object_pool_multidim.rs` | shard max/idle cap 按片分摊的偏斜/闲置配额问题在案（D-248-1）；factory/reset panic 已有测试但跨片转移面未证 | baseline; leads-unverified(#248) |
 | G49 | 池化线程池组合件（infra） | 8 | 8 | 4 | 7 | 8 | 6 | 7 | 7 | `skeleton-infra/src/pooled_thread_pool.rs`；tests：`pooled_thread_pool.rs`；examples：`pooled_thread_pool_multidim.rs` | 双池组合的饱和交互矩阵薄；Perf 无专项基准 | baseline |
-| G50 | 尺寸分类池（infra） | 7 | 7 | 4 | 5 | 6 | 6 | 7 | 6 | `skeleton-infra/src/size_class_pool.rs`；tests：`size_class_pool.rs` | per-class max 与全局总预算歧义在案（D-248-2）；类间不平衡驱逐策略未定义（#248-C） | baseline; leads-unverified(#248) |
+| G50 | 尺寸分类池（infra） | 7 | 7 | 5 | 5 | 6 | 6 | 7 | 6 | `skeleton-infra/src/size_class_pool.rs`；tests：`size_class_pool.rs` | per-class max 歧义 D-248-2 已 fixed；类间不平衡驱逐策略未定义维持扣分；Perf 4→5=借还臂首轮基线在案（无配对 ≤5 上限） | baseline→Phase2 复核 |
 | G51 | 静态组合器（infra） | 7 | 7 | 4 | 6 | 8 | 6 | 8 | 7 | `skeleton-infra/src/compose.rs`（`combine!`/`combine_into!` 宏）；tests：`compose_matrix_equivalence.rs`、`compose_into.rs`、`compose_teststore.rs`、`bounded_staging_compose.rs`、`causal_budget.rs` | 子 EffectBuf 在父级决策前累积的宽度内存风险在案（D-250-1）；clone 成本随深度/宽度递归放大（memory 实测教训） | baseline; leads-unverified(#250) |
 | G52 | 原地组合器（infra） | 7 | 7 | 4 | 6 | 8 | 6 | 7 | 7 | `skeleton-infra/src/compose_mut.rs`；tests：`compose_mut.rs`、`compose_matrix_mut_equivalence.rs` | 同 D-250-1（原地路径的预算面）；事务性 rollback 的 panic 矩阵薄 | baseline; leads-unverified(#250) |
-| G53 | 停机编排（infra） | 8 | 7 | 4 | 7 | 8 | 7 | 8 | 8 | `skeleton-infra/src/shutdown.rs`；tests：`shutdown.rs`、`shutdown_watchdog_bound.rs`；examples：`shutdown_multidim.rs` | 顺序执行无依赖图语义（已文档化契约，#249-7 要求 enforce/explain）；并发 shutdown 共享终态报告的确定性测试待补 | baseline |
-| G54 | 配置文件读写（infra） | 6 | 7 | 3 | 5 | 7 | 6 | 7 | 7 | `skeleton-infra/src/config.rs`；tests：`config.rs`、`config_limit.rs`、`config_permissions.rs`；examples：`config_atomic_multidim.rs` | 程序化 `.layer(Value)` 绕过深度治理 → 栈溢出风险在案（D-252-1）；save 失败/临时文件清理矩阵薄 | baseline; leads-unverified(#252) |
+| G53 | 停机编排（infra） | 8 | 7 | 4 | 7 | 8 | 7 | 8 | 8 | `skeleton-infra/src/shutdown.rs`；tests：`shutdown.rs`、`shutdown_watchdog_bound.rs`；examples：`shutdown_multidim.rs` | 顺序执行无依赖图语义（已文档化契约，#249-7 要求 enforce/explain）；并发 shutdown 共享终态报告测试**已补**（`tests/shutdown.rs:223` concurrent_shutdown_waits_for_first_and_shares_report，Phase2 复认绿） | baseline→Phase2 复核 |
+| G54 | 配置文件读写（infra） | 6 | 7 | 5 | 5 | 7 | 6 | 7 | 7 | `skeleton-infra/src/config.rs`；tests：`config.rs`、`config_limit.rs`、`config_permissions.rs`；examples：`config_atomic_multidim.rs` | 深度闸 128 已落地（D-252-1 confirmed-fixed，#252 交付）；save 失败/临时文件清理矩阵薄维持扣分；Perf 3→5=load/save 基线在案（首轮无配对 ≤5 上限） | baseline→Phase2 复核 |
 
 ## 评分口径（本波基线）
 
@@ -123,5 +123,5 @@
 | G38/G39 | view_malformed_inputs（失败路径 7 臂 8ns~54µs vs valid 基线 105µs；判别 assert 在计时区段外） | criterion/view_malformed_inputs/ |
 | G18 | cache_contention_persistent（持久池竞争 237µs/1024get；V::clone 锁内串行化可见 110ns→382ns/get；Eq 边界 **INCONCLUSIVE**——LLVM 折叠，禁当达标证据） | criterion/cache_contention_persistent/ |
 | 调度器组 | scheduler_depth（墓碑密度 208/217µs、deadline 分布 179/237µs、空转 tick 40ns） | criterion/scheduler_depth/ |
-| G09 配置域 | config_merge_load_save（merge 覆盖率 296/354µs、深层 39µs、load/save 288µs~2.76ms；并发读写显式 skip=契约无共享句柄；**基线新鲜度：单轮**） | criterion/config_merge_load_save/ |
+| G09/G54 配置域 | config_merge_load_save（merge 覆盖率 296/354µs、深层 39µs、load/save 288µs~2.76ms；并发读写显式 skip=契约无共享句柄；**基线新鲜度：三轮**（config-r1/r2/r3，跨轮 spread 0.9%~8.6%）；8 臂中 5 臂实为 G54 面（infra config.rs），G09 仅 merge/深层 3 臂） | criterion/config_merge_load_save/ |
 | G40/G41 日志 | observability_log（emit 五态/FileSink 128B 行/mask 两臂） | criterion/observability_log/ |
