@@ -7,7 +7,7 @@ Any missed, timed-out or unviable mutant fails the targeted gate until reviewed.
 from pathlib import Path
 import sys
 
-root = Path(sys.argv[1] if len(sys.argv) > 1 else ".mutation-artifacts")
+root = Path(sys.argv[1] if len(sys.argv) > 1 else "mutation-artifacts")
 lines = [
     "# Mutation audit summary",
     "",
