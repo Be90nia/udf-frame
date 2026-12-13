@@ -117,10 +117,7 @@ fn precompiled_mask_cost_does_not_grow_with_secret_count() {
         first_emit_allocs, 0,
         "空掩码表：构造完成后的首个 emit 也必须零分配"
     );
-    assert_eq!(
-        steady_emit_allocs, 0,
-        "空掩码表：稳态扇出路径每事件零分配"
-    );
+    assert_eq!(steady_emit_allocs, 0, "空掩码表：稳态扇出路径每事件零分配");
 
     let one = registry_with(secrets(1));
     let eight = registry_with(secrets(8));
