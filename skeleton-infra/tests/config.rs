@@ -212,3 +212,31 @@ mod toml_face {
         );
     }
 }
+// ── save 失败路径注入（G54 validation-gap 收口，issue#259）──
+
+/// 跨平台确定性失败注入：目标路径被目录占据 ⇒ atomic_write 的发布步（rename
+/// file→dir）在 Windows/Unix 都必败。断言三件事：typed Err 上浮、既有目标
+/// （目录及其内容）原样不动、零 atomic-* 残留（临时件失败自清）。
+#[test]
+fn save_failure_leaves_existing_target_untouched() {
+    let g = guard("save-failure");
+    let occupied = g.path().join("occupied.json");
+    fs::create_dir(&occupied).unwrap();
+    fs::write(occupied.join("marker.txt"), b"keep").unwrap();
+
+    let result = ConfigFile::save(
+        &App {
+            host: "x".to_string(),
+            port: 7,
+        },
+        &occupied,
+    );
+    assert!(result.is_err(), "save 到目录路径必须 typed Err 上浮");
+    assert!(occupied.is_dir(), "既有目标（目录）不得被改写");
+    assert_eq!(
+        fs::read(occupied.join("marker.txt")).unwrap(),
+        b"keep",
+        "目录内容原样"
+    );
+    assert_no_atomic_residue(g.path());
+}

@@ -548,3 +548,116 @@ fn wrapper_overhead_matches_hand_written_allocation() {
     println!("wrapped: {wrapped_ns:.0} ns/op submit-side");
     println!("wrapper overhead delta: {:.0} ns/op", wrapped_ns - hand_ns);
 }
+// ── 深饱和 × resize × CallerRuns 组合注入（G49 validation-gap 收口，issue#259）──
+
+/// 深饱和（4 worker 抢宇宙 2 件，部分降级）中途缩缓冲池（idle_cap 2→1）、再在
+/// 队列满时触发 CallerRuns 内联（内联件遇宇宙满走降级直构）——组合面零丢失：
+/// 六件任务全部执行，提交侧拒绝恰一次，`rejected`（提交侧策略）与 `degraded`
+/// （缓冲侧降级）两账本分账不混。审计 G49④：单面各有测、组合注入此前未构造。
+///
+/// 确定性纪律：blocker 逐件提交、每件等 busy 到位（提交时队列恒空 ⇒ 拒绝内联
+/// 不会把 gate 型任务搬到 main 自锁）；触发件在 busy==4 且队列空之后提交，
+/// 排队/拒绝行为不再依赖时序。
+#[test]
+fn deep_saturation_resize_caller_runs_combo() {
+    let _g = serial();
+    let buffers = Arc::new(ObjectPool::<Vec<u8>>::new(2, 2, Vec::new));
+    let ptp =
+        PooledThreadPool::with_caller_runs(Arc::clone(&buffers), ThreadPoolTuning::new(4, 4, 1));
+
+    let ran = Arc::new(AtomicUsize::new(0));
+    let gate: Gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+    // 确定性饱和纪律：queue_cap=1 下 blocker 必须逐件提交、每件等 busy 増到位
+    // 再交下一件——提交时队列恒空 ⇒ 永不触发拒绝内联（CallerRuns 会把 gate 型
+    // 任务搬到提交线程跑，内联到 main 即自等 gate 自锁）。
+    let mut started = Vec::new();
+    for i in 0..4 {
+        let (g, r) = (Arc::clone(&gate), Arc::clone(&ran));
+        let (stx, srx) = mpsc::channel();
+        started.push(srx);
+        ptp.submit(move |_: &mut Vec<u8>| {
+            stx.send(()).unwrap();
+            r.fetch_add(1, Ordering::SeqCst);
+            block(&g);
+        })
+        .expect("提交时队列恒空 ⇒ blocker 提交必被接受");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while ptp.threads().metrics().busy < i + 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "blocker {i} 必须被 worker 认领（busy=={}）",
+                i + 1
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    for (i, rx) in started.iter().enumerate() {
+        rx.recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("blocker {i} 未起跑"));
+    }
+
+    // 深饱和中缩缓冲池：合法 tuning（idle_cap 2→1，max 不变）。
+    ptp.buffer_pool()
+        .resize(ObjectPoolTuning {
+            max: 2,
+            idle_cap: 1,
+        })
+        .expect("legal tuning");
+
+    // 此时 busy==4 且队列空：5 号提交入队（1/1），6 号提交遇队列满 + workers==max
+    // ⇒ 必走拒绝策略——CallerRuns 在提交线程内联（内联件遇宇宙满走降级直构；
+    // 内联任务体只发信号不等 gate，内联路径本身有限步）。
+    let (queued_tx, queued_rx) = mpsc::channel();
+    let r = Arc::clone(&ran);
+    ptp.submit(move |_: &mut Vec<u8>| {
+        r.fetch_add(1, Ordering::SeqCst);
+        queued_tx.send(()).unwrap();
+    })
+    .unwrap();
+    let (inline_tx, inline_rx) = mpsc::channel();
+    let r = Arc::clone(&ran);
+    ptp.submit(move |_: &mut Vec<u8>| {
+        r.fetch_add(1, Ordering::SeqCst);
+        inline_tx.send(()).unwrap();
+    })
+    .unwrap();
+    inline_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("CallerRuns：第 6 件必须立即在提交线程内联跑完");
+
+    // 放行：4 blocker 与排队任务全部跑完、缓冲全部归还。
+    open(&gate);
+    queued_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("排队任务必须被 worker 认领");
+    ptp.threads().shutdown();
+    ptp.threads().join();
+
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        6,
+        "深饱和+resize+内联：六件任务零丢失"
+    );
+    let tm = ptp.threads().metrics();
+    assert_eq!(tm.rejected, 1, "策略触发恰一次（第 6 件提交）");
+    assert_eq!(tm.completed, 5, "worker 侧 4 blocker + 1 排队件");
+    assert_eq!(tm.task_panics, 0);
+    let m = buffers.metrics();
+    assert!(
+        m.degraded >= 3,
+        "≥2 个降级 blocker + 1 个降级内联件，实际 degraded={}",
+        m.degraded
+    );
+    // 不钉 `constructed == degraded + 宇宙数`：溢出丢弃会让宇宙档位在配额侧
+    // 重新开放，排队件的 acquire 可合法重建宇宙件（第三类构造，degraded 不计）
+    // ——降级轴/宇宙轴分账正是 D-248-2 的口径，这里只钉构造总数下界。
+    assert!(
+        m.constructed >= m.degraded + 2,
+        "宇宙件与降级件各有工厂调用留痕：constructed={} degraded={}",
+        m.constructed,
+        m.degraded
+    );
+    assert_eq!(m.core.borrowed, 0, "全部归还");
+    assert!(m.core.idle <= 1, "缩容后 idle_cap=1：归还不越新闲槽上限");
+}

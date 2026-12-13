@@ -1299,3 +1299,104 @@ mod resize_event_timing {
         join_bounded(&pool, "线程池停机排空");
     }
 }
+// ── resize × 队列满 × 拒绝策略交互注入（G47 validation-gap 收口，issue#259）──
+
+/// 缩容 × 队列满 × Abort：饱和池缩容后拒绝面不变（队列仍满照拒），已入队任务
+/// 不因缩容丢失（放行后 FIFO 跑完），队列腾空后拒绝解除。审计 G47④：resize 与
+/// 拒绝各有专项测，交互组合此前未构造。
+#[test]
+fn resize_shrink_while_queue_full_keeps_rejecting_without_loss() {
+    // 全部 worker 先钉进 gate（busy==2）再填队列：排队件无 idle worker 认领，
+    // 「队列满 ⇒ 拒绝」不再依赖时序（同 saturated_pool 口径，core=2 形态）。
+    let pool = ThreadPool::new(tuning(2, 2, 1));
+    let (gate, release) = Gate::new();
+    pool.execute(gate.blocker()).unwrap();
+    wait_until_diag(
+        "first worker busy",
+        Duration::from_secs(5),
+        || pool.metrics().busy == 1,
+        || format!("metrics={:?}", pool.metrics()),
+    );
+    pool.execute(gate.blocker()).unwrap();
+    wait_until_diag(
+        "both workers busy",
+        Duration::from_secs(5),
+        || pool.metrics().busy == 2,
+        || format!("metrics={:?}", pool.metrics()),
+    );
+    pool.execute(|| {}).unwrap(); // 队列 1/1 满（无 idle worker 认领）
+
+    // 缩容前：Abort typed 退回。
+    pool.execute(|| {}).unwrap_err();
+    assert_eq!(pool.metrics().rejected, 1);
+
+    // 缩容 core 2→1：差额 worker 挂退出令牌，处理完当前任务即退（此刻两个都
+    // 忙，退役发生在放行后）；队列与已入队任务原样、拒绝面不变。
+    pool.resize(tuning(1, 2, 1)).unwrap();
+    pool.execute(|| {}).unwrap_err();
+    assert_eq!(pool.metrics().rejected, 2, "缩容后队列仍满：拒绝面不变");
+    assert_eq!(pool.metrics().queue_len, 1, "缩容不丢已入队任务");
+
+    // 放行：blocker 跑完 → 挂令牌 worker 退役 → 存活 worker 认领排队件 →
+    // 队列腾空 → 新提交被接受。
+    release();
+    wait_until_diag(
+        "retiree exited and queued task drained",
+        Duration::from_secs(5),
+        || {
+            let m = pool.metrics();
+            m.workers == 1 && m.completed == 3
+        },
+        || format!("metrics={:?}", pool.metrics()),
+    );
+    pool.execute(|| {}).unwrap();
+    wait_until_diag(
+        "post-shrink submit completed",
+        Duration::from_secs(5),
+        || pool.metrics().completed == 4,
+        || format!("metrics={:?}", pool.metrics()),
+    );
+
+    pool.shutdown();
+    join_bounded(&pool, "缩容×拒绝交互后停机排空");
+    let m = pool.metrics();
+    assert_eq!(m.rejected, 2);
+    assert_eq!(m.completed, 4);
+    assert_eq!(m.task_panics, 0);
+}
+
+/// 扩容解除拒绝：core 1→1 满员拒绝态下扩到 core 2，新 worker 认领排队任务 ⇒
+/// 队列腾空、新提交入队成功（与缩容方向的「拒绝面不变」互补）。
+#[test]
+fn resize_grow_unblocks_full_queue_rejection() {
+    let pool = ThreadPool::new(tuning(1, 1, 1));
+    let (gate, release) = Gate::new();
+    pool.execute(gate.blocker()).unwrap();
+    wait_until_diag(
+        "worker busy",
+        Duration::from_secs(5),
+        || pool.metrics().busy == 1,
+        || format!("metrics={:?}", pool.metrics()),
+    );
+    pool.execute(|| {}).unwrap(); // 队列 1/1 满（唯一 worker 忙，无人认领）
+    pool.execute(|| {}).unwrap_err();
+    assert_eq!(pool.metrics().rejected, 1);
+
+    // 扩容 core 1→2：新 worker 立即 spawn 并认领排队任务（resize_up 语义）。
+    pool.resize(tuning(2, 2, 1)).unwrap();
+    wait_until_diag(
+        "grown worker drained queue",
+        Duration::from_secs(5),
+        || pool.metrics().queue_len == 0,
+        || format!("metrics={:?}", pool.metrics()),
+    );
+    pool.execute(|| {}).unwrap(); // 拒绝解除
+
+    release();
+    pool.shutdown();
+    join_bounded(&pool, "扩容解除拒绝后停机排空");
+    let m = pool.metrics();
+    assert_eq!(m.rejected, 1);
+    assert_eq!(m.completed, 3, "blocker + 排队件 + 扩容后提交件全完成");
+    assert_eq!(m.task_panics, 0);
+}

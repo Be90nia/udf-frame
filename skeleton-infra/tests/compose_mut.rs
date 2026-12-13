@@ -413,3 +413,174 @@ fn snapshot_readers_never_see_intermediate_state() {
     );
     store.close();
 }
+// ── ② 嵌套链 panic 矩阵（G52 validation-gap 收口，issue#259）──
+
+/// 两层嵌套夹具：根层路由到 `inner` 切片，第二层路由到 `inner.y`，最深叶片
+/// 命中后先改切片、产一条效果、再 panic（工作副本已污染的形态）。
+#[derive(Clone, Debug, PartialEq)]
+struct Inner {
+    x: u32,
+    y: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Nest {
+    total: u32,
+    inner: Inner,
+}
+
+/// 最深叶片：`BufferedMut` 包旧 `Reducer` 形（`BufferedMut` 的子件是 `Reducer`）；
+/// 命中 `Boom` 时产一条效果再 panic——返回值永不发布，等价于工作副本污染形态。
+struct DeepBoom;
+
+impl Reducer for DeepBoom {
+    type State = u32;
+    type Action = Act;
+    type Op = u64;
+
+    fn initial(&self) -> u32 {
+        0
+    }
+
+    fn reduce(&self, s: &u32, a: Act, out: &mut EffectBuf<Act, u64>) -> u32 {
+        match a {
+            Act::Boom => {
+                out.push(run_effect(42));
+                panic!("测试注入：嵌套链最深叶片爆炸");
+            }
+            Act::Ok => s + 1,
+            _ => *s,
+        }
+    }
+}
+
+fn nest_chain() -> impl FragmentMut<State = Nest, Action = Act, Op = u64> {
+    let leaf = combine_mut(
+        |s: &mut Inner| &mut s.y,
+        std::convert::identity,
+        |a: &Act| matches!(a, Act::A(_) | Act::Boom | Act::Ok).then_some(*a),
+        BufferedMut::new(DeepBoom),
+        std::iter::once,
+    );
+    combine_mut(
+        |s: &mut Nest| &mut s.inner,
+        std::convert::identity,
+        |a: &Act| matches!(a, Act::A(_) | Act::Boom | Act::Ok).then_some(*a),
+        leaf,
+        std::iter::once,
+    )
+}
+
+struct NestRoot;
+
+impl Reducer for NestRoot {
+    type State = Nest;
+    type Action = Act;
+    type Op = u64;
+
+    fn initial(&self) -> Nest {
+        Nest {
+            total: 0,
+            inner: Inner { x: 0, y: 0 },
+        }
+    }
+
+    fn reduce(&self, s: &Nest, a: Act, out: &mut EffectBuf<Act, u64>) -> Nest {
+        transactional_reduce(&nest_chain(), s, a, out)
+    }
+}
+
+/// 两层组合链的最深叶片 panic：整条工作副本随栈展开丢弃——先改的 `y=999` 与
+/// 已产效果都不发布（已提交状态原样），store 不毒化、panic 计数留痕、可继续
+/// 用。单层形态已有测（panic_leaves_committed_state_intact_and_store_alive），
+/// 本测钉嵌套链同性质。
+#[test]
+fn nested_chain_deep_panic_discards_whole_transition() {
+    let store = SyncStore::new(NestRoot, NoopFx);
+    store.dispatch(Act::Ok);
+    assert_eq!(
+        *store.snapshot(),
+        Nest {
+            total: 0,
+            inner: Inner { x: 0, y: 1 },
+        },
+        "嵌套链正常提交（先立对照绿）"
+    );
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        store.dispatch(Act::Boom);
+    }))
+    .is_err();
+    assert!(panicked, "嵌套叶片 panic 须在 dispatch 调用点上浮");
+    assert_eq!(
+        *store.snapshot(),
+        Nest {
+            total: 0,
+            inner: Inner { x: 0, y: 1 },
+        },
+        "panic 后整条工作副本丢弃：中间层切片与叶片切片都保持已提交值"
+    );
+    assert_eq!(store.reducer_panic_count(), 1);
+
+    store.dispatch(Act::Ok);
+    assert_eq!(
+        *store.snapshot(),
+        Nest {
+            total: 0,
+            inner: Inner { x: 0, y: 2 },
+        },
+        "panic 后 store 仍可用"
+    );
+    store.close();
+}
+
+/// 直接调用面：miss 不触达叶片（route_misses 留痕）；命中路径 panic 时
+/// `transactional_reduce` 无返回值可发布，已提交实参原样。链具名构造
+/// （`CombineMut` 具体类型）让 `route_misses` 读侧可达。
+#[test]
+fn nested_chain_direct_call_miss_then_panic_keeps_committed_intact() {
+    let leaf = combine_mut(
+        |s: &mut Inner| &mut s.y,
+        std::convert::identity,
+        |a: &Act| matches!(a, Act::A(_) | Act::Boom | Act::Ok).then_some(*a),
+        BufferedMut::new(DeepBoom),
+        std::iter::once,
+    );
+    let chain = combine_mut(
+        |s: &mut Nest| &mut s.inner,
+        std::convert::identity,
+        |a: &Act| matches!(a, Act::A(_) | Act::Boom | Act::Ok).then_some(*a),
+        leaf,
+        std::iter::once,
+    );
+    let committed = Nest {
+        total: 5,
+        inner: Inner { x: 3, y: 1 },
+    };
+
+    let mut out: EffectBuf<Act, u64> = EffectBuf::new();
+    let missed = transactional_reduce(&chain, &committed, Act::B(1), &mut out);
+    assert_eq!(missed, committed, "嵌套链 miss 不动工作副本");
+    assert_eq!(
+        chain.route_misses(),
+        1,
+        "miss 须留痕（根层一次，叶片不触达）"
+    );
+    assert_eq!(out.len(), 0, "miss 零效果");
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut out2: EffectBuf<Act, u64> = EffectBuf::new();
+        let _never_published = transactional_reduce(&chain, &committed, Act::Boom, &mut out2);
+    }))
+    .is_err();
+    assert!(panicked);
+    assert_eq!(chain.route_misses(), 1, "panic 拍不记 miss（路径已命中）");
+    assert_eq!(
+        committed,
+        Nest {
+            total: 5,
+            inner: Inner { x: 3, y: 1 },
+        },
+        "已提交实参在嵌套叶片 panic 后原样"
+    );
+}
