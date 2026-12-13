@@ -1665,11 +1665,24 @@ pub struct ChannelRegistry {
 impl ChannelRegistry {
     /// 空表：全部通道未注册（emit 恒静默）——默认静默纪律的构造起点。
     pub fn new() -> Self {
-        Self {
+        let registry = Self {
             slots: std::array::from_fn(|_| std::sync::RwLock::new(None)),
             levels: std::array::from_fn(|_| std::sync::atomic::AtomicU8::new(0)),
             mask: std::sync::RwLock::new(std::sync::Arc::new(SecretMask::default())),
+        };
+        // Eagerly touch every read side during construction. Some platform lock
+        // implementations perform one-time lazy initialization on the first read;
+        // keep that setup cost out of the documented zero-allocation emit path.
+        for slot in &registry.slots {
+            drop(slot.read().unwrap_or_else(|poisoned| poisoned.into_inner()));
         }
+        drop(
+            registry
+                .mask
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        registry
     }
 
     /// 注册通道 sink（槽位由 [`ChannelSink::channel`] 定）。同通道已有
