@@ -1,3 +1,9 @@
+# Batch C 执行结果（2026-12-14 补记）
+
+**runner v2.0.0 --direct 全量跑：28/28 killed，0 survived，exit=0**（base=57dac894c0，logs=verify/mutation-work/logs/，results=verify/mutation-work/results.json）。19 只新登记全部确定性 killed（杀手=HEAD 既有测试，零补测依赖）；9 只 wave2 回归一致。Test 维「变异覆盖已执行」证据闭环，数值升分归批次 H 终审统一评审。
+
+---
+
 # Batch C 变异 target map（G32/G34/G37/G47/G48/G53）— #266/#267 前置登记
 
 > 性质：**只读登记**（pre-registration），对应 seven-dim-gap-index 批次 C 行（Test 10 共因①）。
