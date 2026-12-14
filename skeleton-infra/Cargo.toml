@@ -142,6 +142,25 @@ name = "infra_observability"
 harness = false
 required-features = ["runtime", "log-fs", "log", "tracing"]
 
+# issue#276 P0-B：分配计量 fixture（G40/G41 logx 面 + G09/G54 config 面）。
+# 独立 target——本二进制装 CountingAllocator（计量口径），与纯计时面
+# （infra_config/infra_observability）物理分离；required-features 取 log 面
+# + config 面 + memgov（CountingAllocator 所在域）实际用量并集（hollow gate
+# 纪律）。同 workload 另出 `*_alloc_timing` wall 臂，仅作 CountingAllocator
+# 偏差区间对照，非评分正典（manifest 测量口径注记）。
+[[bench]]
+name = "infra_allocs"
+harness = false
+required-features = [
+    "runtime",
+    "log-fs",
+    "log",
+    "tracing",
+    "config-json",
+    "config-toml",
+    "memgov",
+]
+
 [lints.clippy]
 await_holding_lock = "deny"
 await_holding_refcell_ref = "deny"

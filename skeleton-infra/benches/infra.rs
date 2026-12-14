@@ -2732,8 +2732,10 @@ fn scheduler_worker_mode(c: &mut Criterion) {
 
 // ---- issue#256：九大性能域缺失基准（九组新 + reject 组两臂）--------------
 //
-// 口径同既有臂：CountingAllocator 全局分配器在位（计时含每分配 2 次 Relaxed
-// 原子加，与 alloc_atomics 上界臂可比）。**本节只产数据**：阈值与回归判据归
+// 口径同既有臂：CountingAllocator 全局分配器在位（计时含每分配 4 次 Relaxed
+// 原子 RMW + 每释放 3 次，2026-12-14 #276 实测口径修订——旧注「2 次」漏计
+// peak fetch_max 与 allocs/total 两个计数器；与 alloc_atomics 上界臂可比）。
+// **本节只产数据**：阈值与回归判据归
 // perf.yml 滚动基线；全部为首次基线，无 OLD↔NEW 配对对象——不做 before/after
 // 结论（统一测量协议第 2/5 条）。竞争臂统一用持久 ThreadPool（协议第 4 条：
 // 线程创建成本单列为 thread_spawn_join_cost 臂，不污染临界区读数）。

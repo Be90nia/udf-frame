@@ -26,6 +26,21 @@ const REQUIRED_DOMAINS: [&str; 9] = [
     "observability",
 ];
 
+/// 允许注册的附加域（issue#276 P0-B 第 3 条：std-ext bench 对账面）。不在
+/// REQUIRED 内 ⇒ 9 产品域缺注册检查不受影响；域表可超集、不可缺员。
+const ALLOWED_DOMAINS: [&str; 10] = [
+    "syncstore",
+    "threadpool",
+    "scheduler",
+    "cache",
+    "pools",
+    "viewbridge",
+    "journal",
+    "config",
+    "observability",
+    "stdext",
+];
+
 #[derive(Debug)]
 struct Manifest {
     manifest_version: i64,
@@ -256,13 +271,13 @@ fn manifest_round_trip_and_bijection() {
         m.baseline_root
     );
 
-    // 9 域全注册且无多余域
+    // 9 产品域必须全注册；附加域（stdext）允许但不豁免未知域检查
     let mut seen = HashSet::new();
     for d in &m.domains {
         assert!(seen.insert(d.key.as_str()), "域重复：{}", d.key);
         assert!(
-            REQUIRED_DOMAINS.contains(&d.key.as_str()),
-            "未知域（不在 issue#245 9 域内）：{}",
+            ALLOWED_DOMAINS.contains(&d.key.as_str()),
+            "未知域（不在 issue#245 9 域 + #276 stdext 附加域内）：{}",
             d.key
         );
         assert!(
@@ -277,8 +292,11 @@ fn manifest_round_trip_and_bijection() {
             d.status
         );
     }
-    seen.retain(|k| !REQUIRED_DOMAINS.contains(k));
-    assert!(seen.is_empty(), "9 域缺注册：{seen:?}");
+    for req in REQUIRED_DOMAINS {
+        assert!(seen.contains(req), "REQUIRED 域缺注册：{req}");
+    }
+    seen.retain(|k| !ALLOWED_DOMAINS.contains(k));
+    assert!(seen.is_empty(), "未知域混入注册表：{seen:?}");
 
     // 每 ID 有 artifact、每 artifact 有 ID（双射）+ 恒等式 + 嵌套往返无损
     let mut ids = HashSet::new();
