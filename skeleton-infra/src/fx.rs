@@ -1715,6 +1715,8 @@ mod tests {
         let holding = Arc::new(AtomicBool::new(false));
         let hold_task = Arc::clone(&hold);
         let holding_task = Arc::clone(&holding);
+        // panic-safe 放行（见 SpinRelease）：截止快照断言失败时不得拖死运行时。
+        let _spin_release = SpinRelease::new(&hold, false);
         let spinner = scope
             .spawn_tracked(async move {
                 loop {
@@ -1882,6 +1884,9 @@ mod tests {
         let hold_task = Arc::clone(&hold);
         let holding_task = Arc::clone(&holding);
         let stop_task = Arc::clone(&stop);
+        // 断言可能在放行前失败（变异注入下必然如此）：unwind 也必须放行自旋任务，
+        // 否则 Runtime::drop 等无限 poll 归位即挂死整个测试进程（#275B④）。
+        let _spin_release = SpinRelease::new(&hold, false).and(&stop, true);
         let spinner = scope
             .spawn_tracked(async move {
                 while !stop_task.load(Ordering::Relaxed) {
@@ -1939,6 +1944,47 @@ mod tests {
         // 是相邻语句，跨线程可被抢占观测（macos 2 核 CI flake 实证）——有界让渡等真实归零。
         wait_idle(&scope).await;
         scope.expect_body_idle();
+    }
+
+    /// panic-safe 放行：断言在放行自旋任务之前失败（变异注入下必然如此）时，
+    /// unwind 仍要放行不可让渡 poll——否则 Runtime::drop 等无限 poll 归位即挂死
+    /// 整个测试进程，cargo-mutants 把本可判红的断言失败记成 timeout（#275B④
+    /// 首跑 1 timeout 的拆解结论：非产品挂死，是测试 teardown 的恐慌安全缺口）。
+    /// 正常路径上显式 release 语句先行，本 Drop 重写同值幂等。
+    struct SpinRelease(Vec<(Arc<AtomicBool>, bool)>);
+
+    impl SpinRelease {
+        fn new(flag: &Arc<AtomicBool>, release_to: bool) -> Self {
+            Self(vec![(Arc::clone(flag), release_to)])
+        }
+
+        fn and(mut self, flag: &Arc<AtomicBool>, release_to: bool) -> Self {
+            self.0.push((Arc::clone(flag), release_to));
+            self
+        }
+    }
+
+    impl Drop for SpinRelease {
+        fn drop(&mut self) {
+            for (flag, value) in &self.0 {
+                flag.store(*value, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// #275B② 变异锚：`await_settled` 的发送端消亡臂必须申报中断——scope 先于
+    /// 等待者消失（watch sender drop 且从未结算）时，等待者立即以
+    /// `drain_interrupted == true` 醒来，不得挂死、不得拿到默认报告。删字段变异
+    /// （该臂退化为 `ShutdownReport::default()`）下本条红。
+    #[tokio::test]
+    async fn await_settled_reports_interrupted_when_sender_dies() {
+        let (tx, rx) = tokio::sync::watch::channel(DrainState::Open);
+        drop(tx); // 发送端消亡：`wait_for` 以 Err(Closed) 结束，不再有任何结算可等
+        let report = await_settled(rx).await;
+        assert!(
+            report.drain_interrupted,
+            "发送端消亡必须按中断结果申报（drain_interrupted == true）"
+        );
     }
 
     /// ⑦with_concurrency(max)=并发度实测 ≤max 且 permit 随 abort 回收（满载 abort 后
@@ -2064,6 +2110,8 @@ mod tests {
         let holding = Arc::new(AtomicBool::new(false));
         let hold_task = Arc::clone(&hold);
         let holding_task = Arc::clone(&holding);
+        // panic-safe 放行（见 SpinRelease）：超时收割断言失败时不得拖死运行时。
+        let _spin_release = SpinRelease::new(&hold, false);
         let handle = scope
             .spawn_tracked(async move {
                 loop {

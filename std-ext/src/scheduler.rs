@@ -1474,6 +1474,258 @@ mod tests {
         assert_eq!(sched.live_registrations(), 0, "关闸后零残留（无容量滞留）");
     }
 
+    // ── #275B 变异锚：reclaim_cancelled 比例阈值/等值点与清扫通知唤醒 ──────
+    //
+    // #273 首跑 6 只 missed 的逐只锚。阈值短路（||→&&）与比例比较符（<→==、
+    // <→<=）由墓碑数/堆规模的精确构造捕获（返回值 + 墓碑闭包析构计数双证）；
+    // 清扫通知门（>→==、>→<）由「外部 tick 的重建必须唤醒 park 驱动」捕获。
+    //
+    // 「>」→「>=」（935:22）经证明为等价变异：控制流到达通知门的前提是两道
+    // 早退（代数下限、比例阈值）全部未触发 ⇒ resident ≥ TOMBSTONE_FLOOR(16)
+    // 且重建必然摘除全部 resident 条墓碑 ⇒ 该点 reclaimed ≥ 16 > 0 恒真，
+    // 「>=」与「>」不可区分（empirical：zero-tick 锚在变异下亦绿）。等价豁免
+    // 的独立证明见 reports/2026-12-14-275b-mutation-runner-accounting.md。
+    mod reclaim_mutation_anchors {
+        use super::*;
+        use std::sync::mpsc;
+
+        /// 轮询等条件（1ms 步进、2s 上限——驱动线程是真实时钟面，测试骨架）。
+        fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !ready() {
+                assert!(Instant::now() < deadline, "{what}：等超时（2s）");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        /// 比例不足（16×4=64 < 100）不得重建：绝对下限单独满足没用。
+        ///
+        /// 变异锚：`||`→`&&` 吞掉短路右侧（左侧已达下限 ⇒ 右侧不再豁免）与
+        /// 比例「<」→「==」放行等值点外区间，两者都会越权重建 ⇒ 返回值与
+        /// 墓碑析构计数双双变红。
+        #[test]
+        fn reclaim_ratio_shortfall_keeps_tombstones_in_heap() {
+            let sched = Scheduler::new(Arc::new(MockClock::new()));
+            let drops = Arc::new(AtomicUsize::new(0));
+            let mut tombstones = Vec::new();
+            for _ in 0..16 {
+                let probe = DropProbe(Arc::clone(&drops));
+                tombstones.push(
+                    sched
+                        .try_after(Duration::from_secs(3600), move || drop(probe))
+                        .expect("未关闸注册必成"),
+                );
+            }
+            for handle in &tombstones {
+                assert!(handle.cancel(), "墓碑条目取消成功（代数恰达下限 16）");
+            }
+            // 句柄先释放：TaskCell 只剩堆条目持强引用 ⇒ 重建摘除即析构闭包，
+            // 析构计数才能作判据（#109 同款前置）。
+            drop(tombstones);
+            let mut live = Vec::new();
+            for _ in 0..84 {
+                live.push(
+                    sched
+                        .try_after(Duration::from_secs(7200), || {})
+                        .expect("未关闸注册必成"),
+                );
+            }
+            assert_eq!(
+                sched.reclaim_cancelled(),
+                0,
+                "16×4=64 < 100：比例阈值不足 ⇒ 不得重建（下限单独满足也不行）"
+            );
+            assert_eq!(
+                drops.load(AtomicOrd::SeqCst),
+                0,
+                "未重建 ⇒ 墓碑闭包不得析构（堆条目仍持任务胞）"
+            );
+            for handle in live.drain(..) {
+                handle.detach();
+            }
+            sched.close();
+        }
+
+        /// 等值点（16×4==64==堆条目数）必须重建：「<」判据在恰好相等时放行。
+        ///
+        /// 变异锚：比例「<」→「<=」把等值点误判为不足 ⇒ 拒绝重建 ⇒ 红；
+        /// 「==」变异在等值点同样误判 ⇒ 本条兼捕（短路/下限锚另测）。
+        #[test]
+        fn reclaim_ratio_equality_boundary_rebuilds() {
+            let sched = Scheduler::new(Arc::new(MockClock::new()));
+            let drops = Arc::new(AtomicUsize::new(0));
+            let mut tombstones = Vec::new();
+            for _ in 0..16 {
+                let probe = DropProbe(Arc::clone(&drops));
+                tombstones.push(
+                    sched
+                        .try_after(Duration::from_secs(3600), move || drop(probe))
+                        .expect("未关闸注册必成"),
+                );
+            }
+            for handle in &tombstones {
+                assert!(handle.cancel(), "墓碑条目取消成功（代数恰达下限 16）");
+            }
+            // 句柄先释放：TaskCell 只剩堆条目持强引用 ⇒ 重建摘除即析构闭包，
+            // 析构计数才能作判据（#109 同款前置）。
+            drop(tombstones);
+            let mut live = Vec::new();
+            for _ in 0..48 {
+                live.push(
+                    sched
+                        .try_after(Duration::from_secs(7200), || {})
+                        .expect("未关闸注册必成"),
+                );
+            }
+            assert_eq!(
+                sched.reclaim_cancelled(),
+                16,
+                "16×4==64==堆条目数：等值点满足比例判据（<）⇒ 重建并回收全部墓碑"
+            );
+            assert_eq!(
+                drops.load(AtomicOrd::SeqCst),
+                16,
+                "重建 ⇒ 全部墓碑闭包恰析构一次（锁外析构，计数在 reclaim 返回后）"
+            );
+            for handle in live.drain(..) {
+                handle.detach();
+            }
+            sched.close();
+        }
+
+        /// 外部 tick 的重建（reclaimed>0）必须唤醒 park 中的驱动。
+        ///
+        /// 确定性序：首批 16 靶取消（埋底：deadline 晚于存活锚）⇒ 驱动首圈重建
+        /// 停靠 `reclaim_gate`（持状态锁）；窗口内再取消 16 靶——取消不取状态锁
+        /// （#109 同款），通知被闸吞（驱动停在闸 cv，不在 signal 上）⇒ 放行后
+        /// 留有 delta=16 的第二次重建与 16 条埋底墓碑。放行后驱动锚定 3600s
+        /// 存活锚 park（仿钟冻结 ⇒ 永不自然醒）。50ms settle 只为让驱动走完
+        /// 「放行 → 锚计算 → park」的 µs 级尾段再注入 tick；红方向无竞态：
+        /// 变异（通知收紧为 `==`/`<`）下无任何唤醒源，圈数永不增长。
+        ///
+        /// 变异锚：`reclaimed > 0` →「==」/「<」都掐掉这次 notify ⇒ park 驱动
+        /// 睡到冻结锚 ⇒ 红；放宽为「>=」不改变本场景（由下一条反向锚捕获）。
+        #[test]
+        fn reclaim_after_external_tick_wakes_parked_driver() {
+            let sched = Arc::new(Scheduler::new(Arc::new(MockClock::new())));
+            let mut anchors = Vec::new();
+            for _ in 0..16 {
+                anchors.push(
+                    sched
+                        .try_after(Duration::from_secs(3600), || {})
+                        .expect("未关闸注册必成"),
+                );
+            }
+            let mut targets = Vec::new();
+            for _ in 0..32 {
+                targets.push(
+                    sched
+                        .try_after(Duration::from_secs(7200), || {})
+                        .expect("未关闸注册必成"),
+                );
+            }
+            for handle in &targets[..16] {
+                assert!(handle.cancel(), "首批靶条目取消成功（代数达下限）");
+            }
+            sched.shared.reclaim_gate.arm();
+            let mut worker = sched.spawn_worker();
+            assert!(
+                sched
+                    .shared
+                    .reclaim_gate
+                    .wait_entered(Duration::from_secs(10)),
+                "16 墓碑 ×4=64 ≥ 堆 48 ⇒ 首圈重建必须停靠在门停点"
+            );
+            for handle in &targets[16..] {
+                assert!(handle.cancel(), "门停窗口内靶条目取消成功（通知被闸吞）");
+            }
+            sched.shared.reclaim_gate.release();
+            // settle：驱动完成放行圈（锚计算）并回到 park；红方向无竞态（见 doc）。
+            std::thread::sleep(Duration::from_millis(50));
+            let before = sched.worker_passes();
+            assert!(before >= 1, "驱动至少跑过停靠的那一圈");
+            assert_eq!(
+                sched.tick(),
+                0,
+                "无到期条目：本次 tick 只触发第二次重建（回收 16 条埋底墓碑）"
+            );
+            wait_until(
+                "清扫后的 notify 必须唤醒 park 中的驱动（圈数增长）",
+                || sched.worker_passes() > before,
+            );
+            for handle in anchors.drain(..) {
+                handle.detach();
+            }
+            let state = lock(&sched.shared.state);
+            worker.stop.store(true, AtomicOrd::SeqCst);
+            drop(state);
+            sched.shared.signal.notify_all();
+            if let Some(thread) = worker.thread.take() {
+                thread.join().expect("worker 退出");
+            }
+            drop(worker);
+            sched.close();
+        }
+
+        /// `reclaimed==0` 的 tick 不得产生任何驱动唤醒（notify 只归重建尾段）。
+        ///
+        /// 语义守卫（对 #273 六只 missed 不构成判据——清扫 O(1) 早退时通知门
+        /// 根本不可达）：钉死「早退路径零虚假唤醒」这一独立不变式。若未来有人
+        /// 把 notify 挪进早退路径或加发空闲唤醒，park 驱动会在窗口内多走一圈
+        /// ⇒ 红。负向有界窗口（SETTER_BLOCK_LIMIT 同型，OS 实钟）：正确实现
+        /// 无任何唤醒源（仿钟冻结、无取消、无到期）⇒ 圈数冻结。
+        #[test]
+        fn reclaim_zero_tick_does_not_wake_parked_driver() {
+            let sched = Arc::new(Scheduler::new(Arc::new(MockClock::new())));
+            sched
+                .try_after(Duration::from_secs(7200), || {})
+                .expect("未关闸注册必成")
+                .detach(); // 免 drop-cancel 通知污染唤醒窗口
+            let mut worker = sched.spawn_worker();
+            wait_until("worker 首圈锚定远期 deadline 并 park", || {
+                sched.worker_passes() >= 1
+            });
+            // settle：圈数 ≥1 只证明驱动起步（圈顶自增在 park 前），50ms 让它走完
+            // 首圈锚计算真正进入 park（µs 级尾段）——否则 tick 的变异 notify 落在
+            // 驱动半途被吞，红方向失真。
+            std::thread::sleep(Duration::from_millis(50));
+            let before = sched.worker_passes();
+            assert_eq!(
+                sched.tick(),
+                0,
+                "无人取消 ⇒ 清扫 O(1) 早退（reclaimed==0）；堆顶远期 ⇒ 不点火"
+            );
+            let (wake_tx, wake_rx) = mpsc::channel::<()>();
+            let watcher_sched = Arc::clone(&sched);
+            let watcher = std::thread::spawn(move || {
+                let deadline = Instant::now() + SETTER_BLOCK_LIMIT;
+                while watcher_sched.worker_passes() == before {
+                    if Instant::now() >= deadline {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let _ = wake_tx.send(());
+            });
+            assert!(
+                wake_rx
+                    .recv_timeout(SETTER_BLOCK_LIMIT + Duration::from_millis(200))
+                    .is_err(),
+                "reclaimed==0 的 tick 不得唤醒 park 中的驱动（圈数须在窗口内冻结）"
+            );
+            watcher.join().expect("观察线程退出");
+            let state = lock(&sched.shared.state);
+            worker.stop.store(true, AtomicOrd::SeqCst);
+            drop(state);
+            sched.shared.signal.notify_all();
+            if let Some(thread) = worker.thread.take() {
+                thread.join().expect("worker 退出");
+            }
+            drop(worker);
+            sched.close();
+        }
+    }
+
     /// #55：detach 抑制 cancel 但**不得**泄漏 TaskCell 分配——句柄释放后
     /// 调度器清堆 ⇒ 弱引用升级失败（TaskCell 已回收）。
     ///
