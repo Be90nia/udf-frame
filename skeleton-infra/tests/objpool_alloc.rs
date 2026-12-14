@@ -7,8 +7,9 @@
 //! 1. **稳态借还零事件**：预热后 `acquire`（复用路径①②）→ `Pooled::drop`
 //!    归还整循环零分配——热路径记账全在片锁内普通 usize（模块 doc 纪律），
 //!    任何路径引入装箱/Vec 扩容/诊断格式化即红；
-//! 2. **冷路径恰 1 事件**：宇宙空位上的工厂新建 = 恰对象本体一次分配
-//!    （`vec![0u8; 64]` 工厂）；
+//! 2. **冷路径首借恰 2 事件**：宇宙空位上的工厂新建 = 对象本体 1（
+//!    `vec![0u8; 64]` 工厂）+ idle 槽首推 1（Vec 空表首推容量）；TLS 亲和
+//!    发号/SCAN_HINT 首访/审计投递零分配（五窗归因见文件尾注与测试 doc）；
 //! 3. **降级（饱和）路径恰 1 事件**：宇宙满后的直构不入池宇宙，分配恒为
 //!    工厂本体 1 次、归还即释放（不占池内存）——饱和路径分配量化锚；
 //! 4. **饱和字节上界与收敛**：max=4 下风暴 8 件存活峰值 ≤ 512 B + slack
@@ -17,6 +18,16 @@
 //!
 //! 口径：窗内只计本线程；池构造（分片 Vec/审计环预热）与风暴句柄的
 //! 归还 drop 都按需放进/移出窗口，断言旁注明窗口边界。
+//!
+//! **冷路径五窗归因**（GH#275-A）：池外构造与**基建点火**（`metrics()` 逐片
+//! 取锁 + `take_audit_events()` 取审计锁，窗外）→ 冷首借窗（SCAN_HINT 首访/
+//! AFFINITY 首访发号/工厂构造/归还首推/未订阅审计投递，严格 2 事件）→
+//! 稳态窗（严格 0）→ 审计投递窗（订阅态借还走活环，严格 1）。点火窗外的
+//! 机制：现行 std（本仓 pinned 1.96.0）的 pthread 平台（macOS）
+//! `sys::sync::mutex::pthread::Mutex` 内部是 `OnceBox<pal::Mutex>`——**每把
+//! std Mutex 的首次 lock 才 `Box::pin` 装载**（futex 后端 =
+//! Windows/Linux/Android/BSD：结构性零分配）；4 把片锁
+//! + 1 把审计锁的一次性平台惰性成本在窗外支付，后续窗口三平台同源严格。
 
 #![cfg(feature = "pool")]
 
@@ -177,14 +188,32 @@ fn warm_acquire_return_cycle_is_zero_alloc() {
     assert_eq!(peak, 0, "零分配 ⇒ 窗内 live 不得有净增长");
 }
 
-/// 冷路径 + 首借 TLS 亲和发放：每 (线程, 池) 的**首次** acquire 携带一次
-/// 亲和片发号的 TLS 登记（实测 2 = 工厂本体 1 + 亲和登记 1），此后同池
-/// 借还恒零事件（稳态锚的补充面）。
+/// 冷路径五窗归因 + 首借 TLS 亲和发放（GH#275-A）。
+///
+/// 窗外·基建点火：`metrics()` 逐片取锁 + `take_audit_events()` 取审计锁——
+/// pthread 平台（macOS）每把 std Mutex 首次 lock 的 `OnceBox::get_or_init`
+/// ⇒ `Box::pin(pal::Mutex)` 一次性装载（片锁 4 × size_of pthread_mutex_t、
+/// 审计锁 1）在此支付；futex 平台（Windows/Linux）两调用实测零事件。该成本
+/// 是 per-池实例的 std 基建惰性，不是热路径属性——契约钉「它不进计量窗」，
+/// 不钉其数值（随 std 实现漂移），三平台同一测试同源，非 cfg 豁免。
+///
+/// 窗一（冷首借，严格 2）：SCAN_HINT 首访 + AFFINITY 首访发号 + 工厂构造 +
+/// 归还首推 idle + 审计投递（未订阅 gate 即返）。事件恰 2 = 工厂本体 64 B +
+/// idle 槽首推（IdleSlot Vec 空表首推 4 容量，实测 192 B）——TLS 亲和表与
+/// SCAN_HINT 是 const `Cell` 数组，结构性零分配（发号行为由
+/// `affinity_issuances` 独立断言）。
 #[test]
 fn cold_path_and_first_acquire_affinity_issuance() {
+    use skeleton::pool::{PoolAuditKind, PoolManaged};
+
     let _serial = serial();
     let pool = ObjectPool::new(4, 4, || vec![0u8; 64]);
 
+    // 基建点火（窗外，见函数 doc）：三平台同源的惰性成本前置。
+    let _ = pool.metrics();
+    let _ = pool.take_audit_events();
+
+    // 窗一：冷首借——严格 2 事件（工厂 1 + idle 首推 1）。
     let (cold_peak, cold_events) = measure(|| {
         let item = pool.acquire();
         black_box(&item);
@@ -192,15 +221,25 @@ fn cold_path_and_first_acquire_affinity_issuance() {
     });
     assert_eq!(
         cold_events, 2,
-        "首借: 工厂本体 1 + TLS 亲和登记 1（每线程每池恰一次）"
+        "冷首借 = 工厂本体 1 + idle 首推 1（TLS 亲和/SCAN_HINT 首访/审计投递零分配；平台 Mutex 惰性已点火窗外）"
     );
-    // 峰值上界：对象本体 64 B + 亲和登记件（实现细节尺寸，实测 ≈192 B）。
+    // 峰值上界：对象本体 64 B + idle 首推（实现细节尺寸，实测 ≈192 B）。
     assert!(
         cold_peak <= 256,
-        "冷路径窗内 live 峰值越界: {cold_peak}（上界 64 + 亲和登记 ≤256）"
+        "冷路径窗内 live 峰值越界: {cold_peak}（上界 64 + idle 首推 ≤256）"
     );
 
-    // 同池稳态（亲和已登记、idle 已有 1 件）：借还循环零事件。
+    // 首借行为（独立断言）：每 (线程, 池) 首借恰发一号、账本收敛。
+    assert_eq!(
+        pool.affinity_issuances(),
+        1,
+        "首借恰发一号（每线程每池一次）"
+    );
+    let m = pool.metrics();
+    assert_eq!(m.core.borrowed, 0, "首借已归还，借出清零");
+    assert_eq!(m.core.idle, 1, "宇宙件回池");
+
+    // 窗二（稳态，亲和已登记、idle 已有 1 件）：借还循环零事件。
     let (peak, events) = measure(|| {
         for _ in 0..16 {
             drop(pool.acquire());
@@ -208,6 +247,30 @@ fn cold_path_and_first_acquire_affinity_issuance() {
     });
     assert_eq!(events, 0, "首借之后稳态借还零事件");
     assert_eq!(peak, 0, "零事件 ⇒ live 零净增长");
+
+    // 窗三（审计投递，严格 1）：订阅后借还走活环——事件恰 1 = 环首推
+    // （VecDeque<PoolAuditEvent> 缓冲首推，实测 64 B；归还件入环未超容量零
+    // 事件）。订阅/退订自身的分配（票据闭包 Box）在窗外；audit 锁已在点火窗
+    // 外预热。回调派发（锁外 dispatch + catch_unwind 满途）零分配。
+    let ticket = PoolManaged::subscribe_audit(&pool, |_| {});
+    let (audit_peak, audit_events) = measure(|| {
+        let item = pool.acquire();
+        black_box(&item);
+        drop(item);
+    });
+    assert_eq!(
+        audit_events, 1,
+        "审计投递事件 = 环首推 1（实时回调派发与片锁路径零分配）"
+    );
+    assert!(
+        audit_peak <= 128,
+        "审计投递窗内 live 峰值越界: {audit_peak}（上界 环缓冲 ≤128）"
+    );
+    let ring = pool.take_audit_events();
+    assert_eq!(ring.len(), 2, "借+还两事件入环（历史完整）");
+    assert_eq!(ring[0].kind, PoolAuditKind::Borrowed, "首事件 = 借出");
+    assert_eq!(ring[1].kind, PoolAuditKind::Returned, "次事件 = 归还");
+    drop(ticket); // 退订（RAII 取消面）在窗外。
 }
 
 /// 降级/饱和量化：预热池（idle 4 件 + idle Vec 容量已备）上风暴 8 件——
