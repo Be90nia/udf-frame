@@ -382,6 +382,86 @@ fn compaction_threshold_uses_resident_tombstones_not_lifetime_cancels() {
     sched.close();
 }
 
+/// 精确等值边界：16 个真实墓碑 / 64 个堆条目，比例恰好命中 4:1。
+/// 变异若把 `>=` 改成严格 `>`，或把等值当作未达阈值，本测试必须失败。
+#[test]
+fn compaction_threshold_reclaims_when_ratio_is_exactly_four_to_one() {
+    let clock = Arc::new(MockClock::new());
+    let sched = Scheduler::new(clock);
+    let drops = Arc::new(AtomicU64::new(0));
+
+    let mut cancelled = Vec::new();
+    for _ in 0..16 {
+        let probe = DropProbe(Arc::clone(&drops));
+        cancelled.push(
+            sched
+                .after(Duration::from_secs(3600), move || drop(probe))
+                .expect("未关闸注册必成"),
+        );
+    }
+    let mut live = Vec::new();
+    for _ in 0..48 {
+        live.push(
+            sched
+                .after(Duration::from_secs(3600), || {})
+                .expect("未关闸注册必成"),
+        );
+    }
+
+    for handle in cancelled {
+        assert!(handle.cancel(), "16 个墓碑均由本轮取消成功产生");
+    }
+    assert_eq!(drops.load(Ordering::SeqCst), 0, "扫描前不得提前析构墓碑");
+    assert_eq!(sched.tick(), 0, "所有任务均未到期");
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        16,
+        "16 × 4 == 64：等值边界必须触发重建并回收全部墓碑"
+    );
+    assert_eq!(sched.live_registrations(), 48, "存活任务不得被清扫");
+    drop(live);
+    sched.close();
+}
+
+/// 严格低于比例边界：16 个墓碑 / 65 个堆条目，16 × 4 < 65，不得重建。
+#[test]
+fn compaction_threshold_does_not_reclaim_below_exact_ratio() {
+    let clock = Arc::new(MockClock::new());
+    let sched = Scheduler::new(clock);
+    let drops = Arc::new(AtomicU64::new(0));
+
+    let mut cancelled = Vec::new();
+    for _ in 0..16 {
+        let probe = DropProbe(Arc::clone(&drops));
+        cancelled.push(
+            sched
+                .after(Duration::from_secs(3600), move || drop(probe))
+                .expect("未关闸注册必成"),
+        );
+    }
+    let mut live = Vec::new();
+    for _ in 0..49 {
+        live.push(
+            sched
+                .after(Duration::from_secs(3600), || {})
+                .expect("未关闸注册必成"),
+        );
+    }
+
+    for handle in cancelled {
+        assert!(handle.cancel(), "16 个墓碑均由本轮取消成功产生");
+    }
+    assert_eq!(sched.tick(), 0, "所有任务均未到期");
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        0,
+        "16 × 4 < 65：比例未达边界，不得重建"
+    );
+    assert_eq!(sched.live_registrations(), 49, "49 个存活任务仍在");
+    drop(live);
+    sched.close();
+}
+
 // ---- close：关闸 + 清 pending + 在途跑完 ----
 
 #[test]
