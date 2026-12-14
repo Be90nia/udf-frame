@@ -91,7 +91,7 @@ artifact 分层（本账引用格式）：
 | G53 | 停机编排 | —（相邻：syncstore_drain_saturation/close_wait 为 SyncStore close 面，非 shutdown.rs 编排器） | — | — | infra（shutdown.rs） | ✗ ✗ ✗ ✗ ✗ ✗ ✗ | 缺：编排器 N 任务顺序/watchdog 梯度臂（shutdown_multidim 是 example 非 criterion） |
 | G54 | 配置文件读写 | config/merge_load_save@infra_config.rs:50（load_json_512/2048、save_json_atomic_2048、load_toml_512、save_toml_512 5 臂归 G54 面） | A | infra_config 纯计时 | infra（config.rs；JSON/TOML 解析=serde host 底座） | ✓ N/A ＋ N/A ✗ ✓ ✗ | 并发/竞争 **N/A**：同 G09（一次性 builder 无共享句柄）。缺：分配/峰值计量臂（纯计时口径）、load/save 失败路径（corrupt 文件）成本、TOML/JSON 2048 键 save 对称臂 |
 
-## 3. Perf=3 组逐组缺口清单（P0，七组）
+## 3. Perf=3 组逐组缺口清单（P0，数值组六组；原第七组 G14 已裁决整组 N/A-架构，小节保留作解冻指引）
 
 ### G01 核心状态契约（Perf=3）
 1. **契约/实现分层未立账**——**fresh（#266 批次 1）**：分层已立账，`g01_layer_boundary` 组臂名内嵌层边界（contract/*=裸 `Reducer::reduce`+空 EffectBuf 双 black_box；infra/*=同形动作 dispatch 端到端，同 run 相邻计时）；「G01 Perf 证据 = infra 层执行契约面」声明已入本账 G01 行测量层列与组头注（benches/infra.rs G01 节）。
@@ -109,8 +109,9 @@ artifact 分层（本账引用格式）：
 4. 分配/峰值计量臂（infra 含计量口径已具备，仅缺报告 allocs/op）。
 5. 端口层本体 N/A（零实现）——已按契约理由声明，不补基准。
 
-### G14 解析端口（Perf=3）
+### G14 解析端口（Perf=N/A-架构，2026-12-14 #276 裁决）
 - **整组 N/A 成立**：端口零实现、无 Rust 参考解析器；替身（G36）测速不能冒充端口语义。#266 P0 的 workload 清单（成功/失败/边界/大小梯度/分配峰值）仅在引入参考解析器后适用——届时按清单补，并显式区分「Rust 参考面」与「宿主实现面」。
+- 归类与归属规则见 `docs/audit/na-adjudication.md` §2/§3（N/A-架构·端口零实现型；宿主/未来参考实现承载）。原小节题「（Perf=3）」为与 scorecard 的口径冲突残留，已按裁决移除；scorecard G14 Perf 已同步 3→N/A。
 
 ### G21 文件系统（Perf=3）
 1. 路径规范化/检查负载 × N 深度梯度臂（fsx 纯 CPU 面）。
@@ -165,4 +166,4 @@ artifact 分层（本账引用格式）：
 - A 层产物：commit `6ca6fcf051af038877e7d4d357f20be39a6d1cb2`（wave2 运行时 HEAD）、env `verify/2026-12-13-wave2/env.json`、--list 对账 `reconciliation.json`（42/42）。
 - 本账编制时工作树 HEAD：`b2f76ce`（#256 后续 docs 波次）。
 - 本机纪律：机械盘（ST2000LM015）低 IO——所有本地 artifact 只读测绘，未重跑任何基准。
-- 本账为只读测绘产物，不改 manifest/代码/scorecard；改分与派单归 #266 Phase B/C（PM 主导）。
+- 本账为只读测绘产物，不改 manifest/代码/scorecard；改分与派单归 #266 Phase B/C（PM 主导）。例外（2026-12-14）：#276 尾节裁决授权的口径冲突修正（§3 G14 小节题及本脚注）直接落账，scorecard 同步改分记录于其文末「N/A 裁决改分」节与 na-adjudication.md；其余仍只读。
