@@ -9,7 +9,7 @@
 
 | 项 | 值 |
 |---|---|
-| mutation 引擎 | `scripts/mutation-runner.sh` **v1.0.0**（git-archive 隔离副本 + 精确文本单点变异；非 cargo-mutants） |
+| mutation 引擎 | `scripts/mutation-runner.sh` **v2.0.0**（git-archive 隔离副本 + 精确文本单点变异；非 cargo-mutants；v1 kill-patch 与 v2 `--direct` 双模式，见下） |
 | Rust toolchain | **1.96.0**（本地经 `cargo +1.96.0`；CI job 用 dtolnay/rust-toolchain@1.96.0） |
 | 依赖版本 | 随基线 `Cargo.lock`（`git archive` 快照自带） |
 | 运行依赖 | bash、git、GNU timeout、python3（Windows 本机 = git-bash + 系统 python） |
@@ -43,6 +43,8 @@ bash scripts/mutation-runner.sh --all           # 全 9 变异矩阵（串行，
 bash scripts/mutation-runner.sh --group journal # 按功能组
 bash scripts/mutation-runner.sh --only M-journal-03   # 单变异端到端
 bash scripts/mutation-runner.sh --baseline journal    # 组基线（原码绿对照）
+bash scripts/mutation-runner.sh --direct --only M-fx-03   # v2 无补丁直杀（补测已合入 HEAD 后用）
+MUTATION_MANIFEST=<副本路径> bash scripts/mutation-runner.sh --direct --only M-journal-03  # 清单漂移时的临时修正清单（见 v2 节）
 ```
 
 - 默认在 `--base HEAD` 上跑；复现历史报告用 `--base <sha>`（2026-12-13 报告的
@@ -53,13 +55,33 @@ bash scripts/mutation-runner.sh --baseline journal    # 组基线（原码绿对
 - `--emit <PATH>` 把本次运行 JSON 另存一份（如归档到本目录时使用）。
 - `--keep-work` 保留隔离副本与构建 target（默认收口清副本、留日志与结果）。
 
-## kill-patch（三只 survivor 的红→绿验证）
+## v2 `--direct`（无补丁直杀）与 v1 kill-patch 的取舍
+
+- **v1 kill-patch（默认）**：变异在 main 测试网下存活、靠未合入的补测杀时用。
+  补测一经合入 main，补丁 `git apply` 必然失败（已应用）→ 该协议对该变异失效。
+- **v2 `--direct`**：补测已合入 HEAD 后用。绿对照先行（fresh archive 副本 +
+  原码同命令，必须绿，否则报协议错）→ fresh 副本应用 old→new 单点变异 →
+  cd 进副本跑 HEAD 既有测试网（清单 `test_args_override` 可选收窄）→
+  rc≠0=killed / rc=0=survived。kill_patch 块被忽略，锚一律取清单 old/new。
+- **共同硬纪律（v2.0.0 起机器闸化）**：每次构建后日志必须 grep 到
+  `Compiling <pkg> v`，缺失 = 指纹缓存空过（cargo 跳过重编译、跑的是旧二进制）
+  → FAIL 该次运行。这是 manual-kill 复验「两轮空过」教训的固化（v1 三相与
+  baseline 同样过闸；v2.0.0 同时给 baseline 补了 touch，堵住同一空过面）。
+- **清单漂移**：源码重构后清单 old 锚可能失配（2026-12-14 实例：M-journal-03
+  的 `let barrier = …` 锚在 RecoverySyncFile 重构后命中 0 次）。锚失配时
+  runner 报 `锚命中失败` 并整体 FAIL——这是特性不是缺陷。临时处置：复制
+  mutants.json 到 `verify/mutation-work/`（gitignored）修正该条 old/new，经
+  `MUTATION_MANIFEST` 指入跑 v2；出厂清单的锚修正须回 PM 改 `mutants.json`。
+
+## kill-patch（三只 survivor 的红→绿验证；补测已合入 main，本节协议仅存档）
 
 `M-journal-03` / `M-fx-03` / `M-scheduler-02` 在 main 测试网下存活（存活裁决见
 报告）。`patches/pr{263,264,265}.patch` 是对应补测 PR 的快照：runner 对这三条
 自动先应用补丁再变异，红相 = 补丁测试集杀死变异，绿对照 = 同树去变异（补丁保留）。
 补丁合并进 main 后：从清单删除对应 `kill_patch` 块并把 `expected` 改为 `killed`，
-同时删除 `patches/` 快照（否则 `git apply` 因已应用而失败）。
+同时删除 `patches/` 快照（否则 `git apply` 因已应用而失败）。合入后的复验直接走
+上方 v2 `--direct`（2026-12-14 三只复验：M-journal-03 / M-fx-03 / M-scheduler-02
+全部 killed，与 `verify/mutation-work/manual-kill-results.md` 终裁决一致）。
 
 ## CI 档位（issue 第 7 条）
 
@@ -72,4 +94,5 @@ schedule 触发即可。
 
 `git archive` 解压产物 mtime=提交时刻；还原会使 mtime 倒退，cargo 的「mtime 变旧
 =未变更」启发式会跳过重编、复跑旧二进制（J1 首跑假红根因）。runner 在变异后与
-还原后均强制 `touch` 目标文件。
+还原后均强制 `touch` 目标文件。v2.0.0 起另有 Compiling 机器闸兜底（见 v2 节），
+两道闸分别堵「mtime 倒退」与「指纹恰好匹配」两类空过。

@@ -113,8 +113,8 @@
    "line": 625,
    "description": "sync 屏障空转：保留 fault::check 注入点，sync_all 不再调用（#246 矩阵只钉失败传播、无屏障正例）",
    "mutation_type": "call-elision（file.sync_all()→Ok(())）",
-   "old": "let barrier = fault::check(\"truncate-sync\").and_then(|()| file.sync_all());",
-   "new": "let barrier = fault::check(\"truncate-sync\").and_then(|()| Ok(()));",
+   "old": "    fault::check(\"truncate-sync\")?;\n    file.sync_all()",
+   "new": "    fault::check(\"truncate-sync\")?;\n    let _ = &file;\n    Ok(())",
    "expected": "killed",
    "kill_patch": {
     "pr": 265,
@@ -123,7 +123,8 @@
     "patched_new": "    fault::check(\"truncate-sync\")?;\n    let _ = &file;\n    Ok(())",
     "expected_killer": "truncate_and_sync_calls_sync_all_after_set_len / recovery_truncate_positive_path_reaches_sync_barrier_once"
    },
-   "killed_by": "PR#263/264/265 合并后 HEAD 既有测试（2026-12-14 cd 法冷构建复验：j03 ProbeFile 断言红/f03 deadline_snapshot left:1≠right:3 红/s02 等值点重建断言红）"
+   "killed_by": "PR#263/264/265 合并后 HEAD 既有测试（2026-12-14 cd 法冷构建复验：j03 ProbeFile 断言红/f03 deadline_snapshot left:1≠right:3 红/s02 等值点重建断言红）",
+   "note_anchor_updated": "2026-12-14 f832cf1（PR#265 RecoverySyncFile seam）重构后新形状；旧锚 and_then 形态命中 0 次（RunnerUp 实录）"
   },
   {
    "id": "M-fx-01",
