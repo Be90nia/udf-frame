@@ -137,7 +137,10 @@ jobs:
       # release 臂 home 解析/开发者路径泄漏禁断言）在 debug 步不编译不执行
       # ——单列 release 步防漏（cfg(not(debug_assertions)) 测试在此生效）
       - name: Test skeleton-infra (release gates)
-        run: cargo test -p udf-skeleton-infra --release --features log --test log_file
+        # log_resolver_home 门 all(log-fs, not(debug_assertions))——BatchE 复核发现
+        # 该 target 从未被任何 CI 步执行（盲区，#179 条4 的相对家锚 fail-closed 无绿证据），
+        # 补 log-fs feature 与 target（#267 批次 E）。
+        run: cargo test -p udf-skeleton-infra --release --features log,log-fs --test log_file --test log_resolver_home
 
       # fx 自旋/计时类 lib 测试串行复跑（2026-11-23 挂死护栏）：`shutdown_timeout_*
       # 与 `*_no_deadlock` 在 4 核 runner 上与其它多线程测试并发时挤占调度，
