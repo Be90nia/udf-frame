@@ -683,3 +683,18 @@
 - 缺口描述以四份 phase2 审计记录（2026-12-13，基线 112d916）+ final-review（基线 ef0b21b）+ #271 设计验证（2026-12-13）为源；未做新源码读——phase2 记录断言面已经 final-review §1 抽查 54/54 全命中，本索引沿用其锚。
 - 有效分核算：19 终审改分组（G06/G18/G21/G27/G28/G29/G34/G37/G38/G39/G40/G41/G44/G48/G50/G51/G52/G53/G54）按改分表合成；G42 按 final-review 裁定（Test 8/Perf 5）；其余组用基线值。G08/G16 注记修正已计入（不改分或 Test=7）。
 - 已知 scorecard 滞后项（影响 P1 复认）：G03/G45（#258/#259 证据未复认）、G22（分值与证据张力）、G42 Res（#257 分配计量未复认）——均已在对应格标 ⑨。
+
+
+## 5. 批次执行状态（2026-12-14 滚动补记）
+
+| 批 | 状态 | 证据 |
+|---|---|---|
+| A | ✅ 完成 | 4 复认落分（9642d7f/7342601）+ G12/G36 专项 + G18 上界实测 |
+| B | ✅ 完成 | 34 交错测入库（00289d3/4520645/7d73627），CI 绿 49192371623 |
+| C | ✅ 完成 | 登记 map-batchC.md（4b911f6）+ runner v2.0.0（1586f63）+ 直杀 28/28 killed 0 survived（12d72b9e，logs=verify/mutation-work/logs）|
+| D① | ✅ 完成 | doc-na-ledger.md 16 组 pending=0 + reference 注记（5043c43）|
+| D② | ✅ 完成 | consumer-sim 反例 13 测/14 标签全红翻转实证（夹具内，gitignored；PM 实跑 10/10 绿；回执=task transcript BatchD2）|
+| E | ✅ 完成 | unix-arm-recheck.md（70d5b81）+ release 门盲区补闸（log_resolver_home 首获 CI 通道）|
+| F/G/H | 排队 | F 长尾登记分两半并行；G 属性面/alloc 锚；H 终审串行殿后 |
+
+方法论资产：runner v2.0.0 --direct（Compiling 机器闸）；cd 法冷构建协议（manual-kill-results.md 勘误 v2）。
