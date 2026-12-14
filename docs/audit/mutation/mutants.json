@@ -1,629 +1,2492 @@
 {
- "meta": {
-  "manifest_version": "1.0.0",
-  "engine": "scripts/mutation-runner.sh v1.0.0（git-archive 隔离副本 + 精确文本单点变异 + 指定测试集红/绿两相）",
-  "toolchain": "1.96.0",
-  "line_numbers_at": "HEAD 60ed9b59860495fca25062f21620d885d597030d（2026-12-13）",
-  "report": "docs/audit/mutation/report-2026-12-13.md",
-  "issue": "gh-270 / bd udf-frame-t4sv",
-  "canonical_run": {
-   "date": "2026-12-13",
-   "base_sha": "b98a741（wave2 九变异矩阵）",
-   "evidence": "verify/2026-12-13-wave2/logs/（本地留存；报告内含完整红/绿记录）"
+  "meta": {
+    "manifest_version": "1.0.0",
+    "engine": "scripts/mutation-runner.sh v1.0.0（git-archive 隔离副本 + 精确文本单点变异 + 指定测试集红/绿两相）",
+    "toolchain": "1.96.0",
+    "line_numbers_at": "HEAD 60ed9b59860495fca25062f21620d885d597030d（2026-12-13）",
+    "report": "docs/audit/mutation/report-2026-12-13.md",
+    "issue": "gh-270 / bd udf-frame-t4sv",
+    "canonical_run": {
+      "date": "2026-12-13",
+      "base_sha": "b98a741（wave2 九变异矩阵）",
+      "evidence": "verify/2026-12-13-wave2/logs/（本地留存；报告内含完整红/绿记录）"
+    },
+    "io_policy": "濒危盘低 IO：串行构建、每变异新鲜解压、共享独立 CARGO_TARGET_DIR",
+    "timeout_default_s": 900
   },
-  "io_policy": "濒危盘低 IO：串行构建、每变异新鲜解压、共享独立 CARGO_TARGET_DIR",
-  "timeout_default_s": 900
- },
- "groups": {
-  "journal": {
-   "package": "udf-skeleton-infra",
-   "features": "journal",
-   "args": [
-    "--lib",
-    "--test",
-    "journal_recovery",
-    "--test",
-    "journal_hardening"
-   ]
+  "groups": {
+    "journal": {
+      "package": "udf-skeleton-infra",
+      "features": "journal",
+      "args": [
+        "--lib",
+        "--test",
+        "journal_recovery",
+        "--test",
+        "journal_hardening"
+      ]
+    },
+    "fx": {
+      "package": "udf-skeleton-infra",
+      "features": "tokio",
+      "args": [
+        "--test",
+        "fx_close_order",
+        "--test",
+        "fx_cancel_and_shutdown_owner",
+        "--test",
+        "fx_lifecycle",
+        "--test",
+        "fx_self_shutdown",
+        "--test",
+        "fx_resource_axes"
+      ]
+    },
+    "cache": {
+      "package": "udf-std-ext",
+      "features": "",
+      "args": [
+        "--lib",
+        "--test",
+        "cache_hash_reentrant",
+        "--test",
+        "cache",
+        "--test",
+        "cache_clone_outside_lock",
+        "--test",
+        "cache_drop_outside_lock"
+      ]
+    },
+    "scheduler": {
+      "package": "udf-std-ext",
+      "features": "",
+      "args": [
+        "--lib",
+        "--test",
+        "scheduler_tombstone_bound",
+        "--test",
+        "scheduler"
+      ]
+    },
+    "runtime": {
+      "package": "udf-skeleton-infra",
+      "features": "runtime",
+      "args": [
+        "--test",
+        "causal_budget",
+        "--test",
+        "dispatch_outcome",
+        "--test",
+        "drain_handoff"
+      ]
+    },
+    "pool": {
+      "package": "udf-skeleton-infra",
+      "features": "pool",
+      "args": [
+        "--test",
+        "thread_pool",
+        "--test",
+        "pool_reject_shutdown"
+      ]
+    },
+    "objpool": {
+      "package": "udf-skeleton-infra",
+      "features": "pool",
+      "args": [
+        "--test",
+        "object_pool"
+      ]
+    },
+    "shutdown": {
+      "package": "udf-skeleton-infra",
+      "features": "",
+      "args": [
+        "--lib",
+        "--test",
+        "shutdown",
+        "--test",
+        "shutdown_watchdog_bound"
+      ]
+    },
+    "skel-ns": {
+      "args": [
+        "-p",
+        "udf-skeleton-infra",
+        "--features",
+        "compose",
+        "--test",
+        "effect_namespace",
+        "overlapping_ranges_rejected"
+      ],
+      "package": "udf-skeleton-infra",
+      "features": ""
+    },
+    "skel-sub": {
+      "args": [
+        "-p",
+        "udf-skeleton",
+        "--test",
+        "subscription_teardown",
+        "drop_contains_callback_panic_and_records_it_once"
+      ],
+      "package": "udf-skeleton",
+      "features": ""
+    },
+    "skel-sink": {
+      "args": [
+        "-p",
+        "udf-skeleton",
+        "--test",
+        "sink_lease_upto",
+        "upto_clamps_to_parent_remaining_and_returns_on_drop"
+      ],
+      "package": "udf-skeleton",
+      "features": ""
+    },
+    "skel-clock": {
+      "args": [
+        "-p",
+        "udf-skeleton",
+        "--lib",
+        "mock_unix_offset_tracks_cumulative_advances"
+      ],
+      "package": "udf-skeleton",
+      "features": ""
+    },
+    "skel-config": {
+      "args": [
+        "-p",
+        "udf-skeleton",
+        "--lib",
+        "stdenv_non_unicode_is_not_missing"
+      ],
+      "package": "udf-skeleton",
+      "features": ""
+    },
+    "skel-fields": {
+      "args": [
+        "-p",
+        "udf-skeleton",
+        "--test",
+        "fields",
+        "same_name_overwrites_value_in_place"
+      ],
+      "package": "udf-skeleton",
+      "features": ""
+    },
+    "skel-lint": {
+      "args": [
+        "-p",
+        "udf-skeleton",
+        "--test",
+        "lint",
+        "stages_run_in_registration_order"
+      ],
+      "package": "udf-skeleton",
+      "features": ""
+    },
+    "skel-pticket": {
+      "args": [
+        "-p",
+        "udf-skeleton",
+        "--lib",
+        "drop_contains_callback_panic_and_records_it_once"
+      ],
+      "package": "udf-skeleton",
+      "features": ""
+    },
+    "backoff": {
+      "args": [
+        "-p",
+        "udf-std-ext",
+        "--lib",
+        "delay_saturates_at_max"
+      ],
+      "package": "udf-std-ext",
+      "features": ""
+    },
+    "timefmt": {
+      "args": [
+        "-p",
+        "udf-std-ext",
+        "--lib",
+        "format_zero_is_zero_s"
+      ],
+      "package": "udf-std-ext",
+      "features": ""
+    },
+    "encode": {
+      "args": [
+        "-p",
+        "udf-std-ext",
+        "--lib",
+        "hex_encode_rfc4648_base16_vectors"
+      ],
+      "package": "udf-std-ext",
+      "features": ""
+    },
+    "fsx": {
+      "args": [
+        "-p",
+        "udf-std-ext",
+        "--test",
+        "fsx",
+        "atomic_write_creates_then_reads_back"
+      ],
+      "package": "udf-std-ext",
+      "features": ""
+    },
+    "hash": {
+      "args": [
+        "-p",
+        "udf-std-ext",
+        "--lib",
+        "stable64_is_fnv1a_not_fnv1_variant"
+      ],
+      "package": "udf-std-ext",
+      "features": ""
+    },
+    "id": {
+      "args": [
+        "-p",
+        "udf-std-ext",
+        "--test",
+        "id",
+        "same_ms_strictly_increasing_with_counter_step"
+      ],
+      "package": "udf-std-ext",
+      "features": ""
+    },
+    "iter": {
+      "args": [
+        "-p",
+        "udf-std-ext",
+        "--lib",
+        "interleave_longer_tail_appends"
+      ],
+      "package": "udf-std-ext",
+      "features": ""
+    },
+    "json": {
+      "args": [
+        "-p",
+        "udf-std-ext",
+        "--features",
+        "json",
+        "--test",
+        "json",
+        "input_over_limit_is_error_not_truncation"
+      ],
+      "package": "udf-std-ext",
+      "features": ""
+    },
+    "paths": {
+      "args": [
+        "-p",
+        "udf-std-ext",
+        "--lib",
+        "absolute_root_absorbs_parent"
+      ],
+      "package": "udf-std-ext",
+      "features": ""
+    },
+    "ratelimit": {
+      "args": [
+        "-p",
+        "udf-std-ext",
+        "--test",
+        "ratelimit",
+        "huge_advance_saturates_at_capacity"
+      ],
+      "package": "udf-std-ext",
+      "features": ""
+    },
+    "retry": {
+      "args": [
+        "-p",
+        "udf-std-ext",
+        "--test",
+        "retry",
+        "exhaustion_reports_attempts_and_last_without_trailing_sleep"
+      ],
+      "package": "udf-std-ext",
+      "features": ""
+    },
+    "text": {
+      "args": [
+        "-p",
+        "udf-std-ext",
+        "--lib",
+        "truncate_respects_char_boundaries"
+      ],
+      "package": "udf-std-ext",
+      "features": ""
+    },
+    "embed": {
+      "args": [
+        "-p",
+        "udf-std-ext",
+        "--features",
+        "log-embed",
+        "--lib",
+        "embedded_event_contains_subscriber_panic_and_counts_it"
+      ],
+      "package": "udf-std-ext",
+      "features": ""
+    },
+    "audit": {
+      "args": [
+        "-p",
+        "udf-skeleton-infra",
+        "--features",
+        "runtime",
+        "--test",
+        "audit_dispatch_delivery",
+        "pending_overflow_counts_delivery_drops_separately_from_ring_overflow"
+      ],
+      "package": "udf-skeleton-infra",
+      "features": ""
+    },
+    "simrt": {
+      "args": [
+        "-p",
+        "udf-skeleton-infra",
+        "--features",
+        "testing",
+        "--lib",
+        "panic_script_yields_panicked"
+      ],
+      "package": "udf-skeleton-infra",
+      "features": ""
+    },
+    "pmock": {
+      "args": [
+        "-p",
+        "udf-skeleton-infra",
+        "--features",
+        "testing",
+        "--test",
+        "parse_mock_contracts",
+        "doubles_inject_through_dyn_port_objects"
+      ],
+      "package": "udf-skeleton-infra",
+      "features": ""
+    },
+    "viewb": {
+      "args": [
+        "-p",
+        "udf-skeleton-infra",
+        "--features",
+        "view,runtime",
+        "--test",
+        "view_region_wire",
+        "seqlock_interleavings_never_accept_mixed_snapshots"
+      ],
+      "package": "udf-skeleton-infra",
+      "features": ""
+    },
+    "rread": {
+      "args": [
+        "-p",
+        "udf-skeleton-infra",
+        "--features",
+        "view,runtime",
+        "--test",
+        "view_region_wire",
+        "snapshot_reader_rejects_odd_and_flags"
+      ],
+      "package": "udf-skeleton-infra",
+      "features": ""
+    },
+    "logfs": {
+      "args": [
+        "-p",
+        "udf-skeleton-infra",
+        "--features",
+        "log",
+        "--test",
+        "log_event_framing",
+        "oversize_event_is_dropped_once_without_partial_output"
+      ],
+      "package": "udf-skeleton-infra",
+      "features": ""
+    },
+    "logfac": {
+      "args": [
+        "-p",
+        "udf-skeleton-infra",
+        "--features",
+        "log",
+        "--test",
+        "logx_channels",
+        "per_channel_level_filters_independently_without_counting_drops"
+      ],
+      "package": "udf-skeleton-infra",
+      "features": ""
+    },
+    "tbridge": {
+      "args": [
+        "-p",
+        "udf-skeleton-infra",
+        "--features",
+        "tracing",
+        "--lib",
+        "bridge_emits_lifecycle_events_to_tracing"
+      ],
+      "package": "udf-skeleton-infra",
+      "features": ""
+    },
+    "memgov": {
+      "args": [
+        "-p",
+        "udf-skeleton-infra",
+        "--features",
+        "memgov",
+        "--lib",
+        "reject_at_capacity_leaves_registry_untouched"
+      ],
+      "package": "udf-skeleton-infra",
+      "features": ""
+    },
+    "mempool": {
+      "args": [
+        "-p",
+        "udf-skeleton-infra",
+        "--features",
+        "pool",
+        "--test",
+        "memory_pool",
+        "max_capacity_is_hard_bound_under_contention"
+      ],
+      "package": "udf-skeleton-infra",
+      "features": ""
+    },
+    "rgate": {
+      "args": [
+        "-p",
+        "udf-skeleton-infra",
+        "--features",
+        "pool,testing",
+        "--test",
+        "return_gate",
+        "rearm_clears_previous_entered_bit"
+      ],
+      "package": "udf-skeleton-infra",
+      "features": ""
+    },
+    "asite": {
+      "args": [
+        "-p",
+        "udf-skeleton-infra",
+        "--features",
+        "runtime,pool",
+        "--test",
+        "alloc_site",
+        "global_off_stops_counting_and_reenable_recovers"
+      ],
+      "package": "udf-skeleton-infra",
+      "features": ""
+    },
+    "ptp": {
+      "args": [
+        "-p",
+        "udf-skeleton-infra",
+        "--features",
+        "pool",
+        "--test",
+        "pooled_thread_pool",
+        "submit_borrows_runs_and_returns_buffer"
+      ],
+      "package": "udf-skeleton-infra",
+      "features": ""
+    },
+    "sclass": {
+      "args": [
+        "-p",
+        "udf-skeleton-infra",
+        "--features",
+        "pool",
+        "--test",
+        "size_class_pool",
+        "acquire_rounds_up_to_the_smallest_satisfying_class"
+      ],
+      "package": "udf-skeleton-infra",
+      "features": ""
+    },
+    "compose": {
+      "args": [
+        "-p",
+        "udf-skeleton-infra",
+        "--features",
+        "compose,log,memgov",
+        "--test",
+        "counter_concurrency",
+        "route_misses_concurrent_misses_are_exact"
+      ],
+      "package": "udf-skeleton-infra",
+      "features": ""
+    },
+    "cmut": {
+      "args": [
+        "-p",
+        "udf-skeleton-infra",
+        "--features",
+        "compose",
+        "--test",
+        "compose_mut",
+        "working_copy_isolates_siblings_and_parent_fields"
+      ],
+      "package": "udf-skeleton-infra",
+      "features": ""
+    },
+    "config": {
+      "args": [
+        "-p",
+        "udf-skeleton-infra",
+        "--features",
+        "config-json",
+        "--test",
+        "config_limit",
+        "file_layer_accepts_exactly_limit_via_builder_override"
+      ],
+      "package": "udf-skeleton-infra",
+      "features": ""
+    }
   },
-  "fx": {
-   "package": "udf-skeleton-infra",
-   "features": "tokio",
-   "args": [
-    "--test",
-    "fx_close_order",
-    "--test",
-    "fx_cancel_and_shutdown_owner",
-    "--test",
-    "fx_lifecycle",
-    "--test",
-    "fx_self_shutdown",
-    "--test",
-    "fx_resource_axes"
-   ]
-  },
-  "cache": {
-   "package": "udf-std-ext",
-   "features": "",
-   "args": [
-    "--lib",
-    "--test",
-    "cache_hash_reentrant",
-    "--test",
-    "cache",
-    "--test",
-    "cache_clone_outside_lock",
-    "--test",
-    "cache_drop_outside_lock"
-   ]
-  },
-  "scheduler": {
-   "package": "udf-std-ext",
-   "features": "",
-   "args": [
-    "--lib",
-    "--test",
-    "scheduler_tombstone_bound",
-    "--test",
-    "scheduler"
-   ]
-  },
-  "runtime": {
-   "package": "udf-skeleton-infra",
-   "features": "runtime",
-   "args": [
-    "--test",
-    "causal_budget",
-    "--test",
-    "dispatch_outcome",
-    "--test",
-    "drain_handoff"
-   ]
-  },
-  "pool": {
-   "package": "udf-skeleton-infra",
-   "features": "pool",
-   "args": [
-    "--test",
-    "thread_pool",
-    "--test",
-    "pool_reject_shutdown"
-   ]
-  },
-  "objpool": {
-   "package": "udf-skeleton-infra",
-   "features": "pool",
-   "args": [
-    "--test",
-    "object_pool"
-   ]
-  },
-  "shutdown": {
-   "package": "udf-skeleton-infra",
-   "features": "",
-   "args": [
-    "--lib",
-    "--test",
-    "shutdown",
-    "--test",
-    "shutdown_watchdog_bound"
-   ]
-  }
- },
- "mutants": [
-  {
-   "id": "M-journal-01",
-   "group": "journal",
-   "wave2_id": "J1",
-   "file": "skeleton-infra/src/journal.rs",
-   "symbol": "JsonlJournal::open_with_limit（恢复事务尾部段）",
-   "line": 100,
-   "description": "sync 屏障失败仍发布可写账本（fail-open）",
-   "mutation_type": "error-swallow（map_err(?)→let _）",
-   "old": "    fault::check(\"truncate-sync\")?;\n    file.sync_all()",
-   "new": "    fault::check(\"truncate-sync\")?;\n    let _ = file.sync_all();\n    Ok(())",
-   "expected": "killed",
-   "killers": [
-    "journal::tests::j246_sync_after_truncate_failure_never_returns_writable_journal"
-   ],
-   "note_anchor_updated": "2026-12-14 f832cf1 重构后新形状（吞错变异移入 truncate_and_sync）；杀手=truncate_and_sync_propagates_sync_all_error"
-  },
-  {
-   "id": "M-journal-02",
-   "group": "journal",
-   "wave2_id": "J2",
-   "file": "skeleton-infra/src/journal.rs",
-   "symbol": "JsonlJournal::open_with_limit（残尾截断条件）",
-   "line": 618,
-   "description": "残尾截断条件翻转（永不截断）",
-   "mutation_type": "comparison-flip（<→>）",
-   "old": "if complete_end < size {",
-   "new": "if complete_end > size {",
-   "expected": "killed",
-   "killers": [
-    "journal::tests::crash_residual_line_truncated_on_open",
-    "journal::tests::j246_repeated_recovery_cycles_are_idempotent",
-    "journal::tests::j246_sync_after_truncate_failure_never_returns_writable_journal",
-    "journal::tests::j246_truncate_fault_fails_open_and_leaves_file_untouched",
-    "journal::tests::j246_valid_json_without_final_newline_is_crash_residue"
-   ]
-  },
-  {
-   "id": "M-journal-03",
-   "group": "journal",
-   "wave2_id": "J3",
-   "file": "skeleton-infra/src/journal.rs",
-   "symbol": "JsonlJournal::open_with_limit（truncate-sync 屏障调用）",
-   "line": 625,
-   "description": "sync 屏障空转：保留 fault::check 注入点，sync_all 不再调用（#246 矩阵只钉失败传播、无屏障正例）",
-   "mutation_type": "call-elision（file.sync_all()→Ok(())）",
-   "old": "    fault::check(\"truncate-sync\")?;\n    file.sync_all()",
-   "new": "    fault::check(\"truncate-sync\")?;\n    let _ = &file;\n    Ok(())",
-   "expected": "killed",
-   "kill_patch": {
-    "pr": 265,
-    "patch": "docs/audit/mutation/patches/pr265.patch",
-    "patched_old": "    fault::check(\"truncate-sync\")?;\n    file.sync_all()",
-    "patched_new": "    fault::check(\"truncate-sync\")?;\n    let _ = &file;\n    Ok(())",
-    "expected_killer": "truncate_and_sync_calls_sync_all_after_set_len / recovery_truncate_positive_path_reaches_sync_barrier_once"
-   },
-   "killed_by": "PR#263/264/265 合并后 HEAD 既有测试（2026-12-14 cd 法冷构建复验：j03 ProbeFile 断言红/f03 deadline_snapshot left:1≠right:3 红/s02 等值点重建断言红）",
-   "note_anchor_updated": "2026-12-14 f832cf1（PR#265 RecoverySyncFile seam）重构后新形状；旧锚 and_then 形态命中 0 次（RunnerUp 实录）"
-  },
-  {
-   "id": "M-fx-01",
-   "group": "fx",
-   "wave2_id": "F1",
-   "file": "skeleton-infra/src/fx.rs",
-   "symbol": "DrainOwner::begin_drain（Open 臂停机序）",
-   "line": 1230,
-   "description": "关闸移出 watch 临界区：close 从 Open 臂移到 cancel_owned_source 之后（取消先于关闸可观测 = #249 旧缺陷序）",
-   "mutation_type": "order-swap（临界区内 close() 外移）",
-   "old": "            DrainState::Open => {\n                // 停机序①：闸关先于 Draining 发布可观测（同一 watch 临界区内\n                // 相邻两步；close 只碰 accepting 原子，无锁可重入、无死锁面）。\n                self.close();\n                *state = DrainState::Draining;\n                true\n            }\n            _ => false,\n        });\n        if won {\n            // 停机序②：停机首转的唯一赢家一次性取消内部源（issue#119）。协作取消通知\n            // 与随后的 abort_all **同批**下发，不给「协作任务先反应」的宽限期。\n            self.cancel_owned_source();",
-   "new": "            DrainState::Open => {\n                *state = DrainState::Draining;\n                true\n            }\n            _ => false,\n        });\n        if won {\n            self.cancel_owned_source();\n            self.close();",
-   "expected": "killed",
-   "killers": [
-    "fx_close_order::cancellation_notification_implies_gate_closed"
-   ]
-  },
-  {
-   "id": "M-fx-02",
-   "group": "fx",
-   "wave2_id": "F2",
-   "file": "skeleton-infra/src/fx.rs",
-   "symbol": "DrainOwner::publish（发布载荷）",
-   "line": 720,
-   "description": "发布载荷伪造为默认报告（等待者/晚到者拿空报告 = 审计 F3 回归）",
-   "mutation_type": "payload-forgery（report.clone()→default()）",
-   "old": ".send_replace(DrainState::Settled(report.clone()));",
-   "new": ".send_replace(DrainState::Settled(ShutdownReport::default()));",
-   "expected": "killed",
-   "killers": [
-    "fx_cancel_and_shutdown_owner::overlapping_waiter_shares_canonical_report",
-    "fx_cancel_and_shutdown_owner::dropping_drain_owner_wakes_all_waiters_with_interrupted_outcome",
-    "fx_cancel_and_shutdown_owner::timed_out_owner_publishes_deadline_report_to_waiters"
-   ]
-  },
-  {
-   "id": "M-fx-03",
-   "group": "fx",
-   "wave2_id": "F3",
-   "file": "skeleton-infra/src/fx.rs",
-   "symbol": "DrainOwner::settle_deadline（截止计数时机）",
-   "line": 703,
-   "description": "timed_out = set.len() 从收割前移到收割后（「已终局未收割」桶并入 still_running，五桶语义破坏）",
-   "mutation_type": "statement-reorder（快照后移）",
-   "old": "        self.report.timed_out = self.set.len();\n        while let Some(outcome) = self.set.try_join_next() {\n            self.report.record(outcome);\n        }\n        self.report.still_running = self.set.len();",
-   "new": "        while let Some(outcome) = self.set.try_join_next() {\n            self.report.record(outcome);\n        }\n        self.report.timed_out = self.set.len();\n        self.report.still_running = self.set.len();",
-   "expected": "killed",
-   "timeout_s": 240,
-   "kill_patch": {
-    "pr": 264,
-    "patch": "docs/audit/mutation/patches/pr264.patch",
-    "test_args_override": [
-     "--lib",
-     "deadline_snapshot_counts_completed_unreaped_before_synchronous_reap",
-     "--",
-     "--nocapture",
-     "--test-threads=1"
-    ],
-    "expected_killer": "deadline_snapshot_counts_completed_unreaped_before_synchronous_reap（lib tests）",
-    "note": "kill 验证只跑杀手测试 + --nocapture：变异下断言必炸，panic 后不可让渡 spinner 会搁浅每测试 runtime 的 drop（进程挂死），nocapture 让断言消息即时落日志、240s 收口"
-   },
-   "killed_by": "PR#263/264/265 合并后 HEAD 既有测试（2026-12-14 cd 法冷构建复验：j03 ProbeFile 断言红/f03 deadline_snapshot left:1≠right:3 红/s02 等值点重建断言红）"
-  },
-  {
-   "id": "M-cache-01",
-   "group": "cache",
-   "wave2_id": "C1",
-   "file": "std-ext/src/cache.rs",
-   "symbol": "SyncLruCache::get（键 Hash 锁边界）",
-   "line": 1215,
-   "description": "键 Hash 移回锁内：hash_with_seed 从取锁前移到 lock_core 之后（#251 预哈希契约破坏）",
-   "mutation_type": "order-swap（hash 移入锁内）",
-   "old": "        let h64 = hash_with_seed(self.seed, k);\n        let mut g = self.lock_core();\n        let hit = g.get_mut_prehashed(h64, k).map(|v| v.clone());",
-   "new": "        let mut g = self.lock_core();\n        let h64 = hash_with_seed(self.seed, k);\n        let hit = g.get_mut_prehashed(h64, k).map(|v| v.clone());",
-   "expected": "killed",
-   "killers": [
-    "cache::lock_boundary_probe::lru_get_hashes_key_outside_core_mutex"
-   ]
-  },
-  {
-   "id": "M-scheduler-01",
-   "group": "scheduler",
-   "wave2_id": "C2",
-   "file": "std-ext/src/scheduler.rs",
-   "symbol": "reclaim_cancelled（墓碑扫描触发下界）",
-   "line": 898,
-   "description": "触发下界等值翻转：恰 16 次取消不触发扫描",
-   "mutation_type": "comparison-flip（<→<=）",
-   "old": "if snapshot.wrapping_sub(s.scanned_epoch) < TOMBSTONE_FLOOR as u64 {",
-   "new": "if snapshot.wrapping_sub(s.scanned_epoch) <= TOMBSTONE_FLOOR as u64 {",
-   "expected": "killed",
-   "killers": [
-    "scheduler::tests::cancellation_racing_compaction_scan_forces_next_scan"
-   ]
-  },
-  {
-   "id": "M-scheduler-02",
-   "group": "scheduler",
-   "wave2_id": "C3",
-   "file": "std-ext/src/scheduler.rs",
-   "symbol": "reclaim_cancelled（墓碑占比阈值等值点）",
-   "line": 911,
-   "description": "占比阈值等值翻转：墓碑×4==堆条目数时不重建（等值点从未被既有测试构造）",
-   "mutation_type": "comparison-flip（<→<=）",
-   "old": "if resident < TOMBSTONE_FLOOR || resident.saturating_mul(TOMBSTONE_RATIO) < total {",
-   "new": "if resident < TOMBSTONE_FLOOR || resident.saturating_mul(TOMBSTONE_RATIO) <= total {",
-   "expected": "killed",
-   "kill_patch": {
-    "pr": 263,
-    "patch": "docs/audit/mutation/patches/pr263.patch",
-    "expected_killer": "compaction_threshold_reclaims_when_ratio_is_exactly_four_to_one"
-   },
-   "killed_by": "PR#263/264/265 合并后 HEAD 既有测试（2026-12-14 cd 法冷构建复验：j03 ProbeFile 断言红/f03 deadline_snapshot left:1≠right:3 红/s02 等值点重建断言红）"
-  },
-  {
-   "id": "M-runtime-01",
-   "group": "runtime",
-   "file": "skeleton-infra/src/runtime.rs",
-   "symbol": "forward_effects::Effect::Emit 臂（回灌因果预留闸）",
-   "line": 3991,
-   "description": "回灌后代预算预留恒通过：撞预算的后代不再停放，全部涌入主队列（issue#105/#144 per-root 上界被击穿）",
-   "mutation_type": "reserve-bypass（判定恒假）",
-   "old": "                // 不计数。\n                if !parent.try_add_descendant(budget) {",
-   "new": "                // 不计数。\n                if false {",
-   "anchor_check": "`if !parent.try_add_descendant(budget) {` 全文件 2 处（1352 外部准入同款 / 3991 回灌转发）；加 3990 前置注释行（16 空格缩进，1350 处为不同文案 `不计数——停放/…`）后恰 1 处",
-   "expected": "killed",
-   "killers": [
-    "causal_budget::per_root_budget_parks_excess_and_reports_deferred",
-    "causal_budget::per_root_budget_counts_every_level_of_the_tree"
-   ],
-   "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features runtime --test causal_budget per_root_budget_parks_excess_and_reports_deferred"
-  },
-  {
-   "id": "M-runtime-02",
-   "group": "runtime",
-   "file": "skeleton-infra/src/runtime.rs",
-   "symbol": "回灌深度预算止步块（feedback_exceeded 留痕）",
-   "line": 3545,
-   "description": "预算止步计数冻结：停放与续接照常，但 `feedback_budget_exceeded()` 恒 0（病理终点不可见，fail-visible 断）",
-   "mutation_type": "counter-freeze（fetch_add 1→0）",
-   "old": "            inner.feedback_exceeded.fetch_add(1, Ordering::SeqCst);",
-   "new": "            inner.feedback_exceeded.fetch_add(0, Ordering::SeqCst);",
-   "anchor_check": "全文件恰 1 处（单行全文唯一）",
-   "expected": "killed",
-   "killers": [
-    "dispatch_outcome::deferred_is_not_reported_as_completed",
-    "close_report_contract::deferred_actions_are_a_separate_population_from_pending_effects"
-   ],
-   "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features runtime --test dispatch_outcome deferred_is_not_reported_as_completed",
-   "note": "次杀手 close_report_contract 需 runtime+tokio 双 feature 面；组 face 用 runtime 时只跑主杀手"
-  },
-  {
-   "id": "M-runtime-03",
-   "group": "runtime",
-   "file": "skeleton-infra/src/runtime.rs",
-   "symbol": "per-drain 租约让出点（ADR-0011 §2.4）",
-   "line": 3490,
-   "description": "让出等值点后移一条：恰到界（work==budget）不交租约，多吞一条再让（FIFO 顺序不破坏，让出节奏漂移）",
-   "mutation_type": "comparison-flip（>=→>）",
-   "old": "                if budget > 0 && work >= budget && !queue.is_empty() {",
-   "new": "                if budget > 0 && work > budget && !queue.is_empty() {",
-   "anchor_check": "全文件恰 1 处（单行全文唯一）",
-   "expected": "killed",
-   "killers": [
-    "causal_budget::yield_on_plain_thread_without_tokio_runtime",
-    "drain_handoff::sender_silent_state_returns_at_completion_under_yields"
-   ],
-   "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features runtime --test causal_budget yield_on_plain_thread_without_tokio_runtime",
-   "note": "killer 依赖奇数深度不对称：W=3 断言恰 3 次让出（翻转后 2 次）、W=2/7 条断言恰 3 次（翻转后 2 次）；`drain_budget_yields_and_continues_in_fifo_order`（W=4/10 子代，偶对称）对该翻转**盲**，勿选为主杀手"
-  },
-  {
-   "id": "M-fx-04",
-   "group": "fx",
-   "file": "skeleton-infra/src/fx.rs",
-   "symbol": "FxScope::reserve_slot（tracked 轴上界）",
-   "line": 1075,
-   "description": "保留轴等值翻转：tracked==max 时不再拒发，超收 1 条（typed TrackedFull 契约在等值点失守）",
-   "mutation_type": "comparison-flip（>=→>）",
-   "old": "        if caps.tracked >= max_tracked {",
-   "new": "        if caps.tracked > max_tracked {",
-   "anchor_check": "全文件恰 1 处（单行全文唯一）",
-   "expected": "killed",
-   "killers": [
-    "fx_resource_axes::never_reaped_entries_are_observable_and_tracked_bound_rejects"
-   ],
-   "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features tokio --test fx_resource_axes never_reaped_entries_are_observable_and_tracked_bound_rejects"
-  },
-  {
-   "id": "M-fx-05",
-   "group": "fx",
-   "file": "skeleton-infra/src/fx.rs",
-   "symbol": "FxScope::reserve_slot（pending 轴上界）",
-   "line": 1087,
-   "description": "等待轴等值翻转：waiting==max_pending 时不再拒发，多收 1 条等待档（typed PendingFull 契约在等值点失守）",
-   "mutation_type": "comparison-flip（>=→>）",
-   "old": "                    if caps.waiting >= max_pending {",
-   "new": "                    if caps.waiting > max_pending {",
-   "anchor_check": "全文件恰 1 处（单行全文唯一）",
-   "expected": "killed",
-   "killers": [
-    "fx_resource_axes::pending_overflow_is_typed_rejection"
-   ],
-   "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features tokio --test fx_resource_axes pending_overflow_is_typed_rejection"
-  },
-  {
-   "id": "M-fx-06",
-   "group": "fx",
-   "file": "skeleton-infra/src/fx.rs",
-   "symbol": "SlotGuard::promote（等待档→持有档迁移）",
-   "line": 600,
-   "description": "迁移漏 waiting 回卷：拿到许可后 `active` 照加但 `waiting` 不减（账本双计数失配，终态 waiting 永不归零）",
-   "mutation_type": "DRY-pair-drop（回卷腿剥除）",
-   "old": "        caps.waiting -= 1;\n        caps.active += 1;\n        self.holds_slot = true;",
-   "new": "        caps.active += 1;\n        self.holds_slot = true;",
-   "anchor_check": "`caps.waiting -= 1;` 另一处（629 `SlotGuard::drop` else 臂）无 `active += 1` + `holds_slot` 后缀 → 3 行组合恰 1 处",
-   "expected": "killed",
-   "killers": [
-    "fx_resource_axes::pending_overflow_is_typed_rejection"
-   ],
-   "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features tokio --test fx_resource_axes pending_overflow_is_typed_rejection",
-   "note": "同测尾部 `assert_eq!(scope.counts().waiting, 0)`（release 后）确定性红"
-  },
-  {
-   "id": "M-journal-04",
-   "group": "journal",
-   "file": "skeleton-infra/src/journal.rs",
-   "symbol": "tagged_line（BoundedSink 帧开销预留）",
-   "line": 946,
-   "description": "记录上限松 9 字节：帧开销（`{\"t\":\"a\",` + `}` + `\\n`）不再从 cap 预扣，超限行落盘（16 MiB 上界含换行的契约失守）",
-   "mutation_type": "bound-loosen（预留剥除）",
-   "old": "        cap: limit.saturating_sub(prefix.len() + 1),",
-   "new": "        cap: limit,",
-   "anchor_check": "全文件恰 1 处（单行全文唯一）",
-   "expected": "killed",
-   "killers": [
-    "journal_hardening::record_limit_boundary_write_and_read",
-    "journal_recovery::jr246_limit_arithmetic_boundaries"
-   ],
-   "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features journal --test journal_hardening record_limit_boundary_write_and_read"
-  },
-  {
-   "id": "M-journal-05",
-   "group": "journal",
-   "file": "skeleton-infra/src/journal.rs",
-   "symbol": "tagged_line（顶层保留键 \"t\" 探测）",
-   "line": 967,
-   "description": "保留键探测反转：携带顶层 \"t\" 的载荷被放行 → 平铺成重复键 → serde_json 后键覆盖 → replay 把该行当未知 tag 静默跳过（真相源丢史）",
-   "mutation_type": "comparison-flip（is_some→is_none）",
-   "old": "    if probe.get(\"t\").is_some() {",
-   "new": "    if probe.get(\"t\").is_none() {",
-   "anchor_check": "全文件恰 1 处（单行全文唯一）",
-   "expected": "killed",
-   "killers": [
-    "journal::tests::reserved_top_level_t_key_rejected_fail_closed"
-   ],
-   "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features journal --lib reserved_top_level_t_key_rejected_fail_closed",
-   "note": "杀手为 lib 单元测试（journal.rs:1739）；组 args 已含 --lib"
-  },
-  {
-   "id": "M-journal-06",
-   "group": "journal",
-   "file": "skeleton-infra/src/journal.rs",
-   "symbol": "append_action（毒锁拒绝闸）",
-   "line": 994,
-   "description": "poison 态放行写入：写失败毒化后 append 不再拒绝，后续记录继续落盘（#106③ fail-closed 契约失守，账本半健康态不可见）",
-   "mutation_type": "gate-elision（检查剥除）",
-   "old": "        self.reject_if_poisoned()?;\n        // 有界序列化先于任何字节落盘（#217 R2）：超限=Err 且 writer/文件保持不变。\n        let line = tagged_line(\"a\", action, self.max_record_bytes)?;",
-   "new": "        // 有界序列化先于任何字节落盘（#217 R2）：超限=Err 且 writer/文件保持不变。\n        let line = tagged_line(\"a\", action, self.max_record_bytes)?;",
-   "anchor_check": "`self.reject_if_poisoned()?;` 共 3 处（686 flush / 994 append / 1093 snapshot）；带 #217 注释行 + `tagged_line(\"a\"` 后缀的组合恰 1 处",
-   "expected": "killed",
-   "killers": [
-    "journal::tests::append_write_failure_poisons_writer_until_reopen"
-   ],
-   "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features journal --lib append_write_failure_poisons_writer_until_reopen"
-  },
-  {
-   "id": "M-journal-07",
-   "group": "journal",
-   "file": "skeleton-infra/src/journal.rs",
-   "symbol": "append_action（snapshot_every 自动 flush 闸）",
-   "line": 1004,
-   "description": "自动 flush 空转：到节拍不再 flush，BufWriter 64 KiB 缓冲滞留——进程崩溃窗内已 append 记录丢失（重开不可见）",
-   "mutation_type": "gate-elision（判定恒假）",
-   "old": "            if self.append_count.is_multiple_of(n) {",
-   "new": "            if false {",
-   "anchor_check": "全文件恰 1 处（单行全文唯一）",
-   "expected": "killed",
-   "killers": [
-    "journal::tests::with_snapshot_every_auto_flushes"
-   ],
-   "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features journal --lib with_snapshot_every_auto_flushes",
-   "note": "杀手用第二句柄重开断言可见性（journal.rs:1676），不依赖 drop 兜底 flush"
-  },
-  {
-   "id": "M-pool-01",
-   "group": "pool",
-   "file": "skeleton-infra/src/pool.rs",
-   "symbol": "submit（拒绝计数留痕）",
-   "line": 1347,
-   "description": "拒绝计数冻结：shutdown/饱和拒发照常退还任务，但 `metrics().rejected` 恒 0（策略触发不可见）",
-   "mutation_type": "counter-freeze（+= 1→+= 0）",
-   "old": "                g.rejected += 1;",
-   "new": "                g.rejected += 0;",
-   "anchor_check": "全文件恰 1 处（单行全文唯一）",
-   "expected": "killed",
-   "killers": [
-    "thread_pool::abort_policy_hands_task_back",
-    "thread_pool::execute_after_shutdown_is_rejected"
-   ],
-   "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features pool --test thread_pool abort_policy_hands_task_back"
-  },
-  {
-   "id": "M-pool-02",
-   "group": "pool",
-   "file": "skeleton-infra/src/pool.rs",
-   "symbol": "ReservationGuard::rollback（SpawnGate panic 双守卫）",
-   "line": 1188,
-   "description": "回滚漏 workers 腿：Gate panic 回滚时 reservations 照退但 workers 留幻影（join 等「存活计数归零」的入口不变量被破坏）",
-   "mutation_type": "DRY-pair-drop（双守卫腿剥除）",
-   "old": "        g.workers = g.workers.saturating_sub(1);\n        g.reservations = g.reservations.saturating_sub(1);",
-   "new": "        g.reservations = g.reservations.saturating_sub(1);",
-   "anchor_check": "`g.workers = g.workers.saturating_sub(1);` 共 2 处（1188 回滚 / 1769 resize 路径）；`g.reservations = …saturating_sub(1)` 全文件仅 1189 一处 → 2 行组合恰 1 处",
-   "expected": "killed",
-   "killers": [
-    "thread_pool::resize_partial_spawn_failure_keeps_pool_valid"
-   ],
-   "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features pool --test thread_pool resize_partial_spawn_failure_keeps_pool_valid",
-   "note": "杀手断言 `m.workers == 1 \"计数 = 实际存活 worker（幻影已回滚）\"`（确定性）；镜像变异（漏 reservations 腿）被现测盲区覆盖，登记为已知非目标"
-  },
-  {
-   "id": "M-pool-03",
-   "group": "pool",
-   "file": "skeleton-infra/src/pool.rs",
-   "symbol": "PoolHandle::replace_oldest（DiscardOldest 弃队头分账）",
-   "line": 920,
-   "description": "已接收任务弃件计数冻结：队头照弃、新任务照入，但 `metrics().discarded` 恒 0（与 rejected 的分账口径失守）",
-   "mutation_type": "counter-freeze（+= 1→+= 0）",
-   "old": "            g.discarded += 1;",
-   "new": "            g.discarded += 0;",
-   "anchor_check": "全文件恰 1 处（单行全文唯一）",
-   "expected": "killed",
-   "killers": [
-    "pool_reject_shutdown::discard_oldest_still_swaps_head_when_queue_is_full_before_shutdown"
-   ],
-   "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features pool --test pool_reject_shutdown discard_oldest_still_swaps_head_when_queue_is_full_before_shutdown"
-  },
-  {
-   "id": "M-objpool-01",
-   "group": "objpool",
-   "file": "skeleton-infra/src/objpool.rs",
-   "symbol": "pop_or_build 路径①②（复用件 reset 验收）",
-   "line": 960,
-   "description": "复用验收缓存化：OnAcquire 相位取出复用件时跳过 reset 钩子（按「已验收」缓存处理）——脏/异形对象直投下一借出方（池毒化，红线 2）",
-   "mutation_type": "acceptance-skip（判定恒假）",
-   "old": "            if self.phase == ResetPhase::OnAcquire {",
-   "new": "            if false {",
-   "anchor_check": "该代码行全文件恰 1 处（另两处 `ResetPhase::OnAcquire` 为 28/921 行 doc 注释反引号引用，文本不同）",
-   "expected": "killed",
-   "killers": [
-    "object_pool::reset_on_acquire_restores_fields_keeps_hot_state",
-    "object_pool::zeroing_reset_erases_payload_across_borrows",
-    "object_pool::reset_on_acquire_panic_propagates_and_pool_stays_consistent"
-   ],
-   "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features pool --test object_pool reset_on_acquire_restores_fields_keeps_hot_state"
-  },
-  {
-   "id": "M-objpool-02",
-   "group": "objpool",
-   "file": "skeleton-infra/src/objpool.rs",
-   "symbol": "pop_idle（借出双计数同临界区配对）",
-   "line": 1401,
-   "description": "DRY 归并漏配对：借出记账对（borrowed+reused 同一锁内成对）丢 reused 腿——`reused` 读数恒 0，「= idle 槽移出次数」分账契约失守",
-   "mutation_type": "DRY-pair-drop（配对腿冻结）",
-   "old": "                shard.borrowed += 1;\n                shard.reused += 1;",
-   "new": "                shard.borrowed += 1;\n                shard.reused += 0;",
-   "anchor_check": "`shard.borrowed += 1;` 共 2 处（1400 pop_idle / 1523 归还路径），但 1523 无 `shard.reused += 1` 相邻行 → 2 行组合恰 1 处",
-   "expected": "killed",
-   "killers": [
-    "object_pool::reset_on_return_restores_fields_keeps_hot_state",
-    "object_pool::cross_shard_reuse_is_counted_without_new_construction"
-   ],
-   "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features pool --test object_pool cross_shard_reuse_is_counted_without_new_construction"
-  },
-  {
-   "id": "M-shutdown-01",
-   "group": "shutdown",
-   "file": "skeleton-infra/src/shutdown.rs",
-   "symbol": "register_inner（phase 闸）",
-   "line": 474,
-   "description": "注册窗闸剥除：停机中/后 register 不再返回 Err(RegisterError::Closed)，组件被静默吞掉（fail-visible 断，组件永不执行）",
-   "mutation_type": "gate-elision（判定恒假）",
-   "old": "        if !matches!(g.phase, Phase::Open) {\n            return Err(RegisterError::Closed);\n        }",
-   "new": "        if false {\n            return Err(RegisterError::Closed);\n        }",
-   "anchor_check": "`if !matches!(g.phase, Phase::Open) {` 全文件恰 1 处（shutdown() 的 Phase::Open 分支走 `Phase::Open => {}` 不同文本）",
-   "expected": "killed",
-   "killers": [
-    "shutdown::register_after_shutdown_is_rejected",
-    "shutdown::register_during_shutdown_is_rejected"
-   ],
-   "direct": "cargo +1.96.0 test -p udf-skeleton-infra --test shutdown register_after_shutdown_is_rejected"
-  },
-  {
-   "id": "M-shutdown-02",
-   "group": "shutdown",
-   "file": "skeleton-infra/src/shutdown.rs",
-   "symbol": "WatchdogPermit::acquire（容量闸）",
-   "line": 161,
-   "description": "容量闸等值翻转：live==cap 时再放行一个 watchdog（硬上界被超收 1，with_max_watchdogs 契约在等值点失守）",
-   "mutation_type": "comparison-flip（>=→>）",
-   "old": "            if g.live >= cap {",
-   "new": "            if g.live > cap {",
-   "anchor_check": "全文件恰 1 处（单行全文唯一）",
-   "expected": "killed",
-   "killers": [
-    "shutdown_watchdog_bound::watchdog_cap_rejects_component_when_capacity_exhausted"
-   ],
-   "direct": "cargo +1.96.0 test -p udf-skeleton-infra --test shutdown_watchdog_bound watchdog_cap_rejects_component_when_capacity_exhausted",
-   "note": "杀手三重红：第三组件必须 Failed(watchdog capacity exhausted) / started==2 / live==2"
-  },
-  {
-   "id": "M-shutdown-03",
-   "group": "shutdown",
-   "file": "skeleton-infra/src/shutdown.rs",
-   "symbol": "await_watchdog（Disconnected join-Ok 臂）",
-   "line": 335,
-   "description": "谎报停机：watchdog 未上报即干净退出的不可达路径改报 Stopped（「禁谎报 Stopped」装甲失效，组件实际未跑停机闭包）",
-   "mutation_type": "payload-forgery（Failed→Stopped）",
-   "old": "            Ok(()) => OutcomeKind::Failed {\n                reason: \"watchdog 线程未上报即干净退出（不可达路径，如实上报）\".into(),\n            },",
-   "new": "            Ok(()) => OutcomeKind::Stopped,",
-   "anchor_check": "全文件恰 1 处（该字符串字面量全文唯一）",
-   "expected": "killed",
-   "killers": [
-    "shutdown::tests::await_watchdog_disconnected_join_ok_reports_honest_failure"
-   ],
-   "direct": "cargo +1.96.0 test -p udf-skeleton-infra --lib await_watchdog_disconnected_join_ok_reports_honest_failure",
-   "note": "杀手为 lib 单元测试（四分支钉死，shutdown.rs:688）；组 args 已含 --lib"
-  },
-  {
-   "id": "M-shutdown-04",
-   "group": "shutdown",
-   "file": "skeleton-infra/src/shutdown.rs",
-   "symbol": "shutdown（终态报告提交）",
-   "line": 582,
-   "description": "报告提交空转：phase→Done 照常但 report 槽恒 None——二次叫/并发叫在 Done 分支 expect panic（共享 canonical 报告契约断裂，确定性红非挂死）",
-   "mutation_type": "payload-forgery（Some→None）",
-   "old": "        g.report = Some(report.clone());",
-   "new": "        g.report = None;",
-   "anchor_check": "全文件恰 1 处（单行全文唯一）",
-   "expected": "killed",
-   "killers": [
-    "shutdown::second_shutdown_returns_first_report",
-    "shutdown::concurrent_shutdown_waits_for_first_and_shares_report"
-   ],
-   "direct": "cargo +1.96.0 test -p udf-skeleton-infra --test shutdown second_shutdown_returns_first_report",
-   "note": "首叫返回本地 `report` 不受影响；红相来自 Done 分支 `.expect(\"phase=Done 时首叫报告必已就位…\")`——panic 而非 HANG，900s timeout 内确定性收口"
-  }
- ]
+  "mutants": [
+    {
+      "id": "M-journal-01",
+      "group": "journal",
+      "wave2_id": "J1",
+      "file": "skeleton-infra/src/journal.rs",
+      "symbol": "JsonlJournal::open_with_limit（恢复事务尾部段）",
+      "line": 100,
+      "description": "sync 屏障失败仍发布可写账本（fail-open）",
+      "mutation_type": "error-swallow（map_err(?)→let _）",
+      "old": "    fault::check(\"truncate-sync\")?;\n    file.sync_all()",
+      "new": "    fault::check(\"truncate-sync\")?;\n    let _ = file.sync_all();\n    Ok(())",
+      "expected": "killed",
+      "killers": [
+        "journal::tests::j246_sync_after_truncate_failure_never_returns_writable_journal"
+      ],
+      "note_anchor_updated": "2026-12-14 f832cf1 重构后新形状（吞错变异移入 truncate_and_sync）；杀手=truncate_and_sync_propagates_sync_all_error"
+    },
+    {
+      "id": "M-journal-02",
+      "group": "journal",
+      "wave2_id": "J2",
+      "file": "skeleton-infra/src/journal.rs",
+      "symbol": "JsonlJournal::open_with_limit（残尾截断条件）",
+      "line": 618,
+      "description": "残尾截断条件翻转（永不截断）",
+      "mutation_type": "comparison-flip（<→>）",
+      "old": "if complete_end < size {",
+      "new": "if complete_end > size {",
+      "expected": "killed",
+      "killers": [
+        "journal::tests::crash_residual_line_truncated_on_open",
+        "journal::tests::j246_repeated_recovery_cycles_are_idempotent",
+        "journal::tests::j246_sync_after_truncate_failure_never_returns_writable_journal",
+        "journal::tests::j246_truncate_fault_fails_open_and_leaves_file_untouched",
+        "journal::tests::j246_valid_json_without_final_newline_is_crash_residue"
+      ]
+    },
+    {
+      "id": "M-journal-03",
+      "group": "journal",
+      "wave2_id": "J3",
+      "file": "skeleton-infra/src/journal.rs",
+      "symbol": "JsonlJournal::open_with_limit（truncate-sync 屏障调用）",
+      "line": 625,
+      "description": "sync 屏障空转：保留 fault::check 注入点，sync_all 不再调用（#246 矩阵只钉失败传播、无屏障正例）",
+      "mutation_type": "call-elision（file.sync_all()→Ok(())）",
+      "old": "    fault::check(\"truncate-sync\")?;\n    file.sync_all()",
+      "new": "    fault::check(\"truncate-sync\")?;\n    let _ = &file;\n    Ok(())",
+      "expected": "killed",
+      "kill_patch": {
+        "pr": 265,
+        "patch": "docs/audit/mutation/patches/pr265.patch",
+        "patched_old": "    fault::check(\"truncate-sync\")?;\n    file.sync_all()",
+        "patched_new": "    fault::check(\"truncate-sync\")?;\n    let _ = &file;\n    Ok(())",
+        "expected_killer": "truncate_and_sync_calls_sync_all_after_set_len / recovery_truncate_positive_path_reaches_sync_barrier_once"
+      },
+      "killed_by": "PR#263/264/265 合并后 HEAD 既有测试（2026-12-14 cd 法冷构建复验：j03 ProbeFile 断言红/f03 deadline_snapshot left:1≠right:3 红/s02 等值点重建断言红）",
+      "note_anchor_updated": "2026-12-14 f832cf1（PR#265 RecoverySyncFile seam）重构后新形状；旧锚 and_then 形态命中 0 次（RunnerUp 实录）"
+    },
+    {
+      "id": "M-fx-01",
+      "group": "fx",
+      "wave2_id": "F1",
+      "file": "skeleton-infra/src/fx.rs",
+      "symbol": "DrainOwner::begin_drain（Open 臂停机序）",
+      "line": 1230,
+      "description": "关闸移出 watch 临界区：close 从 Open 臂移到 cancel_owned_source 之后（取消先于关闸可观测 = #249 旧缺陷序）",
+      "mutation_type": "order-swap（临界区内 close() 外移）",
+      "old": "            DrainState::Open => {\n                // 停机序①：闸关先于 Draining 发布可观测（同一 watch 临界区内\n                // 相邻两步；close 只碰 accepting 原子，无锁可重入、无死锁面）。\n                self.close();\n                *state = DrainState::Draining;\n                true\n            }\n            _ => false,\n        });\n        if won {\n            // 停机序②：停机首转的唯一赢家一次性取消内部源（issue#119）。协作取消通知\n            // 与随后的 abort_all **同批**下发，不给「协作任务先反应」的宽限期。\n            self.cancel_owned_source();",
+      "new": "            DrainState::Open => {\n                *state = DrainState::Draining;\n                true\n            }\n            _ => false,\n        });\n        if won {\n            self.cancel_owned_source();\n            self.close();",
+      "expected": "killed",
+      "killers": [
+        "fx_close_order::cancellation_notification_implies_gate_closed"
+      ]
+    },
+    {
+      "id": "M-fx-02",
+      "group": "fx",
+      "wave2_id": "F2",
+      "file": "skeleton-infra/src/fx.rs",
+      "symbol": "DrainOwner::publish（发布载荷）",
+      "line": 720,
+      "description": "发布载荷伪造为默认报告（等待者/晚到者拿空报告 = 审计 F3 回归）",
+      "mutation_type": "payload-forgery（report.clone()→default()）",
+      "old": ".send_replace(DrainState::Settled(report.clone()));",
+      "new": ".send_replace(DrainState::Settled(ShutdownReport::default()));",
+      "expected": "killed",
+      "killers": [
+        "fx_cancel_and_shutdown_owner::overlapping_waiter_shares_canonical_report",
+        "fx_cancel_and_shutdown_owner::dropping_drain_owner_wakes_all_waiters_with_interrupted_outcome",
+        "fx_cancel_and_shutdown_owner::timed_out_owner_publishes_deadline_report_to_waiters"
+      ]
+    },
+    {
+      "id": "M-fx-03",
+      "group": "fx",
+      "wave2_id": "F3",
+      "file": "skeleton-infra/src/fx.rs",
+      "symbol": "DrainOwner::settle_deadline（截止计数时机）",
+      "line": 703,
+      "description": "timed_out = set.len() 从收割前移到收割后（「已终局未收割」桶并入 still_running，五桶语义破坏）",
+      "mutation_type": "statement-reorder（快照后移）",
+      "old": "        self.report.timed_out = self.set.len();\n        while let Some(outcome) = self.set.try_join_next() {\n            self.report.record(outcome);\n        }\n        self.report.still_running = self.set.len();",
+      "new": "        while let Some(outcome) = self.set.try_join_next() {\n            self.report.record(outcome);\n        }\n        self.report.timed_out = self.set.len();\n        self.report.still_running = self.set.len();",
+      "expected": "killed",
+      "timeout_s": 240,
+      "kill_patch": {
+        "pr": 264,
+        "patch": "docs/audit/mutation/patches/pr264.patch",
+        "test_args_override": [
+          "--lib",
+          "deadline_snapshot_counts_completed_unreaped_before_synchronous_reap",
+          "--",
+          "--nocapture",
+          "--test-threads=1"
+        ],
+        "expected_killer": "deadline_snapshot_counts_completed_unreaped_before_synchronous_reap（lib tests）",
+        "note": "kill 验证只跑杀手测试 + --nocapture：变异下断言必炸，panic 后不可让渡 spinner 会搁浅每测试 runtime 的 drop（进程挂死），nocapture 让断言消息即时落日志、240s 收口"
+      },
+      "killed_by": "PR#263/264/265 合并后 HEAD 既有测试（2026-12-14 cd 法冷构建复验：j03 ProbeFile 断言红/f03 deadline_snapshot left:1≠right:3 红/s02 等值点重建断言红）"
+    },
+    {
+      "id": "M-cache-01",
+      "group": "cache",
+      "wave2_id": "C1",
+      "file": "std-ext/src/cache.rs",
+      "symbol": "SyncLruCache::get（键 Hash 锁边界）",
+      "line": 1215,
+      "description": "键 Hash 移回锁内：hash_with_seed 从取锁前移到 lock_core 之后（#251 预哈希契约破坏）",
+      "mutation_type": "order-swap（hash 移入锁内）",
+      "old": "        let h64 = hash_with_seed(self.seed, k);\n        let mut g = self.lock_core();\n        let hit = g.get_mut_prehashed(h64, k).map(|v| v.clone());",
+      "new": "        let mut g = self.lock_core();\n        let h64 = hash_with_seed(self.seed, k);\n        let hit = g.get_mut_prehashed(h64, k).map(|v| v.clone());",
+      "expected": "killed",
+      "killers": [
+        "cache::lock_boundary_probe::lru_get_hashes_key_outside_core_mutex"
+      ]
+    },
+    {
+      "id": "M-scheduler-01",
+      "group": "scheduler",
+      "wave2_id": "C2",
+      "file": "std-ext/src/scheduler.rs",
+      "symbol": "reclaim_cancelled（墓碑扫描触发下界）",
+      "line": 898,
+      "description": "触发下界等值翻转：恰 16 次取消不触发扫描",
+      "mutation_type": "comparison-flip（<→<=）",
+      "old": "if snapshot.wrapping_sub(s.scanned_epoch) < TOMBSTONE_FLOOR as u64 {",
+      "new": "if snapshot.wrapping_sub(s.scanned_epoch) <= TOMBSTONE_FLOOR as u64 {",
+      "expected": "killed",
+      "killers": [
+        "scheduler::tests::cancellation_racing_compaction_scan_forces_next_scan"
+      ]
+    },
+    {
+      "id": "M-scheduler-02",
+      "group": "scheduler",
+      "wave2_id": "C3",
+      "file": "std-ext/src/scheduler.rs",
+      "symbol": "reclaim_cancelled（墓碑占比阈值等值点）",
+      "line": 911,
+      "description": "占比阈值等值翻转：墓碑×4==堆条目数时不重建（等值点从未被既有测试构造）",
+      "mutation_type": "comparison-flip（<→<=）",
+      "old": "if resident < TOMBSTONE_FLOOR || resident.saturating_mul(TOMBSTONE_RATIO) < total {",
+      "new": "if resident < TOMBSTONE_FLOOR || resident.saturating_mul(TOMBSTONE_RATIO) <= total {",
+      "expected": "killed",
+      "kill_patch": {
+        "pr": 263,
+        "patch": "docs/audit/mutation/patches/pr263.patch",
+        "expected_killer": "compaction_threshold_reclaims_when_ratio_is_exactly_four_to_one"
+      },
+      "killed_by": "PR#263/264/265 合并后 HEAD 既有测试（2026-12-14 cd 法冷构建复验：j03 ProbeFile 断言红/f03 deadline_snapshot left:1≠right:3 红/s02 等值点重建断言红）"
+    },
+    {
+      "id": "M-runtime-01",
+      "group": "runtime",
+      "file": "skeleton-infra/src/runtime.rs",
+      "symbol": "forward_effects::Effect::Emit 臂（回灌因果预留闸）",
+      "line": 3991,
+      "description": "回灌后代预算预留恒通过：撞预算的后代不再停放，全部涌入主队列（issue#105/#144 per-root 上界被击穿）",
+      "mutation_type": "reserve-bypass（判定恒假）",
+      "old": "                // 不计数。\n                if !parent.try_add_descendant(budget) {",
+      "new": "                // 不计数。\n                if false {",
+      "anchor_check": "`if !parent.try_add_descendant(budget) {` 全文件 2 处（1352 外部准入同款 / 3991 回灌转发）；加 3990 前置注释行（16 空格缩进，1350 处为不同文案 `不计数——停放/…`）后恰 1 处",
+      "expected": "killed",
+      "killers": [
+        "causal_budget::per_root_budget_parks_excess_and_reports_deferred",
+        "causal_budget::per_root_budget_counts_every_level_of_the_tree"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features runtime --test causal_budget per_root_budget_parks_excess_and_reports_deferred"
+    },
+    {
+      "id": "M-runtime-02",
+      "group": "runtime",
+      "file": "skeleton-infra/src/runtime.rs",
+      "symbol": "回灌深度预算止步块（feedback_exceeded 留痕）",
+      "line": 3545,
+      "description": "预算止步计数冻结：停放与续接照常，但 `feedback_budget_exceeded()` 恒 0（病理终点不可见，fail-visible 断）",
+      "mutation_type": "counter-freeze（fetch_add 1→0）",
+      "old": "            inner.feedback_exceeded.fetch_add(1, Ordering::SeqCst);",
+      "new": "            inner.feedback_exceeded.fetch_add(0, Ordering::SeqCst);",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "dispatch_outcome::deferred_is_not_reported_as_completed",
+        "close_report_contract::deferred_actions_are_a_separate_population_from_pending_effects"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features runtime --test dispatch_outcome deferred_is_not_reported_as_completed",
+      "note": "次杀手 close_report_contract 需 runtime+tokio 双 feature 面；组 face 用 runtime 时只跑主杀手"
+    },
+    {
+      "id": "M-runtime-03",
+      "group": "runtime",
+      "file": "skeleton-infra/src/runtime.rs",
+      "symbol": "per-drain 租约让出点（ADR-0011 §2.4）",
+      "line": 3490,
+      "description": "让出等值点后移一条：恰到界（work==budget）不交租约，多吞一条再让（FIFO 顺序不破坏，让出节奏漂移）",
+      "mutation_type": "comparison-flip（>=→>）",
+      "old": "                if budget > 0 && work >= budget && !queue.is_empty() {",
+      "new": "                if budget > 0 && work > budget && !queue.is_empty() {",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "causal_budget::yield_on_plain_thread_without_tokio_runtime",
+        "drain_handoff::sender_silent_state_returns_at_completion_under_yields"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features runtime --test causal_budget yield_on_plain_thread_without_tokio_runtime",
+      "note": "killer 依赖奇数深度不对称：W=3 断言恰 3 次让出（翻转后 2 次）、W=2/7 条断言恰 3 次（翻转后 2 次）；`drain_budget_yields_and_continues_in_fifo_order`（W=4/10 子代，偶对称）对该翻转**盲**，勿选为主杀手"
+    },
+    {
+      "id": "M-fx-04",
+      "group": "fx",
+      "file": "skeleton-infra/src/fx.rs",
+      "symbol": "FxScope::reserve_slot（tracked 轴上界）",
+      "line": 1075,
+      "description": "保留轴等值翻转：tracked==max 时不再拒发，超收 1 条（typed TrackedFull 契约在等值点失守）",
+      "mutation_type": "comparison-flip（>=→>）",
+      "old": "        if caps.tracked >= max_tracked {",
+      "new": "        if caps.tracked > max_tracked {",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "fx_resource_axes::never_reaped_entries_are_observable_and_tracked_bound_rejects"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features tokio --test fx_resource_axes never_reaped_entries_are_observable_and_tracked_bound_rejects"
+    },
+    {
+      "id": "M-fx-05",
+      "group": "fx",
+      "file": "skeleton-infra/src/fx.rs",
+      "symbol": "FxScope::reserve_slot（pending 轴上界）",
+      "line": 1087,
+      "description": "等待轴等值翻转：waiting==max_pending 时不再拒发，多收 1 条等待档（typed PendingFull 契约在等值点失守）",
+      "mutation_type": "comparison-flip（>=→>）",
+      "old": "                    if caps.waiting >= max_pending {",
+      "new": "                    if caps.waiting > max_pending {",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "fx_resource_axes::pending_overflow_is_typed_rejection"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features tokio --test fx_resource_axes pending_overflow_is_typed_rejection"
+    },
+    {
+      "id": "M-fx-06",
+      "group": "fx",
+      "file": "skeleton-infra/src/fx.rs",
+      "symbol": "SlotGuard::promote（等待档→持有档迁移）",
+      "line": 600,
+      "description": "迁移漏 waiting 回卷：拿到许可后 `active` 照加但 `waiting` 不减（账本双计数失配，终态 waiting 永不归零）",
+      "mutation_type": "DRY-pair-drop（回卷腿剥除）",
+      "old": "        caps.waiting -= 1;\n        caps.active += 1;\n        self.holds_slot = true;",
+      "new": "        caps.active += 1;\n        self.holds_slot = true;",
+      "anchor_check": "`caps.waiting -= 1;` 另一处（629 `SlotGuard::drop` else 臂）无 `active += 1` + `holds_slot` 后缀 → 3 行组合恰 1 处",
+      "expected": "killed",
+      "killers": [
+        "fx_resource_axes::pending_overflow_is_typed_rejection"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features tokio --test fx_resource_axes pending_overflow_is_typed_rejection",
+      "note": "同测尾部 `assert_eq!(scope.counts().waiting, 0)`（release 后）确定性红"
+    },
+    {
+      "id": "M-journal-04",
+      "group": "journal",
+      "file": "skeleton-infra/src/journal.rs",
+      "symbol": "tagged_line（BoundedSink 帧开销预留）",
+      "line": 946,
+      "description": "记录上限松 9 字节：帧开销（`{\"t\":\"a\",` + `}` + `\\n`）不再从 cap 预扣，超限行落盘（16 MiB 上界含换行的契约失守）",
+      "mutation_type": "bound-loosen（预留剥除）",
+      "old": "        cap: limit.saturating_sub(prefix.len() + 1),",
+      "new": "        cap: limit,",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "journal_hardening::record_limit_boundary_write_and_read",
+        "journal_recovery::jr246_limit_arithmetic_boundaries"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features journal --test journal_hardening record_limit_boundary_write_and_read"
+    },
+    {
+      "id": "M-journal-05",
+      "group": "journal",
+      "file": "skeleton-infra/src/journal.rs",
+      "symbol": "tagged_line（顶层保留键 \"t\" 探测）",
+      "line": 967,
+      "description": "保留键探测反转：携带顶层 \"t\" 的载荷被放行 → 平铺成重复键 → serde_json 后键覆盖 → replay 把该行当未知 tag 静默跳过（真相源丢史）",
+      "mutation_type": "comparison-flip（is_some→is_none）",
+      "old": "    if probe.get(\"t\").is_some() {",
+      "new": "    if probe.get(\"t\").is_none() {",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "journal::tests::reserved_top_level_t_key_rejected_fail_closed"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features journal --lib reserved_top_level_t_key_rejected_fail_closed",
+      "note": "杀手为 lib 单元测试（journal.rs:1739）；组 args 已含 --lib"
+    },
+    {
+      "id": "M-journal-06",
+      "group": "journal",
+      "file": "skeleton-infra/src/journal.rs",
+      "symbol": "append_action（毒锁拒绝闸）",
+      "line": 994,
+      "description": "poison 态放行写入：写失败毒化后 append 不再拒绝，后续记录继续落盘（#106③ fail-closed 契约失守，账本半健康态不可见）",
+      "mutation_type": "gate-elision（检查剥除）",
+      "old": "        self.reject_if_poisoned()?;\n        // 有界序列化先于任何字节落盘（#217 R2）：超限=Err 且 writer/文件保持不变。\n        let line = tagged_line(\"a\", action, self.max_record_bytes)?;",
+      "new": "        // 有界序列化先于任何字节落盘（#217 R2）：超限=Err 且 writer/文件保持不变。\n        let line = tagged_line(\"a\", action, self.max_record_bytes)?;",
+      "anchor_check": "`self.reject_if_poisoned()?;` 共 3 处（686 flush / 994 append / 1093 snapshot）；带 #217 注释行 + `tagged_line(\"a\"` 后缀的组合恰 1 处",
+      "expected": "killed",
+      "killers": [
+        "journal::tests::append_write_failure_poisons_writer_until_reopen"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features journal --lib append_write_failure_poisons_writer_until_reopen"
+    },
+    {
+      "id": "M-journal-07",
+      "group": "journal",
+      "file": "skeleton-infra/src/journal.rs",
+      "symbol": "append_action（snapshot_every 自动 flush 闸）",
+      "line": 1004,
+      "description": "自动 flush 空转：到节拍不再 flush，BufWriter 64 KiB 缓冲滞留——进程崩溃窗内已 append 记录丢失（重开不可见）",
+      "mutation_type": "gate-elision（判定恒假）",
+      "old": "            if self.append_count.is_multiple_of(n) {",
+      "new": "            if false {",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "journal::tests::with_snapshot_every_auto_flushes"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features journal --lib with_snapshot_every_auto_flushes",
+      "note": "杀手用第二句柄重开断言可见性（journal.rs:1676），不依赖 drop 兜底 flush"
+    },
+    {
+      "id": "M-pool-01",
+      "group": "pool",
+      "file": "skeleton-infra/src/pool.rs",
+      "symbol": "submit（拒绝计数留痕）",
+      "line": 1347,
+      "description": "拒绝计数冻结：shutdown/饱和拒发照常退还任务，但 `metrics().rejected` 恒 0（策略触发不可见）",
+      "mutation_type": "counter-freeze（+= 1→+= 0）",
+      "old": "                g.rejected += 1;",
+      "new": "                g.rejected += 0;",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "thread_pool::abort_policy_hands_task_back",
+        "thread_pool::execute_after_shutdown_is_rejected"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features pool --test thread_pool abort_policy_hands_task_back"
+    },
+    {
+      "id": "M-pool-02",
+      "group": "pool",
+      "file": "skeleton-infra/src/pool.rs",
+      "symbol": "ReservationGuard::rollback（SpawnGate panic 双守卫）",
+      "line": 1188,
+      "description": "回滚漏 workers 腿：Gate panic 回滚时 reservations 照退但 workers 留幻影（join 等「存活计数归零」的入口不变量被破坏）",
+      "mutation_type": "DRY-pair-drop（双守卫腿剥除）",
+      "old": "        g.workers = g.workers.saturating_sub(1);\n        g.reservations = g.reservations.saturating_sub(1);",
+      "new": "        g.reservations = g.reservations.saturating_sub(1);",
+      "anchor_check": "`g.workers = g.workers.saturating_sub(1);` 共 2 处（1188 回滚 / 1769 resize 路径）；`g.reservations = …saturating_sub(1)` 全文件仅 1189 一处 → 2 行组合恰 1 处",
+      "expected": "killed",
+      "killers": [
+        "thread_pool::resize_partial_spawn_failure_keeps_pool_valid"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features pool --test thread_pool resize_partial_spawn_failure_keeps_pool_valid",
+      "note": "杀手断言 `m.workers == 1 \"计数 = 实际存活 worker（幻影已回滚）\"`（确定性）；镜像变异（漏 reservations 腿）被现测盲区覆盖，登记为已知非目标"
+    },
+    {
+      "id": "M-pool-03",
+      "group": "pool",
+      "file": "skeleton-infra/src/pool.rs",
+      "symbol": "PoolHandle::replace_oldest（DiscardOldest 弃队头分账）",
+      "line": 920,
+      "description": "已接收任务弃件计数冻结：队头照弃、新任务照入，但 `metrics().discarded` 恒 0（与 rejected 的分账口径失守）",
+      "mutation_type": "counter-freeze（+= 1→+= 0）",
+      "old": "            g.discarded += 1;",
+      "new": "            g.discarded += 0;",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "pool_reject_shutdown::discard_oldest_still_swaps_head_when_queue_is_full_before_shutdown"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features pool --test pool_reject_shutdown discard_oldest_still_swaps_head_when_queue_is_full_before_shutdown"
+    },
+    {
+      "id": "M-objpool-01",
+      "group": "objpool",
+      "file": "skeleton-infra/src/objpool.rs",
+      "symbol": "pop_or_build 路径①②（复用件 reset 验收）",
+      "line": 960,
+      "description": "复用验收缓存化：OnAcquire 相位取出复用件时跳过 reset 钩子（按「已验收」缓存处理）——脏/异形对象直投下一借出方（池毒化，红线 2）",
+      "mutation_type": "acceptance-skip（判定恒假）",
+      "old": "            if self.phase == ResetPhase::OnAcquire {",
+      "new": "            if false {",
+      "anchor_check": "该代码行全文件恰 1 处（另两处 `ResetPhase::OnAcquire` 为 28/921 行 doc 注释反引号引用，文本不同）",
+      "expected": "killed",
+      "killers": [
+        "object_pool::reset_on_acquire_restores_fields_keeps_hot_state",
+        "object_pool::zeroing_reset_erases_payload_across_borrows",
+        "object_pool::reset_on_acquire_panic_propagates_and_pool_stays_consistent"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features pool --test object_pool reset_on_acquire_restores_fields_keeps_hot_state"
+    },
+    {
+      "id": "M-objpool-02",
+      "group": "objpool",
+      "file": "skeleton-infra/src/objpool.rs",
+      "symbol": "pop_idle（借出双计数同临界区配对）",
+      "line": 1401,
+      "description": "DRY 归并漏配对：借出记账对（borrowed+reused 同一锁内成对）丢 reused 腿——`reused` 读数恒 0，「= idle 槽移出次数」分账契约失守",
+      "mutation_type": "DRY-pair-drop（配对腿冻结）",
+      "old": "                shard.borrowed += 1;\n                shard.reused += 1;",
+      "new": "                shard.borrowed += 1;\n                shard.reused += 0;",
+      "anchor_check": "`shard.borrowed += 1;` 共 2 处（1400 pop_idle / 1523 归还路径），但 1523 无 `shard.reused += 1` 相邻行 → 2 行组合恰 1 处",
+      "expected": "killed",
+      "killers": [
+        "object_pool::reset_on_return_restores_fields_keeps_hot_state",
+        "object_pool::cross_shard_reuse_is_counted_without_new_construction"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features pool --test object_pool cross_shard_reuse_is_counted_without_new_construction"
+    },
+    {
+      "id": "M-shutdown-01",
+      "group": "shutdown",
+      "file": "skeleton-infra/src/shutdown.rs",
+      "symbol": "register_inner（phase 闸）",
+      "line": 474,
+      "description": "注册窗闸剥除：停机中/后 register 不再返回 Err(RegisterError::Closed)，组件被静默吞掉（fail-visible 断，组件永不执行）",
+      "mutation_type": "gate-elision（判定恒假）",
+      "old": "        if !matches!(g.phase, Phase::Open) {\n            return Err(RegisterError::Closed);\n        }",
+      "new": "        if false {\n            return Err(RegisterError::Closed);\n        }",
+      "anchor_check": "`if !matches!(g.phase, Phase::Open) {` 全文件恰 1 处（shutdown() 的 Phase::Open 分支走 `Phase::Open => {}` 不同文本）",
+      "expected": "killed",
+      "killers": [
+        "shutdown::register_after_shutdown_is_rejected",
+        "shutdown::register_during_shutdown_is_rejected"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --test shutdown register_after_shutdown_is_rejected"
+    },
+    {
+      "id": "M-shutdown-02",
+      "group": "shutdown",
+      "file": "skeleton-infra/src/shutdown.rs",
+      "symbol": "WatchdogPermit::acquire（容量闸）",
+      "line": 161,
+      "description": "容量闸等值翻转：live==cap 时再放行一个 watchdog（硬上界被超收 1，with_max_watchdogs 契约在等值点失守）",
+      "mutation_type": "comparison-flip（>=→>）",
+      "old": "            if g.live >= cap {",
+      "new": "            if g.live > cap {",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "shutdown_watchdog_bound::watchdog_cap_rejects_component_when_capacity_exhausted"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --test shutdown_watchdog_bound watchdog_cap_rejects_component_when_capacity_exhausted",
+      "note": "杀手三重红：第三组件必须 Failed(watchdog capacity exhausted) / started==2 / live==2"
+    },
+    {
+      "id": "M-shutdown-03",
+      "group": "shutdown",
+      "file": "skeleton-infra/src/shutdown.rs",
+      "symbol": "await_watchdog（Disconnected join-Ok 臂）",
+      "line": 335,
+      "description": "谎报停机：watchdog 未上报即干净退出的不可达路径改报 Stopped（「禁谎报 Stopped」装甲失效，组件实际未跑停机闭包）",
+      "mutation_type": "payload-forgery（Failed→Stopped）",
+      "old": "            Ok(()) => OutcomeKind::Failed {\n                reason: \"watchdog 线程未上报即干净退出（不可达路径，如实上报）\".into(),\n            },",
+      "new": "            Ok(()) => OutcomeKind::Stopped,",
+      "anchor_check": "全文件恰 1 处（该字符串字面量全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "shutdown::tests::await_watchdog_disconnected_join_ok_reports_honest_failure"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --lib await_watchdog_disconnected_join_ok_reports_honest_failure",
+      "note": "杀手为 lib 单元测试（四分支钉死，shutdown.rs:688）；组 args 已含 --lib"
+    },
+    {
+      "id": "M-shutdown-04",
+      "group": "shutdown",
+      "file": "skeleton-infra/src/shutdown.rs",
+      "symbol": "shutdown（终态报告提交）",
+      "line": 582,
+      "description": "报告提交空转：phase→Done 照常但 report 槽恒 None——二次叫/并发叫在 Done 分支 expect panic（共享 canonical 报告契约断裂，确定性红非挂死）",
+      "mutation_type": "payload-forgery（Some→None）",
+      "old": "        g.report = Some(report.clone());",
+      "new": "        g.report = None;",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "shutdown::second_shutdown_returns_first_report",
+        "shutdown::concurrent_shutdown_waits_for_first_and_shares_report"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --test shutdown second_shutdown_returns_first_report",
+      "note": "首叫返回本地 `report` 不受影响；红相来自 Done 分支 `.expect(\"phase=Done 时首叫报告必已就位…\")`——panic 而非 HANG，900s timeout 内确定性收口"
+    },
+    {
+      "id": "M-skel-ns-01",
+      "group": "skel-ns",
+      "file": "skeleton/src/lib.rs",
+      "symbol": "validate_effect_namespaces（Overlap 相交判定）",
+      "line": 378,
+      "description": "区间相交判定恒不触发：重叠声明全部放行 → combine 装配期校验失效（issue#163 撞 id 失败类重新可表达）",
+      "mutation_type": "gate-elision（判定恒假）",
+      "old": "            if a.lo <= b.hi && b.lo <= a.hi {",
+      "new": "            if false {",
+      "anchor_check": "全文件恰 1 处（单行全文唯一，预检 2026-12-14 @1d68f03a2f34）",
+      "expected": "killed",
+      "killers": [
+        "effect_namespace::overlapping_ranges_rejected",
+        "effect_namespace::display_text_is_actionable"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features compose --test effect_namespace overlapping_ranges_rejected",
+      "note": "杀手为 infra compose 面（effect_namespace.rs 头部 #![cfg(feature=\"compose\")]）；组 face 用 --features compose --test effect_namespace，与组配置表一致"
+    },
+    {
+      "id": "M-skel-ns-02",
+      "group": "skel-ns",
+      "file": "skeleton/src/lib.rs",
+      "symbol": "validate_effect_namespaces（Inverted 倒置判定）",
+      "line": 368,
+      "description": "lo>hi 倒置声明不再拒绝：畸形区间静默入表，typed Inverted 词表失守",
+      "mutation_type": "gate-elision（判定恒假）",
+      "old": "        if a.lo > a.hi {",
+      "new": "        if false {",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "effect_namespace::inverted_range_rejected"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features compose --test effect_namespace inverted_range_rejected"
+    },
+    {
+      "id": "M-skel-sub-01",
+      "group": "skel-sub",
+      "file": "skeleton/src/lib.rs",
+      "symbol": "Subscription::drop（teardown panic contain）",
+      "line": 1145,
+      "description": "Drop 面 catch_unwind 剥除：注销回调 panic 从析构逃逸（unwind 期 = 进程 abort 面），best-effort Drop 契约失守",
+      "mutation_type": "containment-elision（catch_unwind 剥除）",
+      "old": "        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(unsubscribe)).is_err() {\n            record_subscription_teardown_panic();\n        }",
+      "new": "        unsubscribe();",
+      "anchor_check": "3 行组合恰 1 处（Drop 体；显式 unsubscribe 路径文本不同）",
+      "expected": "killed",
+      "killers": [
+        "subscription_teardown::drop_contains_callback_panic_and_records_it_once",
+        "subscription_teardown::drop_callback_panic_does_not_replace_existing_unwind"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton --test subscription_teardown drop_contains_callback_panic_and_records_it_once"
+    },
+    {
+      "id": "M-skel-sub-02",
+      "group": "skel-sub",
+      "file": "skeleton/src/lib.rs",
+      "symbol": "Subscription::unsubscribe（显式注销 panic 载荷回传）",
+      "line": 1134,
+      "description": "显式注销改吞载荷：catch_unwind 返回值恒 Ok——原始 panic payload 丢失，「Err(原始载荷) 原样上交」契约失守",
+      "mutation_type": "payload-forgery（Err→恒 Ok）",
+      "old": "        std::panic::catch_unwind(std::panic::AssertUnwindSafe(unsubscribe))",
+      "new": "        Ok(())",
+      "anchor_check": "恰 1 处（8 空格行首锚定显式 unsubscribe 体；Drop 体同形行有 `if …is_err()` 前后缀不命中）",
+      "expected": "killed",
+      "killers": [
+        "subscription_teardown::explicit_unsubscribe_returns_original_panic_payload"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton --test subscription_teardown explicit_unsubscribe_returns_original_panic_payload"
+    },
+    {
+      "id": "M-skel-sink-01",
+      "group": "skel-sink",
+      "file": "skeleton/src/sink.rs",
+      "symbol": "SinkLease::upto（宽度预算钳制，issue#250）",
+      "line": 124,
+      "description": "钳制剥除：子租约借走父 sink 全部剩余额度而非 min(r, cap)——D-250-1 宽度相关峰值（单分支吃光暂存预算）复现",
+      "mutation_type": "clamp-drop（min 剥除）",
+      "old": "            .map(|r| sink.reserve_staging(r.min(cap)))",
+      "new": "            .map(|r| sink.reserve_staging(r))",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "sink_lease_upto::upto_clamps_to_parent_remaining_and_returns_on_drop",
+        "sink_lease_upto::upto_takes_less_than_remaining_and_keeps_parent_headroom"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton --test sink_lease_upto upto_clamps_to_parent_remaining_and_returns_on_drop"
+    },
+    {
+      "id": "M-skel-sink-02",
+      "group": "skel-sink",
+      "file": "skeleton/src/sink.rs",
+      "symbol": "SinkLease::drop（RAII 剩余 credits 归还）",
+      "line": 181,
+      "description": "RAII 归还剥除：panic 展开/提前丢弃时剩余 credits 不归还——父 sink 永久缩小（宽度预算泄漏）",
+      "mutation_type": "RAII-elision（归还腿剥除）",
+      "old": "        if let Some(reserved) = self.reserved.take() {\n            self.sink.release_staging(reserved);\n        }",
+      "new": "        self.reserved = None;",
+      "anchor_check": "3 行组合恰 1 处（release_unused/release_one 的 release_staging 调用参数不同、无 take() 形）",
+      "expected": "killed",
+      "killers": [
+        "sink_lease_upto::upto_clamps_to_parent_remaining_and_returns_on_drop",
+        "sink_lease_upto::upto_on_unlimited_parent_borrows_cap_without_accounting"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton --test sink_lease_upto upto_clamps_to_parent_remaining_and_returns_on_drop",
+      "note": "杀手名含 returns_on_drop：断言恰钉在 Drop 归还腿上"
+    },
+    {
+      "id": "M-skel-clock-01",
+      "group": "skel-clock",
+      "file": "skeleton/src/clock.rs",
+      "symbol": "MockClock::advance（虚拟时间推进）",
+      "line": 155,
+      "description": "推进空转：delta 记零——advance 后时间线冻结，确定性测试假设（「推进即前进」）全面失守",
+      "mutation_type": "delta-freeze（加数恒零）",
+      "old": "            .checked_add(delta)",
+      "new": "            .checked_add(Duration::ZERO)",
+      "anchor_check": "全文件恰 1 处（now_instant/now_system 的 checked_add 参数不同）",
+      "expected": "killed",
+      "killers": [
+        "clock::tests::mock_unix_offset_tracks_cumulative_advances",
+        "clock::tests::mock_advance_moves_instant_face_exactly"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton --lib mock_unix_offset_tracks_cumulative_advances",
+      "note": "杀手为 lib 内联测（clock.rs:204+）；MockClock doctest 同红"
+    },
+    {
+      "id": "M-skel-clock-02",
+      "group": "skel-clock",
+      "file": "skeleton/src/clock.rs",
+      "symbol": "MockClock::now_system（挂钟面 = EPOCH+offset）",
+      "line": 187,
+      "description": "挂钟面锚死 EPOCH：offset 不参战——now_system 恒 UNIX_EPOCH，双口分流的面语义失真（挂钟展示面退化为常量）",
+      "mutation_type": "offset-drop（读数腿剥除）",
+      "old": "            .checked_add(self.lock().offset)",
+      "new": "            .checked_add(Duration::ZERO)",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "clock::tests::mock_advance_moves_system_face_from_epoch"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton --lib mock_advance_moves_system_face_from_epoch"
+    },
+    {
+      "id": "M-skel-config-01",
+      "group": "skel-config",
+      "file": "skeleton/src/config.rs",
+      "symbol": "StdEnv::get（NotUnicode fail-visible）",
+      "line": 129,
+      "description": "非 Unicode 值改 lossy 放行：NotUnicode≠Missing 的 fail-visible 词表失守（静默 U+FFFD 替换损坏路径/密钥，armor 红线）",
+      "mutation_type": "fail-open（拒绝改静默替换）",
+      "old": "            Some(value) => value.into_string().map_err(EnvError::NotUnicode),",
+      "new": "            Some(value) => Ok(value.to_string_lossy().into_owned()),",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "config::tests::stdenv_non_unicode_is_not_missing"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton --lib stdenv_non_unicode_is_not_missing",
+      "note": "杀手为平台双臂同名测（config.rs:370/:392 两 cfg 臂）；本机 Windows 跑 windows 臂，权威面=CI 三平台矩阵"
+    },
+    {
+      "id": "M-skel-config-02",
+      "group": "skel-config",
+      "file": "skeleton/src/config.rs",
+      "symbol": "MockEnv::get（字节精确查找）",
+      "line": 186,
+      "description": "键查找改大小写折叠：字节精确语义（恒区分大小写，镜像 Unix）失守——Windows 环境大小写不归一的坑面装甲被反向破坏",
+      "mutation_type": "case-fold（精确改折叠）",
+      "old": "        self.vars.get(key).cloned().ok_or(EnvError::Missing)",
+      "new": "        self.vars.get(&key.to_lowercase()).cloned().ok_or(EnvError::Missing)",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "config::tests::mock_env_is_byte_exact_case_sensitive"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton --lib mock_env_is_byte_exact_case_sensitive"
+    },
+    {
+      "id": "M-skel-fields-01",
+      "group": "skel-fields",
+      "file": "skeleton/src/fields.rs",
+      "symbol": "FieldBag::insert（同名覆盖命中判定）",
+      "line": 230,
+      "description": "命中判定反转：同名插入改写首个「不同名」槽——last-wins 覆盖语义与恒无重名不变量同时失守",
+      "mutation_type": "predicate-flip（==→!=）",
+      "old": "        if let Some(slot) = entries.iter_mut().find(|(existing, _)| *existing == name) {",
+      "new": "        if let Some(slot) = entries.iter_mut().find(|(existing, _)| *existing != name) {",
+      "anchor_check": "恰 1 处（get 的 find 为共享借用形、文本不同；iter_mut + 8 空格前缀唯一）",
+      "expected": "killed",
+      "killers": [
+        "fields::same_name_overwrites_value_in_place",
+        "fields::merge_overwrites_existing_and_appends_new_in_other_order"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton --test fields same_name_overwrites_value_in_place"
+    },
+    {
+      "id": "M-skel-fields-02",
+      "group": "skel-fields",
+      "file": "skeleton/src/fields.rs",
+      "symbol": "FieldBag::get（按名读侧命中判定）",
+      "line": 255,
+      "description": "读侧命中反转：get 返回首个「不同名」槽的值——观测读数张冠李戴（Obs 面失真）",
+      "mutation_type": "predicate-flip（==→!=）",
+      "old": "            .find(|(existing, _)| *existing == name)",
+      "new": "            .find(|(existing, _)| *existing != name)",
+      "anchor_check": "恰 1 处（12 空格行首 + 共享借用形；insert 的 iter_mut 行不命中）",
+      "expected": "killed",
+      "killers": [
+        "fields::get_hits_and_misses"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton --test fields get_hits_and_misses"
+    },
+    {
+      "id": "M-skel-lint-01",
+      "group": "skel-lint",
+      "file": "skeleton/src/lint.rs",
+      "symbol": "register_stage（注册序 = 执行序）",
+      "line": 408,
+      "description": "登记改头插：注册序反转——阶段表「注册序执行」契约失守（短路顺序/快照归属随之漂移）",
+      "mutation_type": "order-swap（push→insert(0)）",
+      "old": "    Arc::make_mut(stage_table_mut::<C>(slot)).push(stage);",
+      "new": "    Arc::make_mut(stage_table_mut::<C>(slot)).insert(0, stage);",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "lint::stages_run_in_registration_order",
+        "lint::first_error_short_circuits_and_keeps_prior_mutations"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton --test lint stages_run_in_registration_order"
+    },
+    {
+      "id": "M-skel-lint-02",
+      "group": "skel-lint",
+      "file": "skeleton/src/lint.rs",
+      "symbol": "post_process（首个 Err 短路）",
+      "line": 564,
+      "description": "短路剥除：Err 后继续跑后续阶段——「短路后 cfg 保留已发生改动、后续不跑」契约失守",
+      "mutation_type": "short-circuit-elision（return 剥除）",
+      "old": "        if let Err(mut err) = stage.run(cfg) {\n            err.stage.get_or_insert_with(|| stage.name());\n            return Err(err);\n        }",
+      "new": "        if let Err(mut err) = stage.run(cfg) {\n            err.stage.get_or_insert_with(|| stage.name());\n        }",
+      "anchor_check": "4 行组合恰 1 处（单点唯一）",
+      "expected": "survived",
+      "killers": [
+        "lint::first_error_short_circuits_and_keeps_prior_mutations"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton --test lint first_error_short_circuits_and_keeps_prior_mutations",
+      "note_verdict": "2026-12-14 --direct 实测 survived：登记杀手 stages_run_in_registration_order 注册互异阶段，get_or_insert→replace 变异对其无可观察差异（需重复名注册构造才判别）——转后续补测材料（同 #260 模式）"
+    },
+    {
+      "id": "M-skel-lint-03",
+      "group": "skel-lint",
+      "file": "skeleton/src/lint.rs",
+      "symbol": "post_process（stage 归属补填，get_or_insert 语义）",
+      "line": 565,
+      "description": "补填改强写：内层编排器已填好的归属被外层覆盖——「已带归属不覆盖」契约失守（外层替内层的错背锅）",
+      "mutation_type": "payload-forgery（get_or_insert_with→replace）",
+      "old": "            err.stage.get_or_insert_with(|| stage.name());",
+      "new": "            err.stage.replace(stage.name());",
+      "anchor_check": "全文件恰 1 处（单行全文唯一；与 M-skel-lint-02 锚嵌套，各自独立解压应用互不冲突）",
+      "expected": "killed",
+      "killers": [
+        "lint::nested_error_keeps_its_own_stage_attribution"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton --test lint nested_error_keeps_its_own_stage_attribution"
+    },
+    {
+      "id": "M-skel-pticket-01",
+      "group": "skel-pticket",
+      "file": "skeleton/src/pool.rs",
+      "symbol": "PoolAuditTicket::drop（关闭回调 panic contain）",
+      "line": 208,
+      "description": "Drop 面 catch_unwind 剥除：审计流关闭回调 panic 从析构逃逸（unwind 期 abort 面），best-effort Drop 契约失守",
+      "mutation_type": "containment-elision（catch_unwind 剥除）",
+      "old": "        if let Some(close) = self.close.take() {\n            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(close)).is_err() {\n                // Drop is best-effort and non-panicking, including during an existing\n                // unwind. The bounded counter is the authoritative failure signal.\n                record_pool_audit_ticket_drop_panic();\n            }\n        }",
+      "new": "        if let Some(close) = self.close.take() {\n            close();\n        }",
+      "anchor_check": "6 行组合恰 1 处（含 2 行注释字面量，全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "pool::pool_audit_ticket_drop_tests::drop_contains_callback_panic_and_records_it_once",
+        "pool::pool_audit_ticket_drop_tests::drop_callback_panic_does_not_replace_existing_unwind"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton --lib drop_contains_callback_panic_and_records_it_once",
+      "note": "杀手为 lib 内联测（pool.rs:330 pool_audit_ticket_drop_tests）"
+    },
+    {
+      "id": "M-skel-pticket-02",
+      "group": "skel-pticket",
+      "file": "skeleton/src/pool.rs",
+      "symbol": "PoolAuditTicket::drop（有界失败计数留痕）",
+      "line": 209,
+      "description": "失败计数冻结：contain 照常但计数器不增——「计数器是权威失败信号」读侧失明",
+      "mutation_type": "counter-freeze（计数调用剥除）",
+      "old": "            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(close)).is_err() {\n                // Drop is best-effort and non-panicking, including during an existing\n                // unwind. The bounded counter is the authoritative failure signal.\n                record_pool_audit_ticket_drop_panic();\n            }",
+      "new": "            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(close));",
+      "anchor_check": "5 行组合恰 1 处（单点唯一；与 M-skel-pticket-01 锚嵌套，各自独立解压应用互不冲突）",
+      "expected": "killed",
+      "killers": [
+        "pool::pool_audit_ticket_drop_tests::drop_contains_callback_panic_and_records_it_once"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton --lib drop_contains_callback_panic_and_records_it_once"
+    },
+    {
+      "id": "M-backoff-01",
+      "group": "backoff",
+      "file": "std-ext/src/backoff.rs",
+      "symbol": "backoff_delay（max 封顶）",
+      "line": 40,
+      "description": "封顶剥除：结果不再截到 max——延迟无界增长（退避上限契约失守）",
+      "mutation_type": "bound-drop（min 剥除）",
+      "old": "    base.saturating_mul(attempt).min(max)",
+      "new": "    base.saturating_mul(attempt)",
+      "anchor_check": "恰 1 处（整行唯一；M-backoff-02 的 old 为本行子串，两者独立解压应用互不冲突）",
+      "expected": "killed",
+      "killers": [
+        "backoff::tests::delay_saturates_at_max",
+        "backoff::tests::u32_max_attempt_saturates_without_panic"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --lib delay_saturates_at_max"
+    },
+    {
+      "id": "M-backoff-02",
+      "group": "backoff",
+      "file": "std-ext/src/backoff.rs",
+      "symbol": "backoff_delay（饱和乘法防溢出）",
+      "line": 40,
+      "description": "饱和改回绕：attempt=u32::MAX 时延迟回绕取模——「饱和不 panic 不回绕」契约失守（D-251-4 翻案面）",
+      "mutation_type": "arith-swap（saturating_mul→wrapping_mul）",
+      "old": "base.saturating_mul(attempt)",
+      "new": "base.wrapping_mul(attempt)",
+      "anchor_check": "恰 1 处（子串全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "backoff::tests::u32_max_attempt_saturates_without_panic",
+        "backoff::tests::delay_saturates_at_max"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --lib u32_max_attempt_saturates_without_panic"
+    },
+    {
+      "id": "M-cache-02",
+      "group": "cache",
+      "file": "std-ext/src/cache.rs",
+      "symbol": "LruCore::insert_new（容量淘汰闸）",
+      "line": 567,
+      "description": "淘汰闸剥除：满插不再逐 LRU 尾——缓存无界增长（容量契约=淘汰上界失守）",
+      "mutation_type": "gate-elision（判定恒假）",
+      "old": "        if self.live_count() >= self.cap {",
+      "new": "        if false {",
+      "anchor_check": "全文件恰 1 处（单行全文唯一；TtlCache 路径用 `len() >= capacity()` 不同形）",
+      "expected": "killed",
+      "killers": [
+        "cache::eviction_order_matches_recency_chain",
+        "cache::cap_zero_panics"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --test cache eviction_order_matches_recency_chain"
+    },
+    {
+      "id": "M-cache-03",
+      "group": "cache",
+      "file": "std-ext/src/cache.rs",
+      "symbol": "LruCore::overwrite_if_present（覆盖即 touch）",
+      "line": 548,
+      "description": "覆盖漏升新：值替换但不 move_to_front——覆盖不刷新 recency，LRU 序漂移（peek/get touch 语义的插入面半边失守）",
+      "mutation_type": "DRY-pair-drop（升新腿剥除）",
+      "old": "                let old = self.slots[idx as usize].value.replace(v);\n                self.move_to_front(idx);",
+      "new": "                let old = self.slots[idx as usize].value.replace(v);",
+      "anchor_check": "2 行组合恰 1 处（`value.replace(v)` 全文件唯此一处）",
+      "expected": "killed",
+      "killers": [
+        "cache::overwrite_bumps_and_updates_without_eviction",
+        "cache::eviction_order_matches_recency_chain"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --test cache overwrite_bumps_and_updates_without_eviction"
+    },
+    {
+      "id": "M-timefmt-01",
+      "group": "timefmt",
+      "file": "std-ext/src/clock.rs",
+      "symbol": "format_duration（全零短路 \"0s\"）",
+      "line": 44,
+      "description": "全零短路剥除：ZERO 输出走分量路径（空串）——「全零输出 0s」契约失守",
+      "mutation_type": "gate-elision（判定恒假）",
+      "old": "    if secs == 0 && nanos == 0 {",
+      "new": "    if false {",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "clock::tests::format_zero_is_zero_s"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --lib format_zero_is_zero_s"
+    },
+    {
+      "id": "M-timefmt-02",
+      "group": "timefmt",
+      "file": "std-ext/src/clock.rs",
+      "symbol": "push_unit（零分量省略）",
+      "line": 73,
+      "description": "零分量照发：humantime omit-zero 语义失守（\"2h 37m\" 变 \"0days 0h 2h 37m\" 形）",
+      "mutation_type": "omit-elision（判定恒假）",
+      "old": "    if value == 0 {",
+      "new": "    if false {",
+      "anchor_check": "该代码行全文件恰 1 处（push_unit 体内；`if value == 0` 无第二处）",
+      "expected": "killed",
+      "killers": [
+        "clock::tests::format_compound_omits_zero_components",
+        "clock::tests::format_subsecond_units"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --lib format_compound_omits_zero_components"
+    },
+    {
+      "id": "M-encode-01",
+      "group": "encode",
+      "file": "std-ext/src/encode.rs",
+      "symbol": "hex_encode（高低 nibble 装配）",
+      "line": 149,
+      "description": "nibble 装配反转：高低半字节互换——Base16 编码全错位（RFC 4648 §8 官方向量必炸）",
+      "mutation_type": "payload-forgery（hi<<4|lo→lo<<4|hi）",
+      "old": "        out.push(hi << 4 | lo);",
+      "new": "        out.push(lo << 4 | hi);",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "encode::tests::hex_encode_rfc4648_base16_vectors",
+        "encode::tests::hex_roundtrip"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --lib hex_encode_rfc4648_base16_vectors"
+    },
+    {
+      "id": "M-encode-02",
+      "group": "encode",
+      "file": "std-ext/src/encode.rs",
+      "symbol": "base64_decode（非规范尾位拒绝，RFC §3.5 拍板）",
+      "line": 384,
+      "description": "尾位验收剥除：尾字符未用位非零也放行——「静默丢失信息位」的宽容解码坑（base64 crate 0.23 默认拒绝语义失守）",
+      "mutation_type": "gate-elision（判定恒假）",
+      "old": "            if c1 & 0x0F != 0 {",
+      "new": "            if false {",
+      "anchor_check": "恰 1 处（2 尾组臂的 0x0F 掩码唯一；3 尾组臂为 0x03 掩码不同文本）",
+      "expected": "killed",
+      "killers": [
+        "encode::tests::base64_decode_rejects_non_canonical_tail"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --lib base64_decode_rejects_non_canonical_tail"
+    },
+    {
+      "id": "M-fsx-01",
+      "group": "fsx",
+      "file": "std-ext/src/fsx/atomic.rs",
+      "symbol": "atomic_write_named（rename 发布点）",
+      "line": 174,
+      "description": "发布空转：临时件写完不 rename——目标文件永不出现（崩溃安全原子写的「可见性」半边失守，tmp 残留由守卫清）",
+      "mutation_type": "gate-elision（发布调用剥除）",
+      "old": "    fs::rename(owned.path(), path)?;",
+      "new": "    let _ = owned.path();",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "fsx::atomic_write_creates_then_reads_back",
+        "fsx::atomic_write_overwrites_existing_and_empty"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --test fsx atomic_write_creates_then_reads_back"
+    },
+    {
+      "id": "M-fsx-02",
+      "group": "fsx",
+      "file": "std-ext/src/fsx.rs",
+      "symbol": "TempDir::drop（RAII 树清理）",
+      "line": 1049,
+      "description": "RAII 清理剥除：Drop 不再 rm_all——临时目录树残留（temp RAII 契约失守；显式 close 报错路径仍在，行为可鉴别）",
+      "mutation_type": "RAII-elision（清理腿剥除）",
+      "old": "        if let Err(failure) = rm_all(&self.path) {\n            // Drop is strictly best-effort: no host tracing subscriber, no\n            // infallible stderr macro, and no reporter panic may escape.\n            // Explicit close() remains the error-reporting path.\n            let (path, err) = (&self.path, &failure.err);\n            contain_drop_report(|| report_tempdir_cleanup_failure(path, err));\n        }",
+      "new": "        let _ = &self.path;",
+      "anchor_check": "7 行组合恰 1 处（含 3 行注释字面量，全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "fsx::temp_dir_drop_removes_tree"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --test fsx temp_dir_drop_removes_tree"
+    },
+    {
+      "id": "M-hash-01",
+      "group": "hash",
+      "file": "std-ext/src/hash.rs",
+      "symbol": "fnv1a_fold（先 XOR 后乘 = FNV-1a 变体）",
+      "line": 78,
+      "description": "变体漂移：改先乘后异（FNV-1）——「实现的是 RFC 9923 §2 唯一聚焦变体」失守（坑面 #2，官方向量 + FNV-1 反向断言双杀）",
+      "mutation_type": "order-swap（XOR/乘 序反转）",
+      "old": "        h = (h ^ u64::from(b)).wrapping_mul(FNV1A64_PRIME);",
+      "new": "        h = (h.wrapping_mul(FNV1A64_PRIME)) ^ u64::from(b);",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "hash::tests::stable64_is_fnv1a_not_fnv1_variant",
+        "hash::tests::stable64_rfc9923_vectors"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --lib stable64_is_fnv1a_not_fnv1_variant",
+      "note": "主杀手即「对 FNV-1 已发布值的反向断言」专项测（hash.rs:294）——变体漂移必炸的装甲本体"
+    },
+    {
+      "id": "M-hash-02",
+      "group": "hash",
+      "file": "std-ext/src/hash.rs",
+      "symbol": "xxh64（长度参战，spec Step 4）",
+      "line": 242,
+      "description": "长度不参战：acc 不加 len——XXH64 输出偏离 spec（python-xxhash 发布锚必炸；长度碰撞语义失真）",
+      "mutation_type": "payload-forgery（len→0）",
+      "old": "    acc = acc.wrapping_add(len as u64);",
+      "new": "    acc = acc.wrapping_add(0);",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "hash::tests::xxh64_published_anchors",
+        "hash::tests::xxh64_differential_ladder_covers_all_branch_paths"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --lib xxh64_published_anchors"
+    },
+    {
+      "id": "M-id-01",
+      "group": "id",
+      "file": "std-ext/src/id.rs",
+      "symbol": "IdGen::gen（新毫秒臂判定）",
+      "line": 444,
+      "description": "等值改新毫秒臂：同毫秒第二拍走「时间戳前进+counter 重置基址」——同毫秒 id 撞值，严格递增失守（回拨停走臂不受影响，主杀手为同毫秒递增测）",
+      "mutation_type": "comparison-flip（>→>=）",
+      "old": "        if now_ms > s.last_ms {",
+      "new": "        if now_ms >= s.last_ms {",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "id::same_ms_strictly_increasing_with_counter_step",
+        "id::burst_uniqueness_under_threads"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --test id same_ms_strictly_increasing_with_counter_step"
+    },
+    {
+      "id": "M-id-02",
+      "group": "id",
+      "file": "std-ext/src/id.rs",
+      "symbol": "IdGen::gen（同毫秒 counter 前进）",
+      "line": 458,
+      "description": "counter 冻结：同毫秒臂 counter 不再前进——同毫秒 id 恒同值（严格递增失守），且 4096 配额永不满（counter_overflow fail-closed 面永不触发）",
+      "mutation_type": "counter-freeze（+= 1→+= 0）",
+      "old": "            s.counter += 1;",
+      "new": "            s.counter += 0;",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "id::same_ms_strictly_increasing_with_counter_step",
+        "id::counter_overflow_fails_closed"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --test id same_ms_strictly_increasing_with_counter_step",
+      "note": "次杀手 counter_overflow_fails_closed 为 should_panic 形：counter 冻结后配额 panic 永不发生 → 双红确定性"
+    },
+    {
+      "id": "M-id-03",
+      "group": "id",
+      "file": "std-ext/src/id.rs",
+      "symbol": "assemble（RFC 9562 var=10 位面）",
+      "line": 505,
+      "description": "变体位伪造：var=10 改 var=11——UUIDv7 变体位漂移（「自造变体」坑面，位面常量集中装配的装甲失守）",
+      "mutation_type": "payload-forgery（0b10→0b11）",
+      "old": "        | (0b10u128 << 62)",
+      "new": "        | (0b11u128 << 62)",
+      "anchor_check": "全文件恰 1 处（单行全文唯一；模块 doc 的 \"var=10\" 为注释文本不命中）",
+      "expected": "killed",
+      "killers": [
+        "id::layout_matches_rfc9562",
+        "id::string_form_is_rfc_hyphenated"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --test id layout_matches_rfc9562"
+    },
+    {
+      "id": "M-iter-01",
+      "group": "iter",
+      "file": "std-ext/src/iter.rs",
+      "symbol": "Interleave::next（轮转旗标）",
+      "line": 250,
+      "description": "轮转冻结：旗标恒取 a 侧——交错退化为「a 全量后接 b 全量」（itertools 交错语义失守，坑面 #1 邻面）",
+      "mutation_type": "flag-freeze（取反恒 true）",
+      "old": "        self.next_from_b = !self.next_from_b;",
+      "new": "        self.next_from_b = true;",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "iter::tests::interleave_longer_tail_appends",
+        "iter::tests::interleave_alternating_pull_order"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --lib interleave_longer_tail_appends",
+      "note": "杀手断言 [1,10,2,20,3] 序（doctest 同断言）"
+    },
+    {
+      "id": "M-iter-02",
+      "group": "iter",
+      "file": "std-ext/src/iter.rs",
+      "symbol": "minmax（首对 min/max 装配）",
+      "line": 332,
+      "description": "首对装配反转：y<x 时取 (x,y) 否则 (y,x)——min/max 互换，「单遍成对法 2 元素 3 比较」语义失守",
+      "mutation_type": "order-swap（分支臂互换）",
+      "old": "        (Some(x), Some(y)) => {\n            if y < x {\n                (y, x)\n            } else {\n                (x, y)\n            }\n        }",
+      "new": "        (Some(x), Some(y)) => {\n            if y < x {\n                (x, y)\n            } else {\n                (y, x)\n            }\n        }",
+      "anchor_check": "6 行组合恰 1 处（单点唯一）",
+      "expected": "killed",
+      "killers": [
+        "iter::tests::minmax_regular_and_unsorted",
+        "iter::tests::minmax_matches_std_two_pass"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --lib minmax_regular_and_unsorted",
+      "note": "[2,1] 期望 MinMax(1,2)，变异后 (2,1) → 确定性红；未选 `>=`→`>` 等值翻转（全等值只比值不比身份，现有测必盲）"
+    },
+    {
+      "id": "M-json-01",
+      "group": "json",
+      "file": "std-ext/src/json.rs",
+      "symbol": "decode（64 MiB 上限闸）",
+      "line": 74,
+      "description": "超限闸剥除：take(MAX+1) 读到的 MAX+1 字节不再拒——「超限报错而非截断成功」契约失守（fail-visible 上限语义）",
+      "mutation_type": "gate-elision（判定恒假）",
+      "old": "    if buf.len() > MAX_INPUT_BYTES {",
+      "new": "    if false {",
+      "anchor_check": "恰 1 处（decode 体内的 buf.len 形唯一；decode_str 为 s.len 形不同文本）",
+      "expected": "killed",
+      "killers": [
+        "json::input_over_limit_is_error_not_truncation"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --features json --test json input_over_limit_is_error_not_truncation"
+    },
+    {
+      "id": "M-json-02",
+      "group": "json",
+      "file": "std-ext/src/json.rs",
+      "symbol": "decode_str（Strict 模式分派）",
+      "line": 86,
+      "description": "模式混淆：Strict 臂改走注释剥离——RFC 8259 严格模式静默容忍注释（双模契约的「显式选择」失守）",
+      "mutation_type": "mode-swap（Strict 臂走 Tolerant 形）",
+      "old": "        JsonMode::Strict => serde_json::from_str(s).map_err(JsonParseError::from_serde),",
+      "new": "        JsonMode::Tolerant => serde_json::from_str(strip_json_comments(s)?).map_err(JsonParseError::from_serde),",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "json::strict_mode_rejects_comments"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --features json --test json strict_mode_rejects_comments",
+      "note": "红相下 json 组两个测试文件均编译运行（组 args 含 json_strip_bounded）；json 域 feature 门=`json`，与 CI json 单开面对齐"
+    },
+    {
+      "id": "M-paths-01",
+      "group": "paths",
+      "file": "std-ext/src/paths.rs",
+      "symbol": "normalize_lexical（绝对根吸收 ParentDir）",
+      "line": 155,
+      "description": "越根形态放行：`/..` 不再被根吸收——「文本花招不产生越根形态（F21）」装甲失守（`/..` 归一产出 `/..` 而非 `/`）",
+      "mutation_type": "armor-elision（吸收臂改保留）",
+      "old": "                Some(Component::RootDir) => {}",
+      "new": "                Some(Component::RootDir) => kept.push(Component::ParentDir),",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "paths::tests::absolute_root_absorbs_parent"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --lib absolute_root_absorbs_parent",
+      "note": "杀手断言 `/..`→`/` 与 `/a/../..`→`/`（后者第二个 `..` 恰走本臂），确定性红"
+    },
+    {
+      "id": "M-paths-02",
+      "group": "paths",
+      "file": "std-ext/src/paths.rs",
+      "symbol": "relative_to（path==base → \".\"）",
+      "line": 301,
+      "description": "等值标记伪造：相等路径返回空串形——pathdiff 的 Option/空串坑位（「显式为当前目录标记」）复现",
+      "mutation_type": "payload-forgery（\".\"→空）",
+      "old": "        Ok(rel) if rel.as_os_str().is_empty() => Ok(PathBuf::from(\".\")),",
+      "new": "        Ok(rel) if rel.as_os_str().is_empty() => Ok(PathBuf::new()),",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "paths::tests::equal_paths_yield_dot"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --lib equal_paths_yield_dot"
+    },
+    {
+      "id": "M-ratelimit-01",
+      "group": "ratelimit",
+      "file": "std-ext/src/ratelimit.rs",
+      "symbol": "settle_and_take（回填封顶 capacity）",
+      "line": 338,
+      "description": "封顶剥除：回填不 min(cap)——桶超发（突发预算上界失守，令牌库存可超容量）",
+      "mutation_type": "bound-drop（min 剥除）",
+      "old": "                s.tokens = (s.tokens + elapsed.as_secs_f64() * self.refill_rate).min(self.capacity);",
+      "new": "                s.tokens = s.tokens + elapsed.as_secs_f64() * self.refill_rate;",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "ratelimit::huge_advance_saturates_at_capacity",
+        "ratelimit::concurrent_refill_consume_conserves_tokens"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --test ratelimit huge_advance_saturates_at_capacity",
+      "note": "主杀手 MockClock 确定性臂（大步推进后余额断言恰=capacity）；并发守恒测为次杀手"
+    },
+    {
+      "id": "M-ratelimit-02",
+      "group": "ratelimit",
+      "file": "std-ext/src/ratelimit.rs",
+      "symbol": "settle_and_take（时钟样本回归装甲，issue#101）",
+      "line": 336,
+      "description": "样本序反转：now<last 的旧样本晚提交面改用反向差值——回填永不发生（正常路径时间样本恒判 None），令牌供给冻结",
+      "mutation_type": "order-swap（checked_duration_since 操作数互换）",
+      "old": "        if let Some(elapsed) = now.checked_duration_since(s.last) {",
+      "new": "        if let Some(elapsed) = s.last.checked_duration_since(now) {",
+      "anchor_check": "全文件恰 1 处（单行全文唯一）",
+      "expected": "killed",
+      "killers": [
+        "ratelimit::clock_sample_regression_never_rewinds_or_overissues",
+        "ratelimit::fractional_refill_accumulates_exactly"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --test ratelimit clock_sample_regression_never_rewinds_or_overissues",
+      "note": "杀手用脚本化样本钟钉「不倒退 last、不重复计区间、宁可保守少发」三断言；settle 锁外样本探针组（clock_outside_lock）不受影响"
+    },
+    {
+      "id": "M-retry-01",
+      "group": "retry",
+      "file": "std-ext/src/retry.rs",
+      "symbol": "retry_if（裁决序·次数闸）",
+      "line": 395,
+      "description": "次数闸等值翻转：第 max_attempts 次失败不再停，多试 1 轮才停（无限重试 armor 在等值点失守，Exhausted.attempts 记 4 非 3）",
+      "mutation_type": "comparison-flip（>=→>）",
+      "old": "                // 裁决序：次数 → 可重试 → 预算；睡前裁决，不为不会发生的重试等待。\n                // 每条停判都先把 typed 错误成形，再发事件：诊断失败不得顶替返回值。\n                if attempts >= policy.max_attempts {",
+      "new": "                // 裁决序：次数 → 可重试 → 预算；睡前裁决，不为不会发生的重试等待。\n                // 每条停判都先把 typed 错误成形，再发事件：诊断失败不得顶替返回值。\n                if attempts > policy.max_attempts {",
+      "expected": "killed",
+      "killers": [
+        "retry::exhaustion_reports_attempts_and_last_without_trailing_sleep",
+        "retry::deadline_and_attempts_both_bound_retries"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --test retry exhaustion_reports_attempts_and_last_without_trailing_sleep",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-retry-02",
+      "group": "retry",
+      "file": "std-ext/src/retry.rs",
+      "symbol": "retry_if（裁决序·可重试闸）",
+      "line": 395,
+      "description": "判定器拒绝闸剥除：不可重试错误照常重试至次数耗尽（快路径零睡眠 armor 失守，attempts 记满 5 非 1、时间线不再停在 0）",
+      "mutation_type": "gate-elision（判定恒假）",
+      "old": "                // 裁决序：次数 → 可重试 → 预算；睡前裁决，不为不会发生的重试等待。\n                // 每条停判都先把 typed 错误成形，再发事件：诊断失败不得顶替返回值。\n                if attempts >= policy.max_attempts {\n                    let err = RetryError::Exhausted { attempts, last: e };\n                    embed_event!(info, target: \"skeleton::retry::verdict\", attempt = attempts, decision = \"stop_max_attempts\");\n                    return Err(err);\n                }\n                if !retryable(&e) {",
+      "new": "                // 裁决序：次数 → 可重试 → 预算；睡前裁决，不为不会发生的重试等待。\n                // 每条停判都先把 typed 错误成形，再发事件：诊断失败不得顶替返回值。\n                if attempts >= policy.max_attempts {\n                    let err = RetryError::Exhausted { attempts, last: e };\n                    embed_event!(info, target: \"skeleton::retry::verdict\", attempt = attempts, decision = \"stop_max_attempts\");\n                    return Err(err);\n                }\n                if false {",
+      "expected": "killed",
+      "killers": [
+        "retry::non_retryable_error_stops_immediately"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --test retry non_retryable_error_stops_immediately",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-text-01",
+      "group": "text",
+      "file": "std-ext/src/text.rs",
+      "symbol": "truncate_chars（截断点）",
+      "line": 96,
+      "description": "截断点 +1：最多 max_chars 语义越界一个字符（中文 1 → 全串；max=0 → 首 1 字符；截断边界 armor 失守）",
+      "mutation_type": "boundary-shift（截断索引 +1）",
+      "old": "    match s.char_indices().nth(max_chars) {",
+      "new": "    match s.char_indices().nth(max_chars.saturating_add(1)) {",
+      "expected": "killed",
+      "killers": [
+        "text::tests::truncate_respects_char_boundaries"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --lib truncate_respects_char_boundaries",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-text-02",
+      "group": "text",
+      "file": "std-ext/src/text.rs",
+      "symbol": "edit_distance（替换代价项）",
+      "line": 379,
+      "description": "替换代价恒 0：Levenshtein 退化为纯插入/删除距离（kitten/sitting=2 非 3；字节面中文对=0 非 3；经典向量全红）",
+      "mutation_type": "cost-freeze（substitution 1→0）",
+      "old": "                .min(diag + usize::from(sc != tc));",
+      "new": "                .min(diag + usize::from(false));",
+      "expected": "killed",
+      "killers": [
+        "text::tests::edit_distance_classic_vectors",
+        "text::tests::edit_distance_is_byte_level"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --lib edit_distance_classic_vectors",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-embed-01",
+      "group": "embed",
+      "file": "std-ext/src/lib.rs",
+      "symbol": "emit_embedded_event（panic 边界）",
+      "line": 98,
+      "description": "埋点 panic 边界剥除：订阅者 panic 不再被 catch_unwind 吞掉并计数，直接穿透调用方（「遥测不改变被观测操作」契约失守）",
+      "mutation_type": "gate-elision（判定恒假）",
+      "old": "    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(emit)).is_err() {",
+      "new": "    if false {",
+      "expected": "killed",
+      "killers": [
+        "embedded_event_panic_tests::embedded_event_contains_subscriber_panic_and_counts_it"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --features log-embed --lib embedded_event_contains_subscriber_panic_and_counts_it",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-embed-02",
+      "group": "embed",
+      "file": "std-ext/src/lib.rs",
+      "symbol": "emit_embedded_event（panic 计数腿）",
+      "line": 102,
+      "description": "进程级 panic 计数冻结：saturating_add(1)→恒等，embedded_event_panic_count 恒 0（诊断读数失明，窗口断言红）",
+      "mutation_type": "counter-freeze（saturating_add 1→0）",
+      "old": "            |count| Some(count.saturating_add(1)),",
+      "new": "            |count| Some(count),",
+      "expected": "killed",
+      "killers": [
+        "embedded_event_panic_tests::embedded_event_contains_subscriber_panic_and_counts_it",
+        "embedded_event_panic_tests::panics_on_neighbor_threads_stay_out_of_the_armed_window"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-std-ext --features log-embed --lib embedded_event_contains_subscriber_panic_and_counts_it",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-audit-01",
+      "group": "audit",
+      "file": "skeleton-infra/src/runtime/audit_emit.rs",
+      "symbol": "audit_emit_prepared（待投递 FIFO 溢出分账腿）",
+      "line": 196,
+      "description": "投递丢弃计数冻结：FIFO 溢出照丢最旧但不计数（与环溢出的两套丢失证据分账失守，audit_delivery_drops 恒 0）",
+      "mutation_type": "counter-freeze（fetch_add 1→0）",
+      "old": "                inner.audit_delivery_drops.fetch_add(1, Ordering::Relaxed);",
+      "new": "                inner.audit_delivery_drops.fetch_add(0, Ordering::Relaxed);",
+      "expected": "killed",
+      "killers": [
+        "audit_dispatch_delivery::pending_overflow_counts_delivery_drops_separately_from_ring_overflow",
+        "audit_dispatch_delivery::callback_panic_discards_pending_events_and_isolates_generation"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features runtime --test audit_dispatch_delivery pending_overflow_counts_delivery_drops_separately_from_ring_overflow",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-audit-02",
+      "group": "audit",
+      "file": "skeleton-infra/src/runtime/audit_emit.rs",
+      "symbol": "record_into（环溢出丢最旧闸）",
+      "line": 226,
+      "description": "环容量闸剥除：ring 超 cap 不丢最旧、无界增长（take_events 环容量独立断言红 + seq 空洞对账键消失=禁静默重写历史契约失守）",
+      "mutation_type": "gate-elision（判定恒假）",
+      "old": "    if sink.ring.len() >= sink.cap {\n        sink.ring.pop_front();\n    }",
+      "new": "    if false {\n        sink.ring.pop_front();\n    }",
+      "expected": "killed",
+      "killers": [
+        "audit_dispatch_delivery::pending_overflow_counts_delivery_drops_separately_from_ring_overflow"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features runtime --test audit_dispatch_delivery pending_overflow_counts_delivery_drops_separately_from_ring_overflow",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-simrt-01",
+      "group": "simrt",
+      "file": "skeleton-infra/src/testing.rs",
+      "symbol": "ScriptedRuntime::run（Script::Panic 臂）",
+      "line": 158,
+      "description": "panic 载荷顶替：TaskError::Panicked 文本变常量串（采用方按消息归因的断言面失守——「panic 消息原样在手」契约破坏）",
+      "mutation_type": "payload-forgery（panic 文案常量化）",
+      "old": "                    Script::Panic(msg) => panic!(\"{}\", msg),",
+      "new": "                    Script::Panic(_msg) => panic!(\"mutant: scripted panic payload replaced\"),",
+      "expected": "killed",
+      "killers": [
+        "testing::tests::panic_script_yields_panicked"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features testing --lib panic_script_yields_panicked",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-simrt-02",
+      "group": "simrt",
+      "file": "skeleton-infra/src/testing.rs",
+      "symbol": "ScriptedRuntime::run（Script::Emit 回灌腿）",
+      "line": 155,
+      "description": "Emit 回灌腿剥除：脚本 Emit 不再回灌 action（store 状态停在初值；闭门拒绝断言一并消失——fail-closed 链测试照红）",
+      "mutation_type": "effect-elision（回灌腿剥除）",
+      "old": "                        assert!(back.dispatch(a), \"scripted Emit rejected: store closed\");",
+      "new": "                        let _ = a;",
+      "expected": "killed",
+      "killers": [
+        "testing::tests::emit_script_feeds_action_back"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features testing --lib emit_script_feeds_action_back",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-pmock-01",
+      "group": "pmock",
+      "file": "skeleton-infra/src/parse_mock.rs",
+      "symbol": "MockJson::decode（调用记录腿）",
+      "line": 163,
+      "description": "decode 输入记录腿剥除：decoded_inputs 恒空（「先记录后出队，耗尽 panic 前输入已留痕」的调用记录契约失守）",
+      "mutation_type": "record-drop（留痕腿剥除）",
+      "old": "    fn decode(&self, text: &str) -> Result<Json, Self::Err> {\n        let mut st = lock(&self.st);\n        st.decoded_inputs.push(text.to_string());\n        script_pop(&mut st.decode_q, \"decode\")\n    }",
+      "new": "    fn decode(&self, text: &str) -> Result<Json, Self::Err> {\n        let mut st = lock(&self.st);\n        script_pop(&mut st.decode_q, \"decode\")\n    }",
+      "expected": "killed",
+      "killers": [
+        "parse_mock_contracts::doubles_inject_through_dyn_port_objects",
+        "parse_mock_contracts::record_face_is_owning_snapshot_and_queues_stay_independent"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features testing --test parse_mock_contracts doubles_inject_through_dyn_port_objects",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-pmock-02",
+      "group": "pmock",
+      "file": "skeleton-infra/src/parse_mock.rs",
+      "symbol": "MockParseError::Display（错误文案载荷）",
+      "line": 84,
+      "description": "罐装错误消息顶替为占位串：Display 契约「msg 原样在手」失守（消费方按错误文本分流的断言红）",
+      "mutation_type": "payload-forgery（Display 文案常量化）",
+      "old": "        write!(f, \"mock parse error: {}\", self.msg)",
+      "new": "        write!(f, \"mock parse error: <payload elided>\")",
+      "expected": "killed",
+      "killers": [
+        "parse_mock_contracts::doubles_inject_through_generic_consumers"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features testing --test parse_mock_contracts doubles_inject_through_generic_consumers",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-viewb-01",
+      "group": "viewb",
+      "file": "skeleton-infra/src/view.rs",
+      "symbol": "publish_plan（publishing 互斥闸）",
+      "line": 1826,
+      "description": "发布互斥闸反转：空闲路径报 PublishBusy、忙路径放行双写（区域事务「同一时刻至多一个发布者」串行化失守，区域版本永不推进）",
+      "mutation_type": "comparison-flip（busy→!busy）",
+      "old": "        if busy {\n            return self.fail_region(RegionFailure::PublishBusy, false);\n        }",
+      "new": "        if !busy {\n            return self.fail_region(RegionFailure::PublishBusy, false);\n        }",
+      "expected": "killed",
+      "killers": [
+        "view_region_wire::seqlock_interleavings_never_accept_mixed_snapshots",
+        "view_region_wire::arena_exhaustion_rolls_over_region_id_and_keeps_watermark"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features view,runtime --test view_region_wire seqlock_interleavings_never_accept_mixed_snapshots",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-viewb-02",
+      "group": "viewb",
+      "file": "skeleton-infra/src/view.rs",
+      "symbol": "on_notify（投影计数留痕）",
+      "line": 1944,
+      "description": "投影计数冻结：通知路径 projection_runs 恒 0（「静默陈旧可检出」签名①失守——哨兵漏报检测依赖该读数）",
+      "mutation_type": "counter-freeze（fetch_add 1→0）",
+      "old": "            self.projection_runs.fetch_add(1, Ordering::Relaxed);",
+      "new": "            self.projection_runs.fetch_add(0, Ordering::Relaxed);",
+      "expected": "killed",
+      "killers": [
+        "view_bridge_test::narrow_input_leaks_stale_and_is_detectable"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features view,runtime --test view_bridge_test narrow_input_leaks_stale_and_is_detectable",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-rread-01",
+      "group": "rread",
+      "file": "skeleton-infra/src/view/read.rs",
+      "symbol": "scan（快照形态 odd 序列闸）",
+      "line": 389,
+      "description": "odd=publish-seq 闸剥除：不可变快照形态接受写事务进行中的区域（WriterInProgress 显形契约失守，可读到撕裂半态）",
+      "mutation_type": "gate-elision（判定恒假）",
+      "old": "    if sequence % 2 != 0 {\n        return Err(RegionError::WriterInProgress { sequence });\n    }",
+      "new": "    if false {\n        return Err(RegionError::WriterInProgress { sequence });\n    }",
+      "expected": "killed",
+      "killers": [
+        "view_region_wire::snapshot_reader_rejects_odd_and_flags",
+        "view_region_wire::lock_free_reader_takes_sequence_from_atomic_not_header_bytes"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features view,runtime --test view_region_wire snapshot_reader_rejects_odd_and_flags",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-rread-02",
+      "group": "rread",
+      "file": "skeleton-infra/src/view/read.rs",
+      "symbol": "read_lock_free（lock-free 形态 odd 序列闸）",
+      "line": 289,
+      "description": "lock-free 入口 odd 拒收闸剥除：原子序列 odd（写者真在途）时照读照收（seqlock 只接受 even 的核心判据失守）",
+      "mutation_type": "gate-elision（判定恒假）",
+      "old": "            if before % 2 != 0 {\n                continue; // odd = 写事务进行中：本次不得接受\n            }",
+      "new": "            if false {\n                continue; // odd = 写事务进行中：本次不得接受\n            }",
+      "expected": "killed",
+      "killers": [
+        "view_region_wire::lock_free_reader_reports_writer_in_progress_from_odd_atomic"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features view,runtime --test view_region_wire lock_free_reader_reports_writer_in_progress_from_odd_atomic",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-logfs-01",
+      "group": "logfs",
+      "file": "skeleton-infra/src/logx.rs",
+      "symbol": "write_line_soft（单事件上限闸）",
+      "line": 1199,
+      "description": "事件上限等值翻转：恰好等于 max 的事件被整段丢弃（「恰等于上限必须整段落盘」契约失守，丢弃计数同步虚增）",
+      "mutation_type": "comparison-flip（>→>=）",
+      "old": "        if buf.len() > self.max_event_bytes {",
+      "new": "        if buf.len() >= self.max_event_bytes {",
+      "expected": "killed",
+      "killers": [
+        "log_event_framing::oversize_event_is_dropped_once_without_partial_output"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features log --test log_event_framing oversize_event_is_dropped_once_without_partial_output",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-logfs-02",
+      "group": "logfs",
+      "file": "skeleton-infra/src/logx.rs",
+      "symbol": "record_dropped（丢弃计数腿）",
+      "line": 1051,
+      "description": "丢弃计数冻结：软失败与超限丢弃照常发生但 dropped_lines 恒 0（软失败可观测性失守，application keeps running 的唯一留痕消失）",
+      "mutation_type": "counter-freeze（fetch_add 1→0）",
+      "old": "        let dropped = self\n            .dropped\n            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)\n            + 1;",
+      "new": "        let dropped = self\n            .dropped\n            .fetch_add(0, std::sync::atomic::Ordering::Relaxed)\n            + 1;",
+      "expected": "killed",
+      "killers": [
+        "log_event_framing::oversize_event_is_dropped_once_without_partial_output",
+        "logx_soft_failure::soft_failure_survives_broken_stderr_and_recovers_after_reopen"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features log --test log_event_framing oversize_event_is_dropped_once_without_partial_output",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-logfac-01",
+      "group": "logfac",
+      "file": "skeleton-infra/src/logx.rs",
+      "symbol": "ChannelRegistry::emit（级别闸）",
+      "line": 1752,
+      "description": "级别闸等值翻转：恰好等于门槛的级别被丢弃（filter 语义 off-by-one，Info@Info/Debug@Debug 等值向量全红）",
+      "mutation_type": "comparison-flip（>→>=）",
+      "old": "                    if level_rank(level) > gate {",
+      "new": "                    if level_rank(level) >= gate {",
+      "expected": "killed",
+      "killers": [
+        "logx_channels::per_channel_level_filters_independently_without_counting_drops",
+        "logx_channels::dynamic_level_change_takes_effect"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features log --test logx_channels per_channel_level_filters_independently_without_counting_drops",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-logfac-02",
+      "group": "logfac",
+      "file": "skeleton-infra/src/logx.rs",
+      "symbol": "ChannelRegistry::emit（掩码唯一布点闸）",
+      "line": 1766,
+      "description": "掩码布点反转：有密钥时明文直写、无密钥时空转掩码（「set_secrets 后所有通道写前统一过 mask」红线失守=明文落盘）",
+      "mutation_type": "comparison-flip（is_empty→!is_empty）",
+      "old": "        if mask.is_empty() {",
+      "new": "        if !mask.is_empty() {",
+      "expected": "killed",
+      "killers": [
+        "logx_channels::secrets_masked_at_single_choke_point_for_every_channel"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features log --test logx_channels secrets_masked_at_single_choke_point_for_every_channel",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-tbridge-01",
+      "group": "tbridge",
+      "file": "skeleton-infra/src/tracingx.rs",
+      "symbol": "emit（Reduced 节点名臂）",
+      "line": 76,
+      "description": "节点名载荷顶替：Reduced 事件以 kind=\"notified\" 入桥（九节点稳定键词表失守，按 kind 过滤/聚合的订阅方错账）",
+      "mutation_type": "payload-forgery（kind 字符串顶替）",
+      "old": "            let kind = \"reduced\";",
+      "new": "            let kind = \"notified\";",
+      "expected": "killed",
+      "killers": [
+        "tracingx::tests::bridge_emits_lifecycle_events_to_tracing"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features tracing --lib bridge_emits_lifecycle_events_to_tracing",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-tbridge-02",
+      "group": "tbridge",
+      "file": "skeleton-infra/src/tracingx.rs",
+      "symbol": "emit（Enqueued depth 字段腿）",
+      "line": 71,
+      "description": "depth 字段剥除：Enqueued 事件不再携带回灌深度（「外部 0/回灌 1」深度诊断面失守，回灌环取证断链）",
+      "mutation_type": "field-drop（字段剥除）",
+      "old": "            let kind = \"enqueued\";\n            let depth = feedback_depth;\n            tracing::event!(target: \"skeleton::audit\", tracing::Level::INFO, seq, kind, depth);",
+      "new": "            let kind = \"enqueued\";\n            let depth = feedback_depth;\n            tracing::event!(target: \"skeleton::audit\", tracing::Level::INFO, seq, kind);",
+      "expected": "killed",
+      "killers": [
+        "tracingx::tests::bridge_emits_lifecycle_events_to_tracing"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features tracing --lib bridge_emits_lifecycle_events_to_tracing",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-memgov-01",
+      "group": "memgov",
+      "file": "skeleton-infra/src/memgov.rs",
+      "symbol": "BoundedRegistry::insert（容量闸）",
+      "line": 85,
+      "description": "容量闸等值翻转：len==max 时不再拒绝/淘汰，多收 1 条（有界 fail-closed 契约在等值点失守，registry 超界生长）",
+      "mutation_type": "comparison-flip（>=→>）",
+      "old": "        if self.map.len() >= self.max {",
+      "new": "        if self.map.len() > self.max {",
+      "expected": "killed",
+      "killers": [
+        "memgov::tests::reject_at_capacity_leaves_registry_untouched",
+        "memgov::tests::evict_oldest_pops_min_key_then_inserts"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features memgov --lib reject_at_capacity_leaves_registry_untouched",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-memgov-02",
+      "group": "memgov",
+      "file": "skeleton-infra/src/memgov.rs",
+      "symbol": "BoundedRegistry::new（max==0 fail-closed）",
+      "line": 66,
+      "description": "零容量构造期闸失效：max=0 放行成 always-full registry（构造期 fail-fast armor 失守，缺陷推迟到插入期）",
+      "mutation_type": "armor-weaken（>→>= 恒真）",
+      "old": "        assert!(\n            max > 0,\n            \"BoundedRegistry::new: max == 0 is a bug (always-full registry)\"\n        );",
+      "new": "        assert!(\n            max >= 0,\n            \"BoundedRegistry::new: max == 0 is a bug (always-full registry)\"\n        );",
+      "expected": "killed",
+      "killers": [
+        "memgov::tests::bounded_zero_capacity_panics_fail_fast"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features memgov --lib bounded_zero_capacity_panics_fail_fast",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-mempool-01",
+      "group": "mempool",
+      "file": "skeleton-infra/src/memgov.rs",
+      "symbol": "memory_pool::acquire（宇宙硬上界闸）",
+      "line": 721,
+      "description": "宇宙上界等值翻转：created==max 时仍新建（「idle+借出 ≤ max」硬上界失守，池宇宙越界 1 件）",
+      "mutation_type": "comparison-flip（<→<=）",
+      "old": "                if inner.created < inner.max {",
+      "new": "                if inner.created <= inner.max {",
+      "expected": "killed",
+      "killers": [
+        "memory_pool::max_capacity_is_hard_bound_under_contention",
+        "memory_pool::acquire_times_out_when_exhausted"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features pool --test memory_pool max_capacity_is_hard_bound_under_contention",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-mempool-02",
+      "group": "mempool",
+      "file": "skeleton-infra/src/memgov.rs",
+      "symbol": "memory_pool::acquire（工厂 panic 配额回滚腿）",
+      "line": 727,
+      "description": "panic 回滚腿剥除：工厂 panic 后 created 配额不回吐（永久少一格，池容量暗漏；「panic 恢复后池可用」契约失守）",
+      "mutation_type": "rollback-drop（配额回滚腿剥除）",
+      "old": "                            // 配额回滚 + 唤醒（等待者可重试），panic 原样传播\n                            lock(&self.inner).created -= 1;",
+      "new": "                            // mutant：配额回滚腿剥除（等待者唤醒与 panic 传播照旧）",
+      "expected": "killed",
+      "killers": [
+        "memory_pool::factory_panic_restores_capacity_and_pool_stays_usable"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features pool --test memory_pool factory_panic_restores_capacity_and_pool_stays_usable",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-rgate-01",
+      "group": "rgate",
+      "file": "skeleton-infra/src/memgov.rs",
+      "symbol": "ReturnGate::arm（entered 清位腿）",
+      "line": 533,
+      "description": "re-arm 清位腿剥除：rearm 不清 entered 旧痕迹，新一轮 wait_entered 平凡为真（「旧进入痕迹不得让新窗口假命中」契约失守）",
+      "mutation_type": "reset-drop（清位腿剥除）",
+      "old": "            state.armed = true;\n            state.entered = false;",
+      "new": "            state.armed = true;",
+      "expected": "killed",
+      "killers": [
+        "return_gate::rearm_clears_previous_entered_bit"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features pool,testing --test return_gate rearm_clears_previous_entered_bit",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-rgate-02",
+      "group": "rgate",
+      "file": "skeleton-infra/src/memgov.rs",
+      "symbol": "ReturnGate::park（armed 布防闸）",
+      "line": 517,
+      "description": "布防闸反转：armed 时归还直通不进窗口、未布防时反而置位 entered（park 语义整体失守，armed 窗口永无人进入=有界等待红）",
+      "mutation_type": "comparison-flip（!armed→armed）",
+      "old": "            if !state.armed {",
+      "new": "            if state.armed {",
+      "expected": "killed",
+      "killers": [
+        "return_gate::gate_parks_return_until_release_then_settles",
+        "return_gate::released_gate_stays_disarmed_for_later_returns"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features pool,testing --test return_gate gate_parks_return_until_release_then_settles",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-asite-01",
+      "group": "asite",
+      "file": "skeleton-infra/src/alloc_site.rs",
+      "symbol": "AllocSite::bump（两级开关闸）",
+      "line": 116,
+      "description": "开关闸剥除：全局/站点任一关仍写计数（「关 ⇒ 零写入旁路」armor 3 失守，关闸期历史计数被污染）",
+      "mutation_type": "gate-elision（判定恒真）",
+      "old": "        if global_enabled() && self.enabled.load(Ordering::Relaxed) {",
+      "new": "        if true {",
+      "expected": "killed",
+      "killers": [
+        "alloc_site::global_off_stops_counting_and_reenable_recovers",
+        "alloc_site::site_off_stops_counting_while_global_on"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features runtime,pool --test alloc_site global_off_stops_counting_and_reenable_recovers",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-asite-02",
+      "group": "asite",
+      "file": "skeleton-infra/src/alloc_site.rs",
+      "symbol": "AllocSite::bump（计数腿）",
+      "line": 117,
+      "description": "站点计数冻结：bump 照走但 count 恒 0（按站点归集计数这一机制本体失明）",
+      "mutation_type": "counter-freeze（fetch_add 1→0）",
+      "old": "            self.count.fetch_add(1, Ordering::Relaxed);",
+      "new": "            self.count.fetch_add(0, Ordering::Relaxed);",
+      "expected": "killed",
+      "killers": [
+        "alloc_site::bump_increments_count",
+        "alloc_site::find_returns_first_duplicate"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features runtime,pool --test alloc_site bump_increments_count",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-ptp-01",
+      "group": "ptp",
+      "file": "skeleton-infra/src/pooled_thread_pool.rs",
+      "symbol": "PooledThreadPool::submit（任务体腿）",
+      "line": 118,
+      "description": "任务体静默不执行：借还时序照走、f 不跑（组合件核心承诺「提交的任务必被执行」失守，静默丢工作）",
+      "mutation_type": "effect-elision（任务体剥除）",
+      "old": "        self.threads.execute(move || {\n            let mut buf = buffers.acquire();\n            f(&mut buf);\n        })",
+      "new": "        self.threads.execute(move || {\n            let mut buf = buffers.acquire();\n            let _ = &mut buf;\n        })",
+      "expected": "killed",
+      "killers": [
+        "pooled_thread_pool::submit_borrows_runs_and_returns_buffer",
+        "pooled_thread_pool::borrow_exhaustion_degrades_and_task_runs"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features pool --test pooled_thread_pool submit_borrows_runs_and_returns_buffer",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-ptp-02",
+      "group": "ptp",
+      "file": "skeleton-infra/src/pooled_thread_pool.rs",
+      "symbol": "PooledThreadPool::with_caller_runs（策略装配点）",
+      "line": 106,
+      "description": "策略装配点顶替：CallerRuns 档静默降级为默认 Abort（「饱和代跑不丢工作」档位语义失守，饱和即退还任务）",
+      "mutation_type": "policy-swap（CallerRuns→默认）",
+      "old": "            ThreadPool::with_policy(tuning, Arc::new(CallerRunsPolicy)),",
+      "new": "            ThreadPool::new(tuning),",
+      "expected": "killed",
+      "killers": [
+        "pooled_thread_pool::caller_runs_policy_runs_task_on_submitting_thread"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features pool --test pooled_thread_pool caller_runs_policy_runs_task_on_submitting_thread",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-sclass-01",
+      "group": "sclass",
+      "file": "skeleton-infra/src/size_class_pool.rs",
+      "symbol": "class_index（向上取整选档）",
+      "line": 269,
+      "description": "选档等值翻转：need 恰等于档字节时跳过本档取上一档（「第一个 >= need」向上取整契约失守，64B 请求错拿 1024 档）",
+      "mutation_type": "comparison-flip（<→<=）",
+      "old": "        let index = self.class_bytes.partition_point(|&size| size < need);",
+      "new": "        let index = self.class_bytes.partition_point(|&size| size <= need);",
+      "expected": "killed",
+      "killers": [
+        "size_class_pool::acquire_rounds_up_to_the_smallest_satisfying_class",
+        "size_class_pool::return_goes_back_to_the_class_it_was_lent_from"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features pool --test size_class_pool acquire_rounds_up_to_the_smallest_satisfying_class",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-sclass-02",
+      "group": "sclass",
+      "file": "skeleton-infra/src/size_class_pool.rs",
+      "symbol": "validate_classes（严格递增闸）",
+      "line": 318,
+      "description": "严格递增闸松绑为非递减：重复档值放行（「同一档两次出现=沉默的双池」fail-fast 失守，选档结果不确定）",
+      "mutation_type": "comparison-flip（<→<=）",
+      "old": "            pair[0] < pair[1],",
+      "new": "            pair[0] <= pair[1],",
+      "expected": "killed",
+      "killers": [
+        "size_class_pool::invalid_class_tables_fail_fast_at_construction"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features pool --test size_class_pool invalid_class_tables_fail_fast_at_construction",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-comp-01",
+      "group": "compose",
+      "file": "skeleton-infra/src/compose.rs",
+      "symbol": "Combine::reduce（miss 留痕腿）",
+      "line": 555,
+      "description": "miss 留痕冻结：unrouted action 照常克隆返回但 route_misses 恒 0（「父层送错地方必须显式留痕」可观测契约失守）",
+      "mutation_type": "counter-freeze（fetch_add 1→0）",
+      "old": "            // miss 留痕（读侧 route_misses）：语义不变——状态克隆原样返回、零效果\n            self.route_miss.fetch_add(1, Ordering::Relaxed);",
+      "new": "            // miss 留痕（读侧 route_misses）：语义不变——状态克隆原样返回、零效果\n            self.route_miss.fetch_add(0, Ordering::Relaxed);",
+      "expected": "killed",
+      "killers": [
+        "counter_concurrency::route_misses_concurrent_misses_are_exact"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features compose,log,memgov --test counter_concurrency route_misses_concurrent_misses_are_exact",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-comp-02",
+      "group": "compose",
+      "file": "skeleton-infra/src/compose.rs",
+      "symbol": "Combine::reduce（宽度预算租借点）",
+      "line": 589,
+      "description": "宽度预算上界解除：Some(cap) 档租借改为 usize::MAX（「子缓冲至多暂存 cap 条」拒绝语义失守，超界照收不拒）",
+      "mutation_type": "bound-loosen（cap→usize::MAX）",
+      "old": "                let mut lease = SinkLease::upto(out, cap);",
+      "new": "                let mut lease = SinkLease::upto(out, usize::MAX);",
+      "expected": "killed",
+      "killers": [
+        "compose_branch_budget::branch_budget_rejects_over_accepts_at_and_below",
+        "compose_branch_budget::nested_branch_budget_overflow_propagates_to_root"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features compose,log,memgov --test compose_branch_budget branch_budget_rejects_over_accepts_at_and_below",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-cmut-01",
+      "group": "cmut",
+      "file": "skeleton-infra/src/compose_mut.rs",
+      "symbol": "CombineMut::reduce_mut（miss 留痕腿）",
+      "line": 207,
+      "description": "miss 留痕冻结（原地路径）：unrouted action 照常直通但 route_misses 恒 0（与 Combine 路径同款可观测契约失守）",
+      "mutation_type": "counter-freeze（fetch_add 1→0）",
+      "old": "            self.route_miss.fetch_add(1, Ordering::Relaxed);",
+      "new": "            self.route_miss.fetch_add(0, Ordering::Relaxed);",
+      "expected": "killed",
+      "killers": [
+        "compose_mut::working_copy_isolates_siblings_and_parent_fields",
+        "compose_mut::nested_chain_direct_call_miss_then_panic_keeps_committed_intact"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features compose --test compose_mut working_copy_isolates_siblings_and_parent_fields",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-cmut-02",
+      "group": "cmut",
+      "file": "skeleton-infra/src/compose_mut.rs",
+      "symbol": "BufferedMut::reduce_mut（提交腿）",
+      "line": 128,
+      "description": "提交腿剥除：子 reduce 的新状态不写回工作副本（原地路径静默吞转换结果——状态恒不变，等价矩阵全红）",
+      "mutation_type": "commit-elision（写回腿剥除）",
+      "old": "        *state = next;",
+      "new": "        let _ = next;",
+      "expected": "killed",
+      "killers": [
+        "compose_mut::working_copy_isolates_siblings_and_parent_fields",
+        "compose_mut::panic_leaves_committed_state_intact_and_store_alive"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features compose --test compose_mut working_copy_isolates_siblings_and_parent_fields",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-cfg-01",
+      "group": "config",
+      "file": "skeleton-infra/src/config.rs",
+      "symbol": "read_file_bounded（metadata 尺寸闸）",
+      "line": 108,
+      "description": "文件尺寸闸等值翻转：恰好等于 limit 的文件被拒（「恰等于上限必须放行」读入契约失守，合法配置不可加载）",
+      "mutation_type": "comparison-flip（>→>=）",
+      "old": "        if meta.len() > limit as u64 {",
+      "new": "        if meta.len() >= limit as u64 {",
+      "expected": "killed",
+      "killers": [
+        "config_limit::file_layer_accepts_exactly_limit_via_builder_override",
+        "config_limit::file_layer_toml_accepts_exactly_limit_and_rejects_over"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features config-json --test config_limit file_layer_accepts_exactly_limit_via_builder_override",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    },
+    {
+      "id": "M-cfg-02",
+      "group": "config",
+      "file": "skeleton-infra/src/config.rs",
+      "symbol": "ConfigFile::load（逐层深度闸）",
+      "line": 283,
+      "description": "深度闸等值翻转：depth==max_layer_depth 的合法层被拒（#252 闸「恰界必须放行」半面失守，边界配置不可用）",
+      "mutation_type": "comparison-flip（>→>=）",
+      "old": "            if depth > self.max_layer_depth {",
+      "new": "            if depth >= self.max_layer_depth {",
+      "expected": "killed",
+      "killers": [
+        "config_depth::deep_programmatic_layer_at_default_limit_loads",
+        "config_depth::builder_override_gates_each_layer_with_index"
+      ],
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features config-json --test config_depth deep_programmatic_layer_at_default_limit_loads",
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+    }
+  ]
 }
