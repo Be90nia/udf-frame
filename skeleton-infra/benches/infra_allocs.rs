@@ -142,7 +142,9 @@ fn logx_fixture() -> LogxFixture {
         .register(Arc::new(NoopSink(Channel::General)))
         .expect("首注恒 Ok");
     registry.set_level(Channel::General, log::LevelFilter::Info);
-    let secrets: [&str; 8] = ["sec0", "sec1", "sec2", "sec3", "sec4", "sec5", "sec6", "sec7"];
+    let secrets: [&str; 8] = [
+        "sec0", "sec1", "sec2", "sec3", "sec4", "sec5", "sec6", "sec7",
+    ];
     let with_secret = format!("payload {} tail", secrets[3]);
     LogxFixture {
         registry,
@@ -164,7 +166,10 @@ fn emit_once(fx: &LogxFixture) {
 }
 
 fn mask_once(fx: &LogxFixture) {
-    black_box(mask_secrets(black_box(fx.with_secret.as_str()), &fx.secret_refs));
+    black_box(mask_secrets(
+        black_box(fx.with_secret.as_str()),
+        &fx.secret_refs,
+    ));
 }
 
 fn seed_filesink() -> FileSink {
@@ -178,7 +183,9 @@ fn logx_alloc_accounting(c: &mut Criterion) {
     let fx = logx_fixture();
 
     group.throughput(Throughput::Elements(1));
-    accounting_bench!(group, "log_alloc_accounting", "emit_noop_sink", { emit_once(&fx) });
+    accounting_bench!(group, "log_alloc_accounting", "emit_noop_sink", {
+        emit_once(&fx)
+    });
 
     let mut sink = seed_filesink();
     accounting_bench!(group, "log_alloc_accounting", "filesink_write_line_128b", {
@@ -188,9 +195,12 @@ fn logx_alloc_accounting(c: &mut Criterion) {
     drop(sink);
 
     group.throughput(Throughput::Bytes(fx.with_secret.len() as u64));
-    accounting_bench!(group, "log_alloc_accounting", "mask_secrets_8_rules_hit_128b", {
-        mask_once(&fx)
-    });
+    accounting_bench!(
+        group,
+        "log_alloc_accounting",
+        "mask_secrets_8_rules_hit_128b",
+        { mask_once(&fx) }
+    );
 
     group.finish();
     let _ = std::fs::remove_dir_all(LOGX_DIR);
@@ -213,7 +223,9 @@ fn logx_alloc_timing(c: &mut Criterion) {
     drop(sink);
 
     group.throughput(Throughput::Bytes(fx.with_secret.len() as u64));
-    group.bench_function("mask_secrets_8_rules_hit_128b", |b| b.iter(|| mask_once(&fx)));
+    group.bench_function("mask_secrets_8_rules_hit_128b", |b| {
+        b.iter(|| mask_once(&fx))
+    });
 
     group.finish();
     let _ = std::fs::remove_dir_all(LOGX_DIR);
@@ -296,9 +308,12 @@ fn config_alloc_accounting(c: &mut Criterion) {
     accounting_bench!(group, "config_alloc_accounting", "load_toml_512keys", {
         load_toml_once(&toml_path)
     });
-    accounting_bench!(group, "config_alloc_accounting", "save_json_atomic_2048keys", {
-        save_json_once(&save_path)
-    });
+    accounting_bench!(
+        group,
+        "config_alloc_accounting",
+        "save_json_atomic_2048keys",
+        { save_json_once(&save_path) }
+    );
     let _ = std::fs::remove_file(&save_path);
 
     group.finish();
@@ -319,10 +334,16 @@ fn config_alloc_timing(c: &mut Criterion) {
     group.bench_function("merge_deep_8layer_x2", |b| {
         b.iter(|| merge_deep_once(&deep_base, &deep_over))
     });
-    group.bench_function("load_json_2048keys", |b| b.iter(|| load_json_once(&large_path)));
+    group.bench_function("load_json_2048keys", |b| {
+        b.iter(|| load_json_once(&large_path))
+    });
     group.throughput(Throughput::Elements(512));
-    group.bench_function("load_toml_512keys", |b| b.iter(|| load_toml_once(&toml_path)));
-    group.bench_function("save_json_atomic_2048keys", |b| b.iter(|| save_json_once(&save_path)));
+    group.bench_function("load_toml_512keys", |b| {
+        b.iter(|| load_toml_once(&toml_path))
+    });
+    group.bench_function("save_json_atomic_2048keys", |b| {
+        b.iter(|| save_json_once(&save_path))
+    });
     let _ = std::fs::remove_file(&save_path);
 
     group.finish();
