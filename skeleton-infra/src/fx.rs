@@ -1680,6 +1680,92 @@ mod tests {
         assert!(!report.drain_interrupted, "record 不触碰来源标记");
     }
 
+    /// 截止快照必须先于同步收割：完成但尚未从 JoinSet 取出的条目仍计入 timed_out。
+    ///
+    /// 直接驱动 DrainOwner::settle_deadline，绕过 shutdown_timeout 的 drain_all await；
+    /// 否则 drain_all 会先收割完成项，无法命中「截止瞬间已终局、尚未收割」窗口。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deadline_snapshot_counts_completed_unreaped_before_synchronous_reap() {
+        let scope = FxScope::new();
+
+        let mut completed = Vec::new();
+        for expected in 0..2u8 {
+            completed.push((
+                expected,
+                scope.spawn_tracked(async move { expected }).unwrap(),
+            ));
+        }
+        wait_until("两个 JoinSet 任务均已终局", || {
+            completed.iter().all(|(_, handle)| handle.is_finished())
+        })
+        .await;
+        for (expected, handle) in completed {
+            assert_eq!(handle.join().await, Ok(expected));
+        }
+        wait_until("两个任务体均已终局", || scope.in_flight() == 0).await;
+        assert_eq!(
+            scope.counts().completed_unreaped,
+            2,
+            "join 只消费 oneshot，不从生命周期集合收割条目"
+        );
+
+        // 不可让渡任务：attach() 会请求 abort，但在本 poll 返回前无法完成；
+        // 因而它在 settle_deadline 的同步收割后仍留在集合中。
+        let hold = Arc::new(AtomicBool::new(false));
+        let holding = Arc::new(AtomicBool::new(false));
+        let hold_task = Arc::clone(&hold);
+        let holding_task = Arc::clone(&holding);
+        let spinner = scope
+            .spawn_tracked(async move {
+                loop {
+                    if hold_task.load(Ordering::Relaxed) {
+                        holding_task.store(true, Ordering::Relaxed);
+                        while hold_task.load(Ordering::Relaxed) {
+                            std::hint::spin_loop();
+                        }
+                        holding_task.store(false, Ordering::Relaxed);
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .unwrap();
+        hold.store(true, Ordering::Relaxed);
+        wait_until("spinner 已进入不可让渡 poll", || {
+            holding.load(Ordering::Relaxed)
+        })
+        .await;
+
+        let mut owner = DrainOwner::new(&scope);
+        owner.attach();
+        assert_eq!(owner.set.len(), 3, "截止快照前：2 个终局未收割 + 1 个在途");
+        let report = owner.settle_deadline();
+
+        assert_eq!(
+            report.timed_out, 3,
+            "截止快照必须包含当时集合内全部条目，包括已终局未收割的 2 项"
+        );
+        assert_eq!(report.completed, 2, "同步收割两项已完成任务");
+        assert_eq!(report.still_running, 1, "spinner 在报告时仍未观测到终止");
+        assert_eq!(
+            report.completed
+                + report.cancelled
+                + report.panicked.len()
+                + report.failed
+                + report.still_running,
+            3,
+            "终局五桶互斥且穷尽"
+        );
+
+        hold.store(false, Ordering::Relaxed);
+        drop(owner); // JoinSet Drop 请求 abort；spinner 在下一 yield 点完成取消。
+        assert_eq!(
+            bounded("spinner abort 收割", spinner.join()).await,
+            Err(TaskError::Cancelled)
+        );
+        wait_until("scope 在途任务归零", || scope.in_flight() == 0).await;
+        scope.expect_body_idle();
+    }
+
     /// ①spawn/join 值直传 Ok。
     #[tokio::test]
     async fn spawn_join_passes_value_ok() {
