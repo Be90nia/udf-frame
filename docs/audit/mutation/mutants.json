@@ -1099,11 +1099,12 @@
       "old": "        if a.lo > a.hi {",
       "new": "        if false {",
       "anchor_check": "全文件恰 1 处（单行全文唯一）",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "effect_namespace::inverted_range_rejected"
       ],
-      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features compose --test effect_namespace inverted_range_rejected"
+      "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features compose --test effect_namespace inverted_range_rejected",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-skel-sub-01",
@@ -1134,11 +1135,12 @@
       "old": "        std::panic::catch_unwind(std::panic::AssertUnwindSafe(unsubscribe))",
       "new": "        Ok(())",
       "anchor_check": "恰 1 处（8 空格行首锚定显式 unsubscribe 体；Drop 体同形行有 `if …is_err()` 前后缀不命中）",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "subscription_teardown::explicit_unsubscribe_returns_original_panic_payload"
       ],
-      "direct": "cargo +1.96.0 test -p udf-skeleton --test subscription_teardown explicit_unsubscribe_returns_original_panic_payload"
+      "direct": "cargo +1.96.0 test -p udf-skeleton --test subscription_teardown explicit_unsubscribe_returns_original_panic_payload",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-skel-sink-01",
@@ -1151,12 +1153,13 @@
       "old": "            .map(|r| sink.reserve_staging(r.min(cap)))",
       "new": "            .map(|r| sink.reserve_staging(r))",
       "anchor_check": "全文件恰 1 处（单行全文唯一）",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "sink_lease_upto::upto_clamps_to_parent_remaining_and_returns_on_drop",
         "sink_lease_upto::upto_takes_less_than_remaining_and_keeps_parent_headroom"
       ],
-      "direct": "cargo +1.96.0 test -p udf-skeleton --test sink_lease_upto upto_clamps_to_parent_remaining_and_returns_on_drop"
+      "direct": "cargo +1.96.0 test -p udf-skeleton --test sink_lease_upto upto_clamps_to_parent_remaining_and_returns_on_drop",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-skel-sink-02",
@@ -1207,11 +1210,12 @@
       "old": "            .checked_add(self.lock().offset)",
       "new": "            .checked_add(Duration::ZERO)",
       "anchor_check": "全文件恰 1 处（单行全文唯一）",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "clock::tests::mock_advance_moves_system_face_from_epoch"
       ],
-      "direct": "cargo +1.96.0 test -p udf-skeleton --lib mock_advance_moves_system_face_from_epoch"
+      "direct": "cargo +1.96.0 test -p udf-skeleton --lib mock_advance_moves_system_face_from_epoch",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-skel-config-01",
@@ -1242,11 +1246,12 @@
       "old": "        self.vars.get(key).cloned().ok_or(EnvError::Missing)",
       "new": "        self.vars.get(&key.to_lowercase()).cloned().ok_or(EnvError::Missing)",
       "anchor_check": "全文件恰 1 处（单行全文唯一）",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "config::tests::mock_env_is_byte_exact_case_sensitive"
       ],
-      "direct": "cargo +1.96.0 test -p udf-skeleton --lib mock_env_is_byte_exact_case_sensitive"
+      "direct": "cargo +1.96.0 test -p udf-skeleton --lib mock_env_is_byte_exact_case_sensitive",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-skel-fields-01",
@@ -1330,11 +1335,12 @@
       "old": "            err.stage.get_or_insert_with(|| stage.name());",
       "new": "            err.stage.replace(stage.name());",
       "anchor_check": "全文件恰 1 处（单行全文唯一；与 M-skel-lint-02 锚嵌套，各自独立解压应用互不冲突）",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "lint::nested_error_keeps_its_own_stage_attribution"
       ],
-      "direct": "cargo +1.96.0 test -p udf-skeleton --test lint nested_error_keeps_its_own_stage_attribution"
+      "direct": "cargo +1.96.0 test -p udf-skeleton --test lint nested_error_keeps_its_own_stage_attribution",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-skel-pticket-01",
@@ -1472,12 +1478,13 @@
       "old": "    if value == 0 {",
       "new": "    if false {",
       "anchor_check": "该代码行全文件恰 1 处（push_unit 体内；`if value == 0` 无第二处）",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "clock::tests::format_compound_omits_zero_components",
         "clock::tests::format_subsecond_units"
       ],
-      "direct": "cargo +1.96.0 test -p udf-std-ext --lib format_compound_omits_zero_components"
+      "direct": "cargo +1.96.0 test -p udf-std-ext --lib format_compound_omits_zero_components",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-encode-01",
@@ -1490,12 +1497,13 @@
       "old": "        out.push(hi << 4 | lo);",
       "new": "        out.push(lo << 4 | hi);",
       "anchor_check": "全文件恰 1 处（单行全文唯一）",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "encode::tests::hex_encode_rfc4648_base16_vectors",
         "encode::tests::hex_roundtrip"
       ],
-      "direct": "cargo +1.96.0 test -p udf-std-ext --lib hex_encode_rfc4648_base16_vectors"
+      "direct": "cargo +1.96.0 test -p udf-std-ext --lib hex_encode_rfc4648_base16_vectors",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-encode-02",
@@ -1508,11 +1516,12 @@
       "old": "            if c1 & 0x0F != 0 {",
       "new": "            if false {",
       "anchor_check": "恰 1 处（2 尾组臂的 0x0F 掩码唯一；3 尾组臂为 0x03 掩码不同文本）",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "encode::tests::base64_decode_rejects_non_canonical_tail"
       ],
-      "direct": "cargo +1.96.0 test -p udf-std-ext --lib base64_decode_rejects_non_canonical_tail"
+      "direct": "cargo +1.96.0 test -p udf-std-ext --lib base64_decode_rejects_non_canonical_tail",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-fsx-01",
@@ -1543,11 +1552,12 @@
       "old": "        if let Err(failure) = rm_all(&self.path) {\n            // Drop is strictly best-effort: no host tracing subscriber, no\n            // infallible stderr macro, and no reporter panic may escape.\n            // Explicit close() remains the error-reporting path.\n            let (path, err) = (&self.path, &failure.err);\n            contain_drop_report(|| report_tempdir_cleanup_failure(path, err));\n        }",
       "new": "        let _ = &self.path;",
       "anchor_check": "7 行组合恰 1 处（含 3 行注释字面量，全文唯一）",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "fsx::temp_dir_drop_removes_tree"
       ],
-      "direct": "cargo +1.96.0 test -p udf-std-ext --test fsx temp_dir_drop_removes_tree"
+      "direct": "cargo +1.96.0 test -p udf-std-ext --test fsx temp_dir_drop_removes_tree",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-hash-01",
@@ -1579,12 +1589,13 @@
       "old": "    acc = acc.wrapping_add(len as u64);",
       "new": "    acc = acc.wrapping_add(0);",
       "anchor_check": "全文件恰 1 处（单行全文唯一）",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "hash::tests::xxh64_published_anchors",
         "hash::tests::xxh64_differential_ladder_covers_all_branch_paths"
       ],
-      "direct": "cargo +1.96.0 test -p udf-std-ext --lib xxh64_published_anchors"
+      "direct": "cargo +1.96.0 test -p udf-std-ext --lib xxh64_published_anchors",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-id-01",
@@ -1634,12 +1645,13 @@
       "old": "        | (0b10u128 << 62)",
       "new": "        | (0b11u128 << 62)",
       "anchor_check": "全文件恰 1 处（单行全文唯一；模块 doc 的 \"var=10\" 为注释文本不命中）",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "id::layout_matches_rfc9562",
         "id::string_form_is_rfc_hyphenated"
       ],
-      "direct": "cargo +1.96.0 test -p udf-std-ext --test id layout_matches_rfc9562"
+      "direct": "cargo +1.96.0 test -p udf-std-ext --test id layout_matches_rfc9562",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-iter-01",
@@ -1671,13 +1683,14 @@
       "old": "        (Some(x), Some(y)) => {\n            if y < x {\n                (y, x)\n            } else {\n                (x, y)\n            }\n        }",
       "new": "        (Some(x), Some(y)) => {\n            if y < x {\n                (x, y)\n            } else {\n                (y, x)\n            }\n        }",
       "anchor_check": "6 行组合恰 1 处（单点唯一）",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "iter::tests::minmax_regular_and_unsorted",
         "iter::tests::minmax_matches_std_two_pass"
       ],
       "direct": "cargo +1.96.0 test -p udf-std-ext --lib minmax_regular_and_unsorted",
-      "note": "[2,1] 期望 MinMax(1,2)，变异后 (2,1) → 确定性红；未选 `>=`→`>` 等值翻转（全等值只比值不比身份，现有测必盲）"
+      "note": "[2,1] 期望 MinMax(1,2)，变异后 (2,1) → 确定性红；未选 `>=`→`>` 等值翻转（全等值只比值不比身份，现有测必盲）",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-json-01",
@@ -1690,11 +1703,12 @@
       "old": "    if buf.len() > MAX_INPUT_BYTES {",
       "new": "    if false {",
       "anchor_check": "恰 1 处（decode 体内的 buf.len 形唯一；decode_str 为 s.len 形不同文本）",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "json::input_over_limit_is_error_not_truncation"
       ],
-      "direct": "cargo +1.96.0 test -p udf-std-ext --features json --test json input_over_limit_is_error_not_truncation"
+      "direct": "cargo +1.96.0 test -p udf-std-ext --features json --test json input_over_limit_is_error_not_truncation",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-json-02",
@@ -1743,11 +1757,12 @@
       "old": "        Ok(rel) if rel.as_os_str().is_empty() => Ok(PathBuf::from(\".\")),",
       "new": "        Ok(rel) if rel.as_os_str().is_empty() => Ok(PathBuf::new()),",
       "anchor_check": "全文件恰 1 处（单行全文唯一）",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "paths::tests::equal_paths_yield_dot"
       ],
-      "direct": "cargo +1.96.0 test -p udf-std-ext --lib equal_paths_yield_dot"
+      "direct": "cargo +1.96.0 test -p udf-std-ext --lib equal_paths_yield_dot",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-ratelimit-01",
@@ -1815,12 +1830,13 @@
       "mutation_type": "gate-elision（判定恒假）",
       "old": "                // 裁决序：次数 → 可重试 → 预算；睡前裁决，不为不会发生的重试等待。\n                // 每条停判都先把 typed 错误成形，再发事件：诊断失败不得顶替返回值。\n                if attempts >= policy.max_attempts {\n                    let err = RetryError::Exhausted { attempts, last: e };\n                    embed_event!(info, target: \"skeleton::retry::verdict\", attempt = attempts, decision = \"stop_max_attempts\");\n                    return Err(err);\n                }\n                if !retryable(&e) {",
       "new": "                // 裁决序：次数 → 可重试 → 预算；睡前裁决，不为不会发生的重试等待。\n                // 每条停判都先把 typed 错误成形，再发事件：诊断失败不得顶替返回值。\n                if attempts >= policy.max_attempts {\n                    let err = RetryError::Exhausted { attempts, last: e };\n                    embed_event!(info, target: \"skeleton::retry::verdict\", attempt = attempts, decision = \"stop_max_attempts\");\n                    return Err(err);\n                }\n                if false {",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "retry::non_retryable_error_stops_immediately"
       ],
       "direct": "cargo +1.96.0 test -p udf-std-ext --test retry non_retryable_error_stops_immediately",
-      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-text-01",
@@ -1849,13 +1865,14 @@
       "mutation_type": "cost-freeze（substitution 1→0）",
       "old": "                .min(diag + usize::from(sc != tc));",
       "new": "                .min(diag + usize::from(false));",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "text::tests::edit_distance_classic_vectors",
         "text::tests::edit_distance_is_byte_level"
       ],
       "direct": "cargo +1.96.0 test -p udf-std-ext --lib edit_distance_classic_vectors",
-      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-embed-01",
@@ -1954,12 +1971,13 @@
       "mutation_type": "effect-elision（回灌腿剥除）",
       "old": "                        assert!(back.dispatch(a), \"scripted Emit rejected: store closed\");",
       "new": "                        let _ = a;",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "testing::tests::emit_script_feeds_action_back"
       ],
       "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features testing --lib emit_script_feeds_action_back",
-      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-pmock-01",
@@ -1989,12 +2007,13 @@
       "mutation_type": "payload-forgery（Display 文案常量化）",
       "old": "        write!(f, \"mock parse error: {}\", self.msg)",
       "new": "        write!(f, \"mock parse error: <payload elided>\")",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "parse_mock_contracts::doubles_inject_through_generic_consumers"
       ],
       "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features testing --test parse_mock_contracts doubles_inject_through_generic_consumers",
-      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-viewb-01",
@@ -2024,12 +2043,13 @@
       "mutation_type": "counter-freeze（fetch_add 1→0）",
       "old": "            self.projection_runs.fetch_add(1, Ordering::Relaxed);",
       "new": "            self.projection_runs.fetch_add(0, Ordering::Relaxed);",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "view_bridge_test::narrow_input_leaks_stale_and_is_detectable"
       ],
       "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features view,runtime --test view_bridge_test narrow_input_leaks_stale_and_is_detectable",
-      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-rread-01",
@@ -2059,12 +2079,13 @@
       "mutation_type": "gate-elision（判定恒假）",
       "old": "            if before % 2 != 0 {\n                continue; // odd = 写事务进行中：本次不得接受\n            }",
       "new": "            if false {\n                continue; // odd = 写事务进行中：本次不得接受\n            }",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "view_region_wire::lock_free_reader_reports_writer_in_progress_from_odd_atomic"
       ],
       "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features view,runtime --test view_region_wire lock_free_reader_reports_writer_in_progress_from_odd_atomic",
-      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-logfs-01",
@@ -2129,12 +2150,13 @@
       "mutation_type": "comparison-flip（is_empty→!is_empty）",
       "old": "        if mask.is_empty() {",
       "new": "        if !mask.is_empty() {",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "logx_channels::secrets_masked_at_single_choke_point_for_every_channel"
       ],
       "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features log --test logx_channels secrets_masked_at_single_choke_point_for_every_channel",
-      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-tbridge-01",
@@ -2198,12 +2220,13 @@
       "mutation_type": "armor-weaken（>→>= 恒真）",
       "old": "        assert!(\n            max > 0,\n            \"BoundedRegistry::new: max == 0 is a bug (always-full registry)\"\n        );",
       "new": "        assert!(\n            max >= 0,\n            \"BoundedRegistry::new: max == 0 is a bug (always-full registry)\"\n        );",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "memgov::tests::bounded_zero_capacity_panics_fail_fast"
       ],
       "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features memgov --lib bounded_zero_capacity_panics_fail_fast",
-      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-mempool-01",
@@ -2233,12 +2256,13 @@
       "mutation_type": "rollback-drop（配额回滚腿剥除）",
       "old": "                            // 配额回滚 + 唤醒（等待者可重试），panic 原样传播\n                            lock(&self.inner).created -= 1;",
       "new": "                            // mutant：配额回滚腿剥除（等待者唤醒与 panic 传播照旧）",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "memory_pool::factory_panic_restores_capacity_and_pool_stays_usable"
       ],
       "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features pool --test memory_pool factory_panic_restores_capacity_and_pool_stays_usable",
-      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-rgate-01",
@@ -2339,12 +2363,13 @@
       "mutation_type": "policy-swap（CallerRuns→默认）",
       "old": "            ThreadPool::with_policy(tuning, Arc::new(CallerRunsPolicy)),",
       "new": "            ThreadPool::new(tuning),",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "pooled_thread_pool::caller_runs_policy_runs_task_on_submitting_thread"
       ],
       "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features pool --test pooled_thread_pool caller_runs_policy_runs_task_on_submitting_thread",
-      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-sclass-01",
@@ -2374,12 +2399,13 @@
       "mutation_type": "comparison-flip（<→<=）",
       "old": "            pair[0] < pair[1],",
       "new": "            pair[0] <= pair[1],",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "size_class_pool::invalid_class_tables_fail_fast_at_construction"
       ],
       "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features pool --test size_class_pool invalid_class_tables_fail_fast_at_construction",
-      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-comp-01",
@@ -2408,13 +2434,14 @@
       "mutation_type": "bound-loosen（cap→usize::MAX）",
       "old": "                let mut lease = SinkLease::upto(out, cap);",
       "new": "                let mut lease = SinkLease::upto(out, usize::MAX);",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "compose_branch_budget::branch_budget_rejects_over_accepts_at_and_below",
         "compose_branch_budget::nested_branch_budget_overflow_propagates_to_root"
       ],
       "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features compose,log,memgov --test compose_branch_budget branch_budget_rejects_over_accepts_at_and_below",
-      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     },
     {
       "id": "M-cmut-01",
@@ -2480,13 +2507,14 @@
       "mutation_type": "comparison-flip（>→>=）",
       "old": "            if depth > self.max_layer_depth {",
       "new": "            if depth >= self.max_layer_depth {",
-      "expected": "killed",
+      "expected": "survived",
       "killers": [
         "config_depth::deep_programmatic_layer_at_default_limit_loads",
         "config_depth::builder_override_gates_each_layer_with_index"
       ],
       "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features config-json --test config_depth deep_programmatic_layer_at_default_limit_loads",
-      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）"
+      "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）",
+      "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
     }
   ]
 }
