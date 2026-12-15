@@ -1,0 +1,21 @@
+{
+  "arm": "config_alloc_accounting/merge_deep_8layer_x2",
+  "side": "old+new",
+  "batches": 5,
+  "allocs_op": {
+    "old": [
+      458,
+      458,
+      458
+    ],
+    "new": [
+      458,
+      458
+    ]
+  },
+  "bytes_op": null,
+  "peak_retained_bytes": null,
+  "method": "infra_allocs iter_custom 整批差分（5 轮 OLD/NEW 交替）",
+  "canary_equal": true,
+  "notes": "金丝雀承载臂：逐位相等判据（PM 补记 2）"
+}

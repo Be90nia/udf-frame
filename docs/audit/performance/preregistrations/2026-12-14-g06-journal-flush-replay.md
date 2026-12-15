@@ -22,7 +22,7 @@
 | 缩 | ＋ | replay 1k/10k/100k（C2）；append 深度不适用（顺序文件） |
 
 - **P-05 OLD SHA**：`41b02ce4a1d1`（全量 41b02ce4a1d14453fdb8b50d8bc25dc6e37e0b1d = 当前 main HEAD）。
-- **P-06 NEW SHA**：`<impl-sha12>`（**占位符**——G06 臂实现提交落定后回填；实现提交即下方 P-07 的唯一目标改动本体）。
+- **P-06 NEW SHA**：`ef0125fb7725`（全量 ef0125fb7725a15ea89eb3b67e2728066fce5b1f；2026-12-15 采集前回填）。
 - **P-07 唯一目标改动**：**benches-only**——在 `journal_flush_replay_recovery` 组内新增同形臂：`append_flush_{medium,large}_hot`、`append_noflush_{small,medium,large}_hot`（small 的 flush 侧 = 既有 `append_flush_small_hot`）、`replay_10k_small_records`、`replay_100k_small_records`，及 infra_allocs 形态的 journal 计量扩展（或等效独立计量面）；**`src/` 零改动**。若实现中发现必须动 src/，本单作废重立。
 - **P-08 隔离声明**：`verify/2026-12-14-g06/iso/old/` 与 `…/iso/new/` 两份独立 `git archive` 解包（禁 worktree/主仓 checkout）；`CARGO_TARGET_DIR` 分别指向 `…/iso/{old,new}/target-bench`（路径含仓库内 target-iso 同级，机械盘就地，不跨盘）。
 - **P-09 环境**：
@@ -101,6 +101,6 @@ manifest.json 比较块（实现时按 §3.1 填）：
 
 ## 采集前门（模板 §5 清单逐条打勾后开跑）
 
-- [ ] NEW SHA 回填（非占位符）；`git diff --stat OLD NEW` 全部落在 benches/（+ Cargo.toml required-features 的计量面扩展，若有）
-- [ ] 双侧隔离目录 + 独立 target 就位；feature 并集与 required-features 原文一致
-- [ ] 互斥检查脚本就绪；本单 SHA256 已算出待入 manifest
+- [x] NEW SHA 回填（非占位符）；`git diff --stat OLD NEW` = docs/audit/performance 协议层三件（runbook/template/本单，协议工件非代码）+ benches/infra.rs(+90) + benches/infra_allocs.rs(+138) + benches/manifest.toml + Cargo.toml required-features 计量面扩展；src/ 零改动（2026-12-15 实测）
+- [x] 双侧隔离目录 + 独立 target 就位；feature 并集与 required-features 原文一致（2026-12-15：iso/{old,new} 各自 CARGO_TARGET_DIR=target-bench；infra=七 feature 并集、infra_allocs=八 feature 并集，4 exe 构建 rc=0）
+- [x] 互斥检查脚本就绪；本单 SHA256 已算出待入 manifest（互斥检查内建于 verify/2026-12-14-g06/collect.py：tasklist 全镜像按 cargo/rustc/link/ld/cc/clang/infra- 前缀判违规，pair 起止各一次）

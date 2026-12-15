@@ -11,6 +11,9 @@ validation/**/target/
 validation/**/target-*/
 validation/**/out.log
 
+# 配对实验原始 criterion 树不入库（SHA256SUMS 全量见证于 artifact 目录内）
+docs/audit/performance/**/raw/
+
 # Beads / Dolt files (added by bd init)
 .dolt/
 *.db

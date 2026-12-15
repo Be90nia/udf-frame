@@ -1,0 +1,16 @@
+{
+  "arm": "journal_alloc_accounting/replay_10000_small_records",
+  "side": "new(表征)",
+  "batches": 5,
+  "allocs_op": [
+    70011,
+    70011
+  ],
+  "bytes_op": null,
+  "peak_retained_bytes": [
+    247493,
+    247493
+  ],
+  "method": "infra_allocs iter_custom 整批差分 + 批内 peak 隔离",
+  "notes": "journal 计量臂 OLD(41b02ce) 无对应组——NEW 侧纯表征（PM 补记 2）"
+}

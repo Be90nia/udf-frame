@@ -1,0 +1,338 @@
+{
+  "schema_version": 1,
+  "preregistration": {
+    "path": "docs/audit/performance/preregistrations/2026-12-14-g06-journal-flush-replay.md",
+    "sha256": "07d0b419d2a01e6251bcbfa83e9319203fbf19ac70ad3dd3cde666a3bd370b52"
+  },
+  "issue": "276",
+  "bd": "udf-frame-zhbu",
+  "group": "G06（持久化端口）；同域承载 G37（JSONL 账本 infra 参考实现）",
+  "scorecard_groups": [
+    "G06",
+    "G37"
+  ],
+  "logical_bench_ids": [
+    "journal/journal_flush_replay_recovery",
+    "journal/journal_append_line"
+  ],
+  "measurement_layer": "infra 参考实现（JsonlJournal 实现 skeleton JournalPort；端口层零实现 N/A 已按 na-adjudication.md 声明）",
+  "dimensions": {
+    "scale": "✓ 记录三档 + replay 1k/10k/100k",
+    "concurrency": "N/A 单写者顺序契约（ledger G06 行）",
+    "lifecycle": "✓ replay/崩溃残尾恢复/冷文件创建",
+    "contention": "N/A 同并",
+    "distribution": "＋→✓ allocs/op 与 sync 屏障单独报告（C4）",
+    "throughput": "✓ 延迟与吞吐全臂",
+    "scaling": "＋ replay 1k/10k/100k（C2）"
+  },
+  "old_sha": "41b02ce4a1d14453fdb8b50d8bc25dc6e37e0b1d",
+  "new_sha": "ef0125fb7725a15ea89eb3b67e2728066fce5b1f",
+  "sole_change": "benches-only——journal_flush_replay_recovery 组内新增同形臂 append_flush_{medium,large}_hot、append_noflush_{small,medium,large}_hot、replay_10k/100k_small_records 及 infra_allocs journal 计量扩展；src/ 零改动",
+  "isolation": {
+    "old": "verify/2026-12-14-g06/iso/old（CARGO_TARGET_DIR=…/target-bench）",
+    "new": "verify/2026-12-14-g06/iso/new（CARGO_TARGET_DIR=…/target-bench）",
+    "method": "git archive 解包，禁 worktree/主仓 checkout"
+  },
+  "environment": {
+    "os": "Windows 10.0.26200",
+    "cpu": "i9-9900K x16 逻辑核（配对消减频率策略不可控）",
+    "cargo": "cargo 1.96.0 (30a34c682 2026-05-25)",
+    "rustc": "",
+    "host_allocator": "Windows 系统堆",
+    "bench_global_allocator": "CountingAllocator（infra 正典面：每分配 4 次 Relaxed RMW + 每释放 3 次；CPU 密集臂已知偏差 +6%~+38%、零分配臂 ≤±1.1%，m276 §1.3）",
+    "features_timing": "--no-default-features --features tokio,journal,memgov,testing,pool,view,compose",
+    "features_metering": "--no-default-features --features runtime,log-fs,log,tracing,config-json,config-toml,memgov,journal",
+    "profile": "bench（criterion 0.5.1，debug_assertions=false）",
+    "target_triple": "x86_64-pc-windows-msvc",
+    "notes": "criterion 0.5.1 无 session.json——采样实测取 run stdout 'Collecting N samples' 行与 sample.json iters 长度；CRITERION_HOME 逐 run 重定向生效（实测）"
+  },
+  "workload": [
+    {
+      "name": "journal_append_line",
+      "record_size": "small(label bench ≈22B)",
+      "fixture": "hot 单文件",
+      "iter_kind": "iter",
+      "worker_timing": "不适用",
+      "sampling": {
+        "sample_size": 20,
+        "warm_up_time_s": 0.3,
+        "measurement_time_s": 1.0,
+        "observed": "criterion 组内设置（run stdout Collecting 行实测一致）"
+      }
+    },
+    {
+      "name": "journal_flush_replay_recovery/append_flush_small_hot",
+      "record_size": "small",
+      "fixture": "hot 单文件（组内自建）",
+      "iter_kind": "iter",
+      "worker_timing": "不适用",
+      "sampling": {
+        "sample_size": 20,
+        "warm_up_time_s": 0.3,
+        "measurement_time_s": 1.0,
+        "observed": "criterion 组内设置（run stdout Collecting 行实测一致）"
+      }
+    },
+    {
+      "name": "journal_flush_replay_recovery/append_flush_medium_hot",
+      "record_size": "medium(label m×64 ≈86B)",
+      "fixture": "hot 单文件",
+      "iter_kind": "iter",
+      "worker_timing": "不适用",
+      "sampling": {
+        "sample_size": 20,
+        "warm_up_time_s": 0.3,
+        "measurement_time_s": 1.0,
+        "observed": "criterion 组内设置（run stdout Collecting 行实测一致）"
+      }
+    },
+    {
+      "name": "journal_flush_replay_recovery/append_flush_large_hot",
+      "record_size": "large(label x×512 ≈534B)",
+      "fixture": "hot 单文件",
+      "iter_kind": "iter",
+      "worker_timing": "不适用",
+      "sampling": {
+        "sample_size": 20,
+        "warm_up_time_s": 0.3,
+        "measurement_time_s": 1.0,
+        "observed": "criterion 组内设置（run stdout Collecting 行实测一致）"
+      }
+    },
+    {
+      "name": "journal_flush_replay_recovery/append_noflush_small_hot",
+      "record_size": "small",
+      "fixture": "hot 单文件",
+      "iter_kind": "iter",
+      "worker_timing": "不适用",
+      "sampling": {
+        "sample_size": 20,
+        "warm_up_time_s": 0.3,
+        "measurement_time_s": 1.0,
+        "observed": "criterion 组内设置（run stdout Collecting 行实测一致）"
+      }
+    },
+    {
+      "name": "journal_flush_replay_recovery/append_noflush_medium_hot",
+      "record_size": "medium",
+      "fixture": "hot 单文件",
+      "iter_kind": "iter",
+      "worker_timing": "不适用",
+      "sampling": {
+        "sample_size": 20,
+        "warm_up_time_s": 0.3,
+        "measurement_time_s": 1.0,
+        "observed": "criterion 组内设置（run stdout Collecting 行实测一致）"
+      }
+    },
+    {
+      "name": "journal_flush_replay_recovery/append_noflush_large_hot",
+      "record_size": "large",
+      "fixture": "hot 单文件",
+      "iter_kind": "iter",
+      "worker_timing": "不适用",
+      "sampling": {
+        "sample_size": 20,
+        "warm_up_time_s": 0.3,
+        "measurement_time_s": 1.0,
+        "observed": "criterion 组内设置（run stdout Collecting 行实测一致）"
+      }
+    },
+    {
+      "name": "journal_flush_replay_recovery/append_flush_batch_100",
+      "record_size": "small×100",
+      "fixture": "hot 单文件",
+      "iter_kind": "iter",
+      "worker_timing": "不适用",
+      "sampling": {
+        "sample_size": 20,
+        "warm_up_time_s": 0.3,
+        "measurement_time_s": 1.0,
+        "observed": "criterion 组内设置（run stdout Collecting 行实测一致）"
+      }
+    },
+    {
+      "name": "journal_flush_replay_recovery/replay_1k_small_records",
+      "record_size": "small×1000 ≈22KB",
+      "fixture": "组内预建（计时区段外）",
+      "iter_kind": "iter",
+      "worker_timing": "不适用",
+      "sampling": {
+        "sample_size": 20,
+        "warm_up_time_s": 0.3,
+        "measurement_time_s": 1.0,
+        "observed": "criterion 组内设置（run stdout Collecting 行实测一致）"
+      }
+    },
+    {
+      "name": "journal_flush_replay_recovery/replay_10k_small_records",
+      "record_size": "small×10⁴ ≈220KB",
+      "fixture": "fixtures/ seed-if-missing+行数校验",
+      "iter_kind": "iter",
+      "worker_timing": "不适用",
+      "sampling": {
+        "sample_size": 20,
+        "warm_up_time_s": 0.3,
+        "measurement_time_s": 1.0,
+        "observed": "criterion 组内设置（run stdout Collecting 行实测一致）"
+      }
+    },
+    {
+      "name": "journal_flush_replay_recovery/replay_100k_small_records",
+      "record_size": "small×10⁵ ≈2.2MB",
+      "fixture": "同上",
+      "iter_kind": "iter",
+      "worker_timing": "不适用",
+      "sampling": {
+        "sample_size": 20,
+        "warm_up_time_s": 0.3,
+        "measurement_time_s": 1.0,
+        "observed": "criterion 组内设置（run stdout Collecting 行实测一致）"
+      }
+    },
+    {
+      "name": "journal_flush_replay_recovery/replay_1k_large_records",
+      "record_size": "large×1000",
+      "fixture": "组内预建",
+      "iter_kind": "iter",
+      "worker_timing": "不适用",
+      "sampling": {
+        "sample_size": 20,
+        "warm_up_time_s": 0.3,
+        "measurement_time_s": 1.0,
+        "observed": "criterion 组内设置（run stdout Collecting 行实测一致）"
+      }
+    },
+    {
+      "name": "journal_flush_replay_recovery/recovery_tail_torn_1k",
+      "record_size": "small×1000+残尾",
+      "fixture": "组内预建+半行截断",
+      "iter_kind": "iter",
+      "worker_timing": "不适用",
+      "sampling": {
+        "sample_size": 20,
+        "warm_up_time_s": 0.3,
+        "measurement_time_s": 1.0,
+        "observed": "criterion 组内设置（run stdout Collecting 行实测一致）"
+      }
+    },
+    {
+      "name": "journal_flush_replay_recovery/append_record_too_large_err",
+      "record_size": "large vs limit=128",
+      "fixture": "hot 单文件",
+      "iter_kind": "iter",
+      "worker_timing": "不适用",
+      "sampling": {
+        "sample_size": 20,
+        "warm_up_time_s": 0.3,
+        "measurement_time_s": 1.0,
+        "observed": "criterion 组内设置（run stdout Collecting 行实测一致）"
+      }
+    },
+    {
+      "name": "journal_flush_replay_recovery/cold_create_append_flush",
+      "record_size": "small",
+      "fixture": "iter_batched 每迭代删建",
+      "iter_kind": "iter_batched",
+      "worker_timing": "cold-start 显式注册",
+      "sampling": {
+        "sample_size": 20,
+        "warm_up_time_s": 0.3,
+        "measurement_time_s": 1.0,
+        "observed": "criterion 组内设置（run stdout Collecting 行实测一致）"
+      }
+    }
+  ],
+  "metrics": {
+    "primary": [
+      "每 op 延迟（criterion 中位 ns/op）"
+    ],
+    "secondary": [
+      "p50/p95/p99（iter 臂）",
+      "吞吐 ops/s（Elements×1e9/median）",
+      "allocs/op",
+      "bytes/op（文件增量）",
+      "peak retained bytes（C4 计量面）"
+    ],
+    "lock_dims": "N/A（无锁维注册，pairs.csv 锁列留空）"
+  },
+  "comparisons": [
+    {
+      "id": "C1",
+      "kind": "same-sha-ab",
+      "arms": [
+        "append_flush_small_hot",
+        "append_noflush_small_hot",
+        "append_flush_medium_hot",
+        "append_noflush_medium_hot",
+        "append_flush_large_hot",
+        "append_noflush_large_hot"
+      ],
+      "primary_metric": "median_ns",
+      "expected_direction": "flush 侧更贵",
+      "mde": 0.15,
+      "n_pairs": 20,
+      "pair_id_prefix": "C1-p"
+    },
+    {
+      "id": "C2",
+      "kind": "scaling",
+      "arms": [
+        "replay_1k_small_records",
+        "replay_10k_small_records",
+        "replay_100k_small_records"
+      ],
+      "primary_metric": "median_ns + throughput",
+      "expected_direction": "近线性",
+      "mde": null,
+      "n_pairs": 20,
+      "pair_id_prefix": "C1-p"
+    },
+    {
+      "id": "C3",
+      "kind": "cross-sha",
+      "arms": [
+        "journal_append_line",
+        "journal_flush_replay_recovery/append_flush_small_hot",
+        "journal_flush_replay_recovery/append_flush_batch_100",
+        "journal_flush_replay_recovery/replay_1k_small_records",
+        "journal_flush_replay_recovery/replay_1k_large_records",
+        "journal_flush_replay_recovery/recovery_tail_torn_1k",
+        "journal_flush_replay_recovery/append_record_too_large_err",
+        "journal_flush_replay_recovery/cold_create_append_flush"
+      ],
+      "primary_metric": "log(NEW/OLD) median_ns",
+      "expected_direction": "no-change",
+      "mde": "逐臂：0.10（CPU 面：journal_append_line、append_record_too_large_err）/ 0.15（IO 面：其余六臂）",
+      "n_pairs": 20,
+      "pair_id_prefix": "C3-p（≡C1-p 同 run，P-16）"
+    },
+    {
+      "id": "C4",
+      "kind": "canary",
+      "arms": "journal 计量臂（NEW 表征）+ log/config 计量臂（金丝雀，PM 补记 2）",
+      "primary_metric": "allocs_op / bytes_op / peak_retained_bytes",
+      "expected_direction": "共有臂逐位相等 + 新臂表征",
+      "mde": null,
+      "n_pairs": 5,
+      "pair_id_prefix": "C4-a"
+    }
+  ],
+  "rotation": "奇数 pair AB（OLD 先）、偶数 pair BA（NEW 先）→ ABBA 循环；C1 的 A/B 臂序同轮内随 SHA 序固定（flush 家族先于 noflush 家族）；每 pair 起止各一次互斥检查；C4 计量轮 5 轮 OLD/NEW 交替（a01=OLD 起）",
+  "stop_rule": "pair 数固定 20（journal 全域 IO 面）；criterion sample_size 20 / warm-up 300ms / measurement 1s（组内代码设置，CLI 同参覆盖 journal_append_line）；全部 20 pair 同一会话；异常中止：互斥违规/rc≠0 ⇒ 同 pair_id 补跑（替换不追加，.discarded 留档，禁读数不满意补跑）；臂内正确性 assert 失败 ⇒ 装置修复、本单作废重立",
+  "started_at": "2026-12-15T09:53:26",
+  "finished_at": "2026-12-15T10:26:41",
+  "verdicts": {
+    "C1": "INCONCLUSIVE",
+    "C2": "SCALING-DEVIATION-RECORDED",
+    "C3": "INCONCLUSIVE",
+    "C4": "NO-CHANGE-CONFIRMED"
+  },
+  "verdict_token_notes": "C1/C2 为预注册纯表征比较（P-12），无 IMPROVED/REGRESSED 语义：CONFIRMED-EXPECTED=预期方向成立（表征），SCALING-CONFIRMED=近线性带内；SCALING-DEVIATION-RECORDED=带外偏离已归因。C3/C4 用模板 §2.3 五 token。",
+  "notes": [
+    "C1 mde=0.15 依 P-13 正文（append_flush 家族=IO 主导臂 15%）；预注册 manifest 草稿块的 0.10 与 P-13 冲突，以 P-13 为准（草稿块自注「实现时按 §3.1 填」）",
+    "PM 裁决补记 2026-12-15 共 4 条均已落实：1 写盘预算按单夹具目录口径；2 C4 金丝雀改由 log/config 计量臂承载（journal 臂 NEW 侧纯表征）；3 noflush IO 量知悉、pair 时长漂移超 15% 按 INCONCLUSIVE（逐臂首5vs末5 哨兵已实现）；4 台账臂数同步留待下一改分波次（PM 面）",
+    "diff 范围（采集前门 1）：docs/audit/performance 协议层三件 + benches/infra.rs(+90) + benches/infra_allocs.rs(+138) + benches/manifest.toml + Cargo.toml required-features 计量面扩展；src/ 零改动",
+    "C3 判定汇总见 analysis.md；逐臂 verdict 见 analysis.md C3 节"
+  ]
+}

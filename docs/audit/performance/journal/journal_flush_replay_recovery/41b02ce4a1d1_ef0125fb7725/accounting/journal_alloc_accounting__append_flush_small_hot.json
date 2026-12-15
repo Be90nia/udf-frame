@@ -1,0 +1,16 @@
+{
+  "arm": "journal_alloc_accounting/append_flush_small_hot",
+  "side": "new(表征)",
+  "batches": 5,
+  "allocs_op": [
+    9,
+    9
+  ],
+  "bytes_op": 33.02826855123675,
+  "peak_retained_bytes": [
+    235395,
+    235395
+  ],
+  "method": "infra_allocs iter_custom 整批差分 + 批内 peak 隔离",
+  "notes": "journal 计量臂 OLD(41b02ce) 无对应组——NEW 侧纯表征（PM 补记 2）"
+}
