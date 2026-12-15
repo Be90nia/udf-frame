@@ -1,0 +1,110 @@
+{
+  "schema_version": 1,
+  "preregistration": "none（纯首轮基线，无比较；G21 首次入 bench 无 OLD 臂，无 OLD↔NEW 配对——登记不判定形态，对照 2026-12-15-p0a-guard-baseline『新臂首轮基线』节）",
+  "issue": "276",
+  "bd": "udf-frame-zhbu",
+  "group": "G21（fsx 文件系统域）",
+  "scorecard_groups": [
+    "G21"
+  ],
+  "logical_bench_ids": [
+    "stdext/fsx_paths"
+  ],
+  "measurement_layer": "std-ext（std_ext target，跑法=manifest 口径 7：cargo +1.96.0 bench -p udf-std-ext --features random --bench std_ext；fsx/paths 模块无 feature 门）",
+  "baseline_kind": "first-baseline（单侧登记，descriptive，不判定）",
+  "old_sha": null,
+  "new_sha": "2f42d5cc411a0f6f47dd914b152b7171f63bcacc",
+  "sole_change": "benches-only——std_ext.rs 新增 fsx_paths 组 8 臂（host 7 + #[cfg(unix)] 1）+ benches/manifest.toml stdext 域条目；src/ 零改动（git diff 只触 benches/docs）",
+  "isolation": {
+    "workspace": "主仓 main=2f42d5cc411a（开工/收工 git status 均只含本单改动）",
+    "method": "同树单跑（首轮基线无双侧）；CRITERION_HOME 重定向 verify/2026-12-15-g21/criterion-home（实测生效）"
+  },
+  "environment": {
+    "os": "Windows 10.0.26200",
+    "cpu": "i9-9900K x16 逻辑核（std_ext.rs 头注同机档）",
+    "cargo": "cargo 1.96.0（pinned；本机 stable ICE 纪律）",
+    "host_allocator": "Windows 系统堆",
+    "bench_global_allocator": "std_ext target 自带 CountingAlloc（字节计量分配器，每块 16B 头部；ARMED 计量区段外只付头部读写。std-ext 无独立纯计时 target——m276 §3 同口径，既有组读数漂移 ±5%~+16% 声明在案）",
+    "features": "--features random（口径 7 原文；random 两臂在本 run 被 filter 排除）",
+    "profile": "bench（criterion 0.5.1，debug_assertions=false）",
+    "target_triple": "x86_64-pc-windows-msvc",
+    "sampling": "组内代码设置 sample_size=20 / warm_up 300ms / measurement 1s（run stdout Collecting 行实测一致）"
+  },
+  "workload": [
+    {
+      "name": "fsx_paths/normalize_lexical_d1",
+      "fixture": "纯 CPU 零 IO（词法归一，深度 1 组件+./..）",
+      "iter_kind": "iter",
+      "issue_axis": "路径深度 N=1",
+      "api": "std_ext::paths::normalize_lexical（fsx 家族归一面；fsx 本体零归一）"
+    },
+    {
+      "name": "fsx_paths/normalize_lexical_d8",
+      "fixture": "纯 CPU 零 IO（深度 8 组件+./..）",
+      "iter_kind": "iter",
+      "issue_axis": "路径深度 N=8",
+      "api": "同上"
+    },
+    {
+      "name": "fsx_paths/normalize_lexical_d32",
+      "fixture": "纯 CPU 零 IO（深度 32 组件+./..）",
+      "iter_kind": "iter",
+      "issue_axis": "路径深度 N=32",
+      "api": "同上"
+    },
+    {
+      "name": "fsx_paths/atomic_write_512b",
+      "fixture": "真实文件；temp_dir_in 于 workspace target/；热靶（固定目标 rename 自覆盖）",
+      "iter_kind": "iter",
+      "issue_axis": "atomic write 512B",
+      "api": "std_ext::fsx::atomic_write（完整协议：同目录临时件+sync_all+rename，Inherit 权限策略）"
+    },
+    {
+      "name": "fsx_paths/atomic_write_64kib",
+      "fixture": "同上，64 KiB payload",
+      "iter_kind": "iter",
+      "issue_axis": "atomic write 64KiB",
+      "api": "同上"
+    },
+    {
+      "name": "fsx_paths/atomic_write_1mib",
+      "fixture": "同上，1 MiB payload",
+      "iter_kind": "iter",
+      "issue_axis": "atomic write 1MiB",
+      "api": "同上"
+    },
+    {
+      "name": "fsx_paths/metadata_read",
+      "fixture": "真实 512B 文件；页缓存热面（冷面 API 不可控，不硬造）",
+      "iter_kind": "iter",
+      "issue_axis": "metadata 读取（热缓存面如实声明）",
+      "api": "std::fs::metadata（fsx 域 metadata 面原语）"
+    },
+    {
+      "name": "fsx_paths/symlink_metadata_read",
+      "fixture": "unix-only，本机 0 样本（Windows 免特权建链面不存在，臂不注册）",
+      "iter_kind": "iter（unix）",
+      "issue_axis": "symlink（#[cfg(unix)]，CI 平台矩阵验）",
+      "api": "std::fs::symlink_metadata（lstat 不穿链接=TOCTOU 安全面）"
+    }
+  ],
+  "metrics": {
+    "primary": "criterion estimates.json median/mean/MAD（ns/op）+ median 95% CI",
+    "percentiles": "p50/p95/p99 = sample.json 逐样本 times/iters 就地比值的 nearest-rank 分位（20 个 per-op 值；采集器口径见 analysis.md）",
+    "throughput": "write 三臂=criterion stdout thrpt 中位点（Bytes 档）；metadata 臂=Elements(1)（throughput 复位，防上一臂 Bytes 残留伪 GiB/s）；normalize 臂无 throughput（None=正确）"
+  },
+  "comparisons": [],
+  "platform_split": "Unix/Windows 分层：7 臂双平台同源（fsx/paths 纯 std 无平台门）；symlink 臂 unix-only（Windows 非特权进程 CreateSymbolicLink 需开发者模式/特权，免特权面不存在——臂不注册=显式 skip，非静默缺）；本单本机面=Windows，unix 臂 CI 复验命令见 analysis.md",
+  "cache_face": "热/冷缓存：metadata 与 atomic write 均为热面（OS 页/元数据缓存不受 API 面控制，冷面不硬造——issue G21『热/冷缓存』项的如实申报）；normalize_lexical 纯 CPU 与缓存无关",
+  "toctou": "『不以吞吐牺牲 TOCTOU 安全边界』落实：atomic_write 臂测完整协议（同步+原子 rename 不剥装甲）；symlink 臂测 lstat（不穿链接）面；归一臂纯词法零 IO 无 TOCTOU 面",
+  "correctness_gates": "臂内：atomic_write 三臂 io Result expect（计时区段内）+ 一次性预检写读回逐字节比对（--list 模式同样执行，src/std-ext/benches/std_ext.rs 预检段）；metadata 臂 expect+is_file 断言；采集全程 rc=0",
+  "started_at": "2026-12-15T12:08:31+08:00",
+  "finished_at": "2026-12-15T12:08:47+08:00",
+  "verdicts": "none（首轮基线登记，不判定；后续配对实验须新建预注册单，禁就地改单）",
+  "notes": [
+    "arm 名含 unicode 微差说明：深度 N 的输入=N 个真实组件 + 『.』与成对『..』各一（归一工作量恒定比例），见 std_ext.rs deep_lexical()",
+    "512b 档慢于 64KiB 档（3.26ms vs 2.21ms）：sync_all 固定底价主导 + 机械盘方差，首轮基线只登记表征不归因；后续配对实验再判",
+    "metadata_read ~28µs 远高于常见 SSD 机器 ns 级读数：本机机械盘 + 目录元数据未预热面，热面声明下如实记录",
+    "samples.csv 数值口径=criterion estimates.json（stdout bracket 的中位点为 slope 估计，与 estimates median 略差属 estimator 语义，raw/ 留档两源）"
+  ]
+}

@@ -53,12 +53,13 @@
 #      cargo +1.96.0 bench -p udf-skeleton-infra --no-default-features \
 #        --features runtime,log-fs,log,tracing,config-json,config-toml,memgov,journal \
 #        --bench infra_allocs
-# 7. std-ext 工具面（issue#276 P0-B 第 3 条映射）：`std_ext` target
-#    （std-ext/Cargo.toml，无 required-features；random 两臂
-#    #[cfg(feature="random")]）。跑法（--features random 点亮全部 5 组）：
+# 7. std-ext 工具面（issue#276 P0-B 第 3 条映射；issue#276 P0-A G21 增 fsx_paths）：
+#    `std_ext` target（std-ext/Cargo.toml，无 required-features；random 两臂
+#    #[cfg(feature="random")]；fsx_paths 臂无 feature 门，symlink 臂
+#    #[cfg(unix)] 仅 unix 平台矩阵注册）。跑法（--features random 点亮全部 6 组）：
 #      cargo +1.96.0 bench -p udf-std-ext --features random --bench std_ext
-#    stdext 域承载 G17/G18(std-ext 面)/G23/G28/G29(std-ext 梯度) 的评分证据，
-#    artifact 恒等路径同口径 1（baseline_root 下 stdext/ 子树）。
+#    stdext 域承载 G17/G18(std-ext 面)/G23/G28/G29(std-ext 梯度)/G21(std-ext 面)
+#    的评分证据，artifact 恒等路径同口径 1（baseline_root 下 stdext/ 子树）。
 
 manifest_version = 1
 baseline_root = "reports/2026-12-11-roadmap/baseline"
@@ -112,9 +113,9 @@ status = "implemented"
 note = "Notify dispatch 既有两臂；issue 256 补（独立 bench target infra_observability，required-features=runtime,log-fs,log,tracing）：observability_audit（关/开订阅/历史环 take/环饱和）、observability_tracing（桥无订阅=兴趣缓存早退/有 fmt 订阅者写 sink）、observability_log（未注册静默/级别过滤/no-op sink/饱和丢弃 sink/FileSink 真实 128B 行小窗限 IO/mask_secrets 透传与命中）；issue 276 补 log_alloc_accounting（独立 bench target infra_allocs 计量口径，allocs/op+peak——G40/G41 分配维，对应纯计时臂 observability_log）；issue 276 P0-A 补臂（同组新增）：4KiB 行档 / 持续满载吞吐 / 128B t4 emit 落盘面（FileSinkWriter 事件壳）/ 3-sink 满扇出（4-sink 已裁 N/A，registry 恒 3 槽）/ t4 锁竞争 emit / 递归失败屏障稳态（告警恰一次断言）/ 换日保留清理 rotation 臂（时钟缝未开放，臂测打开+清理主导成本）；log_alloc_accounting 新增 emit_unregistered_channel（disabled 面分配维）；N/A 如实报：flush/sync 轴（logx 无 sync 维，同形已由 journal G06 承载）、结构化脱敏嵌套字段/错误链（mask_secrets 仅平线 API）"
 
 [domains.stdext]
-title = "std-ext tool-domain benches (retry/random/scheduler/cache faces)"
+title = "std-ext tool-domain benches (retry/random/scheduler/cache/fsx faces)"
 status = "implemented"
-note = "issue 276 P0-B 第 3 条映射（原 ledger F1 覆盖缺口）：std-ext 自有 bench target std_ext 的 5 个 criterion 组全部入对账——sync_cache（G18 std-ext 面）、retry_async_first_attempt（G28）、random_id_v4/random_fill_8x8（G23，需 --features random）、scheduler 1k/10k/100k 梯度（G29 std-ext 面）；跑法见头注口径 7"
+note = "issue 276 P0-B 第 3 条映射（原 ledger F1 覆盖缺口）：std-ext 自有 bench target std_ext 的 6 个 criterion 组全部入对账——sync_cache（G18 std-ext 面）、retry_async_first_attempt（G28）、random_id_v4/random_fill_8x8（G23，需 --features random）、scheduler 1k/10k/100k 梯度（G29 std-ext 面）；issue 276 P0-A G21 补 fsx_paths（路径归一深度 1/8/32 / atomic write 512B/64KiB/1MiB / metadata / symlink unix 臂；首轮基线 docs/audit/performance/g21-fsx/first-baseline-2f42d5cc411a/）；跑法见头注口径 7"
 
 # ── 基准逻辑 ID ↔ artifact 一对一映射 ────────────────────────────────────────
 # implemented 条目：criterion = infra bench 里的组名（即 cargo bench 的过滤名，
@@ -528,4 +529,14 @@ id = "stdext/scheduler"
 domain = "stdext"
 criterion = "scheduler"
 artifact = "stdext/scheduler.json"
+status = "implemented"
+
+# issue#276 P0-A G21：fsx 域 std-ext 面（paths::normalize_lexical 深度梯度/
+# atomic_write 完整协议三档/metadata/symlink unix 臂；首轮基线登记于
+# docs/audit/performance/g21-fsx/first-baseline-2f42d5cc411a/）。
+[[benchmarks]]
+id = "stdext/fsx_paths"
+domain = "stdext"
+criterion = "fsx_paths"
+artifact = "stdext/fsx_paths.json"
 status = "implemented"

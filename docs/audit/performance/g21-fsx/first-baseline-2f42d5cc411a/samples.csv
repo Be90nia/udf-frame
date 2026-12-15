@@ -1,0 +1,8 @@
+arm,sample_size,median_ns,mean_ns,mad_ns,median_ci95_lower_ns,median_ci95_upper_ns,p50_perop_ns,p95_perop_ns,p99_perop_ns,thrpt_median,iter_kind,fixture,notes
+normalize_lexical_d1,20,191.6,191.6,1.175,190.7,192.0,191.4,193.4,197.7,N/A,iter,纯 CPU 零 IO（词法归一，深度 1 组件+./..）,
+normalize_lexical_d8,20,726.0,725.6,4.944,723.0,728.4,725.3,732.5,735.2,N/A,iter,纯 CPU 零 IO（深度 8 组件+./..）,
+normalize_lexical_d32,20,1952.8,1956.0,8.498,1948.4,1956.2,1952.6,1978.3,2005.2,N/A,iter,纯 CPU 零 IO（深度 32 组件+./..）,
+atomic_write_512b,20,3123039.0,3213767.1,142234.879,3046329.2,3398765.4,3111725.0,3519512.5,3573378.6,150.28 KiB/s,iter,真实文件；temp_dir_in 于 workspace target/；热靶（固定目标 rename 自覆盖）,完整协议臂：临时件+sync_all+rename（不剥装甲）；小档慢于 64KiB 档=sync 固定底价表征，首轮基线不归因
+atomic_write_64kib,20,2229711.6,2242523.0,45845.629,2215100.9,2260634.0,2226275.0,2340933.3,2390873.3,28.000 MiB/s,iter,同上，64 KiB payload,完整协议臂
+atomic_write_1mib,20,5225750.8,5196065.4,178869.767,5095514.6,5285450.0,5218340.0,5461550.0,5462700.0,193.34 MiB/s,iter,同上，1 MiB payload,完整协议臂
+metadata_read,20,28356.0,28312.9,522.162,27972.4,28689.4,28216.6,28937.2,28963.8,35.339 Kelem/s,iter,真实 512B 文件；页缓存热面（冷面 API 不可控，不硬造）,fs::metadata（穿链接语义）热面；thrpt=Elements(1) 读次数/秒

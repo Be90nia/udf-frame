@@ -1,4 +1,5 @@
-//! std-ext bench：cache get/insert / retry_async 首试 / RandomId v4 / scheduler 调度器。
+//! std-ext bench：cache get/insert / retry_async 首试 / RandomId v4 / scheduler 调度器 /
+//! fsx 路径归一·原子写·metadata·symlink（G21 首轮基线）。
 //!
 //! 跑法：`cargo bench -p udf-std-ext --bench std_ext`（RandomId 组需 `--features
 //! random`，默认关闭时本组空转不报错）。
@@ -45,16 +46,20 @@
 //! 负载 + 二进制布局共同作用，非分配器运行时开销）。PM 建新基线时须知此漂移。
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::fs;
 use std::future::{Future, ready};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use criterion::{BatchSize, Criterion, black_box, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, Throughput, black_box, criterion_group, criterion_main};
 
 use skeleton::clock::MockClock;
 use std_ext::cache::{SyncLruCache, SyncTtlCache};
+use std_ext::fsx::{atomic_write, temp_dir_in};
+use std_ext::paths::normalize_lexical;
 use std_ext::retry::{AsyncSleeper, RetryPolicy, retry_async};
 use std_ext::scheduler::{Scheduler, TaskHandle};
 
@@ -716,11 +721,130 @@ fn human_bytes(bytes: usize) -> String {
     }
 }
 
+// ---- fsx：路径归一深度 / atomic write 三档 / metadata / symlink（G21，首轮基线）----
+//
+// issue#276 P0-A G21 std-ext 面：路径深度 N=1/8/32（归一=paths::normalize_lexical
+// ——fsx 家族归一面；fsx 本体零归一，见 fsx.rs 头注）/ atomic write 512B/64KiB/
+// 1MiB（完整协议：临时件+sync_all+rename，不剥装甲换吞吐——「不以吞吐牺牲 TOCTOU
+// 安全边界」）/ metadata 读取 / symlink（#[cfg(unix)]，symlink_metadata=lstat 不穿
+// 链接=安全面；Windows 免特权建链面不存在，臂不注册，CI unix 矩阵验）。
+// 缓存面如实声明：metadata 与 atomic write 均为热缓存面（页/元数据缓存 API 不可
+// 控，冷面不硬造）。夹具=temp_dir_in RAII 于 workspace target/（禁系统 TEMP）；
+// criterion bench_function 同步执行 ⇒ 每臂临时目录在其 bench_function 返回后才
+// drop；臂内正确性闸=Result expect（计时区段内）+ 每臂一次性预检写读回比对
+// （计时区段外，--list 模式同样执行）。
+
+/// fsx 臂夹具根：workspace `target/bench-fsx-g21`（bench cwd=包目录，用
+/// CARGO_MANIFEST_DIR 锚定 workspace 根，不落系统 TEMP）。
+fn fsx_bench_root() -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("包目录必有父目录（workspace 根）")
+        .join("target/bench-fsx-g21");
+    fs::create_dir_all(&root).expect("夹具根可建");
+    root
+}
+
+/// 深度 N 的词法杂路径：N 个真实组件 + `.` 与成对 `..` 各一（归一工作量恒定比例）。
+fn deep_lexical(depth: usize) -> PathBuf {
+    let mut p = PathBuf::from("root");
+    for i in 1..depth {
+        p.push(format!("seg{i}"));
+    }
+    p.push(".");
+    p.push("dot");
+    p.push("..");
+    p
+}
+
+fn fsx_paths(c: &mut Criterion) {
+    let mut group = c.benchmark_group("fsx_paths");
+    group.sample_size(20);
+    group.warm_up_time(Duration::from_millis(300));
+    group.measurement_time(Duration::from_secs(1));
+
+    // G21 路径深度：N=1/8/32。
+    for depth in [1usize, 8, 32] {
+        let input = deep_lexical(depth);
+        group.bench_function(format!("normalize_lexical_d{depth}"), |b| {
+            b.iter(|| black_box(normalize_lexical(black_box(&input))))
+        });
+    }
+
+    // G21 atomic write 三档（真实文件，热靶面：固定目标反复 rename 覆盖）。
+    let root = fsx_bench_root();
+    for (name, len) in [
+        ("atomic_write_512b", 512usize),
+        ("atomic_write_64kib", 64 * 1024),
+        ("atomic_write_1mib", 1024 * 1024),
+    ] {
+        let payload = vec![0xA5_u8; len];
+        let tmp = temp_dir_in(&root, "atomic-").expect("临时目录可建");
+        let target = tmp.path().join("data.bin");
+        // 正确性闸（一次性预检，--list 下同样执行；真实写一发读回比对）。
+        atomic_write(&target, &payload).expect("预检 atomic_write 成功");
+        assert_eq!(
+            fs::read(&target).expect("预检读回"),
+            payload,
+            "{name} 读回不一致"
+        );
+        group.throughput(Throughput::Bytes(len as u64));
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                atomic_write(black_box(&target), black_box(&payload)).expect("atomic_write 成功")
+            })
+        });
+        drop(tmp); // RAII 清树，臂间不残留
+    }
+
+    // G21 metadata 读取（真实文件，页缓存热面）。throughput 复位为 Elements(1)
+    //（清掉上一 write 臂的 Bytes 残留——否则本臂报出伪 GiB/s）。
+    group.throughput(Throughput::Elements(1));
+    let tmp = temp_dir_in(&root, "meta-").expect("临时目录可建");
+    let file = tmp.path().join("stat.bin");
+    fs::write(&file, [0u8; 512]).expect("夹具文件可写");
+    group.bench_function("metadata_read", |b| {
+        b.iter(|| {
+            black_box(
+                fs::metadata(black_box(&file))
+                    .expect("metadata 成功")
+                    .is_file(),
+            )
+        })
+    });
+    drop(tmp);
+
+    // G21 symlink（unix-only；lstat 不穿链接=TOCTOU 安全面）。throughput 同上复位。
+    group.throughput(Throughput::Elements(1));
+    #[cfg(unix)]
+    {
+        let tmp = temp_dir_in(&root, "link-").expect("临时目录可建");
+        let file = tmp.path().join("real.bin");
+        fs::write(&file, b"x").expect("夹具文件可写");
+        let link = tmp.path().join("link.bin");
+        std::os::unix::fs::symlink(&file, &link).expect("symlink 可建");
+        group.bench_function("symlink_metadata_read", |b| {
+            b.iter(|| {
+                black_box(
+                    fs::symlink_metadata(black_box(&link))
+                        .expect("symlink_metadata 成功")
+                        .file_type()
+                        .is_symlink(),
+                )
+            })
+        });
+        drop(tmp);
+    }
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     cache_get_insert,
     retry_first_attempt,
     random_id,
-    scheduler
+    scheduler,
+    fsx_paths
 );
 criterion_main!(benches);
