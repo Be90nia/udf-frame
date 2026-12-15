@@ -6,7 +6,6 @@
 
 | 组 | DAR | 裁决 | 说明 |
 |---|---|---|---|
-| G01 | [G01.md](G01.md) | REFINE | Reducer 状态/effect 事务契约、State Clone bound、initial 语义与性能归属待交叉裁决；专项设计票 [#278](https://github.com/Be90nia/udf-frame/issues/278) |
 | G01 | [G01.md](G01.md) | REFINE | Reducer 事务提交契约、State Clone bound、initial 语义与性能归属；专项票 [#278](https://github.com/Be90nia/udf-frame/issues/278) |
 | G02 | [G02.md](G02.md) | REDESIGN | reducer 写权限与预算 authority 混合、EffectId namespace 默认可缺省；专项票 [#279](https://github.com/Be90nia/udf-frame/issues/279) |
 | G03 | [G03.md](G03.md) | REFINE | EffectRuntime 窄类型与异步 handoff 接管语义；专项票 [#280](https://github.com/Be90nia/udf-frame/issues/280) |
