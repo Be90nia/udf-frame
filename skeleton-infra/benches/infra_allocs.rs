@@ -178,7 +178,7 @@ fn mask_once(fx: &LogxFixture) {
 }
 
 fn seed_filesink() -> FileSink {
-    std::fs::create_dir_all(LOGX_DIR).expect("mkdir bench-logx-allocs-276");
+    // 根由 FileSink::new 自建（0700）——禁 create_dir_all 预建 0755（unix CI 必红）。
     FileSink::new(LOGX_DIR).expect("filesink root")
 }
 
@@ -191,6 +191,23 @@ fn logx_alloc_accounting(c: &mut Criterion) {
     accounting_bench!(group, "log_alloc_accounting", "emit_noop_sink", {
         emit_once(&fx)
     });
+
+    // disabled 面（G41④）：未注册通道 emit——门面静默零分配形态（纯计时臂
+    // 在 infra_observability 的 emit_unregistered_channel，两 face 同形）。
+    let unregistered = ChannelRegistry::new();
+    accounting_bench!(
+        group,
+        "log_alloc_accounting",
+        "emit_unregistered_channel",
+        {
+            unregistered.emit(
+                Channel::Dns,
+                log::Level::Error,
+                "bench",
+                black_box(fx.line.as_str()),
+            )
+        }
+    );
 
     let mut sink = seed_filesink();
     accounting_bench!(group, "log_alloc_accounting", "filesink_write_line_128b", {

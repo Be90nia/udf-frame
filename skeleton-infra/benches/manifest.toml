@@ -109,7 +109,7 @@ note = "issue 256 补齐（独立 bench target infra_config，required-features=
 [domains.observability]
 title = "Notify/Audit/Tracing/Logging dispatch and overflow"
 status = "implemented"
-note = "Notify dispatch 既有两臂；issue 256 补（独立 bench target infra_observability，required-features=runtime,log-fs,log,tracing）：observability_audit（关/开订阅/历史环 take/环饱和）、observability_tracing（桥无订阅=兴趣缓存早退/有 fmt 订阅者写 sink）、observability_log（未注册静默/级别过滤/no-op sink/饱和丢弃 sink/FileSink 真实 128B 行小窗限 IO/mask_secrets 透传与命中）；issue 276 补 log_alloc_accounting（独立 bench target infra_allocs 计量口径，allocs/op+peak——G40/G41 分配维，对应纯计时臂 observability_log）"
+note = "Notify dispatch 既有两臂；issue 256 补（独立 bench target infra_observability，required-features=runtime,log-fs,log,tracing）：observability_audit（关/开订阅/历史环 take/环饱和）、observability_tracing（桥无订阅=兴趣缓存早退/有 fmt 订阅者写 sink）、observability_log（未注册静默/级别过滤/no-op sink/饱和丢弃 sink/FileSink 真实 128B 行小窗限 IO/mask_secrets 透传与命中）；issue 276 补 log_alloc_accounting（独立 bench target infra_allocs 计量口径，allocs/op+peak——G40/G41 分配维，对应纯计时臂 observability_log）；issue 276 P0-A 补臂（同组新增）：4KiB 行档 / 持续满载吞吐 / 128B t4 emit 落盘面（FileSinkWriter 事件壳）/ 3-sink 满扇出（4-sink 已裁 N/A，registry 恒 3 槽）/ t4 锁竞争 emit / 递归失败屏障稳态（告警恰一次断言）/ 换日保留清理 rotation 臂（时钟缝未开放，臂测打开+清理主导成本）；log_alloc_accounting 新增 emit_unregistered_channel（disabled 面分配维）；N/A 如实报：flush/sync 轴（logx 无 sync 维，同形已由 journal G06 承载）、结构化脱敏嵌套字段/错误链（mask_secrets 仅平线 API）"
 
 [domains.stdext]
 title = "std-ext tool-domain benches (retry/random/scheduler/cache faces)"
