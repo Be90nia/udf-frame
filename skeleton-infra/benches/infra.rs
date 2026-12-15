@@ -3979,6 +3979,40 @@ fn g01_layer_boundary(c: &mut Criterion) {
     group.bench_function("infra/dispatch_beat", |b| {
         b.iter(|| store.dispatch(black_box(0u64)))
     });
+
+    // G01 EffectBuf 梯度（#276 P0-A）：产 k 条效果/拍的 contract reduce 与
+    // infra dispatch 同形对照（k = small 4 / large 64，锚定 effect_batch_forward
+    // 既有档位；reducer 复用 BatchProducer，两层数字同形）。契约臂每拍 clear
+    // 复用 EffectBuf（排空计入臂内，与 infra 转发环排空同形）；预热拍断言
+    // 缓冲恰 k 条，兼作鉴别力闸（防折叠成空操作）。
+    for (label, per_action) in [("small", 4u64), ("large", 64u64)] {
+        let producer = BatchProducer { per_action };
+        let mut out = EffectBuf::<u64, Beep>::new();
+        let mut state = 0u64;
+        state = Reducer::reduce(&producer, &state, 0u64, &mut out);
+        assert_eq!(
+            out.len(),
+            per_action as usize,
+            "契约层梯度臂必须真的产 {label} 档效果"
+        );
+        group.bench_function(format!("contract/{label}"), |b| {
+            b.iter(|| {
+                state = Reducer::reduce(&producer, black_box(&state), black_box(0u64), &mut out);
+                black_box(&state);
+                out.clear();
+            })
+        });
+
+        // infra 同形对照：同 k reducer 过 SyncStore::dispatch 端到端（效果由
+        // 转发环排空、NullFx 吞掉）；预热到稳态容量。
+        let store = SyncStore::new(BatchProducer { per_action }, NullFx);
+        for _ in 0..10 {
+            store.dispatch(1u64);
+        }
+        group.bench_function(format!("infra/{label}"), |b| {
+            b.iter(|| store.dispatch(black_box(1u64)))
+        });
+    }
     group.finish();
 }
 
@@ -4268,7 +4302,8 @@ fn effect_interpreter_faces(c: &mut Criterion) {
 // ---- G03 fxscope spawn+join 并发 N 梯度（issue#266 批次 1）----
 //
 // 现有 fxscope_spawn_join 是单臂 toy 载荷（async { 1u8 }）；#266 P0 要求
-// in-flight N 梯度（N=1/2/4）且禁 toy loop 当真实负载：任务体做确定性
+// in-flight N 梯度（N=1/2/4/16；2026-12-15 #276 P0-A 补 16 档）且禁 toy loop
+// 当真实负载：任务体做确定性
 // 1 KiB×8 pass mix（同 WorkFx 形态；结果跨任务 XOR 归并 + black_box 防折叠）。
 // 每 in-flight 一条 spawn_tracked + join（current_thread 运行时：mix 无 await
 // 不让出 ⇒ 任务逐个驱动到完成，N 梯度呈现 spawn/join/记账的边际成本）。
@@ -4289,7 +4324,7 @@ fn fxscope_spawn_gradient(c: &mut Criterion) {
         .warm_up_time(Duration::from_secs(1))
         .measurement_time(Duration::from_secs(2))
         .sample_size(50);
-    for n in [1usize, 2, 4] {
+    for n in [1usize, 2, 4, 16] {
         group.throughput(Throughput::Elements(n as u64));
         group.bench_function(format!("spawn_join_n{n}"), |b| {
             b.iter(|| {

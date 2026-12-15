@@ -198,8 +198,8 @@ criterion = "effect_interpreter_faces"
 artifact = "syncstore/effect_interpreter_faces.json"
 status = "implemented"
 
-# issue#266 批次 1（G03）：fxscope spawn+join in-flight N 梯度（N=1/2/4，真实
-# 负载任务体，禁 toy loop）。
+# issue#266 批次 1（G03）：fxscope spawn+join in-flight N 梯度（N=1/2/4/16，
+# 真实负载任务体，禁 toy loop；2026-12-15 #276 P0-A 补 16 档）。
 [[benchmarks]]
 id = "syncstore/fxscope_spawn_gradient"
 domain = "syncstore"
@@ -209,6 +209,9 @@ status = "implemented"
 
 # issue#266 批次 1（G01）：契约/实现分层锚——臂名内嵌层边界（contract/*=纯
 # Reducer::reduce+空 EffectBuf 双 black_box；infra/*=同形动作 dispatch 端到端）。
+# 2026-12-15 #276 P0-A 补 EffectBuf 梯度：contract|infra × small（4 效果/拍）|
+# large（64 效果/拍）同形对照（reducer=BatchProducer，同 effect_batch_forward
+# 档位；契约臂排空复用 EffectBuf，infra 臂转发环排空）。
 [[benchmarks]]
 id = "syncstore/g01_layer_boundary"
 domain = "syncstore"
