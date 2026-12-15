@@ -1,0 +1,19 @@
+{
+  "arm": "config_alloc_accounting/merge_deep_8layer_x2",
+  "old_per_op": {
+    "C4-a01": 458,
+    "C4-a03": 458,
+    "C4-a05": 458
+  },
+  "new_per_op": {
+    "C4-a02": 458,
+    "C4-a04": 458
+  },
+  "peak_retained": {
+    "C4-a01": 331873,
+    "C4-a03": 331873,
+    "C4-a05": 331873,
+    "C4-a02": 332365,
+    "C4-a04": 332365
+  }
+}

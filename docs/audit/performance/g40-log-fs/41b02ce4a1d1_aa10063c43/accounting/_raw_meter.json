@@ -1,0 +1,569 @@
+{
+  "bytes_face": {
+    "new": {
+      "append_flush_large_hot": {
+        "C4-a02": {
+          "file_bytes": 187388,
+          "total_iters": 347
+        },
+        "C4-a04": {
+          "file_bytes": 187388,
+          "total_iters": 347
+        }
+      },
+      "append_flush_medium_hot": {
+        "C4-a02": {
+          "file_bytes": 31932,
+          "total_iters": 347
+        },
+        "C4-a04": {
+          "file_bytes": 31932,
+          "total_iters": 347
+        }
+      },
+      "append_flush_small_hot": {
+        "C4-a02": {
+          "file_bytes": 9347,
+          "total_iters": 283
+        },
+        "C4-a04": {
+          "file_bytes": 9347,
+          "total_iters": 283
+        }
+      },
+      "append_noflush_large_hot": {
+        "C4-a02": {
+          "file_bytes": 177193448,
+          "total_iters": 328136
+        },
+        "C4-a04": {
+          "file_bytes": 139131008,
+          "total_iters": 257650
+        }
+      },
+      "append_noflush_medium_hot": {
+        "C4-a02": {
+          "file_bytes": 36796880,
+          "total_iters": 399966
+        },
+        "C4-a04": {
+          "file_bytes": 36604600,
+          "total_iters": 397876
+        }
+      },
+      "append_noflush_small_hot": {
+        "C4-a02": {
+          "file_bytes": 15088301,
+          "total_iters": 457221
+        },
+        "C4-a04": {
+          "file_bytes": 14320556,
+          "total_iters": 433956
+        }
+      }
+    }
+  },
+  "canary_arms": [
+    "config_alloc_accounting/load_json_2048keys",
+    "config_alloc_accounting/load_toml_512keys",
+    "config_alloc_accounting/merge_deep_8layer_x2",
+    "config_alloc_accounting/save_json_atomic_2048keys",
+    "log_alloc_accounting/emit_noop_sink",
+    "log_alloc_accounting/filesink_write_line_128b",
+    "log_alloc_accounting/mask_secrets_8_rules_hit_128b"
+  ],
+  "init_windows": {
+    "new": {
+      "config_alloc_accounting/load_json_2048keys": {
+        "C4-a02": [
+          2747
+        ],
+        "C4-a04": [
+          2747
+        ]
+      },
+      "config_alloc_accounting/load_toml_512keys": {
+        "C4-a02": [
+          696
+        ],
+        "C4-a04": [
+          696
+        ]
+      },
+      "config_alloc_accounting/merge_deep_8layer_x2": {
+        "C4-a02": [
+          458
+        ],
+        "C4-a04": [
+          458
+        ]
+      },
+      "config_alloc_accounting/save_json_atomic_2048keys": {
+        "C4-a02": [
+          2262
+        ],
+        "C4-a04": [
+          2262
+        ]
+      },
+      "journal_alloc_accounting/append_flush_large_hot": {
+        "C4-a02": [
+          11
+        ],
+        "C4-a04": [
+          11
+        ]
+      },
+      "journal_alloc_accounting/append_flush_medium_hot": {
+        "C4-a02": [
+          11
+        ],
+        "C4-a04": [
+          11
+        ]
+      },
+      "journal_alloc_accounting/append_flush_small_hot": {
+        "C4-a02": [
+          9
+        ],
+        "C4-a04": [
+          9
+        ]
+      },
+      "journal_alloc_accounting/append_noflush_large_hot": {
+        "C4-a02": [
+          11
+        ],
+        "C4-a04": [
+          11
+        ]
+      },
+      "journal_alloc_accounting/append_noflush_medium_hot": {
+        "C4-a02": [
+          11
+        ],
+        "C4-a04": [
+          11
+        ]
+      },
+      "journal_alloc_accounting/append_noflush_small_hot": {
+        "C4-a02": [
+          9
+        ],
+        "C4-a04": [
+          9
+        ]
+      },
+      "journal_alloc_accounting/replay_100000_small_records": {
+        "C4-a02": [
+          700011,
+          700011,
+          700011,
+          700011,
+          700011,
+          700011,
+          700011,
+          700011,
+          700011,
+          700011,
+          700011
+        ],
+        "C4-a04": [
+          700011,
+          700011,
+          700011,
+          700011,
+          700011,
+          700011,
+          700011,
+          700011,
+          700011,
+          700011,
+          700011
+        ]
+      },
+      "journal_alloc_accounting/replay_10000_small_records": {
+        "C4-a02": [
+          70011,
+          70011
+        ],
+        "C4-a04": [
+          70011,
+          70011
+        ]
+      },
+      "journal_alloc_accounting/replay_1000_small_records": {
+        "C4-a02": [
+          7011
+        ],
+        "C4-a04": [
+          7011
+        ]
+      },
+      "log_alloc_accounting/emit_noop_sink": {
+        "C4-a02": [
+          0
+        ],
+        "C4-a04": [
+          0
+        ]
+      },
+      "log_alloc_accounting/emit_unregistered_channel": {
+        "C4-a02": [
+          0
+        ],
+        "C4-a04": [
+          0
+        ]
+      },
+      "log_alloc_accounting/filesink_write_line_128b": {
+        "C4-a02": [
+          14
+        ],
+        "C4-a04": [
+          14
+        ]
+      },
+      "log_alloc_accounting/mask_secrets_8_rules_hit_128b": {
+        "C4-a02": [
+          3
+        ],
+        "C4-a04": [
+          3
+        ]
+      }
+    },
+    "old": {
+      "config_alloc_accounting/load_json_2048keys": {
+        "C4-a01": [
+          2747
+        ],
+        "C4-a03": [
+          2747
+        ],
+        "C4-a05": [
+          2747
+        ]
+      },
+      "config_alloc_accounting/load_toml_512keys": {
+        "C4-a01": [
+          696
+        ],
+        "C4-a03": [
+          696
+        ],
+        "C4-a05": [
+          696
+        ]
+      },
+      "config_alloc_accounting/merge_deep_8layer_x2": {
+        "C4-a01": [
+          458
+        ],
+        "C4-a03": [
+          458
+        ],
+        "C4-a05": [
+          458
+        ]
+      },
+      "config_alloc_accounting/save_json_atomic_2048keys": {
+        "C4-a01": [
+          2262
+        ],
+        "C4-a03": [
+          2262
+        ],
+        "C4-a05": [
+          2262
+        ]
+      },
+      "log_alloc_accounting/emit_noop_sink": {
+        "C4-a01": [
+          0
+        ],
+        "C4-a03": [
+          0
+        ],
+        "C4-a05": [
+          0
+        ]
+      },
+      "log_alloc_accounting/filesink_write_line_128b": {
+        "C4-a01": [
+          14
+        ],
+        "C4-a03": [
+          14
+        ],
+        "C4-a05": [
+          14
+        ]
+      },
+      "log_alloc_accounting/mask_secrets_8_rules_hit_128b": {
+        "C4-a01": [
+          3
+        ],
+        "C4-a03": [
+          3
+        ],
+        "C4-a05": [
+          3
+        ]
+      }
+    }
+  },
+  "new_only_registrations": [
+    "log_alloc_accounting/emit_unregistered_channel",
+    "journal_alloc_accounting/append_flush_large_hot",
+    "journal_alloc_accounting/append_flush_medium_hot",
+    "journal_alloc_accounting/append_flush_small_hot",
+    "journal_alloc_accounting/append_noflush_large_hot",
+    "journal_alloc_accounting/append_noflush_medium_hot",
+    "journal_alloc_accounting/append_noflush_small_hot",
+    "journal_alloc_accounting/replay_100000_small_records",
+    "journal_alloc_accounting/replay_10000_small_records",
+    "journal_alloc_accounting/replay_1000_small_records"
+  ],
+  "peak": {
+    "new": {
+      "config_alloc_accounting/load_json_2048keys": {
+        "C4-a02": 551074,
+        "C4-a04": 551074
+      },
+      "config_alloc_accounting/load_toml_512keys": {
+        "C4-a02": 519183,
+        "C4-a04": 519183
+      },
+      "config_alloc_accounting/merge_deep_8layer_x2": {
+        "C4-a02": 332365,
+        "C4-a04": 332365
+      },
+      "config_alloc_accounting/save_json_atomic_2048keys": {
+        "C4-a02": 503530,
+        "C4-a04": 503530
+      },
+      "journal_alloc_accounting/append_flush_large_hot": {
+        "C4-a02": 238737,
+        "C4-a04": 238737
+      },
+      "journal_alloc_accounting/append_flush_medium_hot": {
+        "C4-a02": 236663,
+        "C4-a04": 236663
+      },
+      "journal_alloc_accounting/append_flush_small_hot": {
+        "C4-a02": 235487,
+        "C4-a04": 235487
+      },
+      "journal_alloc_accounting/append_noflush_large_hot": {
+        "C4-a02": 240544,
+        "C4-a04": 240544
+      },
+      "journal_alloc_accounting/append_noflush_medium_hot": {
+        "C4-a02": 237726,
+        "C4-a04": 237726
+      },
+      "journal_alloc_accounting/append_noflush_small_hot": {
+        "C4-a02": 237086,
+        "C4-a04": 237086
+      },
+      "journal_alloc_accounting/replay_100000_small_records": {
+        "C4-a02": 247985,
+        "C4-a04": 247985
+      },
+      "journal_alloc_accounting/replay_10000_small_records": {
+        "C4-a02": 247585,
+        "C4-a04": 247585
+      },
+      "journal_alloc_accounting/replay_1000_small_records": {
+        "C4-a02": 247189,
+        "C4-a04": 247189
+      },
+      "log_alloc_accounting/emit_noop_sink": {
+        "C4-a02": 0,
+        "C4-a04": 0
+      },
+      "log_alloc_accounting/emit_unregistered_channel": {
+        "C4-a02": 0,
+        "C4-a04": 0
+      },
+      "log_alloc_accounting/filesink_write_line_128b": {
+        "C4-a02": 0,
+        "C4-a04": 0
+      },
+      "log_alloc_accounting/mask_secrets_8_rules_hit_128b": {
+        "C4-a02": 168178,
+        "C4-a04": 168178
+      }
+    },
+    "old": {
+      "config_alloc_accounting/load_json_2048keys": {
+        "C4-a01": 550982,
+        "C4-a03": 550982,
+        "C4-a05": 550982
+      },
+      "config_alloc_accounting/load_toml_512keys": {
+        "C4-a01": 519091,
+        "C4-a03": 519091,
+        "C4-a05": 519091
+      },
+      "config_alloc_accounting/merge_deep_8layer_x2": {
+        "C4-a01": 331873,
+        "C4-a03": 331873,
+        "C4-a05": 331873
+      },
+      "config_alloc_accounting/save_json_atomic_2048keys": {
+        "C4-a01": 503438,
+        "C4-a03": 503438,
+        "C4-a05": 503438
+      },
+      "log_alloc_accounting/emit_noop_sink": {
+        "C4-a01": 0,
+        "C4-a03": 0,
+        "C4-a05": 0
+      },
+      "log_alloc_accounting/filesink_write_line_128b": {
+        "C4-a01": 0,
+        "C4-a03": 0,
+        "C4-a05": 0
+      },
+      "log_alloc_accounting/mask_secrets_8_rules_hit_128b": {
+        "C4-a01": 167595,
+        "C4-a03": 167595,
+        "C4-a05": 167595
+      }
+    }
+  },
+  "per_op": {
+    "new": {
+      "config_alloc_accounting/load_json_2048keys": {
+        "C4-a02": 2747,
+        "C4-a04": 2747
+      },
+      "config_alloc_accounting/load_toml_512keys": {
+        "C4-a02": 696,
+        "C4-a04": 696
+      },
+      "config_alloc_accounting/merge_deep_8layer_x2": {
+        "C4-a02": 458,
+        "C4-a04": 458
+      },
+      "config_alloc_accounting/save_json_atomic_2048keys": {
+        "C4-a02": 2262,
+        "C4-a04": 2262
+      },
+      "journal_alloc_accounting/append_flush_large_hot": {
+        "C4-a02": 11,
+        "C4-a04": 11
+      },
+      "journal_alloc_accounting/append_flush_medium_hot": {
+        "C4-a02": 11,
+        "C4-a04": 11
+      },
+      "journal_alloc_accounting/append_flush_small_hot": {
+        "C4-a02": 9,
+        "C4-a04": 9
+      },
+      "journal_alloc_accounting/append_noflush_large_hot": {
+        "C4-a02": 11,
+        "C4-a04": 11
+      },
+      "journal_alloc_accounting/append_noflush_medium_hot": {
+        "C4-a02": 11,
+        "C4-a04": 11
+      },
+      "journal_alloc_accounting/append_noflush_small_hot": {
+        "C4-a02": 9,
+        "C4-a04": 9
+      },
+      "journal_alloc_accounting/replay_100000_small_records": {
+        "C4-a02": 700011,
+        "C4-a04": 700011
+      },
+      "journal_alloc_accounting/replay_10000_small_records": {
+        "C4-a02": 70011,
+        "C4-a04": 70011
+      },
+      "journal_alloc_accounting/replay_1000_small_records": {
+        "C4-a02": 7011,
+        "C4-a04": 7011
+      },
+      "log_alloc_accounting/emit_noop_sink": {
+        "C4-a02": 0,
+        "C4-a04": 0
+      },
+      "log_alloc_accounting/emit_unregistered_channel": {
+        "C4-a02": 0,
+        "C4-a04": 0
+      },
+      "log_alloc_accounting/filesink_write_line_128b": {
+        "C4-a02": 0,
+        "C4-a04": 0
+      },
+      "log_alloc_accounting/mask_secrets_8_rules_hit_128b": {
+        "C4-a02": 3,
+        "C4-a04": 3
+      }
+    },
+    "old": {
+      "config_alloc_accounting/load_json_2048keys": {
+        "C4-a01": 2747,
+        "C4-a03": 2747,
+        "C4-a05": 2747
+      },
+      "config_alloc_accounting/load_toml_512keys": {
+        "C4-a01": 696,
+        "C4-a03": 696,
+        "C4-a05": 696
+      },
+      "config_alloc_accounting/merge_deep_8layer_x2": {
+        "C4-a01": 458,
+        "C4-a03": 458,
+        "C4-a05": 458
+      },
+      "config_alloc_accounting/save_json_atomic_2048keys": {
+        "C4-a01": 2262,
+        "C4-a03": 2262,
+        "C4-a05": 2262
+      },
+      "log_alloc_accounting/emit_noop_sink": {
+        "C4-a01": 0,
+        "C4-a03": 0,
+        "C4-a05": 0
+      },
+      "log_alloc_accounting/filesink_write_line_128b": {
+        "C4-a01": 0,
+        "C4-a03": 0,
+        "C4-a05": 0
+      },
+      "log_alloc_accounting/mask_secrets_8_rules_hit_128b": {
+        "C4-a01": 3,
+        "C4-a03": 3,
+        "C4-a05": 3
+      }
+    }
+  },
+  "rounds": [
+    {
+      "round_id": "C4-a01",
+      "side": "old"
+    },
+    {
+      "round_id": "C4-a02",
+      "side": "new"
+    },
+    {
+      "round_id": "C4-a03",
+      "side": "old"
+    },
+    {
+      "round_id": "C4-a04",
+      "side": "new"
+    },
+    {
+      "round_id": "C4-a05",
+      "side": "old"
+    }
+  ],
+  "session_started": "2026-12-15T11:44:39"
+}

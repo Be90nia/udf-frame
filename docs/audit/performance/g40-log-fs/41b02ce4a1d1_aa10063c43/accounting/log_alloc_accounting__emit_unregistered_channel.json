@@ -1,0 +1,12 @@
+{
+  "arm": "log_alloc_accounting/emit_unregistered_channel",
+  "old_per_op": {},
+  "new_per_op": {
+    "C4-a02": 0,
+    "C4-a04": 0
+  },
+  "peak_retained": {
+    "C4-a02": 0,
+    "C4-a04": 0
+  }
+}

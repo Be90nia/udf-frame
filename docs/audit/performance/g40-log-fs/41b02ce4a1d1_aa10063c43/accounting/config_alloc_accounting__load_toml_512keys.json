@@ -1,0 +1,19 @@
+{
+  "arm": "config_alloc_accounting/load_toml_512keys",
+  "old_per_op": {
+    "C4-a01": 696,
+    "C4-a03": 696,
+    "C4-a05": 696
+  },
+  "new_per_op": {
+    "C4-a02": 696,
+    "C4-a04": 696
+  },
+  "peak_retained": {
+    "C4-a01": 519091,
+    "C4-a03": 519091,
+    "C4-a05": 519091,
+    "C4-a02": 519183,
+    "C4-a04": 519183
+  }
+}

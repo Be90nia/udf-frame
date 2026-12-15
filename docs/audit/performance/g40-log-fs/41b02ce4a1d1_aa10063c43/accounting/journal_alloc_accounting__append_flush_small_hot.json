@@ -1,0 +1,12 @@
+{
+  "arm": "journal_alloc_accounting/append_flush_small_hot",
+  "old_per_op": {},
+  "new_per_op": {
+    "C4-a02": 9,
+    "C4-a04": 9
+  },
+  "peak_retained": {
+    "C4-a02": 235487,
+    "C4-a04": 235487
+  }
+}

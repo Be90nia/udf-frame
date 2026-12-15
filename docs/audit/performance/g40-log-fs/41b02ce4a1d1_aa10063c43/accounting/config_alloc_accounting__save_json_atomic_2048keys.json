@@ -1,0 +1,19 @@
+{
+  "arm": "config_alloc_accounting/save_json_atomic_2048keys",
+  "old_per_op": {
+    "C4-a01": 2262,
+    "C4-a03": 2262,
+    "C4-a05": 2262
+  },
+  "new_per_op": {
+    "C4-a02": 2262,
+    "C4-a04": 2262
+  },
+  "peak_retained": {
+    "C4-a01": 503438,
+    "C4-a03": 503438,
+    "C4-a05": 503438,
+    "C4-a02": 503530,
+    "C4-a04": 503530
+  }
+}

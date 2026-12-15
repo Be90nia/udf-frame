@@ -1,0 +1,224 @@
+{
+  "schema_version": 1,
+  "preregistration": {
+    "path": "docs/audit/performance/preregistrations/2026-12-15-p0a-guard-baseline.md",
+    "sha256": "7fe737612c78abced8db63842c6e1eb7859edc3b1c86352a9949587fbfa95835"
+  },
+  "issue": "276",
+  "bd": "udf-frame-zhbu",
+  "group": "G40（日志落盘面，logx log-fs）",
+  "scorecard_groups": [
+    "G40"
+  ],
+  "logical_bench_ids": [
+    "observability_log"
+  ],
+  "measurement_layer": "infra（G01/G03 计时，含 CountingAllocator 全局面）/infra_observability（G40/G41 纯计时，宿主分配器）/infra_allocs（G40/G41 allocs 计量面，CountingAllocator）",
+  "old_sha": "41b02ce4a1d14453fdb8b50d8bc25dc6e37e0b1d",
+  "new_sha": "aa10063c43d8fc0532529609e99a99738108a644",
+  "sole_change": "benches-only——infra_observability.rs 补 4kib/sustained_8k/128b_t4/rotation 4 臂（aa10063）；filesink_write_line_128b 守护臂建根方式 unix 0700 修复（create_dir_all 预建→FileSink 自建，预期中性：ROOT 权限位不进写路径）；src/ 零改动",
+  "isolation": {
+    "old": "verify/2026-12-15-p0a/iso/old（CARGO_TARGET_DIR=…/target-bench）",
+    "new": "verify/2026-12-15-p0a/iso/new（CARGO_TARGET_DIR=…/target-bench）",
+    "method": "git archive 解包（仓库根执行），禁 worktree/主仓 checkout"
+  },
+  "environment": {
+    "os": "Windows 10.0.26200",
+    "cpu": "i9-9900K x16 逻辑核（配对消减频率策略不可控）",
+    "cargo": "cargo 1.96.0 (30a34c682 2026-05-25)",
+    "rustc": "",
+    "host_allocator": "Windows 系统堆",
+    "bench_global_allocator": "无（infra_observability 纯计时，宿主堆）",
+    "features_timing_infra": "--no-default-features --features tokio,journal,memgov,testing,pool,view,compose",
+    "features_timing_obs": "--no-default-features --features runtime,log-fs,log,tracing",
+    "features_metering_allocs": "--no-default-features --features runtime,log-fs,log,tracing,config-json,config-toml,memgov,journal",
+    "profile": "bench（criterion 0.5.1，debug_assertions=false）",
+    "target_triple": "x86_64-pc-windows-msvc",
+    "notes": "criterion 0.5.1 进度行走 stderr（两流合看判定）；exe 直跑缺 --bench 静默退化 smoke 模式（runbook 坑，本会话恒带 --bench）；CRITERION_HOME 逐 run 重定向生效；解包副本 bench 临时件落 ../../target-iso（各侧独立）"
+  },
+  "workload": [
+    {
+      "name": "observability_log/filesink_write_line_128b",
+      "role": "guard",
+      "mde": 0.15,
+      "io_face": true,
+      "iter_kind": "iter",
+      "old_new": "双侧同名（41b02ce 同名臂）"
+    },
+    {
+      "name": "observability_log/mask_secrets_passthrough_128b",
+      "role": "guard",
+      "mde": 0.1,
+      "io_face": false,
+      "iter_kind": "iter",
+      "old_new": "双侧同名（41b02ce 同名臂）"
+    },
+    {
+      "name": "observability_log/mask_secrets_8_rules_hit_128b",
+      "role": "guard",
+      "mde": 0.1,
+      "io_face": false,
+      "iter_kind": "iter",
+      "old_new": "双侧同名（41b02ce 同名臂）"
+    },
+    {
+      "name": "observability_log/filesink_write_line_4kib",
+      "role": "baseline-descriptive",
+      "iter_kind": "iter",
+      "samples_observed": 20,
+      "throughput": {
+        "Bytes": 4096
+      },
+      "old_new": "NEW 独有（首轮登记，无 OLD 数据，不判定）"
+    },
+    {
+      "name": "observability_log/emit_sink_overloaded_sustained_8k",
+      "role": "baseline-descriptive",
+      "iter_kind": "iter",
+      "samples_observed": 20,
+      "throughput": {
+        "Bytes": 8192
+      },
+      "old_new": "NEW 独有（首轮登记，无 OLD 数据，不判定）"
+    },
+    {
+      "name": "observability_log/filesink_write_line_128b_t4",
+      "role": "baseline-descriptive",
+      "iter_kind": "iter",
+      "samples_observed": 20,
+      "throughput": {
+        "Elements": 256
+      },
+      "old_new": "NEW 独有（首轮登记，无 OLD 数据，不判定）"
+    },
+    {
+      "name": "observability_log/filesink_rotation_retention_64stale",
+      "role": "baseline-descriptive",
+      "iter_kind": "iter_custom",
+      "samples_observed": 20,
+      "throughput": {
+        "Elements": 1
+      },
+      "old_new": "NEW 独有（首轮登记，无 OLD 数据，不判定）"
+    },
+    {
+      "name": "config_alloc_accounting/load_json_2048keys",
+      "role": "allocs-canary",
+      "mde": "逐位相等",
+      "iter_kind": "metering(iter_custom 窗口化)",
+      "samples_observed": 5,
+      "old_new": "双侧同名"
+    },
+    {
+      "name": "config_alloc_accounting/load_toml_512keys",
+      "role": "allocs-canary",
+      "mde": "逐位相等",
+      "iter_kind": "metering(iter_custom 窗口化)",
+      "samples_observed": 5,
+      "old_new": "双侧同名"
+    },
+    {
+      "name": "config_alloc_accounting/merge_deep_8layer_x2",
+      "role": "allocs-canary",
+      "mde": "逐位相等",
+      "iter_kind": "metering(iter_custom 窗口化)",
+      "samples_observed": 5,
+      "old_new": "双侧同名"
+    },
+    {
+      "name": "config_alloc_accounting/save_json_atomic_2048keys",
+      "role": "allocs-canary",
+      "mde": "逐位相等",
+      "iter_kind": "metering(iter_custom 窗口化)",
+      "samples_observed": 5,
+      "old_new": "双侧同名"
+    },
+    {
+      "name": "log_alloc_accounting/emit_noop_sink",
+      "role": "allocs-canary",
+      "mde": "逐位相等",
+      "iter_kind": "metering(iter_custom 窗口化)",
+      "samples_observed": 5,
+      "old_new": "双侧同名"
+    },
+    {
+      "name": "log_alloc_accounting/filesink_write_line_128b",
+      "role": "allocs-canary",
+      "mde": "逐位相等",
+      "iter_kind": "metering(iter_custom 窗口化)",
+      "samples_observed": 5,
+      "old_new": "双侧同名"
+    },
+    {
+      "name": "log_alloc_accounting/mask_secrets_8_rules_hit_128b",
+      "role": "allocs-canary",
+      "mde": "逐位相等",
+      "iter_kind": "metering(iter_custom 窗口化)",
+      "samples_observed": 5,
+      "old_new": "双侧同名"
+    }
+  ],
+  "sampling_observed_baseline": {
+    "observability_log/filesink_write_line_4kib": 20,
+    "observability_log/emit_sink_overloaded_sustained_8k": 20,
+    "observability_log/filesink_write_line_128b_t4": 20,
+    "observability_log/filesink_rotation_retention_64stale": 20
+  },
+  "metrics": {
+    "primary": [
+      "每 op 延迟（criterion 中位 ns/op），log(NEW/OLD) paired median"
+    ],
+    "secondary": [
+      "p50/p95/p99（iter/iter_custom 臂）",
+      "吞吐 ops/s（Throughput×1e9/median）",
+      "allocs/op / peak retained bytes（C4 计量面，禁作延迟结论）"
+    ]
+  },
+  "comparisons": [
+    {
+      "id": "G40-guard",
+      "kind": "cross-sha-guard",
+      "arms": [
+        "observability_log/filesink_write_line_128b",
+        "observability_log/mask_secrets_8_rules_hit_128b",
+        "observability_log/mask_secrets_passthrough_128b"
+      ],
+      "primary_metric": "log(NEW/OLD) median_ns",
+      "expected_direction": "no-change（等价带判定：CI ⊆ ±MDE_log = NO-CHANGE）",
+      "mde": "逐臂：filesink_write_line_128b 15%（IO 面）, mask_secrets_8_rules_hit_128b 10%（CPU 面）, mask_secrets_passthrough_128b 10%（CPU 面）",
+      "n_pairs": 10,
+      "pair_id_prefix": "P0A-p"
+    },
+    {
+      "id": "G40-baseline",
+      "kind": "descriptive-registration",
+      "arms": [
+        "observability_log/emit_sink_overloaded_sustained_8k",
+        "observability_log/filesink_rotation_retention_64stale",
+        "observability_log/filesink_write_line_128b_t4",
+        "observability_log/filesink_write_line_4kib"
+      ],
+      "primary_metric": "median_ns + p50/p95/p99 + 吞吐",
+      "expected_direction": "登记不判定",
+      "mde": null,
+      "n_pairs": 1,
+      "pair_id_prefix": "B-*"
+    }
+  ],
+  "rotation": "奇 pair AB（OLD 先）、偶 pair BA（NEW 先）→ ABBA；pair = run 级配对，每 pair 双侧各三面 sweep run（g01_layer_boundary 组过滤 6 臂 / fxscope_spawn_gradient 组过滤 4 臂 / observability_log 全组 14 臂）；每 pair 起止互斥检查；obs 全组 run 每 pair 真跑 rotation/soft_fail 臂内闸（rc==0 全程）；基线三组 NEW 侧组过滤单跑；计量轮 5 轮 OLD/NEW 交替（a01=OLD 起；仅 G40/G41 面）",
+  "stop_rule": "pair 数固定 10（预注册守护臂表，10 臂 × 10 pair = 每臂 n=10 配对样本）；采样参数 = bench 组内代码设置（g01/g03: 50/1s/2s；observability_log: 20/100ms/300ms；allocs: 10/100ms/300ms），双侧 sample_size 不一致 = 无效 pair；异常中止：互斥违规/rc≠0 ⇒ 同 pair_id 补跑（替换不追加，.discarded 留档，禁读数不满意补跑）；臂内正确性 assert 失败（rotation pruned==64 / soft_fail reports==1）⇒ 装置修复、本单作废重立",
+  "started_at": "2026-12-15T11:29:08",
+  "finished_at": "2026-12-15T11:44:35",
+  "verdicts": {
+    "observability_log/filesink_write_line_128b": "NO-CHANGE",
+    "observability_log/mask_secrets_passthrough_128b": "UNEXPECTED-CHANGE",
+    "observability_log/mask_secrets_8_rules_hit_128b": "NO-CHANGE",
+    "group:G40": "UNEXPECTED-CHANGE"
+  },
+  "notes": [
+    "0700 建根差条款：filesink_write_line_128b OLD 侧 create_dir_all 预建根 + FileSink::new；NEW 侧 FileSink::new 自建根（0700）。预期中性（ROOT 权限位不进写路径）；判红先归因建根差（本组该臂判定见 analysis.md）",
+    "新臂为首轮 descriptive 登记：无 OLD 数据，不做判定、不参与计分（预注册 P 节）",
+    "journal_alloc_accounting 9 臂 OLD↔NEW 计量读数由 G06 单（journal/41b02ce4a1d1_ef0125fb7725）承载，本单计量轮不重复登记（预注册明确）",
+    "gate arms（rotation pruned==64 / soft_fail reports==1）为 bench 源内 assert；采集 rc==0 即全程通过，读数见基线登记"
+  ]
+}

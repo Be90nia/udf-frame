@@ -1,0 +1,12 @@
+{
+  "arm": "journal_alloc_accounting/replay_100000_small_records",
+  "old_per_op": {},
+  "new_per_op": {
+    "C4-a02": 700011,
+    "C4-a04": 700011
+  },
+  "peak_retained": {
+    "C4-a02": 247985,
+    "C4-a04": 247985
+  }
+}

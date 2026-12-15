@@ -1,0 +1,19 @@
+{
+  "arm": "log_alloc_accounting/emit_noop_sink",
+  "old_per_op": {
+    "C4-a01": 0,
+    "C4-a03": 0,
+    "C4-a05": 0
+  },
+  "new_per_op": {
+    "C4-a02": 0,
+    "C4-a04": 0
+  },
+  "peak_retained": {
+    "C4-a01": 0,
+    "C4-a03": 0,
+    "C4-a05": 0,
+    "C4-a02": 0,
+    "C4-a04": 0
+  }
+}
