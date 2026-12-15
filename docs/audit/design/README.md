@@ -11,7 +11,8 @@
 | G02 | [G02.md](G02.md) | REDESIGN | reducer 写权限与预算 authority 混合、EffectId namespace 默认可缺省；专项票 [#279](https://github.com/Be90nia/udf-frame/issues/279) |
 | G03 | [G03.md](G03.md) | REFINE | EffectRuntime 窄类型与异步 handoff 接管语义；专项票 [#280](https://github.com/Be90nia/udf-frame/issues/280) |
 | G04 | [G04.md](G04.md) | KEEP | ActionSender admission 与 Subscription teardown/in-flight 设计充分；不做无意义重构 |
-| G05–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
+| G05 | [G05.md](G05.md) | REFINE | Store dispatch 的 typed commit/reject/Deferred 结果面；专项票 [#281](https://github.com/Be90nia/udf-frame/issues/281) |
+| G06–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
 
 ## 评审纪律
 
