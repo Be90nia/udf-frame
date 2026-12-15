@@ -11,7 +11,9 @@
 | G03 | [G03.md](G03.md) | REFINE | EffectRuntime 窄类型与异步 handoff 接管语义；专项票 [#280](https://github.com/Be90nia/udf-frame/issues/280) |
 | G04 | [G04.md](G04.md) | KEEP | ActionSender admission 与 Subscription teardown/in-flight 设计充分；不做无意义重构 |
 | G05 | [G05.md](G05.md) | REFINE | Store dispatch 的 typed commit/reject/Deferred 结果面；专项票 [#281](https://github.com/Be90nia/udf-frame/issues/281) |
-| G06–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
+| G06 | [G06.md](G06.md) | REFINE | 全量 Vec 恢复、durability capability、snapshot watermark 与 append/flush/apply 事务协议；专项票 [#282](https://github.com/Be90nia/udf-frame/issues/282) |
+| G07 | [G07.md](G07.md) | REFINE | 保留静态 sink / RAII lease / Buffered 兼容桥 / fused FragmentInto；修正 release_one 零额度重复返还；专项票 [#283](https://github.com/Be90nia/udf-frame/issues/283) |
+| G08–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
 
 ## 评审纪律
 
