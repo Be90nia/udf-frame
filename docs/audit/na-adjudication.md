@@ -125,3 +125,10 @@
 2. **G51 并维标记**：ledger :89 注记已给出承载归属（G01）但维度标记仍为 ✗；建议后续正式改标 N/A（ledger 维度标记修正，不涉 scorecard 分数）。
 3. **#266 P0 历史文**：其中 G14 按 Perf=3 处理属历史记录，不改 GH issue 原文；其 workload 清单按 §3-R2 作 G14 解冻后的补臂指引。
 4. **#254 汇总更新**：#276 尾节要求 5 的第三项（更新 #254 汇总）归 PM，本裁决已备齐算术与改动记录。
+
+## 8. Wave6 追加裁决（2026-12-15，#276 P0-A 测绘触发，采集前落定）
+
+1. **G40 flush/sync 维度 → N/A-架构**：logx 架构无 sync 轴——持久化等级 #164 为诊断级（logx.rs:101-102,669），FileSink 恒每行 flush 无策略可配，sync_all 归 journal/config 承载；同形 flush/noflush 配对已由 G06 journal 实验（本目录 journal/41b02ce4a1d1_ef0125fb7725/）完成，不重复计分。已贴 #276 评论。
+2. **G41 4-sink 扇出 → N/A-架构（3-sink 满扇出为可测近似）**：ChannelRegistry.slots=[3]（logx.rs:1654）每通道单 sink、全 registry 仅 3 通道——「4 sink」在架构上不可表达；3-sink 满扇出臂已入 G41 补臂单。
+3. **G41 格式化维度 → 归属 tracingx 桥**（G44 面）：logx emit 路径无独立格式化层（write 直传 sink，logx.rs:1198 邻域）；fmt 订阅者在 tracingx bridge（obs.rs:180 bridge_sink_subscriber）。G41 Perf 维的「过滤/格式化」按此归属拆分：过滤留 G41，格式化归 G44。
+4. **UNCERTAIN 两项处置**：ledger §3-G41.3「disabled 臂缺」按 allocs 维理解成立（计时臂 obs.rs:235 已有，allocs 臂入 G41 补臂单）；ledger 行号 ±2 漂移属基线后漂移，下次改分波次统一校准。
