@@ -17,12 +17,13 @@
 //! 的关键事实——会让分析器 NaN panic），allocs 计数只能作副产物落 stdout。
 //!
 //! required-features = ["runtime","log-fs","log","tracing","config-json",
-//! "config-toml","memgov"]：logx FileSink 走 log-fs、ChannelRegistry 走
-//! log、CountingAllocator 居 memgov、config 面 JSON/TOML 双门。
+//! "config-toml","memgov","journal"]：logx FileSink 走 log-fs、ChannelRegistry
+//! 走 log、CountingAllocator 居 memgov、config 面 JSON/TOML 双门；journal 面
+//! （G06/G37 计量，2026-12-15 预注册）走 JsonlJournal。
 //!
 //! 跑法：
 //! cargo +1.96.0 bench -p udf-skeleton-infra --no-default-features \
-//!   --features runtime,log-fs,log,tracing,config-json,config-toml,memgov \
+//!   --features runtime,log-fs,log,tracing,config-json,config-toml,memgov,journal \
 //!   --bench infra_allocs
 
 use std::path::Path;
@@ -30,16 +31,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use skeleton_infra::logx::{Channel, ChannelRegistry, ChannelSink, FileSink, mask_secrets};
 use skeleton_infra::memgov::CountingAllocator;
-use skeleton_infra::{ConfigFile, load_toml, save_toml};
+use skeleton_infra::{ConfigFile, Journal, JsonlJournal, load_toml, save_toml};
 
 /// 临时件目录（journal/config bench 同款纪律：crate 构建隔离目录，禁系统
 /// TEMP；与 infra_observability/infra_config 的目录互不相交，防并发互踩）。
 const LOGX_DIR: &str = "../../target-iso/bench-logx-allocs-276";
 const CONFIG_DIR: &str = "../../target-iso/bench-config-allocs-276";
+// journal 计量临时件目录（同款纪律：crate 构建隔离目录、与 logx/config 互不
+// 相交防并发互踩；fixtures/ 子目录跨 invocation 缓存复用，组末不清）。
+const JOURNAL_DIR: &str = "../../target-iso/bench-journal-allocs-276";
 
 /// 计量口径小窗（机械盘纪律：FileSink/save 臂把写盘总量钉在 MB 量级）。
 const SAMPLE_SIZE: usize = 10;
@@ -353,11 +358,136 @@ fn config_alloc_timing(c: &mut Criterion) {
     let _ = std::fs::remove_dir_all(CONFIG_DIR);
 }
 
+// ---- journal 面（G06/G37，C4 计量）同形 workload ------------------------------
+
+#[derive(Debug, Serialize, Deserialize)]
+struct BenchAction {
+    id: u64,
+    label: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct BenchState {
+    seen: u64,
+}
+
+/// 夹具行数校验（P-10 行数纪律）：返回 (ok 行数, 错误行数)；文件不可读 =
+/// None（视作无效，走重建——夹具可再生成，损坏不 panic）。
+fn replay_counts(path: &Path) -> Option<(u64, u64)> {
+    let j = JsonlJournal::<BenchAction, BenchState>::open(path, 1).ok()?;
+    let replay = j.replay().ok()?;
+    let mut ok = 0u64;
+    let mut err = 0u64;
+    for item in replay {
+        if item.is_ok() {
+            ok += 1;
+        } else {
+            err += 1;
+        }
+    }
+    Some((ok, err))
+}
+
+/// replay 夹具 seed-if-missing + 行数校验（infra.rs journal 组同款口径：行数
+/// 恰符且零错误行才复用，否则重建）。
+fn seed_replay_fixture(path: &Path, count: u64, action: &BenchAction) {
+    if replay_counts(path) == Some((count, 0)) {
+        return;
+    }
+    let _ = std::fs::remove_file(path);
+    let mut j = JsonlJournal::<BenchAction, BenchState>::create(path).expect("seed journal");
+    for _ in 0..count {
+        j.append_action(action).expect("seed append");
+    }
+    j.flush().expect("seed flush");
+    drop(j);
+    assert_eq!(
+        replay_counts(path),
+        Some((count, 0)),
+        "replay fixture 行数校验"
+    );
+}
+
+fn journal_alloc_accounting(c: &mut Criterion) {
+    assert_allocator_instrumented();
+    let mut group = wall_group(c, "journal_alloc_accounting");
+    std::fs::create_dir_all(JOURNAL_DIR).expect("mkdir bench-journal-allocs-276");
+    let small = BenchAction {
+        id: 1,
+        label: "bench".to_string(),
+    };
+    let medium = BenchAction {
+        id: 3,
+        label: "m".repeat(64),
+    };
+    let large = BenchAction {
+        id: 2,
+        label: "x".repeat(512),
+    };
+
+    // append 计量臂（C4）：同 infra.rs 计时臂 workload 形状（hot 单文件 iter，
+    // flush 开关 = 唯一差异变量），allocs/op 批内差分；println 附臂毕文件
+    // 字节数（bytes/op = 文件增量 / 总 iters，分析侧换算）。
+    for (name, action, flush) in [
+        ("append_flush_small_hot", &small, true),
+        ("append_flush_medium_hot", &medium, true),
+        ("append_flush_large_hot", &large, true),
+        ("append_noflush_small_hot", &small, false),
+        ("append_noflush_medium_hot", &medium, false),
+        ("append_noflush_large_hot", &large, false),
+    ] {
+        let path = Path::new(JOURNAL_DIR).join(format!("{name}.jsonl"));
+        let _ = std::fs::remove_file(&path);
+        let mut j = JsonlJournal::<BenchAction, BenchState>::create(&path).expect("create journal");
+        group.throughput(Throughput::Elements(1));
+        accounting_bench!(group, "journal_alloc_accounting", name, {
+            j.append_action(black_box(action)).expect("append ok");
+            if flush {
+                j.flush().expect("flush ok");
+            }
+        });
+        j.flush().expect("final flush");
+        drop(j);
+        // bytes/op 的数据源，读不到即失败（0 会让分析侧得出假 bytes/op）。
+        let file_bytes = std::fs::metadata(&path)
+            .map(|m| m.len())
+            .expect("journal file metadata after flush");
+        println!("[infra_allocs] journal bytes bench={name} file_bytes={file_bytes}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // replay 计量臂（C4）：peak retained = 批内 allocator 峰值（open+replay
+    // 全量消费的驻留峰值）；夹具独立 fixtures/ 子目录缓存复用。
+    let fixture_dir = Path::new(JOURNAL_DIR).join("fixtures");
+    std::fs::create_dir_all(&fixture_dir).expect("mkdir journal allocs fixtures");
+    for count in [1_000u64, 10_000, 100_000] {
+        let path = fixture_dir.join(format!("replay-{count}-small.jsonl"));
+        seed_replay_fixture(&path, count, &small);
+        let arm = format!("replay_{count}_small_records");
+        group.throughput(Throughput::Elements(count));
+        accounting_bench!(group, "journal_alloc_accounting", arm.as_str(), {
+            let j =
+                JsonlJournal::<BenchAction, BenchState>::open(black_box(&path), 1).expect("open");
+            let replay = j.replay().expect("replay open");
+            let mut n = 0u64;
+            for item in replay {
+                assert!(item.is_ok(), "有效日志不得报错");
+                n += 1;
+            }
+            assert_eq!(n, count);
+        });
+    }
+
+    // transient 件 per-arm 已清；fixtures/ 缓存保留（跨 invocation 复用）。
+    group.finish();
+}
+
 criterion_group!(
     benches,
     logx_alloc_accounting,
     logx_alloc_timing,
     config_alloc_accounting,
     config_alloc_timing,
+    journal_alloc_accounting,
 );
 criterion_main!(benches);

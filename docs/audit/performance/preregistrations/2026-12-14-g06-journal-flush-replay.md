@@ -92,6 +92,13 @@ manifest.json 比较块（实现时按 §3.1 填）：
 - 构建：2×（~6 min/侧，隔离 target，冷构建）；采集：每 pair ≈ OLD 8 臂 + NEW 17 臂 ≈ 70s ⇒ 20 pair ≈ 24 min；计量轮 ≈ 5 min；分析 < 5 min。**总计 < 1 小时，单会话内完成**。
 - 写盘：fixture ≤5MB + criterion raw 树 ≈ 数十 MB，机械盘纪律内。
 
+## PM 裁决补记（2026-12-15，采集前落定，模板 §0.1 修订）
+
+1. **写盘预算口径**：≤5MB 按「单夹具目录」计——实测单目录 3.3–3.66MB 达标；全局聚合 7.3MB 超出部分属 seed-if-missing 持久缓存（可再生），不构成噪声预算违约。
+2. **C4 金丝雀承载面修订**：OLD（41b02ce）的 infra_allocs 无 journal 计量组——journal alloc 臂改为 NEW 侧纯表征数据（descriptive，不做 OLD 逐位相等比较）；逐位相等金丝雀由 log/config 计量臂（OLD/NEW 共有）承载。
+3. **noflush 臂 IO 量知悉**：正式采集 NEW 侧累计 ~10GB 顺序写（机械盘濒危背景）——顺序写为最低应力模式，<1h 会话预算不变；执行中若 pair 时长漂移超出 IO 臂 MDE（15%）按 INCONCLUSIVE 处置并记录。
+4. **台账 G06/G37 行臂数同步**（7 臂 → 14 臂）留待下一改分波次（docs/audit 属 PM，随改分批统一）。
+
 ## 采集前门（模板 §5 清单逐条打勾后开跑）
 
 - [ ] NEW SHA 回填（非占位符）；`git diff --stat OLD NEW` 全部落在 benches/（+ Cargo.toml required-features 的计量面扩展，若有）

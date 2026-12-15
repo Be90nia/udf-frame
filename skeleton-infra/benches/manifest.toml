@@ -44,13 +44,14 @@
 # 5. 采样纪律：机械盘低速环境，单组基准 ≤3 分钟；跨轮基线自建 summary 滚动
 #    （criterion 自带 change 对比是工作区局部的，不作跨轮基线）。
 # 6. 分配计量面（issue#276 P0-B）：`infra_allocs` target（required-features =
-#    runtime,log-fs,log,tracing,config-json,config-toml,memgov）装
-#    CountingAllocator，产 allocs/op + peak bytes（log/config 两域
-#    *_alloc_accounting 组）；同 workload 的 *_alloc_timing wall 臂含计量噪声，
-#    **非评分正典**，只作与纯计时面（口径 3）对照的 CountingAllocator 偏差
-#    区间证据——延迟结论禁引用 infra_allocs 任何读数。跑法：
+#    runtime,log-fs,log,tracing,config-json,config-toml,memgov,journal——
+#    journal 面 2026-12-15 G06 预注册起增）装 CountingAllocator，产 allocs/op
+#    + peak bytes（log/config/journal 三域 *_alloc_accounting 组）；同 workload
+#    的 *_alloc_timing wall 臂含计量噪声，**非评分正典**，只作与纯计时面
+#    （口径 3）对照的 CountingAllocator 偏差区间证据——延迟结论禁引用
+#    infra_allocs 任何读数。跑法：
 #      cargo +1.96.0 bench -p udf-skeleton-infra --no-default-features \
-#        --features runtime,log-fs,log,tracing,config-json,config-toml,memgov \
+#        --features runtime,log-fs,log,tracing,config-json,config-toml,memgov,journal \
 #        --bench infra_allocs
 # 7. std-ext 工具面（issue#276 P0-B 第 3 条映射）：`std_ext` target
 #    （std-ext/Cargo.toml，无 required-features；random 两臂
@@ -98,7 +99,7 @@ note = "publish/notify 两臂 + 区域读侧扫描（issue 247）+ 大字节载�
 [domains.journal]
 title = "Journal append/flush/replay/recovery"
 status = "implemented"
-note = "issue 256 补齐：journal_flush_replay_recovery——append+flush 小记录（含 sync_all 真持久屏障）/批量 100+一次 flush/replay 1k 小/大记录/崩溃残尾恢复（无换行半行，静默跳过语义）/超限记录拒绝路径/冷文件 create+append+flush；append 无 flush 基线在既有 journal_append_line"
+note = "issue 256 补齐：journal_flush_replay_recovery——append+flush 小记录（含 sync_all 真持久屏障）/批量 100+一次 flush/replay 1k 小/大记录/崩溃残尾恢复（无换行半行，静默跳过语义）/超限记录拒绝路径/冷文件 create+append+flush；append 无 flush 基线在既有 journal_append_line；2026-12-15 G06 预注册补：flush/noflush 三档同形臂（sync 屏障逐档独立）/replay 10k/100k 梯度/journal_alloc_accounting 计量组（C4：append 逐档 allocs/op+replay peak retained）"
 
 [domains.config]
 title = "Config merge/load/save"
@@ -477,6 +478,16 @@ id = "observability/log_alloc_accounting"
 domain = "observability"
 criterion = "log_alloc_accounting"
 artifact = "observability/log_alloc_accounting.json"
+status = "implemented"
+
+# G06 预注册（2026-12-15）：journal 分配计量（infra_allocs target；C4 面——
+# append 逐档 allocs/op + replay 逐档 peak retained；延迟证据仍以
+# journal_flush_replay_recovery 纯计时臂为准，C1/C2/C3 新臂均在其组内）。
+[[benchmarks]]
+id = "journal/journal_alloc_accounting"
+domain = "journal"
+criterion = "journal_alloc_accounting"
+artifact = "journal/journal_alloc_accounting.json"
 status = "implemented"
 
 # ── std-ext 工具面（issue#276 P0-B 第 3 条，std_ext target 5 组全映射）─────

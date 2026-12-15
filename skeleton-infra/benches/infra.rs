@@ -3269,6 +3269,9 @@ fn view_malformed_inputs(c: &mut Criterion) {
 }
 
 // ---- journal：flush（含 sync 屏障）/ replay / recovery / 故障注入 --------
+// G06 预注册（2026-12-15）：flush/noflush 三档同形臂（C1 sync 屏障逐档独立）
+// + replay 10k/100k 梯度（C2 scaling）——臂参数（记录三档 label/行宽、夹具
+// 规模、seed-if-missing + 行数校验）照预注册单 P-10 表逐项钉死。
 
 fn journal_flush_replay_recovery(c: &mut Criterion) {
     // 临时件归 crate 构建隔离目录，禁系统 TEMP/用户目录（journal_append_line
@@ -3288,6 +3291,11 @@ fn journal_flush_replay_recovery(c: &mut Criterion) {
         id: 2,
         label: "x".repeat(512),
     };
+    // medium 档（G06 P-10：label "m"×64，≈86B/行）——三档同形臂的中间档。
+    let medium = BenchAction {
+        id: 3,
+        label: "m".repeat(64),
+    };
 
     // ① 追加+flush（小记录）：flush = BufWriter flush + sync_all——**含真
     //    fsync 屏障**（机械盘 ms 级；「flush 点=持久点」语义的实测成本）。
@@ -3306,6 +3314,35 @@ fn journal_flush_replay_recovery(c: &mut Criterion) {
     hot.flush().expect("final flush");
     drop(hot);
     let _ = std::fs::remove_file(&hot_path);
+
+    // ①' G06 新增（C1 同形对）：medium/large flush 侧 + small/medium/large
+    //    noflush 侧——同 ① 的 harness 形状，flush 开关为唯一差异变量
+    //    （noflush = 纯缓冲 append，不落 sync 屏障）。
+    {
+        let mut add_append_hot_arm = |name: &str, action: &BenchAction, flush: bool| {
+            let path = dir.join(format!("{name}.jsonl"));
+            let _ = std::fs::remove_file(&path);
+            let mut j =
+                JsonlJournal::<BenchAction, BenchState>::create(&path).expect("create hot journal");
+            group.throughput(Throughput::Elements(1));
+            group.bench_function(name, |b| {
+                b.iter(|| {
+                    j.append_action(black_box(action)).expect("append ok");
+                    if flush {
+                        j.flush().expect("flush ok");
+                    }
+                })
+            });
+            j.flush().expect("final flush");
+            drop(j);
+            let _ = std::fs::remove_file(&path);
+        };
+        add_append_hot_arm("append_flush_medium_hot", &medium, true);
+        add_append_hot_arm("append_flush_large_hot", &large, true);
+        add_append_hot_arm("append_noflush_small_hot", &small, false);
+        add_append_hot_arm("append_noflush_medium_hot", &medium, false);
+        add_append_hot_arm("append_noflush_large_hot", &large, false);
+    }
 
     // ② 批量追加+一次 flush：100 条摊一次 sync 屏障（批量持久化口径）。
     let batch_path = dir.join("flush-batch.jsonl");
@@ -3375,6 +3412,30 @@ fn journal_flush_replay_recovery(c: &mut Criterion) {
         "截断残尾必须静默跳过（恢复面语义，正确性判别）"
     );
 
+    // replay 梯度夹具（G06 P-10：10k≈220KB / 100k≈2.2MB）：独立持久 fixture
+    // 目录 seed-if-missing + 行数校验（复用判据 = 行数恰符且零错误行）——
+    // 夹具跨 invocation 缓存复用，免每轮重写 2.2MB 机械盘 IO；不随组末
+    // remove_dir_all 清理（transient 目录只收上方各臂临时件）。
+    let fixture_dir = Path::new("../../target-iso/bench-journal-256-fixtures");
+    std::fs::create_dir_all(fixture_dir).expect("mkdir replay fixture dir");
+    let seed_if_valid = |path: &Path, count: u64, action: &BenchAction| {
+        if path.exists() && count_replay(path) == (count, 0) {
+            return;
+        }
+        let _ = std::fs::remove_file(path);
+        let mut j = JsonlJournal::<BenchAction, BenchState>::create(path).expect("seed journal");
+        for _ in 0..count {
+            j.append_action(action).expect("seed append");
+        }
+        j.flush().expect("seed flush");
+        drop(j);
+        assert_eq!(count_replay(path), (count, 0), "replay fixture 行数校验");
+    };
+    let replay_10k_path = fixture_dir.join("replay-10k-small.jsonl");
+    seed_if_valid(&replay_10k_path, 10_000, &small);
+    let replay_100k_path = fixture_dir.join("replay-100k-small.jsonl");
+    seed_if_valid(&replay_100k_path, 100_000, &small);
+
     group.throughput(Throughput::Elements(1_000));
     group.bench_function("replay_1k_small_records", |b| {
         b.iter(|| {
@@ -3389,6 +3450,35 @@ fn journal_flush_replay_recovery(c: &mut Criterion) {
             assert_eq!(n, 1_000);
         })
     });
+    group.throughput(Throughput::Elements(10_000));
+    group.bench_function("replay_10k_small_records", |b| {
+        b.iter(|| {
+            let j = JsonlJournal::<BenchAction, BenchState>::open(black_box(&replay_10k_path), 1)
+                .expect("open");
+            let replay = j.replay().expect("replay open");
+            let mut n = 0u64;
+            for item in replay {
+                assert!(item.is_ok(), "有效日志不得报错");
+                n += 1;
+            }
+            assert_eq!(n, 10_000);
+        })
+    });
+    group.throughput(Throughput::Elements(100_000));
+    group.bench_function("replay_100k_small_records", |b| {
+        b.iter(|| {
+            let j = JsonlJournal::<BenchAction, BenchState>::open(black_box(&replay_100k_path), 1)
+                .expect("open");
+            let replay = j.replay().expect("replay open");
+            let mut n = 0u64;
+            for item in replay {
+                assert!(item.is_ok(), "有效日志不得报错");
+                n += 1;
+            }
+            assert_eq!(n, 100_000);
+        })
+    });
+
     group.bench_function("replay_1k_large_records", |b| {
         b.iter(|| {
             let j = JsonlJournal::<BenchAction, BenchState>::open(black_box(&replay_large_path), 1)
