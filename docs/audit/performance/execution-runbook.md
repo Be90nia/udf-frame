@@ -73,5 +73,6 @@ git archive <new-full-sha> | tar -x -C <实验根>/iso/new
 - **组级 sample_size 会覆盖 CLI 参数**（或反之，随 criterion 版本）⇒ 以 run 后 session.json 实测值记 pairs.csv，两侧不一致 = 无效 pair。
 - **CR 污染**：从命令替换里取 run id/SHA 时 `tr -d '\r\n'`，数值守卫后再用。
 - **iter_batched 臂（cold-start 等）逐 op 分位数无效** ⇒ p50/p95/p99 留空并在 manifest 说明。
+- **criterion 0.5.1 exe 直跑缺 `--bench` 静默退化 smoke 模式**（每臂单迭代、无统计、rc=0）⇒ 极易当「快跑成功」；判据=输出必有 `Benchmarking`/`Analyzing` 行且 estimates.json 落盘。另 `FILTER` 仅一个位置参数，双过滤=硬报错。
 - **解包副本的 bench 临时件路径**：`../../target-iso` 相对 crate，落在各 iso 目录内；两侧 fixture 独立，禁共享 replay 夹具文件（夹具虽只读，共享会掩盖 NEW 侧 fixture 构建回归）。
 - **禁止**：共享增量 target、跨会话拼 pair、peeking 后补跑、用 perf.yml 滚动读数当晋级证据。
