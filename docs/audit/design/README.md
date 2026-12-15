@@ -13,7 +13,8 @@
 | G05 | [G05.md](G05.md) | REFINE | Store dispatch 的 typed commit/reject/Deferred 结果面；专项票 [#281](https://github.com/Be90nia/udf-frame/issues/281) |
 | G06 | [G06.md](G06.md) | REFINE | 全量 Vec 恢复、durability capability、snapshot watermark 与 append/flush/apply 事务协议；专项票 [#282](https://github.com/Be90nia/udf-frame/issues/282) |
 | G07 | [G07.md](G07.md) | REFINE | 保留静态 sink / RAII lease / Buffered 兼容桥 / fused FragmentInto；修正 release_one 零额度重复返还；专项票 [#283](https://github.com/Be90nia/udf-frame/issues/283) |
-| G08–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
+| G08 | [G08.md](G08.md) | REFINE | 保留 Clock 双时间面与 Arc<dyn Clock>；补第三方实现者单调性契约及测试模板；专项票 [#284](https://github.com/Be90nia/udf-frame/issues/284) |
+| G09–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
 
 ## 评审纪律
 
