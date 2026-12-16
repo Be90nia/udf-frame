@@ -35,7 +35,8 @@
 | G27 | [G27.md](G27.md) | REFINE | 保留 TokenBucket 锁内结算/锁外睡眠与 try/block 双面；补 f64 refill 跨步误差、收紧并发守恒容差、有限 waiter 调度证明、waiter 资源责任和正式 benchmark；同步 D-251-5 已修复证据；专项票 [#303](https://github.com/Be90nia/udf-frame/issues/303) |
 | G28 | [G28.md](G28.md) | REFINE | 保留 attempts/predicate/budget 裁决序、full jitter 和 async drop-cancel；修复 oversleep 后缺 deadline gate，明确 sync/async 时钟来源、Sleeper same-clock 语义、jitter 零值/上界与 Exhausted 原因；专项票 [#304](https://github.com/Be90nia/udf-frame/issues/304) |
 | G29 | [G29.md](G29.md) | REFINE | 保留 BinaryHeap 单权威、CAS 退役、取消纪元清扫和锁外回调；澄清多 worker FIFO、cancel check-execute race、close/join/drop barrier、no-driver 墓碑回收、worker panic 覆盖和 O(n) compaction 尾延迟；同步 D-251-2/3 已修复；专项票 [#305](https://github.com/Be90nia/udf-frame/issues/305) |
-| G30–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
+| G30 | [G30.md](G30.md) | REFINE | 保留零依赖 ASCII case subset、UTF-8 strict/lossy、scalar truncate 和 byte-Levenshtein；补 Unicode word-char/grapheme 边界、bounded distance、UTF-8 range property 与正式 Criterion；同步既有 allocator anchors；专项票 [#306](https://github.com/Be90nia/udf-frame/issues/306) |
+| G31–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
 
 ## 评审纪律
 
@@ -170,4 +171,10 @@
 - 已完成 [G29 Scheduler 多线程调度器审计](G29.md)，裁决 **REFINE**；保留单 heap 全序、CAS 单次退役、取消纪元墓碑回收、锁外 callback/drop 和 per-worker stop。
 - 核心契约需要收敛：多 worker 只保证 heap dispatch 顺序，不保证 callback FIFO；cancel=true 仍可能让已提交 callback 执行一次；close 不等待 in-flight，join 只 join 当前 worker；无 driver 时墓碑不会自动回收。D-251-2/3 已 confirmed-fixed，不再列作未修复项。专项票 [#305](https://github.com/Be90nia/udf-frame/issues/305)。
 - scorecard 原始 achieved 为 Corr 7 / Conc 6 / Perf 5 / Res 6 / API 8 / Obs 7 / Test 8 / Doc 7；seven-dim-gap-index 终审复评 Corr 8 / Conc 8 / Res 7 / API 9 / Obs 7 / Test 9 / Doc 8。本 DAR 不改分。
+- 未修改产品代码、未运行测试/benchmark/mutation/CI。
+
+### Wave 2 / 第三十个 DAR：G30
+- 已完成 [G30 文本与 UTF-8 工具审计](G30.md)，裁决 **REFINE**；保留 ASCII case 子集、Strict/Lossy UTF-8、scalar truncate 和 byte-Levenshtein。
+- 关键是防止调用方误读 Unicode 语义：所有非 ASCII 空白/标点也按 word char；truncate 不保证 grapheme；distance 按 UTF-8 byte 且 O(m×n)。补 bounded distance 和 UTF-8/Unicode property。已有 `text_alloc.rs` 分配锚，需修正旧 gap 描述并补正式 Criterion。专项票 [#306](https://github.com/Be90nia/udf-frame/issues/306)。
+- Concurrency/Observability 对纯函数组为 N/A，不因此自动改 achieved score；本 DAR 不改分。
 - 未修改产品代码、未运行测试/benchmark/mutation/CI。
