@@ -57,7 +57,8 @@
 | G49 | [G49.md](G49.md) | REFINE | **G49 PooledThreadPool 裁决：REFINE。** 保留 worker-side acquire、Pooled RAII 归还与 ObjectPool/ThreadPool 双账本；明确 RejectPolicy 透传及 shutdown 交叉合同、CallerRuns degraded 总资源边界、双池 resize/metrics 非原子、wrapper Drop 的 Arc 生命周期，并补组合态 Criterion。；专项票 [#325](https://github.com/Be90nia/udf-frame/issues/325) |
 | G50 | [G50.md](G50.md) | REFINE | **G50 SizeClassPool 裁决：REFINE。** 保留严格递增档表、向上选档、origin class 归还、每档独立对象宇宙与 opt-in 全局 idle-byte 预算；澄清等重/reset 限制、共享 idle_bytes 重复镜像、档外 factory panic 计数及跨档并发/性能证据。D-248-2 不重开。；专项票 [#326](https://github.com/Be90nia/udf-frame/issues/326) |
 | G51 | [G51.md](G51.md) | REFINE | **G51 静态组合器裁决：REFINE。** 保留 Combine 缓冲兼容路线、CombineInto/MapSink 融合路线、Infallible lift 闸、#163 手动 ID 范围校验和 #250 RAII staging lease；补齐 `combine_into!` namespace 编译期校验，修正 route_misses “bug 数”误读，并完善嵌套/fanout 性能证据。；专项票 [#327](https://github.com/Be90nia/udf-frame/issues/327) |
-| G52–G54 | 待审计 | — | 第六阶段剩余组仍须逐组独立审计，不得用相邻组或总蓝图代替 |
+| G52 | [G52.md](G52.md) | REFINE | **G52 原地组合器裁决：REFINE。** 保留根快照一次、嵌套 `get_mut` 切片隔离、`BufferedMut` 兼容桥与 direct MapSink；明确 helper 只回滚工作状态而不保证任意 EffectSink 回滚，补 CountingFx 的 panic/overflow 零执行证明、namespace validator 使用说明及 Mut 性能包络/原始证据追踪。；专项票 [#328](https://github.com/Be90nia/udf-frame/issues/328) |
+| G53–G54 | 待审计 | — | 第六阶段剩余组仍须逐组独立审计，不得用相邻组或总蓝图代替 |
 
 ## 评审纪律
 
@@ -252,3 +253,10 @@
 - 专项票 [#327](https://github.com/Be90nia/udf-frame/issues/327) 补齐 `combine_into!` 的 EffectId namespace 编译期校验，规范 route_misses 作为 None 尝试数而非确认 bug 数，明确 fused path 根 sink budget 与无 branch buffer 的边界，补外部 consumer compile-fail 与复杂 fanout/嵌套配对基准。
 - 更正 G51 过时 gap：D-250-1 已解决旧缓冲 staging 宽度峰值，预算收紧态峰值约降 97%；G52 原地路径是独立 opt-in 设计，不并入旧组合器。
 - 本轮未运行测试/benchmark/mutation/CI；achieved 不变。
+
+
+### Wave 4 / 第五十二个 DAR：G52
+- 已完成 [G52 原地组合器设计充分性审计](G52.md)，裁决 **REFINE**；保留 opt-in `FragmentMut`/`transactional_reduce` 根快照和 `CombineMut` 子切片隔离，不改旧 `combine`/`combine_into`。
+- 专项票 [#328](https://github.com/Be90nia/udf-frame/issues/328) 明确 `transactional_reduce` 自身只隔离 working state；通用 `EffectSink` 不承诺 rollback，SyncStore 的整拍发布由本地 EffectBuf 与 store overflow/publish 闸提供。补 CountingFx 证明 panic/overflow 后 effect 零执行，并补 direct helper staged-sink 示例、namespace 手动 validator 与配对性能证据。
+- #259 已补两层嵌套叶片 panic；scorecard 的旧“panic 矩阵薄”描述应更新。Perf=4 不变，历史 full-grid 原始 pair 文件在 gitignored 本地路径，未能本轮独立复算；phase2 与 scorecard 八维 achieved 不一致，待独立 scoring reconciliation。
+- 本轮未运行测试/benchmark/mutation/CI。
