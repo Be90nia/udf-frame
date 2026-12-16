@@ -52,7 +52,8 @@
 | G44 | [G44.md](G44.md) | REFINE | **G44 MemoryPool 裁决：REFINE。** #248 五轴预算模型与 resize×in-flight 状态已落地；保留 core→inner 锁序、创建前预留、factory panic 回滚、Drop/callback 锁外执行及 metrics 非原子快照语义。；专项票 [#320](https://github.com/Be90nia/udf-frame/issues/320) |
 | G45 | [G45.md](G45.md) | REFINE | **G45 ReturnGate 裁决：N/A（测试专用机制）。** 它只在 `memgov+pool+testing` 同时启用时编译，用来确定性暂停 MemoryPool 归还线程；生产构建没有类型、分支或热路径成本。不得为 G45 伪造生产评分或 benchmark。；专项票 [#321](https://github.com/Be90nia/udf-frame/issues/321) |
 | G46 | [G46.md](G46.md) | REFINE | **G46 AllocSite 裁决：REFINE。** 保留 const 静态注册、每站点原子计数、两级 Relaxed 开关、禁用零写入、声明序目录和零分配 find。；专项票 [#322](https://github.com/Be90nia/udf-frame/issues/322) |
-| G32–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
+| G47 | [G47.md](G47.md) | REFINE | **G47 ThreadPool 裁决：REFINE。** 保留 PoolBase 管理面、单权威 FIFO 调度、worker reservation/startup handoff、resize epoch 与四种拒绝策略；收敛 resize×shutdown、join 等待层级、任务计数口径和规模性能证据。；专项票 [#323](https://github.com/Be90nia/udf-frame/issues/323) |
+| G48–G54 | 待审计 | — | 第六阶段剩余组仍须逐组独立审计，不得用相邻组或总蓝图代替 |
 
 ## 评审纪律
 
@@ -212,3 +213,10 @@
 - 重点澄清：同 store 回调重入事件只进入历史 ring、不进入 live callback，且不计入 `audit_delivery_drops`；live callback 的 seq gap 不能单独归因于 ring overflow。每个 Store 只有一个 audit callback slot，replace 可与旧 generation 已在途 callback 重叠；ticket Drop 会销毁该 subscription 的 ring history。
 - 修正证据口径：`infra_observability.rs` 已有四臂 Criterion；缺口是并发 emit、blocked callback/pending FIFO、reentrant suppression、分配与尾延迟。Perf achieved 保持 4。
 - 本轮未运行测试/benchmark/mutation/CI；achieved score 不变。
+
+
+### Wave 4 / 第四十七个 DAR：G47
+- 已完成 [G47 ThreadPool 设计充分性审计](G47.md)，裁决 **REFINE**；保留单权威 Inner/FIFO/Condvar、PoolBase 复用、reservation/startup handoff、resize epoch、四种拒绝策略和池级 self-join 检查。
+- 专项票 [#323](https://github.com/Be90nia/udf-frame/issues/323) 收敛 resize×shutdown 结果、join 是逻辑退役屏障还是 OS 线程终止屏障、CallerRuns 与自定义回调 panic 的计数/所有权、PoolMetrics 映射误读及队列/worker/submitter 梯度基准。
+- 核正 scorecard 的 G47 测试归属：加入 thread_pool_interleave.rs；移除实际测试 MemoryPool 的 pool_acquire_timeout_overflow.rs。八维 achieved 不变。
+- 本轮未运行测试/benchmark/mutation/CI；没有修改产品实现。
