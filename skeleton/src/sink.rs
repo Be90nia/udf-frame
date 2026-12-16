@@ -145,10 +145,15 @@ where
     }
 
     /// 转交一条之前调用：归还一个 credit（父 sink 可写额度 +1）。
+    ///
+    /// 零额度（`reserved == Some(0)`）时是 no-op：额度未借出不得返还，
+    /// 重复调用不得超发（gh-283 / ADR-0011 硬预算守恒）。
     pub fn release_one(&mut self) {
         if let Some(reserved) = self.reserved {
-            self.sink.release_staging(1);
-            self.reserved = Some(reserved.saturating_sub(1));
+            if reserved > 0 {
+                self.sink.release_staging(1);
+                self.reserved = Some(reserved.saturating_sub(1));
+            }
         }
     }
 
