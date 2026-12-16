@@ -33,6 +33,8 @@
 | G25 | [G25.md](G25.md) | REFINE | 保留 serde_json Strict/Tolerant 双模、JSONC 词法剥离与 64MiB cap；修正 decode_slice 超限检查顺序，补 Reader+Tolerant 峰值内存、Value duplicate/order/number feature 语义、位置列单位和 CR 行尾矩阵；专项票 [#301](https://github.com/Be90nia/udf-frame/issues/301) |
 | G26 | [G26.md](G26.md) | REFINE | 保留 lexical/canonicalize 分层、F21 保守归一和 Windows VerbatimDisk 四闸；收敛 HOME strict XDG 策略、UNC verbatim 保留、case-sensitive directory containment 假设、XDG 权限责任与路径规模基准；专项票 [#302](https://github.com/Be90nia/udf-frame/issues/302) |
 | G27 | [G27.md](G27.md) | REFINE | 保留 TokenBucket 锁内结算/锁外睡眠与 try/block 双面；补 f64 refill 跨步误差、收紧并发守恒容差、有限 waiter 调度证明、waiter 资源责任和正式 benchmark；同步 D-251-5 已修复证据；专项票 [#303](https://github.com/Be90nia/udf-frame/issues/303) |
+| G28 | [G28.md](G28.md) | REFINE | 保留 attempts/predicate/budget 裁决序、full jitter 和 async drop-cancel；修复 oversleep 后缺 deadline gate，明确 sync/async 时钟来源、Sleeper same-clock 语义、jitter 零值/上界与 Exhausted 原因；专项票 [#304](https://github.com/Be90nia/udf-frame/issues/304) |
+| G29–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
 
 ## 评审纪律
 
@@ -155,4 +157,10 @@
 - 已完成 [G27 TokenBucket 限流审计](G27.md)，裁决 **REFINE**；保留锁内结算、锁外睡眠、try/block 双面和非 FIFO 契约。
 - D-251-5 已 confirmed-fixed（并发守恒/回拨测试与非 FIFO 文档已补）；剩余重点是 f64 refill 跨步误差、100ms 守恒容差过宽、有限 waiter liveness 论证和调用方 waiter 资源边界。专项票 [#303](https://github.com/Be90nia/udf-frame/issues/303)。
 - scorecard 原始 achieved 为 Corr 7 / Conc 6 / Perf 4 / Res 6 / API 7 / Obs 6 / Test 7 / Doc 7；seven-dim-gap-index 终审复评已记录 Corr 8 / Conc 7 / Res 6 / API 7 / Obs 6 / Test 8 / Doc 8。本 DAR 不改分。
+- 未修改产品代码、未运行测试/benchmark/mutation/CI。
+
+### Wave 2 / 第二十八个 DAR：G28
+- 已完成 [G28 Retry 编排审计](G28.md)，裁决 **REFINE**；保留次数/谓词/预算裁决序、默认 full jitter、last error 回灌和 async drop-cancel。
+- 发现睡前 budget projection 后没有睡醒/事件之后的 attempt-start gate；Sleeper 允许 oversleep，因此下一次 op 可能越过 deadline 启动。D-251-4 已修复不代表此处已闭合。专项票 [#304](https://github.com/Be90nia/udf-frame/issues/304)。
+- scorecard 原始 achieved 为 Corr 7 / Conc 7 / Perf 4 / Res 7 / API 8 / Obs 6 / Test 7 / Doc 7；seven-dim-gap-index 终审复评 Corr 8 / Conc 7 / Res 7 / API 8 / Obs 6 / Test 8 / Doc 7。本 DAR 不改分。
 - 未修改产品代码、未运行测试/benchmark/mutation/CI。
