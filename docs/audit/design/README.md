@@ -41,6 +41,7 @@
 | G33 | [G33.md](G33.md) | REFINE | 保留 ring 历史与串行实时 callback 双通道、无订阅零分配、代次隔离；补 take_events/overflow 对账、在途 callback 生命周期、seq/gen 耗尽与订阅态基准；专项票 [#309](https://github.com/Be90nia/udf-frame/issues/309) |
 | G34 | [G34.md](G34.md) | REFINE | 保留 JoinSet 托管生命周期、三资源轴、cancel→abort→drain 与 tracked/detached 分层；补资源状态表、abort requested/observed 区分、detached 报告边界和全轴基准；专项票 [#310](https://github.com/Be90nia/udf-frame/issues/310) |
 | G35 | [G35.md](G35.md) | REFINE | 保留 ScriptedRuntime/TestStore 双替身分工；补 strict script exhaustion、外部任务终局可观测、receive mismatch 诊断和顺序 oracle 边界；专项票 [#311](https://github.com/Be90nia/udf-frame/issues/311) |
+| G36 | [G36.md](G36.md) | REFINE | 保留三端口 FIFO mock、输入先记录与耗尽 fail-fast；补调用记录资源治理、Mutex 并发顺序、poison 语义和过时 scorecard 测试索引修订；专项票 [#312](https://github.com/Be90nia/udf-frame/issues/312) |
 | G32–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
 
 ## 评审纪律
