@@ -17,7 +17,8 @@
 | G09 | [G09.md](G09.md) | REFINE | 配置契约保留 EnvSource/ConfigPort；补非 Unicode 敏感值 Debug 脱敏与逐键读取一致性；专项票 [#285](https://github.com/Be90nia/udf-frame/issues/285) |
 | G10 | [G10.md](G10.md) | REFINE | 保留 Arc<Vec> COW 字段袋；补敏感字符串值语义、COW payload 字节成本、Float exporter 规则与资源边界；专项票 [#286](https://github.com/Be90nia/udf-frame/issues/286) |
 | G11 | [G11.md](G11.md) | REFINE | 保留 TypeId 分槽、RwLock 快照与锁外执行；补跨类型递归预算、事务化后处理和错误 ordinal；专项票 [#287](https://github.com/Be90nia/udf-frame/issues/287) |
-| G12–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
+| G12 | [G12.md](G12.md) | REFINE | 保留单方法对象安全 LogPathResolver 与 PathBuf 原生透传；补同实例稳定性/无副作用契约，明确 G12 与 G40/G41 的安全验证边界；专项票 [#288](https://github.com/Be90nia/udf-frame/issues/288) |
+| G13–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
 
 ## 评审纪律
 
@@ -44,4 +45,10 @@
 - 已完成 [G11 配置 lint 阶段表设计审计](G11.md)，裁决 **REFINE**；保留 TypeId 分槽、RwLock + Arc 快照、锁外回调、两步式 clear。
 - 发现跨类型递归环无上限、Err 后 cfg 保留部分修改、重复阶段名使错误归属歧义，以及 LintError message 可能包含敏感值；创建 [#287](https://github.com/Be90nia/udf-frame/issues/287)。
 - 当前 scorecard G11 仍为 Corr 8 / Conc 8 / Perf 5 / Res 7 / API 8 / Obs 7 / Test 8 / Doc 8；性能 ledger 仍缺规则数×层数吞吐臂。本 DAR 不改 achieved score。
+- 未修改产品代码、未运行测试/benchmark/mutation/CI。
+
+### Wave 0 / 第十二个 DAR：G12
+- 已完成 [G12 日志路径契约设计审计](G12.md)，裁决 **REFINE**；保留 `Send + Sync`、对象安全单方法与 `PathBuf` 原生路径透传，不把 G40/G41 文件系统实现下沉进 skeleton。
+- 明确 resolver 同实例稳定性/无副作用契约；区分 G12 原样传输与 G40/G41 消费方绝对路径、权限及文件系统校验；建立源级 mutation 与 resolver 冷路径基准验收要求。专项票 [#288](https://github.com/Be90nia/udf-frame/issues/288)。
+- 当前 scorecard G12 仍为 Corr 8 / Conc 8 / Perf 4 / Res 7 / API 8 / Obs 6 / Test 6 / Doc 8；Perf ledger 仍缺 resolver 路径深度梯度臂。本 DAR 不改 achieved score。
 - 未修改产品代码、未运行测试/benchmark/mutation/CI。
