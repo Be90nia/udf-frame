@@ -25,7 +25,7 @@
 | G17 | [G17.md](G17.md) | PASS WITH EVIDENCE GAP | 保留线性 `saturating_mul + min` 纯算术；补 Duration 端点/性质矩阵、默认依赖隔离和可对账 benchmark，不把 G28 retry/jitter 混入；专项票 [#293](https://github.com/Be90nia/udf-frame/issues/293) |
 | G18 | [G18.md](G18.md) | REFINE | 保留 #251 预哈希/arena/退休批与 #271 已裁决的 Eq/V::clone 锁内取舍；补 Debug 锁边界、FNV HashDoS 威胁模型、主动碰撞及容量竞争证据；专项票 [#294](https://github.com/Be90nia/udf-frame/issues/294) |
 | G19 | [G19.md](G19.md) | REFINE | 保留纯整数时长格式化与 strict/weak RFC3339；修正 format_duration 分配声明，明确 SystemTime 平台表示域、-00:00 信息损失和 precision 边界，补吞吐基准；专项票 [#295](https://github.com/Be90nia/udf-frame/issues/295) |
-| G23–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
+| G24–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
 
 ## 评审纪律
 
@@ -118,4 +118,10 @@
 - 已完成 [G22 稳定哈希审计](G22.md)，裁决 **REFINE**；保留 HASH_VERSION=1 的 FNV-1a/XXH64 输出、流式 FNV、非加密红线和零依赖。
 - 发现当前 `hash_property.rs` 已补长输入/流式/零分配测试，但 scorecard/gap index 仍陈旧；还缺独立跨 release golden fixture、Big-endian 实际执行、算法 ID 记录规则与 Criterion 吞吐。专项票 [#298](https://github.com/Be90nia/udf-frame/issues/298)。
 - 当前 scorecard G22 achieved 仍为 Corr 8 / Conc 8 / Perf 4 / Res 8 / API 8 / Obs 6 / Test 6 / Doc 7；本 DAR 不改分。
+- 未修改产品代码、未运行测试/benchmark/mutation/CI。
+
+### Wave 1 / 第二十三个 DAR：G23
+- 已完成 [G23 UUIDv7/v4 ID 生成审计](G23.md)，裁决 **REFINE**；保留 v7 确定性单权威、回拨停走与 v4 OS-CSPRNG 无回退分工。
+- 发现 raw fingerprint 高 2 位 alias 会在同一 registry 内形成重复序列；`RandomId::fill` 只填 raw bytes，却被描述为批量 UUIDv4；另明确跨 registry/重启唯一性边界及 counter base 导致的 1..4096/ms 可变配额。专项票 [#299](https://github.com/Be90nia/udf-frame/issues/299)。
+- 当前 scorecard G23 achieved 仍为 Corr 8 / Conc 8 / Perf 4 / Res 8 / API 8 / Obs 6 / Test 7 / Doc 8；本 DAR 不改分。scorecard 中「RandomId 无专项测试」文字已过时，当前已有 feature-gated 测试，但仍缺 failure injection 与 batch v4 位面验证。
 - 未修改产品代码、未运行测试/benchmark/mutation/CI。
