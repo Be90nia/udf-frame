@@ -957,8 +957,10 @@ fn validate_prefix(prefix: &str) -> Result<(), TempDirError> {
     }
 }
 
-/// RAII 临时目录：Drop 即删树（删除失败 fail-visible 记录到 stderr 而非
-/// panic——与 memgov LeakGuard 风格对齐）；需要清理结果用 [`TempDir::close`]。
+/// RAII 临时目录：Drop 即删树；真失败 fail-visible 记录到 stderr 而非 panic
+/// （与 memgov LeakGuard 风格对齐），根目录已被采用方先行删除（或 Windows
+/// AV 竞态删空）时兜底按「已清理」幂等收场（NotFound 不报）；需要清理结果
+/// 用 [`TempDir::close`]（严格通道：NotFound 照报）。
 ///
 /// 落点由调用方给定（对齐产物红线：禁系统 TEMP，工作区 target/ 下自选根）。
 #[derive(Debug)]
@@ -1047,9 +1049,14 @@ impl Drop for TempDir {
             return;
         }
         if let Err(failure) = rm_all(&self.path) {
+            // Root already gone (adopter pre-clean, Windows AV race) reads as
+            // already-cleaned: the fallback goes silent on NotFound only, so
+            // real failures keep reporting. close() stays strict (gh-332).
+            if failure.err.kind() == io::ErrorKind::NotFound {
+                return;
+            }
             // Drop is strictly best-effort: no host tracing subscriber, no
             // infallible stderr macro, and no reporter panic may escape.
-            // Explicit close() remains the error-reporting path.
             let (path, err) = (&self.path, &failure.err);
             contain_drop_report(|| report_tempdir_cleanup_failure(path, err));
         }
