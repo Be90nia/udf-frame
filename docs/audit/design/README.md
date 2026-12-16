@@ -34,7 +34,8 @@
 | G26 | [G26.md](G26.md) | REFINE | 保留 lexical/canonicalize 分层、F21 保守归一和 Windows VerbatimDisk 四闸；收敛 HOME strict XDG 策略、UNC verbatim 保留、case-sensitive directory containment 假设、XDG 权限责任与路径规模基准；专项票 [#302](https://github.com/Be90nia/udf-frame/issues/302) |
 | G27 | [G27.md](G27.md) | REFINE | 保留 TokenBucket 锁内结算/锁外睡眠与 try/block 双面；补 f64 refill 跨步误差、收紧并发守恒容差、有限 waiter 调度证明、waiter 资源责任和正式 benchmark；同步 D-251-5 已修复证据；专项票 [#303](https://github.com/Be90nia/udf-frame/issues/303) |
 | G28 | [G28.md](G28.md) | REFINE | 保留 attempts/predicate/budget 裁决序、full jitter 和 async drop-cancel；修复 oversleep 后缺 deadline gate，明确 sync/async 时钟来源、Sleeper same-clock 语义、jitter 零值/上界与 Exhausted 原因；专项票 [#304](https://github.com/Be90nia/udf-frame/issues/304) |
-| G29–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
+| G29 | [G29.md](G29.md) | REFINE | 保留 BinaryHeap 单权威、CAS 退役、取消纪元清扫和锁外回调；澄清多 worker FIFO、cancel check-execute race、close/join/drop barrier、no-driver 墓碑回收、worker panic 覆盖和 O(n) compaction 尾延迟；同步 D-251-2/3 已修复；专项票 [#305](https://github.com/Be90nia/udf-frame/issues/305) |
+| G30–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
 
 ## 评审纪律
 
@@ -163,4 +164,10 @@
 - 已完成 [G28 Retry 编排审计](G28.md)，裁决 **REFINE**；保留次数/谓词/预算裁决序、默认 full jitter、last error 回灌和 async drop-cancel。
 - 发现睡前 budget projection 后没有睡醒/事件之后的 attempt-start gate；Sleeper 允许 oversleep，因此下一次 op 可能越过 deadline 启动。D-251-4 已修复不代表此处已闭合。专项票 [#304](https://github.com/Be90nia/udf-frame/issues/304)。
 - scorecard 原始 achieved 为 Corr 7 / Conc 7 / Perf 4 / Res 7 / API 8 / Obs 6 / Test 7 / Doc 7；seven-dim-gap-index 终审复评 Corr 8 / Conc 7 / Res 7 / API 8 / Obs 6 / Test 8 / Doc 7。本 DAR 不改分。
+- 未修改产品代码、未运行测试/benchmark/mutation/CI。
+
+### Wave 2 / 第二十九个 DAR：G29
+- 已完成 [G29 Scheduler 多线程调度器审计](G29.md)，裁决 **REFINE**；保留单 heap 全序、CAS 单次退役、取消纪元墓碑回收、锁外 callback/drop 和 per-worker stop。
+- 核心契约需要收敛：多 worker 只保证 heap dispatch 顺序，不保证 callback FIFO；cancel=true 仍可能让已提交 callback 执行一次；close 不等待 in-flight，join 只 join 当前 worker；无 driver 时墓碑不会自动回收。D-251-2/3 已 confirmed-fixed，不再列作未修复项。专项票 [#305](https://github.com/Be90nia/udf-frame/issues/305)。
+- scorecard 原始 achieved 为 Corr 7 / Conc 6 / Perf 5 / Res 6 / API 8 / Obs 7 / Test 8 / Doc 7；seven-dim-gap-index 终审复评 Corr 8 / Conc 8 / Res 7 / API 9 / Obs 7 / Test 9 / Doc 8。本 DAR 不改分。
 - 未修改产品代码、未运行测试/benchmark/mutation/CI。
