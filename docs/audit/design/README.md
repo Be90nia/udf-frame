@@ -24,7 +24,8 @@
 | G16 | [G16.md](G16.md) | REFINE | 保留语言无关 View/Intent 契约、冻结方法集与跨语言协议；补 PayloadTag 命名空间装配校验、input_changed 性质测试、双 tag 空间 golden 和序列耗尽策略；专项票 [#292](https://github.com/Be90nia/udf-frame/issues/292) |
 | G17 | [G17.md](G17.md) | PASS WITH EVIDENCE GAP | 保留线性 `saturating_mul + min` 纯算术；补 Duration 端点/性质矩阵、默认依赖隔离和可对账 benchmark，不把 G28 retry/jitter 混入；专项票 [#293](https://github.com/Be90nia/udf-frame/issues/293) |
 | G18 | [G18.md](G18.md) | REFINE | 保留 #251 预哈希/arena/退休批与 #271 已裁决的 Eq/V::clone 锁内取舍；补 Debug 锁边界、FNV HashDoS 威胁模型、主动碰撞及容量竞争证据；专项票 [#294](https://github.com/Be90nia/udf-frame/issues/294) |
-| G19–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
+| G19 | [G19.md](G19.md) | REFINE | 保留纯整数时长格式化与 strict/weak RFC3339；修正 format_duration 分配声明，明确 SystemTime 平台表示域、-00:00 信息损失和 precision 边界，补吞吐基准；专项票 [#295](https://github.com/Be90nia/udf-frame/issues/295) |
+| G20–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
 
 ## 评审纪律
 
@@ -93,4 +94,10 @@
 - 已完成 [G18 LRU/TTL 缓存审计](G18.md)，裁决 **REFINE**；保留 #251 预哈希索引、K::clone 路径消失、锁外退休析构和现有 owned remove/pop_lru 契约。
 - #271 锁外 Eq/V::clone 方案已否决，不重开；本轮发现 Debug 也会触发锁内 K/V::Debug，另需修正 seeded FNV 的 HashDoS 表述并补主动碰撞/容量竞争证据。专项票 [#294](https://github.com/Be90nia/udf-frame/issues/294)。
 - 当前 scorecard G18 achieved 仍为 Corr 8 / Conc 7 / Perf 5 / Res 7 / API 7 / Obs 6 / Test 8 / Doc 8；本 DAR 不改分。
+- 未修改产品代码、未运行测试/benchmark/mutation/CI。
+
+### Wave 1 / 第十九个 DAR：G19
+- 已完成 [G19 时间格式化/RFC3339 审计](G19.md)，裁决 **REFINE**；保留纯整数时长格式化、strict/weak 双档解析和双 formatter 分工。
+- 发现 `format_duration` 的恒 1 次分配文档与长输出 ≤4 次测试不一致；补平台 SystemTime 表示域、`-00:00` metadata loss、闰秒/精度截断行为表及吞吐基准要求。专项票 [#295](https://github.com/Be90nia/udf-frame/issues/295)。
+- 当前 scorecard G19 achieved 仍为 Corr 8 / Conc 8 / Perf 4 / Res 8 / API 8 / Obs 6 / Test 7 / Doc 7；本 DAR 不改分。
 - 未修改产品代码、未运行测试/benchmark/mutation/CI。
