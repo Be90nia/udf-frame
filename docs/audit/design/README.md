@@ -36,7 +36,8 @@
 | G28 | [G28.md](G28.md) | REFINE | 保留 attempts/predicate/budget 裁决序、full jitter 和 async drop-cancel；修复 oversleep 后缺 deadline gate，明确 sync/async 时钟来源、Sleeper same-clock 语义、jitter 零值/上界与 Exhausted 原因；专项票 [#304](https://github.com/Be90nia/udf-frame/issues/304) |
 | G29 | [G29.md](G29.md) | REFINE | 保留 BinaryHeap 单权威、CAS 退役、取消纪元清扫和锁外回调；澄清多 worker FIFO、cancel check-execute race、close/join/drop barrier、no-driver 墓碑回收、worker panic 覆盖和 O(n) compaction 尾延迟；同步 D-251-2/3 已修复；专项票 [#305](https://github.com/Be90nia/udf-frame/issues/305) |
 | G30 | [G30.md](G30.md) | REFINE | 保留零依赖 ASCII case subset、UTF-8 strict/lossy、scalar truncate 和 byte-Levenshtein；补 Unicode word-char/grapheme 边界、bounded distance、UTF-8 range property 与正式 Criterion；同步既有 allocator anchors；专项票 [#306](https://github.com/Be90nia/udf-frame/issues/306) |
-| G31–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
+| G31 | [G31.md](G31.md) | REFINE | 保留 feature-off 消除、tracing typed fields、catch_unwind 与饱和计数；移除 fsx raw path/error Display，明确 per-crate counter、双 feature gate、worker subscriber context，增加宏镜像 parity 和 enabled-path 成本证据；专项票 [#307](https://github.com/Be90nia/udf-frame/issues/307) |
+| G32–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
 
 ## 评审纪律
 
@@ -177,4 +178,10 @@
 - 已完成 [G30 文本与 UTF-8 工具审计](G30.md)，裁决 **REFINE**；保留 ASCII case 子集、Strict/Lossy UTF-8、scalar truncate 和 byte-Levenshtein。
 - 关键是防止调用方误读 Unicode 语义：所有非 ASCII 空白/标点也按 word char；truncate 不保证 grapheme；distance 按 UTF-8 byte 且 O(m×n)。补 bounded distance 和 UTF-8/Unicode property。已有 `text_alloc.rs` 分配锚，需修正旧 gap 描述并补正式 Criterion。专项票 [#306](https://github.com/Be90nia/udf-frame/issues/306)。
 - Concurrency/Observability 对纯函数组为 N/A，不因此自动改 achieved score；本 DAR 不改分。
+- 未修改产品代码、未运行测试/benchmark/mutation/CI。
+
+### Wave 2 / 第三十一个 DAR：G31
+- 已完成 [G31 std-ext 埋点/计数审计](G31.md)，裁决 **REFINE**；保留 feature-off 编译消除、typed tracing、unwind panic catch 和饱和计数。
+- 发现 fsx partial-copy warn 使用 `%path.display()` 与 `%err`，违反宏自身字段政策并可能泄露敏感路径/错误；两个 crate 的 panic counter/feature gate 是分离的，worker 线程也不会继承主线程 thread-local subscriber。专项票 [#307](https://github.com/Be90nia/udf-frame/issues/307)。
+- 当前 scorecard achieved 为 Corr 8 / Conc 8 / Perf 5 / Res 8 / API 8 / Obs 7 / Test 7 / Doc 8；本 DAR 不改分。
 - 未修改产品代码、未运行测试/benchmark/mutation/CI。
