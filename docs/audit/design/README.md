@@ -25,7 +25,7 @@
 | G17 | [G17.md](G17.md) | PASS WITH EVIDENCE GAP | 保留线性 `saturating_mul + min` 纯算术；补 Duration 端点/性质矩阵、默认依赖隔离和可对账 benchmark，不把 G28 retry/jitter 混入；专项票 [#293](https://github.com/Be90nia/udf-frame/issues/293) |
 | G18 | [G18.md](G18.md) | REFINE | 保留 #251 预哈希/arena/退休批与 #271 已裁决的 Eq/V::clone 锁内取舍；补 Debug 锁边界、FNV HashDoS 威胁模型、主动碰撞及容量竞争证据；专项票 [#294](https://github.com/Be90nia/udf-frame/issues/294) |
 | G19 | [G19.md](G19.md) | REFINE | 保留纯整数时长格式化与 strict/weak RFC3339；修正 format_duration 分配声明，明确 SystemTime 平台表示域、-00:00 信息损失和 precision 边界，补吞吐基准；专项票 [#295](https://github.com/Be90nia/udf-frame/issues/295) |
-| G22–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
+| G23–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
 
 ## 评审纪律
 
@@ -112,4 +112,10 @@
 - 已完成 [G21 文件系统受控子集审计](G21.md)，裁决 **REFINE**；保留 walk/copy/rm/TempDir/atomic_write 的现有硬化架构。
 - D-252-2 已在 defects 标记 confirmed-fixed，reference 已明示非沙箱/TOCTOU 边界；scorecard 文字已过时。新增相对 symlink raw/resolved 语义、TempDir close 失败恢复、prefix 跨平台和文件系统规模基准要求。专项票 [#297](https://github.com/Be90nia/udf-frame/issues/297)。
 - 当前 scorecard G21 achieved 仍为 Corr 6 / Conc 7 / Perf 3 / Res 6 / API 8 / Obs 6 / Test 7 / Doc 7；本 DAR 不改分。
+- 未修改产品代码、未运行测试/benchmark/mutation/CI。
+
+### Wave 1 / 第二十二个 DAR：G22
+- 已完成 [G22 稳定哈希审计](G22.md)，裁决 **REFINE**；保留 HASH_VERSION=1 的 FNV-1a/XXH64 输出、流式 FNV、非加密红线和零依赖。
+- 发现当前 `hash_property.rs` 已补长输入/流式/零分配测试，但 scorecard/gap index 仍陈旧；还缺独立跨 release golden fixture、Big-endian 实际执行、算法 ID 记录规则与 Criterion 吞吐。专项票 [#298](https://github.com/Be90nia/udf-frame/issues/298)。
+- 当前 scorecard G22 achieved 仍为 Corr 8 / Conc 8 / Perf 4 / Res 8 / API 8 / Obs 6 / Test 6 / Doc 7；本 DAR 不改分。
 - 未修改产品代码、未运行测试/benchmark/mutation/CI。
