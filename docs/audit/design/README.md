@@ -51,6 +51,7 @@
 | G43 | [G43.md](G43.md) | REFINE | **G43 内存治理裁决：REFINE。** 保留全局 CountingAllocator、LeakGuard 显式 enabled 降级标记、Weak 控制块按真实分配计活、Drop 仅 best-effort 报告。；专项票 [#319](https://github.com/Be90nia/udf-frame/issues/319) |
 | G44 | [G44.md](G44.md) | REFINE | **G44 MemoryPool 裁决：REFINE。** #248 五轴预算模型与 resize×in-flight 状态已落地；保留 core→inner 锁序、创建前预留、factory panic 回滚、Drop/callback 锁外执行及 metrics 非原子快照语义。；专项票 [#320](https://github.com/Be90nia/udf-frame/issues/320) |
 | G45 | [G45.md](G45.md) | REFINE | **G45 ReturnGate 裁决：N/A（测试专用机制）。** 它只在 `memgov+pool+testing` 同时启用时编译，用来确定性暂停 MemoryPool 归还线程；生产构建没有类型、分支或热路径成本。不得为 G45 伪造生产评分或 benchmark。；专项票 [#321](https://github.com/Be90nia/udf-frame/issues/321) |
+| G46 | [G46.md](G46.md) | REFINE | **G46 AllocSite 裁决：REFINE。** 保留 const 静态注册、每站点原子计数、两级 Relaxed 开关、禁用零写入、声明序目录和零分配 find。；专项票 [#322](https://github.com/Be90nia/udf-frame/issues/322) |
 | G32–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
 
 ## 评审纪律
