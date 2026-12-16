@@ -58,7 +58,8 @@
 | G50 | [G50.md](G50.md) | REFINE | **G50 SizeClassPool 裁决：REFINE。** 保留严格递增档表、向上选档、origin class 归还、每档独立对象宇宙与 opt-in 全局 idle-byte 预算；澄清等重/reset 限制、共享 idle_bytes 重复镜像、档外 factory panic 计数及跨档并发/性能证据。D-248-2 不重开。；专项票 [#326](https://github.com/Be90nia/udf-frame/issues/326) |
 | G51 | [G51.md](G51.md) | REFINE | **G51 静态组合器裁决：REFINE。** 保留 Combine 缓冲兼容路线、CombineInto/MapSink 融合路线、Infallible lift 闸、#163 手动 ID 范围校验和 #250 RAII staging lease；补齐 `combine_into!` namespace 编译期校验，修正 route_misses “bug 数”误读，并完善嵌套/fanout 性能证据。；专项票 [#327](https://github.com/Be90nia/udf-frame/issues/327) |
 | G52 | [G52.md](G52.md) | REFINE | **G52 原地组合器裁决：REFINE。** 保留根快照一次、嵌套 `get_mut` 切片隔离、`BufferedMut` 兼容桥与 direct MapSink；明确 helper 只回滚工作状态而不保证任意 EffectSink 回滚，补 CountingFx 的 panic/overflow 零执行证明、namespace validator 使用说明及 Mut 性能包络/原始证据追踪。；专项票 [#328](https://github.com/Be90nia/udf-frame/issues/328) |
-| G53–G54 | 待审计 | — | 第六阶段剩余组仍须逐组独立审计，不得用相邻组或总蓝图代替 |
+| G53 | [G53.md](G53.md) | REFINE | **G53 ShutdownCoordinator 裁决：REFINE（无 confirmed production bug）。** 保留注册序串行、三态报告、watchdog permit 至真实线程退出、每协调器容量闸、双锚重入与 Done 先提交；补依赖方先注册/先停的独立文档、长寿命 detached watchdog 资源矩阵和同步 report subscriber 阻塞证明。；专项票 [#329](https://github.com/Be90nia/udf-frame/issues/329) |
+| G54 | 待审计 | — | 第六阶段最后一组仍须独立审计，不得用相邻组或总蓝图代替 |
 
 ## 评审纪律
 
@@ -260,3 +261,10 @@
 - 专项票 [#328](https://github.com/Be90nia/udf-frame/issues/328) 明确 `transactional_reduce` 自身只隔离 working state；通用 `EffectSink` 不承诺 rollback，SyncStore 的整拍发布由本地 EffectBuf 与 store overflow/publish 闸提供。补 CountingFx 证明 panic/overflow 后 effect 零执行，并补 direct helper staged-sink 示例、namespace 手动 validator 与配对性能证据。
 - #259 已补两层嵌套叶片 panic；scorecard 的旧“panic 矩阵薄”描述应更新。Perf=4 不变，历史 full-grid 原始 pair 文件在 gitignored 本地路径，未能本轮独立复算；phase2 与 scorecard 八维 achieved 不一致，待独立 scoring reconciliation。
 - 本轮未运行测试/benchmark/mutation/CI。
+
+
+### Wave 4 / 第五十三个 DAR：G53
+- 已完成 [G53 ShutdownCoordinator 设计充分性审计](G53.md)，裁决 **REFINE（无 confirmed production bug）**；确认 #54/#121/#149/#193/#225/#249 修复已落地，不重开既有状态机。
+- 专项票 [#329](https://github.com/Be90nia/udf-frame/issues/329) 仅收敛注册序依赖方向文档、多个 detached watchdog 的真实许可寿命矩阵，以及 report telemetry subscriber 同步阻塞时 Done/并发调用可见性证明。
+- 校正过时描述：并发 shutdown 共享报告已有测试；默认 watchdog unlimited 是维护者明确决定，本组不改默认；无 Criterion 是低频生命周期域的适用性裁决，不当作性能优化缺口。
+- 本轮未运行测试/mutation/CI；achieved score 不变，phase2 与 scorecard Conc/Test 分值冲突留待统一对账。
