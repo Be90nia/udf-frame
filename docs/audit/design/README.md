@@ -14,7 +14,9 @@
 | G06 | [G06.md](G06.md) | REFINE | 全量 Vec 恢复、durability capability、snapshot watermark 与 append/flush/apply 事务协议；专项票 [#282](https://github.com/Be90nia/udf-frame/issues/282) |
 | G07 | [G07.md](G07.md) | REFINE | 保留静态 sink / RAII lease / Buffered 兼容桥 / fused FragmentInto；修正 release_one 零额度重复返还；专项票 [#283](https://github.com/Be90nia/udf-frame/issues/283) |
 | G08 | [G08.md](G08.md) | REFINE | 保留 Clock 双时间面与 Arc<dyn Clock>；补第三方实现者单调性契约及测试模板；专项票 [#284](https://github.com/Be90nia/udf-frame/issues/284) |
-| G09–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
+| G09 | [G09.md](G09.md) | REFINE | 配置契约保留 EnvSource/ConfigPort；补非 Unicode 敏感值 Debug 脱敏与逐键读取一致性；专项票 [#285](https://github.com/Be90nia/udf-frame/issues/285) |
+| G10 | [G10.md](G10.md) | REFINE | 保留 Arc<Vec> COW 字段袋；补敏感字符串值语义、COW payload 字节成本、Float exporter 规则与资源边界；专项票 [#286](https://github.com/Be90nia/udf-frame/issues/286) |
+| G11–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
 
 ## 评审纪律
 
@@ -23,3 +25,15 @@
 - KEEP / REFINE / REDESIGN / N/A 是设计裁决，不是实现完成状态。
 - 不运行代码的审计不得声称测试通过；不具备有效配对证据不得宣称性能提升。
 - 设计缺口由设计方先解决；实现方不得通过局部补丁替设计缺口兜底。
+
+
+### Wave 0 / 第九个 DAR：G09
+- 已完成 [G09 配置契约设计审计](G09.md)，裁决 **REFINE**；保留 std-only EnvSource/ConfigPort 与 G54 文件实现分层。
+- 发现非 Unicode 环境值可能经 Debug 泄露，以及多键 load 不提供原子环境快照；创建 [#285](https://github.com/Be90nia/udf-frame/issues/285)。
+- 未修改产品代码、未运行测试/benchmark，未调整 scorecard。
+
+### Wave 0 / 第十个 DAR：G10
+- 已完成 [G10 可观测字段设计审计](G10.md)，裁决 **REFINE**；保留静态字段名、Vec 插入序、last-wins 和 Arc COW，不引入 HashMap/Mutex/exporter。
+- 发现 Debug 字符串敏感值泄露风险、COW/merge 成本需按 payload 字节而非仅字段数建模、Float 非有限值 exporter 规则缺失，以及值 payload 无硬预算边界；创建 [#286](https://github.com/Be90nia/udf-frame/issues/286)。
+- 当前 scorecard G10 仍为 Corr 8 / Conc 8 / Perf 5 / Res 8 / API 8 / Obs 8 / Test 8 / Doc 8；本 DAR 不改 achieved score。Performance ledger 仍缺字段数×payload 梯度吞吐臂。
+- 未修改产品代码、未运行测试/benchmark/mutation/CI，未调整 scorecard。
