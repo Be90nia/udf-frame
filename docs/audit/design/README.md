@@ -53,7 +53,8 @@
 | G45 | [G45.md](G45.md) | REFINE | **G45 ReturnGate 裁决：N/A（测试专用机制）。** 它只在 `memgov+pool+testing` 同时启用时编译，用来确定性暂停 MemoryPool 归还线程；生产构建没有类型、分支或热路径成本。不得为 G45 伪造生产评分或 benchmark。；专项票 [#321](https://github.com/Be90nia/udf-frame/issues/321) |
 | G46 | [G46.md](G46.md) | REFINE | **G46 AllocSite 裁决：REFINE。** 保留 const 静态注册、每站点原子计数、两级 Relaxed 开关、禁用零写入、声明序目录和零分配 find。；专项票 [#322](https://github.com/Be90nia/udf-frame/issues/322) |
 | G47 | [G47.md](G47.md) | REFINE | **G47 ThreadPool 裁决：REFINE。** 保留 PoolBase 管理面、单权威 FIFO 调度、worker reservation/startup handoff、resize epoch 与四种拒绝策略；收敛 resize×shutdown、join 等待层级、任务计数口径和规模性能证据。；专项票 [#323](https://github.com/Be90nia/udf-frame/issues/323) |
-| G48–G54 | 待审计 | — | 第六阶段剩余组仍须逐组独立审计，不得用相邻组或总蓝图代替 |
+| G48 | [G48.md](G48.md) | REFINE | **G48 ObjectPool 裁决：REFINE。** 保留三资源轴、分片 share/claim/migrate、home 与 last-hit 双扫描起点、ByteBudget CAS 单账本及 stored weight；补 weight/factory 回调递归护栏、insert typed outcome、resize 确定性交错和对象大小/权重性能证据。；专项票 [#324](https://github.com/Be90nia/udf-frame/issues/324) |
+| G49–G54 | 待审计 | — | 第六阶段剩余组仍须逐组独立审计，不得用相邻组或总蓝图代替 |
 
 ## 评审纪律
 
@@ -219,4 +220,11 @@
 - 已完成 [G47 ThreadPool 设计充分性审计](G47.md)，裁决 **REFINE**；保留单权威 Inner/FIFO/Condvar、PoolBase 复用、reservation/startup handoff、resize epoch、四种拒绝策略和池级 self-join 检查。
 - 专项票 [#323](https://github.com/Be90nia/udf-frame/issues/323) 收敛 resize×shutdown 结果、join 是逻辑退役屏障还是 OS 线程终止屏障、CallerRuns 与自定义回调 panic 的计数/所有权、PoolMetrics 映射误读及队列/worker/submitter 梯度基准。
 - 核正 scorecard 的 G47 测试归属：加入 thread_pool_interleave.rs；移除实际测试 MemoryPool 的 pool_acquire_timeout_overflow.rs。八维 achieved 不变。
+- 本轮未运行测试/benchmark/mutation/CI；没有修改产品实现。
+
+
+### Wave 4 / 第四十八个 DAR：G48
+- 已完成 [G48 ObjectPool 设计充分性审计](G48.md)，裁决 **REFINE**；确认三资源轴与分片迁移架构成立，D-248-1 原“碎片化导致降级”线索已被证伪，保留 claim_growth 从 home、pop_idle 从 last-hit 的双起点设计。
+- 专项票 [#324](https://github.com/Be90nia/udf-frame/issues/324) 收敛 weight hook 的同池 insert/A→B→A 重入缺口、factory 同池递归、insert Option 双义、ResetHook 跨池嵌套限制、resize×return 确定性交错和对象尺寸/weight workload。
+- 校正 G48 测试归属：移除不属于 ObjectPool 的 drop_contract_unwind.rs；补列 pool_weight_hook_cross_pool.rs 与 pool_budget_axes.rs 中仅 ObjectPool 的测试。Perf achieved 保持 5，pool_depth_matrix 继续 INCONCLUSIVE。
 - 本轮未运行测试/benchmark/mutation/CI；没有修改产品实现。
