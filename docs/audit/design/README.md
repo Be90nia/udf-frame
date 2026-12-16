@@ -54,7 +54,8 @@
 | G46 | [G46.md](G46.md) | REFINE | **G46 AllocSite 裁决：REFINE。** 保留 const 静态注册、每站点原子计数、两级 Relaxed 开关、禁用零写入、声明序目录和零分配 find。；专项票 [#322](https://github.com/Be90nia/udf-frame/issues/322) |
 | G47 | [G47.md](G47.md) | REFINE | **G47 ThreadPool 裁决：REFINE。** 保留 PoolBase 管理面、单权威 FIFO 调度、worker reservation/startup handoff、resize epoch 与四种拒绝策略；收敛 resize×shutdown、join 等待层级、任务计数口径和规模性能证据。；专项票 [#323](https://github.com/Be90nia/udf-frame/issues/323) |
 | G48 | [G48.md](G48.md) | REFINE | **G48 ObjectPool 裁决：REFINE。** 保留三资源轴、分片 share/claim/migrate、home 与 last-hit 双扫描起点、ByteBudget CAS 单账本及 stored weight；补 weight/factory 回调递归护栏、insert typed outcome、resize 确定性交错和对象大小/权重性能证据。；专项票 [#324](https://github.com/Be90nia/udf-frame/issues/324) |
-| G49–G54 | 待审计 | — | 第六阶段剩余组仍须逐组独立审计，不得用相邻组或总蓝图代替 |
+| G49 | [G49.md](G49.md) | REFINE | **G49 PooledThreadPool 裁决：REFINE。** 保留 worker-side acquire、Pooled RAII 归还与 ObjectPool/ThreadPool 双账本；明确 RejectPolicy 透传及 shutdown 交叉合同、CallerRuns degraded 总资源边界、双池 resize/metrics 非原子、wrapper Drop 的 Arc 生命周期，并补组合态 Criterion。；专项票 [#325](https://github.com/Be90nia/udf-frame/issues/325) |
+| G50–G54 | 待审计 | — | 第六阶段剩余组仍须逐组独立审计，不得用相邻组或总蓝图代替 |
 
 ## 评审纪律
 
@@ -228,3 +229,10 @@
 - 专项票 [#324](https://github.com/Be90nia/udf-frame/issues/324) 收敛 weight hook 的同池 insert/A→B→A 重入缺口、factory 同池递归、insert Option 双义、ResetHook 跨池嵌套限制、resize×return 确定性交错和对象尺寸/weight workload。
 - 校正 G48 测试归属：移除不属于 ObjectPool 的 drop_contract_unwind.rs；补列 pool_weight_hook_cross_pool.rs 与 pool_budget_axes.rs 中仅 ObjectPool 的测试。Perf achieved 保持 5，pool_depth_matrix 继续 INCONCLUSIVE。
 - 本轮未运行测试/benchmark/mutation/CI；没有修改产品实现。
+
+
+### Wave 4 / 第四十九个 DAR：G49
+- 已完成 [G49 PooledThreadPool 设计充分性审计](G49.md)，裁决 **REFINE**；保留 worker-side acquire 与 Pooled RAII 归还的薄组合边界，不复制两池机制。
+- 专项票 [#325](https://github.com/Be90nia/udf-frame/issues/325) 收敛 reject policy 透传与 shutdown 交叉语义（依赖 G47 #323）、CallerRuns 下 ObjectPool.max 不是总并发硬限、双池 resize/metrics 非原子、SpawnGate 泛型可插性、wrapper Drop + Arc 生命周期和组合态 Criterion。
+- 已将 #259 的 `deep_saturation_resize_caller_runs_combo` 纳入当前证据；它关闭了旧饱和×resize×CallerRuns 缺测，但不等于完整策略/双池 resize 矩阵已通过。
+- 本轮未运行测试/benchmark/mutation/CI；achieved 八维不变。
