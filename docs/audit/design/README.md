@@ -59,7 +59,7 @@
 | G51 | [G51.md](G51.md) | REFINE | **G51 静态组合器裁决：REFINE。** 保留 Combine 缓冲兼容路线、CombineInto/MapSink 融合路线、Infallible lift 闸、#163 手动 ID 范围校验和 #250 RAII staging lease；补齐 `combine_into!` namespace 编译期校验，修正 route_misses “bug 数”误读，并完善嵌套/fanout 性能证据。；专项票 [#327](https://github.com/Be90nia/udf-frame/issues/327) |
 | G52 | [G52.md](G52.md) | REFINE | **G52 原地组合器裁决：REFINE。** 保留根快照一次、嵌套 `get_mut` 切片隔离、`BufferedMut` 兼容桥与 direct MapSink；明确 helper 只回滚工作状态而不保证任意 EffectSink 回滚，补 CountingFx 的 panic/overflow 零执行证明、namespace validator 使用说明及 Mut 性能包络/原始证据追踪。；专项票 [#328](https://github.com/Be90nia/udf-frame/issues/328) |
 | G53 | [G53.md](G53.md) | REFINE | **G53 ShutdownCoordinator 裁决：REFINE（无 confirmed production bug）。** 保留注册序串行、三态报告、watchdog permit 至真实线程退出、每协调器容量闸、双锚重入与 Done 先提交；补依赖方先注册/先停的独立文档、长寿命 detached watchdog 资源矩阵和同步 report subscriber 阻塞证明。；专项票 [#329](https://github.com/Be90nia/udf-frame/issues/329) |
-| G54 | 待审计 | — | 第六阶段最后一组仍须独立审计，不得用相邻组或总蓝图代替 |
+| G54 | [G54.md](G54.md) | REFINE | **G54 ConfigFile 与原子持久化裁决：REFINE。** 保留 ConfigPort/feature 分层、8MiB bounded read、128 层 iterative depth gate、低到高对象递归 merge、JSON/TOML 类型边界及 std-ext 同目录 temp/sync/rename writer；将 durability/权限/ACL/symlink/last-writer-wins 的平台边界说准确。#272 的 test-only 三阶段故障注入已完成，不重开。；专项票 [#330](https://github.com/Be90nia/udf-frame/issues/330) |
 
 ## 评审纪律
 
@@ -268,3 +268,11 @@
 - 专项票 [#329](https://github.com/Be90nia/udf-frame/issues/329) 仅收敛注册序依赖方向文档、多个 detached watchdog 的真实许可寿命矩阵，以及 report telemetry subscriber 同步阻塞时 Done/并发调用可见性证明。
 - 校正过时描述：并发 shutdown 共享报告已有测试；默认 watchdog unlimited 是维护者明确决定，本组不改默认；无 Criterion 是低频生命周期域的适用性裁决，不当作性能优化缺口。
 - 本轮未运行测试/mutation/CI；achieved score 不变，phase2 与 scorecard Conc/Test 分值冲突留待统一对账。
+
+
+### Wave 4 / 第五十四个 DAR：G54
+- 已完成 [G54 ConfigFile 与原子持久化设计充分性审计](G54.md)，裁决 **REFINE（未发现 confirmed production bug）**；确认 #252 iterative depth validation 与 #272 partial-write/sync/rename test-only fault injection 已落地，不重开。
+- 专项票 [#330](https://github.com/Be90nia/udf-frame/issues/330) 明确 metadata 仅 fast reject、`take(limit+1)` 才是读入硬上限；逐层 depth check 在 merge 前执行；JSON/TOML datetime 转换边界；rename 原子可见性与目录 fsync best-effort 的区别；Unix 0600 / Windows parent ACL、trusted parent 与 symlink 语义；并发 save 为 last-writer-wins。
+- 校正测试与基准证据：ConfigFile 当前 9+7+12+5 个测试函数，std-ext atomic writer 另有 5 个 `cfg(test)` 内测；8-arm bench 中 5 臂归 G54、3 个 merge 臂为 G09/G54 联合面。三轮 median 是 baseline，不是 OLD↔NEW 配对优化证据。
+- G54 scorecard 与 phase2 final scoring 存在八维差异；本轮保持现行 scorecard，不擅自改 achieved。
+- 本轮未运行测试/benchmark/mutation/CI。
