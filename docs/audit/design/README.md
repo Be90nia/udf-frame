@@ -25,7 +25,7 @@
 | G17 | [G17.md](G17.md) | PASS WITH EVIDENCE GAP | 保留线性 `saturating_mul + min` 纯算术；补 Duration 端点/性质矩阵、默认依赖隔离和可对账 benchmark，不把 G28 retry/jitter 混入；专项票 [#293](https://github.com/Be90nia/udf-frame/issues/293) |
 | G18 | [G18.md](G18.md) | REFINE | 保留 #251 预哈希/arena/退休批与 #271 已裁决的 Eq/V::clone 锁内取舍；补 Debug 锁边界、FNV HashDoS 威胁模型、主动碰撞及容量竞争证据；专项票 [#294](https://github.com/Be90nia/udf-frame/issues/294) |
 | G19 | [G19.md](G19.md) | REFINE | 保留纯整数时长格式化与 strict/weak RFC3339；修正 format_duration 分配声明，明确 SystemTime 平台表示域、-00:00 信息损失和 precision 边界，补吞吐基准；专项票 [#295](https://github.com/Be90nia/udf-frame/issues/295) |
-| G21–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
+| G22–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
 
 ## 评审纪律
 
@@ -106,4 +106,10 @@
 - 已完成 [G20 编码/字节转换审计](G20.md)，裁决 **REFINE**；保留 Hex/Base64 严格 canonical 策略、显式 alphabet/padding 和 UTF-16 显式端序。
 - 发现 UTF-32LE BOM `FF FE 00 00` 会误报 UTF-16LE；UTF-16 unpaired surrogate offset 未计入已剥 BOM，且 decode String capacity 按 code unit 估算而非 UTF-8 字节。专项票 [#296](https://github.com/Be90nia/udf-frame/issues/296)。
 - 当前 scorecard G20 achieved 仍为 Corr 8 / Conc 8 / Perf 4 / Res 8 / API 8 / Obs 6 / Test 7 / Doc 7；本 DAR 不改分。
+- 未修改产品代码、未运行测试/benchmark/mutation/CI。
+
+### Wave 1 / 第二十一个 DAR：G21
+- 已完成 [G21 文件系统受控子集审计](G21.md)，裁决 **REFINE**；保留 walk/copy/rm/TempDir/atomic_write 的现有硬化架构。
+- D-252-2 已在 defects 标记 confirmed-fixed，reference 已明示非沙箱/TOCTOU 边界；scorecard 文字已过时。新增相对 symlink raw/resolved 语义、TempDir close 失败恢复、prefix 跨平台和文件系统规模基准要求。专项票 [#297](https://github.com/Be90nia/udf-frame/issues/297)。
+- 当前 scorecard G21 achieved 仍为 Corr 6 / Conc 7 / Perf 3 / Res 6 / API 8 / Obs 6 / Test 7 / Doc 7；本 DAR 不改分。
 - 未修改产品代码、未运行测试/benchmark/mutation/CI。
