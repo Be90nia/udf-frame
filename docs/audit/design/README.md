@@ -25,6 +25,13 @@
 | G17 | [G17.md](G17.md) | PASS WITH EVIDENCE GAP | 保留线性 `saturating_mul + min` 纯算术；补 Duration 端点/性质矩阵、默认依赖隔离和可对账 benchmark，不把 G28 retry/jitter 混入；专项票 [#293](https://github.com/Be90nia/udf-frame/issues/293) |
 | G18 | [G18.md](G18.md) | REFINE | 保留 #251 预哈希/arena/退休批与 #271 已裁决的 Eq/V::clone 锁内取舍；补 Debug 锁边界、FNV HashDoS 威胁模型、主动碰撞及容量竞争证据；专项票 [#294](https://github.com/Be90nia/udf-frame/issues/294) |
 | G19 | [G19.md](G19.md) | REFINE | 保留纯整数时长格式化与 strict/weak RFC3339；修正 format_duration 分配声明，明确 SystemTime 平台表示域、-00:00 信息损失和 precision 边界，补吞吐基准；专项票 [#295](https://github.com/Be90nia/udf-frame/issues/295) |
+| G20 | [G20.md](G20.md) | REFINE | 保留严格 Hex/Base64 与显式 UTF-16 endian；修正 UTF-32LE BOM 误判、UTF-16 错误 offset 和 decode 预分配问题，补 Unicode property/病态矩阵与吞吐基准；专项票 [#296](https://github.com/Be90nia/udf-frame/issues/296) |
+| G21 | [G21.md](G21.md) | REFINE | 保留 walk/copy/rm/TempDir/atomic_write 现有硬化边界；补 Preserve 相对 symlink 语义、TempDir close 失败恢复、prefix 跨平台一致性、atomic 持久性分层和平台/规模基准；同步 D-252-2 已修复证据；专项票 [#297](https://github.com/Be90nia/udf-frame/issues/297) |
+| G22 | [G22.md](G22.md) | REFINE | 保留 HASH_VERSION=1 FNV-1a/XXH64 冻结输出、流式 FNV 和零分配；同步已新增 property/alloc 证据，补跨 release golden、Big-endian 执行、算法 ID 责任与吞吐基准；专项票 [#298](https://github.com/Be90nia/udf-frame/issues/298) |
+| G23 | [G23.md](G23.md) | REFINE | 保留 v7 确定性单权威与 v4 OS-CSPRNG 分工；修复低62位 namespace alias、RandomId.fill raw bytes/UUIDv4 语义不符，明确跨 registry/重启范围和 per-fingerprint quota；同步 RandomId 已有测试证据；专项票 [#299](https://github.com/Be90nia/udf-frame/issues/299) |
+| G24 | [G24.md](G24.md) | REFINE | 保留五件窄迭代器适配器和 itertools 语义子集；补 ProcessResults Err 终态 size_hint 精确归零、修正 MinMax 比较数文档、增加 size_hint property/alloc 和防折叠 benchmark；登记并发/观测 N/A；专项票 [#300](https://github.com/Be90nia/udf-frame/issues/300) |
+| G25 | [G25.md](G25.md) | REFINE | 保留 serde_json Strict/Tolerant 双模、JSONC 词法剥离与 64MiB cap；修正 decode_slice 超限检查顺序，补 Reader+Tolerant 峰值内存、Value duplicate/order/number feature 语义、位置列单位和 CR 行尾矩阵；专项票 [#301](https://github.com/Be90nia/udf-frame/issues/301) |
+| G26 | [G26.md](G26.md) | REFINE | 保留 lexical/canonicalize 分层、F21 保守归一和 Windows VerbatimDisk 四闸；收敛 HOME strict XDG 策略、UNC verbatim 保留、case-sensitive directory containment 假设、XDG 权限责任与路径规模基准；专项票 [#302](https://github.com/Be90nia/udf-frame/issues/302) |
 | G27–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
 
 ## 评审纪律
