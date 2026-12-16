@@ -39,7 +39,7 @@
 //! | 不可重试错误重试 | 判定器先于睡眠，拒绝即停 |
 //! | 退避为零风暴 | base=0 与 max_delay=0 均构造期拒绝（上限为零把退避压成零，issue#114/#147） |
 //! | 只配次数不配预算=风暴面 | 文档红线（[`RetryPolicy::with_budget`]）；双闸先到先停（`deadline_and_attempts_both_bound_retries`） |
-//! | 重试越过预算 deadline（睡过线再跑一轮） | #251 预算投影：「已耗时 + 即将睡眠 ≥ budget」⇒ 不睡直接停，op 恒不越线开跑（`no_attempt_after_budget_deadline` + `async_no_attempt_after_budget_deadline`） |
+//! | 重试越过预算 deadline（睡过线再跑一轮） | #251 预算投影：「已耗时 + 即将睡眠 ≥ budget」⇒ 不睡直接停；#304 醒后闸：睡醒后下一次 op 前实测复检，oversleep/事件阻塞越线即停——op 恒不越线开跑（`no_attempt_after_budget_deadline` + `async_no_attempt_after_budget_deadline` + `no_attempt_after_oversleep_past_budget_deadline` + `async_no_attempt_after_oversleep_past_budget_deadline`） |
 //! | 无 jitter 同步节拍→重试风暴 | full jitter 内建禁关、源=RandomState 派生（`full_jitter_within_half_open_range` + `retry_delays_are_jittered`） |
 //! | 取消后仍重试 | sleep 内联 await，外层 future drop 即全停（`dropped_retry_stops_entirely`）；sync 循环被次数/预算双闸强制有界 |
 //! | 真实 sleep 不可测 | [`Sleeper`] 注入，[`MockClock`] 实现=虚拟推进，时间线零 sleep 逐毫秒断言 |
@@ -220,12 +220,14 @@ impl RetryPolicy {
         }
     }
 
-    /// 总预算闸：重试**永不越过** `budget` deadline（issue#251）。
+    /// 总预算闸：op **恒不在** `budget` deadline 之后开跑（issue#251/#304）。
     ///
-    /// 裁决在每次退避睡眠**之前**做投影：已超预算立即停；未超但「已耗时 +
-    /// 即将睡眠」会越过预算 ⇒ 同样停——不白睡一觉，也绝不让 op 在 deadline
-    /// 之后开跑（[`RetryError::OutOfBudget`]；`elapsed` = 停判时刻的实测累计
-    /// 耗时，恒 ≤ `budget`）。
+    /// 两道闸：每次退避睡眠**之前**做投影（issue#251）——已超预算立即停；
+    /// 未超但「已耗时 + 即将睡眠」会越过预算 ⇒ 同样停，不白睡一觉。睡醒
+    /// 之后、下一次 op 开跑**之前**实测复检（issue#304）——睡眠口只保证足额
+    /// 等待、允许 oversleep，遥测阻塞同样计入；已越线即停，绝不带着过期
+    /// 预算再跑一轮（[`RetryError::OutOfBudget`]；`elapsed` = 停判时刻的实测
+    /// 累计耗时，允许大于 `budget`——oversleep 本身即停因）。
     ///
     /// `budget = 0` 合法且语义明确 = 失败即停（文档化退化形，不是错误）。
     ///
@@ -264,13 +266,14 @@ pub enum RetryError<E> {
         /// 末次错误原样回灌（禁包装吞类型）。
         last: E,
     },
-    /// 预算闸命中（未到次数上限）：`elapsed` 为命中时累计耗时（注入钟口径）。
+    /// 预算闸命中（未到次数上限；睡前投影或醒后复检，issue#251/#304）：
+    /// `elapsed` 为停判时刻实测累计耗时。
     OutOfBudget {
         /// 实际执行次数。
         attempts: u32,
         /// 末次错误原样回灌。
         last: E,
-        /// 命中时的累计耗时。
+        /// 停判时刻的实测累计耗时（可大于 `budget`：oversleep 即停因）。
         elapsed: Duration,
     },
 }
@@ -443,6 +446,25 @@ where
                 if policy.base.saturating_mul(attempts) > delay {
                     embed_event!(warn, target: "skeleton::retry::backoff", attempt = attempts, linear_ms = telemetry_ms(policy.base.saturating_mul(attempts)), capped_ms = telemetry_ms(delay));
                 }
+                // 醒后闸（issue#304）：睡眠口只保证足额等待、允许 oversleep，
+                // 投影合格不代表醒来仍在预算内。下一次 op 开跑前实测复检，
+                // 已越线即停——绝不带着过期预算再跑一轮。放在事件之后：
+                // 订阅者阻塞拖过线的时间同样要被本闸捕获。
+                if let Some(budget) = policy.budget {
+                    let elapsed = sleeper
+                        .now_instant()
+                        .checked_duration_since(start)
+                        .expect("单调钟上 start 恒不晚于 now（Sleeper: Clock 契约）");
+                    if elapsed >= budget {
+                        let err = RetryError::OutOfBudget {
+                            attempts,
+                            last: e,
+                            elapsed,
+                        };
+                        embed_event!(info, target: "skeleton::retry::verdict", attempt = attempts, decision = "stop_out_of_budget", elapsed_ms = telemetry_ms(elapsed));
+                        return Err(err);
+                    }
+                }
             }
         }
     }
@@ -613,6 +635,23 @@ where
                 #[cfg(feature = "log-embed")]
                 if policy.base.saturating_mul(attempts) > delay {
                     embed_event!(warn, target: "skeleton::retry::backoff", attempt = attempts, linear_ms = telemetry_ms(policy.base.saturating_mul(attempts)), capped_ms = telemetry_ms(delay));
+                }
+                // 醒后闸（issue#304，与同步面同型）：AsyncSleeper 只注入睡眠、
+                // 预算读真实墙钟——定时器/执行器/遥测阻塞都可能越过 deadline。
+                // 下一次 op 开跑前实测复检，已越线即停，绝不带着过期预算再跑。
+                if let Some(budget) = policy.budget {
+                    let elapsed = Instant::now()
+                        .checked_duration_since(start)
+                        .expect("单调钟上 start 恒不晚于 now（std Instant 单调契约）");
+                    if elapsed >= budget {
+                        let err = RetryError::OutOfBudget {
+                            attempts,
+                            last: e,
+                            elapsed,
+                        };
+                        embed_event!(info, target: "skeleton::retry::verdict", attempt = attempts, decision = "stop_out_of_budget", elapsed_ms = telemetry_ms(elapsed));
+                        return Err(err);
+                    }
                 }
             }
         }

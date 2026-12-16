@@ -15,11 +15,12 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
-use skeleton::clock::{MockClock, SystemClock};
+use skeleton::clock::{Clock, MockClock, SystemClock};
 use std_ext::retry::{
-    AsyncSleeper, RetryError, RetryPolicy, full_jitter, retry, retry_async, retry_if,
+    AsyncSleeper, RetryError, RetryPolicy, Sleeper, full_jitter, retry, retry_async, retry_if,
     retry_if_async,
 };
 
@@ -46,6 +47,29 @@ fn calls_of(calls: &Arc<AtomicU32>) -> u32 {
 /// 恒等抖动源：确定性回放口径（MockClock 逐毫秒断言的前提）。
 fn identity(d: Duration) -> Duration {
     d
+}
+
+/// 超额睡眠口（同步面 oversleep 证伪器，issue#304）：每次睡眠多推进固定
+/// 超额——Sleeper 契约只禁欠睡、允许 oversleep，本实现即「睡过头」面。
+struct OversleepingClock {
+    clock: MockClock,
+    overshoot: Duration,
+}
+
+impl Clock for OversleepingClock {
+    fn now_instant(&self) -> Instant {
+        self.clock.now_instant()
+    }
+
+    fn now_system(&self) -> SystemTime {
+        self.clock.now_system()
+    }
+}
+
+impl Sleeper for OversleepingClock {
+    fn sleep(&self, d: Duration) {
+        self.clock.advance(d + self.overshoot);
+    }
 }
 
 /// 异步面脚本化 op：与同步面 `scripted` 同约（脚本耗尽=越权多调即红）。
@@ -83,6 +107,18 @@ impl AsyncSleeper for RecordingSleeper {
 impl RecordingSleeper {
     fn delays(&self) -> Vec<Duration> {
         self.0.lock().expect("记录锁未毒化").clone()
+    }
+}
+
+/// 阻塞超额睡眠口（异步面 oversleep 证伪器，issue#304）：异步预算读真实
+/// 墙钟，oversleep 只能以真实时间制造——睡眠在首 poll 内阻塞「请求值 +
+/// 超额」再就绪（std thread::sleep 保证足额、只多不少，越线方向恒成立）。
+struct BlockingOversleepSleeper;
+
+impl AsyncSleeper for BlockingOversleepSleeper {
+    fn sleep(&self, d: Duration) -> impl Future<Output = ()> + Send {
+        thread::sleep(d + Duration::from_millis(30));
+        std::future::ready(())
     }
 }
 
@@ -261,6 +297,44 @@ fn no_attempt_after_budget_deadline() {
         clock.unix_offset(),
         Duration::from_millis(100),
         "不白睡越线的一觉（虚拟钟停在最后实际睡眠后）"
+    );
+}
+
+// 醒后闸（issue#304）：Sleeper 允许 oversleep——#251 投影合格（0+100 < 150）
+// 的一觉睡过头（虚拟钟直落 200ms ≥ 150ms）。醒后下一次 op 开跑前必须实测
+// 复检：越线即停（OutOfBudget，attempts=1，last=刚失败的错误，elapsed=醒后
+// 实测值，可大于 budget）。缺醒后闸的实现会让第 2 次 op 带着过期预算开跑
+// （calls=2、OutOfBudget attempts=2），本测试红。
+#[test]
+fn no_attempt_after_oversleep_past_budget_deadline() {
+    let sleeper = OversleepingClock {
+        clock: MockClock::new(),
+        overshoot: Duration::from_millis(100),
+    };
+    let policy = RetryPolicy::new(10, BASE, CAP)
+        .with_budget(Duration::from_millis(150))
+        .with_jitter(identity);
+    let (op, calls) = scripted(vec![Err("e"); 5]);
+    match retry(op, &policy, &sleeper) {
+        Err(RetryError::OutOfBudget {
+            attempts: 1,
+            last,
+            elapsed,
+        }) => {
+            assert_eq!(last, "e", "last 回灌刚失败的错误");
+            assert_eq!(
+                elapsed,
+                Duration::from_millis(200),
+                "elapsed=醒后实测值（100ms 请求 + 100ms 超额），可大于 budget"
+            );
+        }
+        other => panic!("预期 OutOfBudget{{attempts:1, elapsed:200ms}}，实得 {other:?}"),
+    }
+    assert_eq!(calls_of(&calls), 1, "op 不得带着过期预算再跑一轮");
+    assert_eq!(
+        sleeper.clock.unix_offset(),
+        Duration::from_millis(200),
+        "超额全额落在钟面（醒来即停，不再有任何睡眠/尝试）"
     );
 }
 
@@ -565,6 +639,34 @@ fn async_no_attempt_after_budget_deadline() {
         vec![BASE],
         "不白睡越线的一觉（第二笔 200ms 从不调度）"
     );
+}
+
+// 异步面醒后闸（issue#304，真实墙钟口径）：请求睡 30ms、实际阻塞 60ms，
+// budget=50ms——投影合格（≈0+30 < 50）但醒后实测 elapsed ≥ 60ms ≥ budget
+// ⇒ 停，第 2 次 op 不开跑（缺闸实现 calls=2，本测试红）。elapsed 断言用
+// 下界（真实墙钟只增不减，越线方向恒成立）。
+#[test]
+fn async_no_attempt_after_oversleep_past_budget_deadline() {
+    let policy = RetryPolicy::new(10, Duration::from_millis(30), CAP)
+        .with_budget(Duration::from_millis(50))
+        .with_jitter(identity);
+    let (op, calls) = scripted_async(vec![Err("e"); 3]);
+    let res = run_to_ready(retry_async(&policy, op, BlockingOversleepSleeper));
+    match res {
+        Err(RetryError::OutOfBudget {
+            attempts: 1,
+            last,
+            elapsed,
+        }) => {
+            assert_eq!(last, "e", "last 回灌刚失败的错误");
+            assert!(
+                elapsed >= Duration::from_millis(50),
+                "elapsed=醒后实测越线值（可大于 budget），实得 {elapsed:?}"
+            );
+        }
+        other => panic!("预期 OutOfBudget{{attempts:1}}，实得 {other:?}"),
+    }
+    assert_eq!(calls_of(&calls), 1, "op 不得带着过期预算再跑一轮");
 }
 
 // 异步面预算闸（真实墙钟口径，见 retry_async 文档）：budget=0 = 失败即停，
