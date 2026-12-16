@@ -56,7 +56,8 @@
 | G48 | [G48.md](G48.md) | REFINE | **G48 ObjectPool 裁决：REFINE。** 保留三资源轴、分片 share/claim/migrate、home 与 last-hit 双扫描起点、ByteBudget CAS 单账本及 stored weight；补 weight/factory 回调递归护栏、insert typed outcome、resize 确定性交错和对象大小/权重性能证据。；专项票 [#324](https://github.com/Be90nia/udf-frame/issues/324) |
 | G49 | [G49.md](G49.md) | REFINE | **G49 PooledThreadPool 裁决：REFINE。** 保留 worker-side acquire、Pooled RAII 归还与 ObjectPool/ThreadPool 双账本；明确 RejectPolicy 透传及 shutdown 交叉合同、CallerRuns degraded 总资源边界、双池 resize/metrics 非原子、wrapper Drop 的 Arc 生命周期，并补组合态 Criterion。；专项票 [#325](https://github.com/Be90nia/udf-frame/issues/325) |
 | G50 | [G50.md](G50.md) | REFINE | **G50 SizeClassPool 裁决：REFINE。** 保留严格递增档表、向上选档、origin class 归还、每档独立对象宇宙与 opt-in 全局 idle-byte 预算；澄清等重/reset 限制、共享 idle_bytes 重复镜像、档外 factory panic 计数及跨档并发/性能证据。D-248-2 不重开。；专项票 [#326](https://github.com/Be90nia/udf-frame/issues/326) |
-| G51–G54 | 待审计 | — | 第六阶段剩余组仍须逐组独立审计，不得用相邻组或总蓝图代替 |
+| G51 | [G51.md](G51.md) | REFINE | **G51 静态组合器裁决：REFINE。** 保留 Combine 缓冲兼容路线、CombineInto/MapSink 融合路线、Infallible lift 闸、#163 手动 ID 范围校验和 #250 RAII staging lease；补齐 `combine_into!` namespace 编译期校验，修正 route_misses “bug 数”误读，并完善嵌套/fanout 性能证据。；专项票 [#327](https://github.com/Be90nia/udf-frame/issues/327) |
+| G52–G54 | 待审计 | — | 第六阶段剩余组仍须逐组独立审计，不得用相邻组或总蓝图代替 |
 
 ## 评审纪律
 
@@ -244,3 +245,10 @@
 - 专项票 [#326](https://github.com/Be90nia/udf-frame/issues/326) 收敛 origin class 等重/reset 限制、每档 shared idle_bytes 的 global mirror、超最大档 factory panic 计数、多档并发与 class-count 性能矩阵。
 - 记录 scorecard 与 phase2 DAR 对 G50 achieved 的历史分数不一致；本轮只修订过时描述，不擅自调整八维 achieved。
 - 本轮未运行测试/benchmark/mutation/CI。
+
+
+### Wave 4 / 第五十一个 DAR：G51
+- 已完成 [G51 静态组合器设计充分性审计](G51.md)，裁决 **REFINE**；保留 Combine 缓冲兼容路线与 CombineInto/MapSink 融合路线，确认 #124/#163/#235/#250 已落地修复不重开。
+- 专项票 [#327](https://github.com/Be90nia/udf-frame/issues/327) 补齐 `combine_into!` 的 EffectId namespace 编译期校验，规范 route_misses 作为 None 尝试数而非确认 bug 数，明确 fused path 根 sink budget 与无 branch buffer 的边界，补外部 consumer compile-fail 与复杂 fanout/嵌套配对基准。
+- 更正 G51 过时 gap：D-250-1 已解决旧缓冲 staging 宽度峰值，预算收紧态峰值约降 97%；G52 原地路径是独立 opt-in 设计，不并入旧组合器。
+- 本轮未运行测试/benchmark/mutation/CI；achieved 不变。
