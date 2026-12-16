@@ -22,7 +22,8 @@
 | G14 | [G14.md](G14.md) | REFINE | 保留零依赖 JSON/SQL/Markdown 三端口与 dyn-safe 形状；补 JSON/SQL/Markdown 实现 profile、SQL 参数绑定边界、资源预算披露及 G14/G36 评分归属；专项票 [#290](https://github.com/Be90nia/udf-frame/issues/290) |
 | G15 | [G15.md](G15.md) | REFINE | 保留 PoolManaged 管理面、关联 Tuning/Metrics、Copy 指标和 RAII 票据；补审计回调跨实现语义、部分生效错误分类、指标快照及 seq/generation 耗尽策略；专项票 [#291](https://github.com/Be90nia/udf-frame/issues/291) |
 | G16 | [G16.md](G16.md) | REFINE | 保留语言无关 View/Intent 契约、冻结方法集与跨语言协议；补 PayloadTag 命名空间装配校验、input_changed 性质测试、双 tag 空间 golden 和序列耗尽策略；专项票 [#292](https://github.com/Be90nia/udf-frame/issues/292) |
-| G17–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
+| G17 | [G17.md](G17.md) | PASS WITH EVIDENCE GAP | 保留线性 `saturating_mul + min` 纯算术；补 Duration 端点/性质矩阵、默认依赖隔离和可对账 benchmark，不把 G28 retry/jitter 混入；专项票 [#293](https://github.com/Be90nia/udf-frame/issues/293) |
+| G18–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
 
 ## 评审纪律
 
@@ -79,4 +80,10 @@
 - 已完成 [G16 视图契约设计审计](G16.md)，裁决 **REFINE**；保留 ViewMap/IntentMap 语言无关边界、冻结方法集和跨语言区域 v1 协议。
 - 发现 PayloadTag 命名空间分段尚未见装配期强制校验；补 input_changed=false 性质测试、u16 schema/u8 value tag 跨语言 golden、协议序列耗尽 fail-closed 和 G16/G38/G39 证据归属。专项票 [#292](https://github.com/Be90nia/udf-frame/issues/292)。
 - 当前 scorecard G16 achieved 仍为 Corr 8 / Conc 7 / Perf 4 / Res 7 / API 8 / Obs 6 / Test 7 / Doc 8；本 DAR 不改分。
+- 未修改产品代码、未运行测试/benchmark/mutation/CI。
+
+### Wave 1 / 第十七个 DAR：G17
+- 已完成 [G17 确定性退避算术审计](G17.md)，裁决 **PASS WITH EVIDENCE GAP**；核心 `saturating_mul + min` 无需重构。
+- 待补 Duration 全域性质矩阵、纯度/依赖隔离门与可复现 benchmark；retry/jitter/deadline 仍归 G28。专项票 [#293](https://github.com/Be90nia/udf-frame/issues/293)。
+- 当前 scorecard G17 achieved 仍为 Corr 8 / Conc 8 / Perf 4 / Res 8 / API 8 / Obs 6 / Test 7 / Doc 7；本 DAR 不改分。
 - 未修改产品代码、未运行测试/benchmark/mutation/CI。
