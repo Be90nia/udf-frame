@@ -38,7 +38,7 @@
 | G30 | [G30.md](G30.md) | REFINE | 保留零依赖 ASCII case subset、UTF-8 strict/lossy、scalar truncate 和 byte-Levenshtein；补 Unicode word-char/grapheme 边界、bounded distance、UTF-8 range property 与正式 Criterion；同步既有 allocator anchors；专项票 [#306](https://github.com/Be90nia/udf-frame/issues/306) |
 | G31 | [G31.md](G31.md) | REFINE | 保留 feature-off 消除、tracing typed fields、catch_unwind 与饱和计数；移除 fsx raw path/error Display，明确 per-crate counter、双 feature gate、worker subscriber context，增加宏镜像 parity 和 enabled-path 成本证据；专项票 [#307](https://github.com/Be90nia/udf-frame/issues/307) |
 | G32 | [G32.md](G32.md) | REFINE | 保留单排空租约、UnsafeCell 锁消融、因果账本与 close/report；补 DeferredResume panic-safe waiter RAII、close_wait timeout 边界、Duration::MAX deadline 精度、count/byte 预算语义、panic payload 脱敏及性能证据对账；专项票 [#308](https://github.com/Be90nia/udf-frame/issues/308) |
-| G33 | [G33.md](G33.md) | REFINE | 保留 ring 历史与串行实时 callback 双通道、无订阅零分配、代次隔离；补 take_events/overflow 对账、在途 callback 生命周期、seq/gen 耗尽与订阅态基准；专项票 [#309](https://github.com/Be90nia/udf-frame/issues/309) |
+| G33 | [G33.md](G33.md) | REFINE | 保留 ring/实时双通道、无订阅零分配与代次隔离；澄清 live seq gap 的 reentrant ring-only 来源、单槽换代 callback 可重叠、ticket Drop 销毁历史 ring；已有四臂 Criterion，补竞争/溢出/分配/尾延迟；专项票 [#309](https://github.com/Be90nia/udf-frame/issues/309) |
 | G34 | [G34.md](G34.md) | REFINE | 保留 JoinSet 托管生命周期、三资源轴、cancel→abort→drain 与 tracked/detached 分层；补资源状态表、abort requested/observed 区分、detached 报告边界和全轴基准；专项票 [#310](https://github.com/Be90nia/udf-frame/issues/310) |
 | G35 | [G35.md](G35.md) | REFINE | 保留 ScriptedRuntime/TestStore 双替身分工；补 strict script exhaustion、外部任务终局可观测、receive mismatch 诊断和顺序 oracle 边界；专项票 [#311](https://github.com/Be90nia/udf-frame/issues/311) |
 | G36 | [G36.md](G36.md) | REFINE | 保留三端口 FIFO mock、输入先记录与耗尽 fail-fast；补调用记录资源治理、Mutex 并发顺序、poison 语义和过时 scorecard 测试索引修订；专项票 [#312](https://github.com/Be90nia/udf-frame/issues/312) |
@@ -199,3 +199,9 @@
 - 新增重点：`resume_deferred` 批量 waiter claims 在 panic 路径缺少 RAII；`close_wait_timeout` 不能中断本线程同步 drain；Duration::MAX deadline 64 轮折半精度不足；count/work budget 不等于 byte budget；subscriber panic 原文截断仍可能泄密。
 - 性能 scorecard 的「仅稳态」说明与 perf ledger/`infra.rs` 多臂基准不一致，要求核验 artifact 后同步，不自动提高 Perf achieved。
 - 本轮未运行测试、benchmark、mutation、Miri、Loom 或 CI；achieved score 不变。
+
+### Wave 3 / 第三十三个 DAR：G33（补充审计）
+- G33 原有 DAR 与 Issue [#309](https://github.com/Be90nia/udf-frame/issues/309) 已存在，本轮在原 DAR §6 追加了新发现并同步更新同一 Issue。
+- 重点澄清：同 store 回调重入事件只进入历史 ring、不进入 live callback，且不计入 `audit_delivery_drops`；live callback 的 seq gap 不能单独归因于 ring overflow。每个 Store 只有一个 audit callback slot，replace 可与旧 generation 已在途 callback 重叠；ticket Drop 会销毁该 subscription 的 ring history。
+- 修正证据口径：`infra_observability.rs` 已有四臂 Criterion；缺口是并发 emit、blocked callback/pending FIFO、reentrant suppression、分配与尾延迟。Perf achieved 保持 4。
+- 本轮未运行测试/benchmark/mutation/CI；achieved score 不变。
