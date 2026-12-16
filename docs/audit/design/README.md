@@ -25,7 +25,7 @@
 | G17 | [G17.md](G17.md) | PASS WITH EVIDENCE GAP | 保留线性 `saturating_mul + min` 纯算术；补 Duration 端点/性质矩阵、默认依赖隔离和可对账 benchmark，不把 G28 retry/jitter 混入；专项票 [#293](https://github.com/Be90nia/udf-frame/issues/293) |
 | G18 | [G18.md](G18.md) | REFINE | 保留 #251 预哈希/arena/退休批与 #271 已裁决的 Eq/V::clone 锁内取舍；补 Debug 锁边界、FNV HashDoS 威胁模型、主动碰撞及容量竞争证据；专项票 [#294](https://github.com/Be90nia/udf-frame/issues/294) |
 | G19 | [G19.md](G19.md) | REFINE | 保留纯整数时长格式化与 strict/weak RFC3339；修正 format_duration 分配声明，明确 SystemTime 平台表示域、-00:00 信息损失和 precision 边界，补吞吐基准；专项票 [#295](https://github.com/Be90nia/udf-frame/issues/295) |
-| G24–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
+| G25–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
 
 ## 评审纪律
 
@@ -124,4 +124,10 @@
 - 已完成 [G23 UUIDv7/v4 ID 生成审计](G23.md)，裁决 **REFINE**；保留 v7 确定性单权威、回拨停走与 v4 OS-CSPRNG 无回退分工。
 - 发现 raw fingerprint 高 2 位 alias 会在同一 registry 内形成重复序列；`RandomId::fill` 只填 raw bytes，却被描述为批量 UUIDv4；另明确跨 registry/重启唯一性边界及 counter base 导致的 1..4096/ms 可变配额。专项票 [#299](https://github.com/Be90nia/udf-frame/issues/299)。
 - 当前 scorecard G23 achieved 仍为 Corr 8 / Conc 8 / Perf 4 / Res 8 / API 8 / Obs 6 / Test 7 / Doc 8；本 DAR 不改分。scorecard 中「RandomId 无专项测试」文字已过时，当前已有 feature-gated 测试，但仍缺 failure injection 与 batch v4 位面验证。
+- 未修改产品代码、未运行测试/benchmark/mutation/CI。
+
+### Wave 1 / 第二十四个 DAR：G24
+- 已完成 [G24 惰性迭代器适配器审计](G24.md)，裁决 **REFINE**；保留 zip_longest/interleave/minmax/dedup/process_results 五件窄适配器。
+- 发现 ProcessResults 首 Err 后 `size_hint` 仍透传底源 upper，可能诱发无效预分配；MinMax 文档「2 元素 3 比较」与源码首对仅一次比较不一致。补 property/alloc 锚、防折叠 Criterion 和 N/A 责任。专项票 [#300](https://github.com/Be90nia/udf-frame/issues/300)。
+- 当前 scorecard G24 achieved 仍为 Corr 8 / Conc 8 / Perf 4 / Res 8 / API 8 / Obs 6 / Test 7 / Doc 7；本 DAR 不改分。
 - 未修改产品代码、未运行测试/benchmark/mutation/CI。
