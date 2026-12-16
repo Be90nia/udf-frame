@@ -38,6 +38,7 @@
 | G30 | [G30.md](G30.md) | REFINE | 保留零依赖 ASCII case subset、UTF-8 strict/lossy、scalar truncate 和 byte-Levenshtein；补 Unicode word-char/grapheme 边界、bounded distance、UTF-8 range property 与正式 Criterion；同步既有 allocator anchors；专项票 [#306](https://github.com/Be90nia/udf-frame/issues/306) |
 | G31 | [G31.md](G31.md) | REFINE | 保留 feature-off 消除、tracing typed fields、catch_unwind 与饱和计数；移除 fsx raw path/error Display，明确 per-crate counter、双 feature gate、worker subscriber context，增加宏镜像 parity 和 enabled-path 成本证据；专项票 [#307](https://github.com/Be90nia/udf-frame/issues/307) |
 | G32 | [G32.md](G32.md) | REFINE | 保留 SyncStore 单排空租约、UnsafeCell 锁消融、两段效果提交、账本/预算与 close/report 分层；补安全证明清单、预算组合状态机、账本回收和完整排空配对基准；专项票 [#308](https://github.com/Be90nia/udf-frame/issues/308) |
+| G33 | [G33.md](G33.md) | REFINE | 保留 ring 历史与串行实时 callback 双通道、无订阅零分配、代次隔离；补 take_events/overflow 对账、在途 callback 生命周期、seq/gen 耗尽与订阅态基准；专项票 [#309](https://github.com/Be90nia/udf-frame/issues/309) |
 | G32–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
 
 ## 评审纪律
