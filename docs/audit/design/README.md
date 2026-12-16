@@ -19,7 +19,8 @@
 | G11 | [G11.md](G11.md) | REFINE | 保留 TypeId 分槽、RwLock 快照与锁外执行；补跨类型递归预算、事务化后处理和错误 ordinal；专项票 [#287](https://github.com/Be90nia/udf-frame/issues/287) |
 | G12 | [G12.md](G12.md) | REFINE | 保留单方法对象安全 LogPathResolver 与 PathBuf 原生透传；补同实例稳定性/无副作用契约，明确 G12 与 G40/G41 的安全验证边界；专项票 [#288](https://github.com/Be90nia/udf-frame/issues/288) |
 | G13 | [G13.md](G13.md) | REFINE | 保留版本水位/RAII 票据/锁外投递/panic fail-closed；补 in-flight 退订、析构与峰值缓冲资源边界、真实实现交错及 N 梯度基准；专项票 [#289](https://github.com/Be90nia/udf-frame/issues/289) |
-| G14–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
+| G14 | [G14.md](G14.md) | REFINE | 保留零依赖 JSON/SQL/Markdown 三端口与 dyn-safe 形状；补 JSON/SQL/Markdown 实现 profile、SQL 参数绑定边界、资源预算披露及 G14/G36 评分归属；专项票 [#290](https://github.com/Be90nia/udf-frame/issues/290) |
+| G15–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
 
 ## 评审纪律
 
@@ -58,4 +59,10 @@
 - 已完成 [G13 变更通知设计审计](G13.md)，裁决 **REFINE**；保留 Notify 独立登记面、版本水位、RAII 票据、锁外投递、panic fail-closed 与零订阅快路径。
 - 明确 in-flight 退订非 quiescent、版本水位不绑定具体 snapshot、收集缓冲峰值保留与宿主 O(1) 义务；补真实实现析构/退订测试及 N 梯度基准要求。专项票 [#289](https://github.com/Be90nia/udf-frame/issues/289)。
 - 当前 scorecard G13 achieved 仍为 Corr 7 / Conc 7 / Perf 4 / Res 6 / API 8 / Obs 7 / Test 7 / Doc 8；本 DAR 不改分。
+- 未修改产品代码、未运行测试/benchmark/mutation/CI。
+
+### Wave 0 / 第十四个 DAR：G14
+- 已完成 [G14 解析端口设计审计](G14.md)，裁决 **REFINE**；保留零依赖三端口与 dyn-safe API，不在 skeleton 实现具体 parser。
+- 明确 JSON 映射兼容 profile、SQL identifier 与参数绑定安全边界、Markdown 事件/输入资源预算披露、错误敏感信息和 G14/G36/G25 证据归属。专项票 [#290](https://github.com/Be90nia/udf-frame/issues/290)。
+- 当前 scorecard G14 achieved 仍为 Corr 7 / Conc 7 / Perf N/A-架构 / Res 6 / API 8 / Obs 6 / Test 7 / Doc 7；本 DAR 不改分。
 - 未修改产品代码、未运行测试/benchmark/mutation/CI。
