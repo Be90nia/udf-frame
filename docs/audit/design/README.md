@@ -16,7 +16,8 @@
 | G08 | [G08.md](G08.md) | REFINE | 保留 Clock 双时间面与 Arc<dyn Clock>；补第三方实现者单调性契约及测试模板；专项票 [#284](https://github.com/Be90nia/udf-frame/issues/284) |
 | G09 | [G09.md](G09.md) | REFINE | 配置契约保留 EnvSource/ConfigPort；补非 Unicode 敏感值 Debug 脱敏与逐键读取一致性；专项票 [#285](https://github.com/Be90nia/udf-frame/issues/285) |
 | G10 | [G10.md](G10.md) | REFINE | 保留 Arc<Vec> COW 字段袋；补敏感字符串值语义、COW payload 字节成本、Float exporter 规则与资源边界；专项票 [#286](https://github.com/Be90nia/udf-frame/issues/286) |
-| G11–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
+| G11 | [G11.md](G11.md) | REFINE | 保留 TypeId 分槽、RwLock 快照与锁外执行；补跨类型递归预算、事务化后处理和错误 ordinal；专项票 [#287](https://github.com/Be90nia/udf-frame/issues/287) |
+| G12–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
 
 ## 评审纪律
 
@@ -37,3 +38,10 @@
 - 发现 Debug 字符串敏感值泄露风险、COW/merge 成本需按 payload 字节而非仅字段数建模、Float 非有限值 exporter 规则缺失，以及值 payload 无硬预算边界；创建 [#286](https://github.com/Be90nia/udf-frame/issues/286)。
 - 当前 scorecard G10 仍为 Corr 8 / Conc 8 / Perf 5 / Res 8 / API 8 / Obs 8 / Test 8 / Doc 8；本 DAR 不改 achieved score。Performance ledger 仍缺字段数×payload 梯度吞吐臂。
 - 未修改产品代码、未运行测试/benchmark/mutation/CI，未调整 scorecard。
+
+
+### Wave 0 / 第十一个 DAR：G11
+- 已完成 [G11 配置 lint 阶段表设计审计](G11.md)，裁决 **REFINE**；保留 TypeId 分槽、RwLock + Arc 快照、锁外回调、两步式 clear。
+- 发现跨类型递归环无上限、Err 后 cfg 保留部分修改、重复阶段名使错误归属歧义，以及 LintError message 可能包含敏感值；创建 [#287](https://github.com/Be90nia/udf-frame/issues/287)。
+- 当前 scorecard G11 仍为 Corr 8 / Conc 8 / Perf 5 / Res 7 / API 8 / Obs 7 / Test 8 / Doc 8；性能 ledger 仍缺规则数×层数吞吐臂。本 DAR 不改 achieved score。
+- 未修改产品代码、未运行测试/benchmark/mutation/CI。
