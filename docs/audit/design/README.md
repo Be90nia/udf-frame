@@ -45,7 +45,7 @@
 | G37 | [G37.md](G37.md) | REFINE | 保留 append/flush 持久点、恢复截断事务与原子发布（#246 已修复）；补在线读写生命周期、平台耐久矩阵、宿主事务模板、schema/压实和整账本资源模型，并同步过时 scorecard；专项票 [#313](https://github.com/Be90nia/udf-frame/issues/313) |
 | G38 | [G38.md](G38.md) | REFINE | 保留 JSON/region 双通道、odd/even 发布、两阶段通知与 last-known-good；补第三方 backing conformance、双通道失败/coverage 矩阵、cell generation 不回绕与 region rollover 规则；专项票 [#314](https://github.com/Be90nia/udf-frame/issues/314) |
 | G39 | [G39.md](G39.md) | REFINE | 保留 Rust/TS 双入口、odd/even seqlock、unknown→resync 与 RawValue 旁路；优先封堵 TS snapshot 接受 SAB view 的撕裂风险，并补 backing conformance、错误映射、资源预算和 reader benchmark；专项票 [#315](https://github.com/Be90nia/udf-frame/issues/315) |
-| G40 | [G40.md](G40.md) | REFINE | **G40 日志落盘面裁决：REFINE。** 保留 FileSink 主/恢复/停止三级故障状态、事件上限、软失败与 opt-in retention；诊断日志只 flush 到 OS，不承诺 sync_all。；专项票 [#undefined](https://github.com/Be90nia/udf-frame/issues/316) |
+| G40 | [G40.md](G40.md) | REFINE | **G40 日志落盘面裁决：REFINE。** 保留 FileSink 主/恢复/停止三级故障状态、事件上限、软失败与 opt-in retention；诊断日志只 flush 到 OS，不承诺 sync_all。；专项票 [#316](https://github.com/Be90nia/udf-frame/issues/316) |
 | G41 | [G41.md](G41.md) | REFINE | **G41 日志门面绑定裁决：REFINE。** 保留三槽通道注册、原子级别过滤、sink 回调锁外执行、Arc 脱敏快照与静默路径零分配。；专项票 [#317](https://github.com/Be90nia/udf-frame/issues/317) |
 | G42 | [G42.md](G42.md) | REFINE | **G42 Tracing 桥裁决：REFINE。** 保留核心零 tracing 依赖、infra feature gate、九种事件映射、稳定 target/kind/seq 与 AuditTicket 生命周期。；专项票 [#318](https://github.com/Be90nia/udf-frame/issues/318) |
 | G43 | [G43.md](G43.md) | REFINE | **G43 内存治理裁决：REFINE。** 保留全局 CountingAllocator、LeakGuard 显式 enabled 降级标记、Weak 控制块按真实分配计活、Drop 仅 best-effort 报告。；专项票 [#319](https://github.com/Be90nia/udf-frame/issues/319) |
