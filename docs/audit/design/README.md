@@ -23,7 +23,8 @@
 | G15 | [G15.md](G15.md) | REFINE | 保留 PoolManaged 管理面、关联 Tuning/Metrics、Copy 指标和 RAII 票据；补审计回调跨实现语义、部分生效错误分类、指标快照及 seq/generation 耗尽策略；专项票 [#291](https://github.com/Be90nia/udf-frame/issues/291) |
 | G16 | [G16.md](G16.md) | REFINE | 保留语言无关 View/Intent 契约、冻结方法集与跨语言协议；补 PayloadTag 命名空间装配校验、input_changed 性质测试、双 tag 空间 golden 和序列耗尽策略；专项票 [#292](https://github.com/Be90nia/udf-frame/issues/292) |
 | G17 | [G17.md](G17.md) | PASS WITH EVIDENCE GAP | 保留线性 `saturating_mul + min` 纯算术；补 Duration 端点/性质矩阵、默认依赖隔离和可对账 benchmark，不把 G28 retry/jitter 混入；专项票 [#293](https://github.com/Be90nia/udf-frame/issues/293) |
-| G18–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
+| G18 | [G18.md](G18.md) | REFINE | 保留 #251 预哈希/arena/退休批与 #271 已裁决的 Eq/V::clone 锁内取舍；补 Debug 锁边界、FNV HashDoS 威胁模型、主动碰撞及容量竞争证据；专项票 [#294](https://github.com/Be90nia/udf-frame/issues/294) |
+| G19–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
 
 ## 评审纪律
 
@@ -86,4 +87,10 @@
 - 已完成 [G17 确定性退避算术审计](G17.md)，裁决 **PASS WITH EVIDENCE GAP**；核心 `saturating_mul + min` 无需重构。
 - 待补 Duration 全域性质矩阵、纯度/依赖隔离门与可复现 benchmark；retry/jitter/deadline 仍归 G28。专项票 [#293](https://github.com/Be90nia/udf-frame/issues/293)。
 - 当前 scorecard G17 achieved 仍为 Corr 8 / Conc 8 / Perf 4 / Res 8 / API 8 / Obs 6 / Test 7 / Doc 7；本 DAR 不改分。
+- 未修改产品代码、未运行测试/benchmark/mutation/CI。
+
+### Wave 1 / 第十八个 DAR：G18
+- 已完成 [G18 LRU/TTL 缓存审计](G18.md)，裁决 **REFINE**；保留 #251 预哈希索引、K::clone 路径消失、锁外退休析构和现有 owned remove/pop_lru 契约。
+- #271 锁外 Eq/V::clone 方案已否决，不重开；本轮发现 Debug 也会触发锁内 K/V::Debug，另需修正 seeded FNV 的 HashDoS 表述并补主动碰撞/容量竞争证据。专项票 [#294](https://github.com/Be90nia/udf-frame/issues/294)。
+- 当前 scorecard G18 achieved 仍为 Corr 8 / Conc 7 / Perf 5 / Res 7 / API 7 / Obs 6 / Test 8 / Doc 8；本 DAR 不改分。
 - 未修改产品代码、未运行测试/benchmark/mutation/CI。
