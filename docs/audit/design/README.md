@@ -55,7 +55,8 @@
 | G47 | [G47.md](G47.md) | REFINE | **G47 ThreadPool 裁决：REFINE。** 保留 PoolBase 管理面、单权威 FIFO 调度、worker reservation/startup handoff、resize epoch 与四种拒绝策略；收敛 resize×shutdown、join 等待层级、任务计数口径和规模性能证据。；专项票 [#323](https://github.com/Be90nia/udf-frame/issues/323) |
 | G48 | [G48.md](G48.md) | REFINE | **G48 ObjectPool 裁决：REFINE。** 保留三资源轴、分片 share/claim/migrate、home 与 last-hit 双扫描起点、ByteBudget CAS 单账本及 stored weight；补 weight/factory 回调递归护栏、insert typed outcome、resize 确定性交错和对象大小/权重性能证据。；专项票 [#324](https://github.com/Be90nia/udf-frame/issues/324) |
 | G49 | [G49.md](G49.md) | REFINE | **G49 PooledThreadPool 裁决：REFINE。** 保留 worker-side acquire、Pooled RAII 归还与 ObjectPool/ThreadPool 双账本；明确 RejectPolicy 透传及 shutdown 交叉合同、CallerRuns degraded 总资源边界、双池 resize/metrics 非原子、wrapper Drop 的 Arc 生命周期，并补组合态 Criterion。；专项票 [#325](https://github.com/Be90nia/udf-frame/issues/325) |
-| G50–G54 | 待审计 | — | 第六阶段剩余组仍须逐组独立审计，不得用相邻组或总蓝图代替 |
+| G50 | [G50.md](G50.md) | REFINE | **G50 SizeClassPool 裁决：REFINE。** 保留严格递增档表、向上选档、origin class 归还、每档独立对象宇宙与 opt-in 全局 idle-byte 预算；澄清等重/reset 限制、共享 idle_bytes 重复镜像、档外 factory panic 计数及跨档并发/性能证据。D-248-2 不重开。；专项票 [#326](https://github.com/Be90nia/udf-frame/issues/326) |
+| G51–G54 | 待审计 | — | 第六阶段剩余组仍须逐组独立审计，不得用相邻组或总蓝图代替 |
 
 ## 评审纪律
 
@@ -236,3 +237,10 @@
 - 专项票 [#325](https://github.com/Be90nia/udf-frame/issues/325) 收敛 reject policy 透传与 shutdown 交叉语义（依赖 G47 #323）、CallerRuns 下 ObjectPool.max 不是总并发硬限、双池 resize/metrics 非原子、SpawnGate 泛型可插性、wrapper Drop + Arc 生命周期和组合态 Criterion。
 - 已将 #259 的 `deep_saturation_resize_caller_runs_combo` 纳入当前证据；它关闭了旧饱和×resize×CallerRuns 缺测，但不等于完整策略/双池 resize 矩阵已通过。
 - 本轮未运行测试/benchmark/mutation/CI；achieved 八维不变。
+
+
+### Wave 4 / 第五十个 DAR：G50
+- 已完成 [G50 SizeClassPool 设计充分性审计](G50.md)，裁决 **REFINE**；确认 D-248-2 已解决 per-class max 歧义，跨档对象隔离与共享 idle-byte 轴是明确 tradeoff，不重开跨档对象迁移。
+- 专项票 [#326](https://github.com/Be90nia/udf-frame/issues/326) 收敛 origin class 等重/reset 限制、每档 shared idle_bytes 的 global mirror、超最大档 factory panic 计数、多档并发与 class-count 性能矩阵。
+- 记录 scorecard 与 phase2 DAR 对 G50 achieved 的历史分数不一致；本轮只修订过时描述，不擅自调整八维 achieved。
+- 本轮未运行测试/benchmark/mutation/CI。
