@@ -44,8 +44,10 @@
 //!   据此发现意外域增长。动态域/多租户自持 [`IdRegistry::bounded`]：超限是
 //!   预期的 [`RegistryFull`] 准入失败，不是静默内存增长。后建句柄的 clock 参
 //!   数只作本句柄读取面，权威状态由实际 gen 序列喂养，停走 armor 兜任意钟错乱；
-//! - **指纹取低 62 位**（拍板点）：高 2 位被 var 位占用——仅高 2 位互异的
-//!   指纹在 rand_b 面同值，自选指纹时避免（stable64 散列输出天然分散）。
+//! - **指纹取低 62 位**（拍板点）：高 2 位被 var 位占用，全部输出位（时间
+//!   戳/counter/rand_b）只依赖低 62 位——注册表准入按 `fp & MASK62` 归一为
+//!   **有效 namespace**（gh-299）：仅高 2 位互异的指纹共享同一权威，不会
+//!   产出逐位相同的重复序列（population/limit 同口径计数）。
 //!
 //! # 坑面 armor（每坑一测，见 `tests/id.rs`；坑面对表 uuid7 crate
 //! V7Generator 与 ulid 3.0 monotonic）
@@ -60,6 +62,7 @@
 //! | u128 序列化端序漂移 | RFC 9562 §5.1 大端布局 | `{:032x}` 即大端 hex，标准连字形 | `string_form_is_rfc_hyphenated` |
 //! | 48bit 时间戳静默回绕（≈公元 10889 年） | RFC 9562 字段宽即上限 | 越界 fail-closed panic | `ts_overflow_fails_closed` |
 //! | epoch 前挂钟 | SystemTime 可表示 1970 前 | `duration_since` 显式 Err → fail-closed | `pre_epoch_clock_fails_closed` |
+//! | 有效 namespace alias（仅高 2 位互异指纹）：两份 GenState 同时间线产出逐位相同序列 | gh-299 | 注册表按低 62 位有效 namespace 归一准入 | `alias_fingerprints_share_authority_by_valid_namespace` |
 //!
 //! # Examples
 //!
@@ -307,7 +310,8 @@ impl IdRegistry {
         }
     }
 
-    /// 取/建该指纹的权威句柄（同指纹复用同一权威：跨句柄严格递增、零撞 id）。
+    /// 取/建该指纹的权威句柄（按有效 namespace 归一准入：同指纹及仅高 2 位
+    /// 互异的 alias 指纹复用同一权威，跨句柄严格递增、零撞 id）。
     ///
     /// `clock` 只作本句柄读取面，语义同 [`IdGen::new`]。
     pub fn open(&self, fingerprint: u64, clock: Arc<dyn Clock>) -> Result<IdGen, RegistryFull> {
@@ -334,10 +338,18 @@ impl IdRegistry {
         self.len() == 0
     }
 
-    /// 准入：同指纹命中即复用；新指纹受上限约束，拒绝时不改任何既有项。
+    /// 准入：按**有效 namespace**（`fp & MASK62`，gh-299）归一——时间戳/
+    /// counter/rand_b 全部输出位只依赖低 62 位（基址位段 ⊂ 低 62 位、
+    /// rand_b 显式掩码），仅高 2 位互异的指纹共享同一权威，杜绝两份
+    /// GenState 在同时间线产出逐位相同序列；population/limit 按有效
+    /// namespace 计数。同 namespace 命中即复用；新 namespace 受上限约束，
+    /// 拒绝时不改任何既有项。
     fn admit(&self, fingerprint: u64) -> Result<Arc<Mutex<GenState>>, RegistryFull> {
+        // 有效 namespace：高 2 位从不进入任何输出位（见模块文档「指纹取低
+        // 62 位」），按其归一键入，alias 指纹在此合并。
+        let namespace = fingerprint & MASK62;
         let mut states = self.states.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(state) = states.get(&fingerprint) {
+        if let Some(state) = states.get(&namespace) {
             return Ok(state.clone());
         }
         if let Some(limit) = self.limit {
@@ -345,8 +357,8 @@ impl IdRegistry {
                 return Err(RegistryFull { limit });
             }
         }
-        let state = Arc::new(Mutex::new(GenState::new(fingerprint)));
-        states.insert(fingerprint, state.clone());
+        let state = Arc::new(Mutex::new(GenState::new(namespace)));
+        states.insert(namespace, state.clone());
         Ok(state)
     }
 }
@@ -357,7 +369,8 @@ impl Default for IdRegistry {
     }
 }
 
-/// 有界注册表拒绝新指纹：`limit` = 配置的指纹数上限（拒绝时 `len == limit`）。
+/// 有界注册表拒绝新 namespace：`limit` = 配置的有效 namespace 数上限
+///（拒绝时 `len == limit`；仅高 2 位互异的 alias 指纹不占新名额，gh-299）。
 ///
 /// 唯一失败原因是**指纹空间超限**（见 [`IdRegistry::bounded`]）；已发行 id 的
 /// counter 状态禁止重置，故这里没有「淘汰旧指纹再准入」的路径。
@@ -549,13 +562,13 @@ impl From<getrandom::Error> for RngError {
 ///   （2008, CVE-2008-0166）、Android SecureRandom（2013）三事故全是弱熵/
 ///   可推熵产物——本类型除 ver/var 位面外无任何结构化字段，也没有非随机
 ///   回退路径；
-/// - **失败 fail-closed**：[`RandomId::new`]/[`RandomId::fill`] 直通 OS
-///   CSPRNG，填不满即 [`RngError`]，无任何弱熵回退；
+/// - **失败 fail-closed**：[`RandomId::new`]/[`RandomId::fill_ids`]/[`RandomId::fill_bytes`]
+///   直通 OS CSPRNG，填不满即 [`RngError`]，无任何弱熵回退；
 /// - **阻塞语义**：early-boot（含 VM 冷启）下 OS 熵池可能未就绪，getrandom
 ///   恒选阻塞（数秒到一分钟以上）；本域不提供非阻塞选项——怕阻塞就把生
 ///   成挪到熵就绪之后，禁换弱熵源；
 /// - **禁池化**：预生成池+复用 = 熵摊薄，一个池泄漏即全体泄漏；批量需求
-///   走 [`RandomId::fill`] 一次取整 buffer（唯一合规性能路径）。
+///   走 [`RandomId::fill_ids`] 一次取整 buffer（唯一合规性能路径）。
 ///
 /// 字符串面/数值面与 [`Id`] 同形：RFC 9562 §5.1 标准连字形
 ///（[`std::fmt::Display`] 出 / [`std::str::FromStr`] 入，hex 位大小写不
@@ -586,7 +599,7 @@ impl From<getrandom::Error> for RngError {
 /// | id 位面混入时间/PID → 可预测（Netscape 型） | 122 位纯随机，无明文面 | `credential_ids_have_no_guessable_fields` |
 /// | ver/var 位面写错/端序漂移 | 位面常量集中装配 + §4.2 逐位对表 | `layout_matches_rfc9562_v4` |
 /// | early boot 阻塞语义未声明 | 本节红线（getrandom 恒选阻塞） | 文档红线（无测试，同 v7 表先例） |
-/// | 批量场景 N 次 syscall | `fill` 一次取整 buffer | `batch_fill_single_syscall_path` |
+/// | 批量 raw 面被误当 id 面（fill 只填 entropy 不装位面，gh-299） | `fill_ids`（id 面，逐块装位面）/`fill_bytes`（raw 面具名）拆分，旧 `fill` 保留兼容 | `fill_ids_sets_v4_planes_on_every_block` + `fill_ids_rejects_len_not_multiple_of_16` + `fill_bytes_keeps_raw_entropy_semantics_no_id_planes` |
 ///
 /// 不采纳：`fast-rng` 类加速（安全面禁换非 CSPRNG 熵源）、池化复用（熵摊
 /// 薄）。
@@ -604,11 +617,32 @@ impl RandomId {
         Ok(Self(assemble_v4(bytes)))
     }
 
-    /// 批量面：一次 OS CSPRNG 调用填满 `dest`（N 枚 id = 一次 `16·N` 字节
-    /// fill，禁 N 次单枚调用，禁预生成池）。`dest` 两态落地：`Ok` 全填；
-    /// `Err` 按 getrandom 契约视为已消费，禁读。
+    /// raw bytes 批量入口（**旧名保留兼容；gh-299 拆分后新代码用
+    /// [`RandomId::fill_ids`]（v4 id 面）/ [`RandomId::fill_bytes`]（raw
+    /// 面具名）**）：一次 OS CSPRNG 调用填满 `dest`，字节原样直通，**不设
+    /// ver/var 位面**（产出不是合法 v4 id，禁按 id 消费）。`dest` 两态落
+    /// 地：`Ok` 全填；`Err` 按 getrandom 契约视为已消费，禁读。
     pub fn fill(dest: &mut [u8]) -> Result<(), RngError> {
+        Self::fill_bytes(dest)
+    }
+
+    /// raw entropy 面：一次 OS CSPRNG 调用填满 `dest`，字节原样直通（不设
+    /// ver/var 位面——这不是 id 面，按字节流消费）。`dest` 两态落地：`Ok`
+    /// 全填；`Err` 按 getrandom 契约视为已消费，禁读。
+    pub fn fill_bytes(dest: &mut [u8]) -> Result<(), RngError> {
         Ok(getrandom::fill(dest)?)
+    }
+
+    /// 批量 v4 id 面：一次 OS CSPRNG 调用填满 `dest`（N 枚 id = 一次
+    /// `16·N` 字节 fill invocation，禁 N 次单枚调用、禁预生成池），逐
+    /// 16B 块装配 ver=0100/var=10 位面（其余 122 位 = OS entropy 原样，
+    /// 无时间/PID 等可推明文面）。`dest.len()` 必须是 16 的倍数（id 只能
+    /// 整枚装配）：违反 = fail-closed panic，先于任何 entropy 请求（`Err`
+    /// 通道保留给 OS CSPRNG 失败）。`dest` 两态落地：`Ok` = 全部块为合法
+    /// v4 id 连续排布；`Err` 按 getrandom 契约视为已消费（部分写入可能
+    /// 残留），禁读任何块。
+    pub fn fill_ids(dest: &mut [u8]) -> Result<(), RngError> {
+        fill_ids_with(dest, getrandom::fill)
     }
 
     /// 数值面（持久化编码/位面诊断用；位布局见类型文档）。
@@ -644,11 +678,84 @@ impl std::str::FromStr for RandomId {
     }
 }
 
-/// RFC 9562 §4.2 位面装配：ver=0100/var=10 常量集中在此（禁散落，同 v7
-/// `assemble` 先例）；其余 122 位 = OS CSPRNG 原样，无任何结构化明文。
+/// RFC 9562 §4.2 位面装配：ver=0100/var=10 常量集中在 [`apply_v4_planes`]
+///（禁散落，同 v7 `assemble` 先例）；其余 122 位 = OS CSPRNG 原样，无任何
+/// 结构化明文。
 #[cfg(feature = "random")]
 fn assemble_v4(mut bytes: [u8; 16]) -> u128 {
+    apply_v4_planes(&mut bytes);
+    u128::from_be_bytes(bytes)
+}
+
+/// ver/var 位面写入（RFC 9562 §4.2：byte6 高 nibble=0100、byte8 高两位=
+/// 10）：常量唯一落点，单枚装配（[`assemble_v4`]）与批量装配
+///（[`fill_ids_with`]）共用，禁散落。
+#[cfg(feature = "random")]
+fn apply_v4_planes(bytes: &mut [u8; 16]) {
     bytes[6] = (bytes[6] & 0x0F) | 0x40;
     bytes[8] = (bytes[8] & 0x3F) | 0x80;
-    u128::from_be_bytes(bytes)
+}
+
+/// 批量 id 装配核心（[`RandomId::fill_ids`] 直通面 + 单测 stub 注入面共
+/// 用）：恰一次 `16·N` 字节 entropy 请求，逐块装位面。熵源形状 =
+/// `getrandom::fill` 同款签名——红线：禁第二熵源（见 [`RandomId`]）。
+#[cfg(feature = "random")]
+fn fill_ids_with<F>(dest: &mut [u8], mut fill_entropy: F) -> Result<(), RngError>
+where
+    F: FnMut(&mut [u8]) -> Result<(), getrandom::Error>,
+{
+    assert!(
+        dest.len().is_multiple_of(16),
+        "RandomId::fill_ids 按整枚 v4 id（16B）装配：len={} 不是 16 的倍数，fail-closed",
+        dest.len()
+    );
+    fill_entropy(dest)?;
+    for block in dest.chunks_exact_mut(16) {
+        apply_v4_planes(block.try_into().expect("chunks_exact_mut 保证 16B 块"));
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "random"))]
+mod random_tests {
+    use super::*;
+
+    /// gh-299 验收：N 枚 id = 恰一次 `16·N` 字节 entropy invocation + 逐块
+    /// 位面装配（计数 stub 源给确定性证据；真实 CSPRNG 面见 `tests/id.rs`
+    /// `v4_random` 段）。
+    #[test]
+    fn fill_ids_consumes_one_16n_invocation_with_planes() {
+        let mut requested = Vec::new();
+        let mut stub = |dest: &mut [u8]| {
+            requested.push(dest.len());
+            dest.fill(0xAA);
+            Ok::<(), getrandom::Error>(())
+        };
+        let mut buf = vec![0u8; 3 * 16];
+        fill_ids_with(&mut buf, &mut stub).expect("stub 熵源可用");
+        assert_eq!(
+            requested,
+            vec![3 * 16],
+            "N 枚 id = 恰一次 16·N 字节请求（禁逐枚 N 次调用）"
+        );
+        // 位面装配确定性证明：stub 常量 0xAA → byte6=0x4A（ver=0100）；
+        // byte8=0xAA 恒等（0xAA 高两位恰为 var=10）。
+        for block in buf.chunks_exact(16) {
+            assert_eq!(block[6], 0x4A, "ver=0100 覆写 byte6 高 nibble");
+            assert_eq!(block[8], 0xAA, "var=10 覆写 byte8 高两位（0xAA 恒等）");
+        }
+
+        // len 非 16 倍数 = 先于 entropy 请求 fail-closed（stub 计数不得变化）。
+        let mut short = [0u8; 8];
+        let mut calls = 0usize;
+        let mut probe = |_: &mut [u8]| {
+            calls += 1;
+            Ok::<(), getrandom::Error>(())
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fill_ids_with(&mut short, &mut probe)
+        }));
+        assert!(result.is_err(), "len 非 16 倍数必须 panic");
+        assert_eq!(calls, 0, "长度检查先于任何 entropy 请求");
+    }
 }

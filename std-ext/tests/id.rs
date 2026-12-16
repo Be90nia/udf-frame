@@ -326,6 +326,65 @@ fn process_registry_population_is_readable_and_grows() {
     assert_eq!(b.fingerprint(), 0x10_0023);
 }
 
+// ---- 有效 namespace alias（gh-299：仅高 2 位互异指纹 = 同一低 62 位 namespace）----
+
+/// 仅高 2 位互异的两个指纹在全部输出位上同 namespace（rand_b 掩码 MASK62、
+/// 基址位段 ⊂ 低 62 位）：注册表必须按有效 namespace 归一准入——共享同一
+/// 权威，合并序列严格递增零重复（修复前：两份 GenState 在同时间线产出逐
+/// 位相同序列，且 population 双计）。
+#[test]
+fn alias_fingerprints_share_authority_by_valid_namespace() {
+    let clock = Arc::new(MockClock::new());
+    clock.advance(Duration::from_millis(1));
+    let fp = 0x10_0026u64;
+    let alias = fp ^ (3 << 62); // 仅高 2 位（bit62/bit63）互异
+    assert_eq!(
+        fp & ((1 << 62) - 1),
+        alias & ((1 << 62) - 1),
+        "前置：两指纹的有效 namespace（低 62 位）相同"
+    );
+    let reg = IdRegistry::new();
+    let a = reg.open(fp, clock.clone()).expect("首指纹准入");
+    let b = reg
+        .open(alias, clock.clone())
+        .expect("alias 命中同一有效 namespace");
+    assert_eq!(
+        reg.len(),
+        1,
+        "population 按有效 namespace 计数：alias 不双计"
+    );
+    let mut ids = Vec::new();
+    for i in 0..30 {
+        ids.push(if i % 2 == 0 { a.gen() } else { b.gen() });
+    }
+    for w in ids.windows(2) {
+        assert!(
+            w[1] > w[0],
+            "alias 共享权威：合并序列严格递增（修复前两份状态逐位同序列）"
+        );
+    }
+    assert_eq!(rand_b(ids[0]), fp, "rand_b 面 = 有效 namespace（低 62 位）");
+}
+
+/// 有界注册表的 limit 按有效 namespace 计数：alias 复用同一名额。
+#[test]
+fn bounded_registry_limit_counts_valid_namespaces() {
+    let clock = Arc::new(MockClock::new());
+    clock.advance(Duration::from_millis(1));
+    let reg = IdRegistry::bounded(1);
+    let _a = reg.open(0x10_0027, clock.clone()).expect("首指纹准入");
+    let _b = reg
+        .open(0x10_0027 ^ (3 << 62), clock.clone())
+        .expect("alias 复用同一 namespace 名额（不触发 RegistryFull）");
+    assert_eq!(reg.len(), 1, "alias 不双计");
+    let err = reg.open(0x10_0028, clock).unwrap_err();
+    assert_eq!(
+        err,
+        RegistryFull { limit: 1 },
+        "第三个互异 namespace 才受 limit 约束"
+    );
+}
+
 // ---- 标准连字形式（RFC 9562 §5.1 大端）----
 
 #[test]
@@ -423,6 +482,7 @@ fn burst_uniqueness_under_threads() {
 #[cfg(feature = "random")]
 mod v4_random {
     use std::collections::HashSet;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use std_ext::id::{IdParseError, RandomId, RngError};
 
@@ -528,6 +588,44 @@ mod v4_random {
         // 空 buffer 平凡成功（getrandom 契约边界）。
         let mut empty: [u8; 0] = [];
         RandomId::fill(&mut empty).expect("空 buffer 平凡 Ok");
+    }
+    // ---- 批量 v4 id 面（gh-299：fill 只填 raw 不装位面 → fill_ids/fill_bytes 拆分）----
+
+    #[test]
+    fn fill_ids_sets_v4_planes_on_every_block() {
+        // 批量 id 合规路径：fill_ids 一次取齐 N 枚 v4 id，逐 16B 块设置
+        // ver=0100/var=10（其余 122 位 = OS entropy 原样；唯一性体量反证
+        // 同 batch_fill_single_syscall_path）。
+        const BLOCKS: usize = 3;
+        let mut buf = vec![0u8; BLOCKS * 16];
+        RandomId::fill_ids(&mut buf).expect("os entropy available");
+        for (i, block) in buf.chunks_exact(16).enumerate() {
+            let id = RandomId::from_u128(u128::from_be_bytes(block.try_into().expect("16B 块")));
+            assert_eq!(ver(id), 0b0100, "块 {i} ver=0100");
+            assert_eq!(var(id), 0b10, "块 {i} var=10xx");
+        }
+    }
+
+    #[test]
+    fn fill_ids_rejects_len_not_multiple_of_16() {
+        // id 只能整枚装配：len 非 16 倍数 = fail-closed panic（先于任何
+        // entropy 请求；Err 通道保留给 OS CSPRNG 失败，见类型红线）。
+        let err = catch_unwind(AssertUnwindSafe(|| {
+            let mut buf = [0u8; 8];
+            let _ = RandomId::fill_ids(&mut buf);
+        }))
+        .expect_err("len 非 16 倍数必须 fail-closed panic");
+        let msg = crate::panic_msg(err);
+        assert!(msg.contains("16"), "带因 panic：{msg}");
+    }
+
+    #[test]
+    fn fill_bytes_keeps_raw_entropy_semantics_no_id_planes() {
+        // raw 面（旧 fill 兼容名 fill_bytes）：直通 OS entropy，不装 ver/var
+        // 位面——与 fill_ids 的 id 面拆分（gh-299）；覆写性断言同 batch 测。
+        let mut buf = vec![0x55u8; 64];
+        RandomId::fill_bytes(&mut buf).expect("os entropy available");
+        assert!(buf.iter().any(|&b| b != 0x55), "buffer 必须被覆写");
     }
 
     // ---- 类型化字符串面（Display / FromStr 与 Id 同款）----
