@@ -32,7 +32,7 @@
 | G24 | [G24.md](G24.md) | REFINE | 保留五件窄迭代器适配器和 itertools 语义子集；补 ProcessResults Err 终态 size_hint 精确归零、修正 MinMax 比较数文档、增加 size_hint property/alloc 和防折叠 benchmark；登记并发/观测 N/A；专项票 [#300](https://github.com/Be90nia/udf-frame/issues/300) |
 | G25 | [G25.md](G25.md) | REFINE | 保留 serde_json Strict/Tolerant 双模、JSONC 词法剥离与 64MiB cap；修正 decode_slice 超限检查顺序，补 Reader+Tolerant 峰值内存、Value duplicate/order/number feature 语义、位置列单位和 CR 行尾矩阵；专项票 [#301](https://github.com/Be90nia/udf-frame/issues/301) |
 | G26 | [G26.md](G26.md) | REFINE | 保留 lexical/canonicalize 分层、F21 保守归一和 Windows VerbatimDisk 四闸；收敛 HOME strict XDG 策略、UNC verbatim 保留、case-sensitive directory containment 假设、XDG 权限责任与路径规模基准；专项票 [#302](https://github.com/Be90nia/udf-frame/issues/302) |
-| G27–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
+| G27 | [G27.md](G27.md) | REFINE | 保留 TokenBucket 锁内结算/锁外睡眠与 try/block 双面；补 f64 refill 跨步误差、收紧并发守恒容差、有限 waiter 调度证明、waiter 资源责任和正式 benchmark；同步 D-251-5 已修复证据；专项票 [#303](https://github.com/Be90nia/udf-frame/issues/303) |
 
 ## 评审纪律
 
@@ -149,4 +149,10 @@
 - 已完成 [G26 路径工具审计](G26.md)，裁决 **REFINE**；保留 lexical/canonicalize 显式分层、F21 保守 `..` 处理和 Windows VerbatimDisk 四道安全剥除闸。
 - 需明确绝对 XDG 值仍依赖 HOME 的 strict policy、UNC/Device verbatim 保留、Windows per-directory case-sensitive 下 ensure_inside 的假设，以及 XDG runtime resolver 不验证权限/所有权；补 Windows 边界和路径规模基准。专项票 [#302](https://github.com/Be90nia/udf-frame/issues/302)。
 - 当前 scorecard G26 achieved 仍为 Corr 8 / Conc 8 / Perf 4 / Res 8 / API 8 / Obs 6 / Test 8 / Doc 7；本 DAR 不改分。
+- 未修改产品代码、未运行测试/benchmark/mutation/CI。
+
+### Wave 2 / 第二十七个 DAR：G27
+- 已完成 [G27 TokenBucket 限流审计](G27.md)，裁决 **REFINE**；保留锁内结算、锁外睡眠、try/block 双面和非 FIFO 契约。
+- D-251-5 已 confirmed-fixed（并发守恒/回拨测试与非 FIFO 文档已补）；剩余重点是 f64 refill 跨步误差、100ms 守恒容差过宽、有限 waiter liveness 论证和调用方 waiter 资源边界。专项票 [#303](https://github.com/Be90nia/udf-frame/issues/303)。
+- scorecard 原始 achieved 为 Corr 7 / Conc 6 / Perf 4 / Res 6 / API 7 / Obs 6 / Test 7 / Doc 7；seven-dim-gap-index 终审复评已记录 Corr 8 / Conc 7 / Res 6 / API 7 / Obs 6 / Test 8 / Doc 8。本 DAR 不改分。
 - 未修改产品代码、未运行测试/benchmark/mutation/CI。
