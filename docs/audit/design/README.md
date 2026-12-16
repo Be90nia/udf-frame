@@ -47,6 +47,7 @@
 | G39 | [G39.md](G39.md) | REFINE | 保留 Rust/TS 双入口、odd/even seqlock、unknown→resync 与 RawValue 旁路；优先封堵 TS snapshot 接受 SAB view 的撕裂风险，并补 backing conformance、错误映射、资源预算和 reader benchmark；专项票 [#315](https://github.com/Be90nia/udf-frame/issues/315) |
 | G40 | [G40.md](G40.md) | REFINE | **G40 日志落盘面裁决：REFINE。** 保留 FileSink 主/恢复/停止三级故障状态、事件上限、软失败与 opt-in retention；诊断日志只 flush 到 OS，不承诺 sync_all。；专项票 [#undefined](https://github.com/Be90nia/udf-frame/issues/316) |
 | G41 | [G41.md](G41.md) | REFINE | **G41 日志门面绑定裁决：REFINE。** 保留三槽通道注册、原子级别过滤、sink 回调锁外执行、Arc 脱敏快照与静默路径零分配。；专项票 [#317](https://github.com/Be90nia/udf-frame/issues/317) |
+| G42 | [G42.md](G42.md) | REFINE | **G42 Tracing 桥裁决：REFINE。** 保留核心零 tracing 依赖、infra feature gate、九种事件映射、稳定 target/kind/seq 与 AuditTicket 生命周期。；专项票 [#318](https://github.com/Be90nia/udf-frame/issues/318) |
 | G32–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
 
 ## 评审纪律
