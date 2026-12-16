@@ -25,7 +25,7 @@
 | G17 | [G17.md](G17.md) | PASS WITH EVIDENCE GAP | 保留线性 `saturating_mul + min` 纯算术；补 Duration 端点/性质矩阵、默认依赖隔离和可对账 benchmark，不把 G28 retry/jitter 混入；专项票 [#293](https://github.com/Be90nia/udf-frame/issues/293) |
 | G18 | [G18.md](G18.md) | REFINE | 保留 #251 预哈希/arena/退休批与 #271 已裁决的 Eq/V::clone 锁内取舍；补 Debug 锁边界、FNV HashDoS 威胁模型、主动碰撞及容量竞争证据；专项票 [#294](https://github.com/Be90nia/udf-frame/issues/294) |
 | G19 | [G19.md](G19.md) | REFINE | 保留纯整数时长格式化与 strict/weak RFC3339；修正 format_duration 分配声明，明确 SystemTime 平台表示域、-00:00 信息损失和 precision 边界，补吞吐基准；专项票 [#295](https://github.com/Be90nia/udf-frame/issues/295) |
-| G26–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
+| G27–G54 | 待审计 | — | 不得用相邻组或总蓝图代替独立审计 |
 
 ## 评审纪律
 
@@ -136,4 +136,10 @@
 - 已完成 [G25 JSON 双模解码审计](G25.md)，裁决 **REFINE**；保留 serde_json 解析底座、Strict/Tolerant 双模、JSONC 词法剥离和 64MiB byte cap。
 - 发现 `decode_slice` 先扫描 UTF-8 再检查超限；Reader+Tolerant 同时持有输入/剥离缓冲与 owned Value，现有分配测试未覆盖 Reader 全路径；还需固定 duplicate/order/number feature 语义和位置坐标单位。专项票 [#301](https://github.com/Be90nia/udf-frame/issues/301)。
 - 当前 scorecard G25 achieved 仍为 Corr 8 / Conc 8 / Perf 4 / Res 8 / API 8 / Obs 6 / Test 7 / Doc 7；本 DAR 不改分。该组没有 borrowed API，scorecard 中借用生命周期表述应改为 Value 语义缺口。
+- 未修改产品代码、未运行测试/benchmark/mutation/CI。
+
+### Wave 1 / 第二十六个 DAR：G26
+- 已完成 [G26 路径工具审计](G26.md)，裁决 **REFINE**；保留 lexical/canonicalize 显式分层、F21 保守 `..` 处理和 Windows VerbatimDisk 四道安全剥除闸。
+- 需明确绝对 XDG 值仍依赖 HOME 的 strict policy、UNC/Device verbatim 保留、Windows per-directory case-sensitive 下 ensure_inside 的假设，以及 XDG runtime resolver 不验证权限/所有权；补 Windows 边界和路径规模基准。专项票 [#302](https://github.com/Be90nia/udf-frame/issues/302)。
+- 当前 scorecard G26 achieved 仍为 Corr 8 / Conc 8 / Perf 4 / Res 8 / API 8 / Obs 6 / Test 8 / Doc 7；本 DAR 不改分。
 - 未修改产品代码、未运行测试/benchmark/mutation/CI。
