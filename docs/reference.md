@@ -56,7 +56,7 @@
 | memgov | `memgov`（pool 连带） | 计数分配器/有界注册表/泄漏断言 + `MemoryPool` 特化 + `ByteBudget`（仅 idle 常驻字节）+ 资源上限四问 | [`memgov`](#memgov--内存治理) |
 | text | 常驻 | UTF-8 解码/字符截断/case 转换/编辑距离 | [`text`](#text--文本处理) |
 | backoff | 常驻 | 确定性线性退避计算 | [`backoff`](#backoff--确定性退避) |
-| retry | 常驻 | 同步重试编排（政策显式/预算闸/耗尽回灌） | [`retry`](#retry--同步重试编排) |
+| retry | 常驻 | 同步重试编排（政策显式/预算闸/耗尽回灌） | [`retry`](#retry--同步--异步重试编排) |
 | paths | 常驻 | 路径归一/相对化/containment + 家目录/XDG 基目录 | [`paths`](#paths--路径归一与基目录) |
 | clock | 常驻 | 时长格式化 + RFC 3339 双向（时间源契约在 `skeleton::clock`） | [`clock`](#clock--时间源) |
 | scheduler | 常驻 | 同步任务调度器（after/every，tick 确定性内核） | [`scheduler`](#scheduler--同步调度器) |
@@ -250,7 +250,7 @@ pub enum AdmissionOutcome {
 | 失败可见 | 投递口 panic = 捕获 + 摘除 + 计数 | 解释器 panic 上浮 + 计数；托管任务失败进 `TaskError` / `ShutdownReport` |
 | 关闭语义 | 闭门后登记照常、永不触发（计数显形） | 闭门后 spawn = `Err(ScopeClosed)`；回灌返回 `false`（计数显形） |
 
-行为面：`tests/effect_two_tier.rs`（两档各自时序 + 失败面 + 终态一致，5 条）。**无统一入口**（本单评估结论）：两档不是两个 API，而是同一个 `EffectRuntime` 契约的两种实现形态；造统一入口会逼核心替解释器选执行器，违反蓝图 §6「Do not add a new executor abstraction that silently moves arbitrary work between sync and async contexts」。
+行为面：`tests/effect_two_tier.rs`（两档各自时序 + 失败面 + 终态一致，5 条）。**无统一入口**（评估结论）：两档不是两个 API，而是同一个 `EffectRuntime` 契约的两种实现形态；造统一入口会逼核心替解释器选执行器，违反蓝图 §6「Do not add a new executor abstraction that silently moves arbitrary work between sync and async contexts」。
 
 ### audit — 审计事件值面
 
@@ -470,8 +470,12 @@ pub trait Notify<S> {
 - 投递口 panic：框架捕获 + 摘除 + 留痕（fail-closed，对齐订阅回调 panic 先例）。
 - 两档并存：既有 `subscribe`/`subscribe_local` 同步语义一字不改（既有通知/审计/回灌测试零改动实证）。
 - 闭门/注销语义显式（A6），计数面可对账。
+- **版本 = 单调变化水位，不是事件 ID**：仅作合并/跳拍检测的提示序号；**不是**持久化游标、**不是** Acquire/Release 内存屏障、**不**与任何 `snapshot()` 原子绑定。并发 dispatch 的版本跟随实际落位拍（排空租约串行化），**不承诺**调用线程发起序。消费侧序：先登记 → 取首帧 snapshot → 后续信号到达再重拉现态（不可仅凭版本值反推快照内容）。
+- **退订非等待式（非 quiescent cancellation）**：票据 Drop 阻止**新**投递开始，**不等待**已通过投递闸的 in-flight `publish` 完成；sink 捕获资源若被在途调用持有，生命周期归宿主。需要 quiescence ⇒ 宿主另建 join/ack 协议，不改 `Subscription` 通用语义（排空线程内自注销不自等死锁的既定形态不变）。
+- **资源边界（参考实现 O(订阅者数)）**：Weak 注册表 + 票据强引用 + 单一复用收集缓冲；缓冲容量随**历史订阅峰值**保留至 `StoreInner` Drop，不随当前订阅数自动 shrink（禁为 shrink 每拍重分配）。每轮投递末尾 `clear` 释放已退订/panic sink 的捕获图——最后一个强引用的析构**在注册表锁外**（析构内重入登记合法）。宿主 `publish` 的 O(1)/non-blocking 是**宿主义务**，框架不可强制；宿主自建队列的容量/溢出/关闭/公平归宿主，框架不增设队列/背压 API。
+- **显式 N/A**：多 waiter、唤醒公平性、背压队列、断线重放、跨进程持久化均**非** Notify 保证（一个 sink 可在宿主内 fan-out）。逐事件可靠投递必须使用独立持久化事件流，不得误用 Notify 水位。
 
-行为面：`tests/async_notify.rs`（§5.3 六项断言 + 投递序断言）。
+行为面：`tests/async_notify.rs`（§5.3 六项断言 + 投递序断言）+ `tests/notify_inflight_interleave.rs`（in-flight 退订、析构锁外重入、双重摘除闸恰一次、Store Drop 释放、N=0/1/8/64/256 梯度与 churn 结构闸、跨口登记序）。
 
 ## pool — PoolBase + ThreadPool + ObjectPool
 
@@ -1013,7 +1017,7 @@ assert_eq!(std_ext::text::edit_distance("kitten", "sitting"), 3);
 pub fn backoff_delay(attempt: u32, base: Duration, max: Duration) -> Duration;
 ```
 
-第 `attempt` 次重试前的确定性退避延迟：`attempt` 从 1 起（0 视为未重试返回 `Duration::ZERO`）；线性 `base.saturating_mul(attempt)` 饱和乘法防溢出；结果截到 `max`。**禁 jitter**（确定性回放要求）。零时钟零随机——sleep 归调用方（fx 侧 `tokio::time` / sync 侧 `std::thread::sleep`）；重试循环在 [`retry`](#retry--同步重试编排)。log-embed 埋点 target `skeleton::backoff`（debug 级，纯函数域唯一埋点=派单契约显式点，勿在其上加事件）。
+第 `attempt` 次重试前的确定性退避延迟：`attempt` 从 1 起（0 视为未重试返回 `Duration::ZERO`）；线性 `base.saturating_mul(attempt)` 饱和乘法防溢出；结果截到 `max`。**禁 jitter**（确定性回放要求）。零时钟零随机——sleep 归调用方（fx 侧 `tokio::time` / sync 侧 `std::thread::sleep`）；重试循环在 [`retry`](#retry--同步--异步重试编排)。log-embed 埋点 target `skeleton::backoff`（debug 级，纯函数域唯一埋点=派单契约显式点，勿在其上加事件）。
 
 ```rust
 use std_ext::backoff::backoff_delay;
@@ -1024,7 +1028,7 @@ assert_eq!(backoff_delay(1, base, Duration::from_secs(10)), base);
 assert_eq!(backoff_delay(3, base, Duration::from_millis(250)), Duration::from_millis(250));
 ```
 
-实测锚：纯算术常数级 ~3ns/次（`saturating_mul`+`min`，零分配零时钟；2026-10-16 批 D）。
+实测锚：纯算术常数级 ~3ns/次（`saturating_mul`+`min`，零分配零时钟；2026-10-16 批 D）。可复现基准（#293，DAR G17-D5，2026-12-17）：`cargo run -p udf-std-ext --release --example backoff_bench -- --bench`，30 臂 = attempt 1/2/4/16/u32::MAX × base 1µs/100ms × cap 未截平/恰好命中/Duration::MAX；双 black_box；实测 5–12 ns/op（criterion 0.5.1，x86_64-pc-windows-msvc，rustc 1.96.0）。性质矩阵见 `std-ext/tests/backoff_property.rs`（8 测，含 2000 组固定种子 LCG 对拍）。
 
 ---
 
@@ -1788,6 +1792,8 @@ assert_eq!(s.len(), 36, "8-4-4-4-12 标准连字形");
 assert_eq!(s.parse::<std_ext::id::Id>().unwrap(), a, "FromStr roundtrip");
 ```
 
+`RandomId`（`random` 门，凭据级随机源）的 `fill` 为兼容别名（`#[deprecated(since = "0.1.0")]`，#299 拆分）：raw 面用 `fill_bytes`、v4 id 面用 `fill_ids`；旧名仅为既有调用保留，不再扩展。
+
 ### 实测锚（2026-10-17，采集器 `examples/id_multidim.rs`，源码 doc 口径）
 
 `gen()` 恒零分配（`Id` 值面 Copy 无堆）；非竞争 gen：SystemClock 端到端 ~37ns（净算术+权威锁 ~21ns 差值口径）；批量梯度 ~34ns/id 持平；`to_string()`（Display 字符串面）~590ns（展示面非热路径）；p50/p99 ~100ns。
@@ -1944,16 +1950,22 @@ assert_eq!(v["a"], 1);
 ### 契约面（`skeleton::config`，零 feature、纯 std）
 
 ```rust
-pub enum EnvError { Missing, NotUnicode(std::ffi::OsString) }  // 非原始字节随错误保真（≠ Missing）
+pub enum EnvError { Missing, NotUnicode(std::ffi::OsString) }  // 原始字节随错误保真（≠ Missing）
 
 pub trait EnvSource: Send + Sync {
     fn get(&self, key: &str) -> Result<String, EnvError>;
     // Ok ⟺ 键存在且值为合法 Unicode；NotUnicode ≠ Missing（键在值非 Unicode 显式报）；
-    // 大小写语义实现自理，契约层不归一
+    // 大小写语义实现自理，契约层不归一；
+    // 逐键读取（G09-D2/D3，#285）：一次 load 的多次 get **无跨键原子快照承诺**——
+    // load 期间环境被改，装配出「旧键值 + 新键值」是逐键契约的合法行为，不是 framework bug；
+    // Send + Sync 只承诺实现可跨线程共享，不承诺环境读取事务性；
+    // 需要一致快照的宿主：装载前冻结环境，或注入不可变快照实现（MockEnv 形）
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-pub struct StdEnv;   // std::env::var_os 两步判定：缺失=Missing，值非 Unicode=NotUnicode（禁 lossy）
+pub struct StdEnv;   // std::env::var_os 两步判定：缺失=Missing，值非 Unicode=NotUnicode（禁 lossy）；
+                     // 每次 get 现读、无快照缓存——多键 load 的跨键一致性归宿主，
+                     // 装载期间不得并发改进程环境（平台对环境修改另有安全限制）
 
 #[derive(Debug, Clone, Default)]
 pub struct MockEnv;  // 测试替身：字节精确查找（恒区分大小写）；唯 Missing 一态可达
@@ -1978,9 +1990,17 @@ pub enum ConfigError {
     File { path: std::path::PathBuf, source: std::io::Error },
     Serialize { source: Box<dyn std::error::Error + Send + Sync + 'static> },
 }
+// EnvError/ConfigError 的 Debug 手写脱敏（G09-D1，#285）：NotUnicode 只输出
+// 键名/类别/长度（`<redacted: N bytes>`），原始值不进 Debug/Display/source 默认面；
+// 保真 ≠ 默认可打印——显式模式匹配仍可无损取回原始 OsString（变体名称/字段类型不变）。
 ```
 
-`ConfigPort` 是规范接口（零实现纪律）：契约面零真实解析、零格式词汇；`dyn EnvSource` 对象安全编译期钉死。与 config-rs/figment 的分工：它们做第 1 层「文件 → 结构体」，本契约规范第 2、3 层。
+`ConfigPort` 是规范接口（零实现纪律）：契约面零真实解析、零格式词汇；`dyn EnvSource` 对象安全编译期钉死（含外部 crate 自定义 `EnvSource` + `ConfigPort` 的 doctest compile fixture：对象安全、`Send + Sync`、错误匹配兼容）。与 config-rs/figment 的分工：它们做第 1 层「文件 → 结构体」，本契约规范第 2、3 层。
+
+**坑面 armor（#285，2 条，`skeleton/src/config.rs` doc + `skeleton/tests/config_env_sensitive.rs` + doctest 钉死）**：
+
+1. **错误打印面脱敏**：`EnvError::NotUnicode`/`ConfigError::NotUnicode` 构造含秘密标记的 OsString，断言 `format!("{err:?}")`、Display 与 source 链均不含标记（`env_error_not_unicode_never_prints_raw_value` / `config_error_not_unicode_never_prints_raw_value`）；Unix 非 UTF-8 字节与 Windows 未配对 WTF-16 代理各按平台构造，不可构造项按平台 N/A 不伪造。
+2. **逐键读取一致性**：generation 可切换的 `EnvSource` 测试替身证明两次 get 可观察到环境变化、`ConfigPort` 不自动提供快照（`config_port_load_is_per_key_reads_without_snapshot_guarantee`）——逐键语义是契约，不是缺陷。
 
 ### ConfigFile — 分层装配 + 原子保存（`config-json`）
 
@@ -2162,14 +2182,24 @@ pub fn post_process<C: 'static>(cfg: &mut C) -> Result<(), LintError>;
 ### 契约面
 
 ```rust
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 #[non_exhaustive]                       // 跨 crate match 必带通配臂（Effect/Restore 同款纪律，compile_fail doctest 钉死）
 pub enum FieldValue {
     Int(i64), Float(f64), Bool(bool), Str(String),
     Duration(std::time::Duration), Count(u64),   // Int=有符号测量值 / Count=无符号单调计数，语义不混用（相等性也按变体区分）
+    SensitiveStr(String),               // 显式敏感文本（凭据/token/连接串，G10-D1，#286）
 }
+// Debug 手写（#286）：`SensitiveStr` 固定输出 `SensitiveStr(<redacted>)` 永不输出内容；
+// 其余变体与派生同形；FieldBag 的派生 Debug 经 FieldValue 继承脱敏。
+// Str 是「调用方承诺非敏感」的普通文本（Debug 照常打印，行为不变）——框架无法识别
+// 误放入 Str 的秘密；导出方经显式 match 取回 SensitiveStr 原值并执行自己的权限/脱敏策略。
+// 无 Display：值面不经格式化面外泄，导出映射归消费方显式 match。
 // 只派生 PartialEq 不派生 Eq/Hash：Float(f64) 的 NaN≠NaN ⇒ 全值相等性不成立，
-// FieldValue 不可作 map 键/集元素（需要键时用字段名 &'static str）。
+// FieldValue 不可作 map 键/集元素（需要键时用字段名 &'static str）；NaN 非自反是
+// 当前选择，禁用作快照身份或缓存键。
+// Float 非有限值（NaN/±∞/±0）合法存在：insert 不拒绝/归零/字符串化（位级保留）；
+// JSON 等不支持非有限数的目标的转换责任归导出方——每 exporter 自选并测试策略
+// （拒绝/丢弃/字符串化/映射 null），serde 的偶然行为不是统一契约（G10-D3）。
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FieldBag { /* Arc<Vec<(&'static str, FieldValue)>>：Arc + COW */ }
@@ -2185,11 +2215,11 @@ impl FieldBag {
 }
 ```
 
-**坑面 armor（7 条，`src/fields.rs` doc + `tests/fields.rs`/`tests/fields_alloc.rs` 双处钉死）**：①`Vec`+set 语义保**插入序**（HashMap 形会丢序）②同名覆盖策略显式：last-wins、原地覆盖、bag 恒无重名 ③浮点只 `PartialEq`（含 NaN 的两 bag 比较恒 false）④`Arc` COW：clone=一次原子自增 O(1)，改写独占时原地、共享时改写者付一次性 O(n) 整表克隆、共享副本不受影响 ⑤字段名 `&'static str`（可观测字段名是编译期常量，tracing 字段先例；String 名逼出每字段一次分配）⑥O(n) 线性 get/insert——观测袋是个位数量级小集合，线性换零哈希表分配（升级路径=排序索引，有大规模袋证据再上）⑦`#[non_exhaustive]` 词表。
+**坑面 armor（10 条，`src/fields.rs` doc + `tests/fields.rs`/`tests/fields_alloc.rs`/`tests/fields_sensitive.rs`/`tests/fields_cow_alloc.rs`/`tests/fields_property.rs` 钉死）**：①`Vec`+set 语义保**插入序**（HashMap 形会丢序）②同名覆盖策略显式：last-wins、原地覆盖、bag 恒无重名 ③浮点只 `PartialEq`（含 NaN 的两 bag 比较恒 false）④`Arc` COW：clone=一次原子自增 O(1) 零复制（与字段数/payload 无关）；改写独占时原地（线性查找 + 值替换，零分配）、共享时改写者付**一次性 O(n + Σ payload 克隆字节)** 分离（新 Vec/Arc 分配 + 全部 String 载荷克隆，含未替换槽位）、共享副本不受影响；后续写不再重复分离但仍线性查找，追加可能触发 Vec 扩容；merge 逐项查找插入，最坏 O(m·n + m²) 比较量级且克隆被合并的字符串载荷——「个位数条目」不是硬上限（G10-D2）⑤字段名 `&'static str`（可观测字段名是编译期常量，tracing 字段先例；String 名逼出每字段一次分配）⑥O(n) 线性 get/insert——观测袋是个位数量级小集合，线性换零哈希表分配（升级路径=排序索引，有大规模袋证据再上）⑦`#[non_exhaustive]` 词表 ⑧Debug 脱敏：`SensitiveStr` 固定 redacted 标记、永不输出内容；`Str` 非敏感承诺归调用方（G10-D1）⑨Float 非有限值原样保留，非有限值 → JSON 等目标的转换归导出方显式负责并自测（G10-D3）⑩无内存预算：字段数/字符串字节无内部硬 cap，本件是值面不是内存预算器，不做隐式截断或丢弃；调用方限制不可信输入长度，导出方在序列化/排队前实施 event bytes、字段数、单值 bytes、批次 bytes 上限并显式报告截断/拒绝（G10-D4）。
 
 **收窄**：无导出/上报/落盘/采样/限流（消费方自映射到 tracing/OTLP/日志等格式）；**无 serde**（契约层零依赖纪律）；无字段名注册表；无日志级别/过滤语义；无并发写（`&mut` 独占；跨线程共享靠 clone 只读）。
 
-**实测**（单批，Windows 10 x64 / 16 核 / rustc 1.96.0；`cargo run --release -p udf-skeleton --example fields_multidim`；粗测供判级，跨批波动 10–30% 属常态）：new/clone/iter/覆盖稳态 **0.00 分配事件**（首插 2 事件如实）；clone 4 vs 256 字段**同量级（7.7–9.2ns，≤1.2x，O(1) 判级）**；iter 梯度 4/32/256 = 2.6/20.5/167.8ns（线性）；COW 首改一次性 O(n)（256 项单批 3.2–6.4µs）→稳态 ~11ns；跨线程 clone 交接 O(1)。
+**实测**（单批，Windows 10 x64 / 16 核 / rustc 1.96.0；`cargo run --release -p udf-skeleton --example fields_multidim`；粗测供判级，跨批波动 10–30% 属常态）：new/clone/iter/覆盖稳态 **0.00 分配事件**（首插 2 事件如实）；clone 4 vs 256 字段**同量级（7.7–9.2ns，≤1.2x，O(1) 判级）**；iter 梯度 4/32/256 = 2.6/20.5/167.8ns（线性）；COW 首改一次性分离 O(n + Σ payload 克隆字节)（256 项单批 3.2–6.4µs）→稳态 ~11ns；跨线程 clone 交接 O(1)。分配事件/字节双锚（含长 payload 下共享首写的字节放大）见 `tests/fields_cow_alloc.rs`；吞吐/p50/p95/p99 梯度与预注册配对（≥10 pairs + MDE + 停止规则）归性能 ledger 专项批次。
 
 ---
 
@@ -2853,6 +2883,8 @@ impl ViewBridge<S, A, M, I, J, R> {
 要点：桥 = 纯订阅者（票据归桥，Drop = 注销；store 所有权随桥）；**装配是检查型生命周期**：`mount`（声明捕获/编译/校验，fallible）→ `bind`（登记序 ID，未覆盖 typed 拒）→ `seal`（一次稳定 Store 快照投影 + 初始区域全量，初始 even 水位=2）→ 之后才允许 dispatch；封板前到达的通知只计数（`pre_seal_notifications`），不投影不发布；**版本 = 已提交的 even 发布序列**（封板 2、每条通知 +2；odd 只在发布进行中可见，永不外露为已提交版本；JSON `to_version`/`Snapshot.version`/区域头共用同一 even 水位）；`snapshot_doc` 只吃**已提交投影值 + 同一临界区的水位**，任何绑定缺已知良好值 ⇒ `SnapshotError::Incomplete`（禁把部分树当完整快照）；投影 panic = 计数 + resync + 有界修复重投影（耗尽 ⇒ `Raced`）；错误面 = `MountError` / `SealError` / `SnapshotError` / `BindError::UncoveredBinding`；未知标签跳过（读侧 `view::read` 实现一次，TS/Py/C 镜像复刻，禁整区失败）；正典验收环 `examples/view_bridge_demo.rs`，行为面 `tests/view_bridge_test.rs` 与 `tests/view_region_wire.rs`。
 
 **v1 线格式与区域发布（#171/#187/#222 §B）**：Header 32B 冻结——`0..4` magic `UVBR`、`4..6` protocol major、`6..8` flags、`8..16` **8 字节对齐的 publication sequence**（原子读写）、`16..20` region_id、`20..24` binding_count、`24..32` index_offset(=32)。写事务：`odd → payload → index/header（跳过 seq 字节）→ even`；读事务是**两个独立入口**——`read_snapshot(&[u8], decls)` 用于不可变快照，`read_lock_free(..)` 用于 SAB（前后 acquire-load 必须相等且 even；odd/变化先拒后有界重试，耗尽报 `RetryExhausted`）。`RegionBacking` 必须提供对齐原子 publish-sequence 能力（默认 `Unsupported`，装配期拒绝 SAB 模式，**禁字节拷贝降级**）；backing/encoder 的 panic 在桥边界 contain 成 typed 失败；事务中途失败 ⇒ 区域 unavailable，唯一恢复口 `reseed_region()`。不支持 major 在读任何 v1 偏移之前拒绝；结构损坏 typed `Err`，逐条目畸形计入跳过 + resync。常量与命名工件见 `docs/view-bridge-constants/`（`--check` 在 CI 断言与 manifest 一致）。
+
+**PayloadTag 命名空间与跨语言常量真源闸（#292，DAR G16-D1/D2）**：`view_constants_gen` 在清单解析期执行 PayloadTag 命名空间装配校验——采用方 kind 只允许 `0`（自描述）与 `0x0001..=0x7FFF`（采用方扩展）；`0x8000..=0xFFFF` 框架保留段仅 allowlist 内号可出现（`FRAMEWORK_RESERVED_TAGS`，与协议规范同步演进）。越权 kind 以 typed 消息拒绝（`kind 0xNNNN enters framework-reserved namespace …`）。自定义清单校验入口：`--manifest <path>`。分段边界五点（0/1/0x7fff/0x8000/0xffff）与 TLV(u8) 表值、TS/Python/C 生成物三方对表 golden 见 `std-ext/tests/view_tag_namespaces.rs`；`input_changed=false` ⇒ 投影恒等 oracle（含漏报字段判别力臂）见 `std-ext/tests/view_sentinel_property.rs`（采用方测试义务模板，DAR G16-D2）。
 
 **读侧扫描与值面（#247）**：重复 BindingId 检测是 `HashSet<u32>`——O(N) 期望（ID 域是无界 `u32`：位图需 512 MiB 上界且稀疏分布更差，排序对账是 O(N log N)，均不用；分配面与旧 `Vec` 形态同级，一次按 count 预留），重复仍是结构损坏（行为不变，`tests/view_region_scan.rs` 钉首/中/尾三处）。**大载荷二进制旁路**：`RegionReader::read_snapshot_raw(bytes, decls) -> RegionReadRaw<'_>` 与默认入口同一扫描（值面参数化的单一解析器，禁第二套），值面换成借用型 `RawValue`——`TAG_BYTES`/`TAG_UTF8` 零拷贝，大载荷免逐字节 `Value::Array` 物化（默认入口的 wire schema 保持逐字节数字数组不变，`RawValue::into_value()` 与默认值面逐字节等价）；**仅快照形态提供**（SAB 字节借用不可越过 `with_bytes` 调用存活），lock-free 入口恒走 owned 值面。**seqlock 内存序**（论证原文见 `view::read` 模块文档）：写事务 `release store(odd) → 段字节 → 索引+Header → release store(even)`，even 是唯一提交点，读侧 acquire 与之配对构成 synchronize-with，提交后全部字节可见；odd 窗口内的读一律拒收/重试（撕裂快照永不可接受）；序列禁 wrapping——代次耗尽 = 写侧 typed `RegionFailure::GenerationExhausted`，读者对任意 even 值（含 u64::MAX-1）照常解释。**跨语言 golden**：`docs/view-golden/`（`*.bin` 冻结字节 + `*.expected.json` 手工推导快照）是 Rust/TS 镜像共享夹具——Rust 差分在 `tests/view_region_scan.rs`（字节恒等 + 输出快照 + 旁路平价三钉），TS 差分在 `docs/view-region-reader.test.ts`（`node --test` 可执行）；Python/C 未 ship，按同一夹具复刻。
 
