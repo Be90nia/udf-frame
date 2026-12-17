@@ -5,7 +5,10 @@
 //!（SmoothWarmingUp）不做（YAGNI 最小面，契约拍板）。时间面复用
 //! [`crate::clock`] 单调面，阻塞等待复用 [`crate::retry`] 的 [`Sleeper`]
 //!（测量与睡眠同钟绑定：等待时长从注入钟测得、再交同一钟睡眠，测试
-//! 错配在类型层不可表达——retry 预算闸同款 armor）。
+//! 错配在类型层不可表达——retry 预算闸同款 armor）。`Sleeper::sleep`
+//! 的足额等待合同由 G28 单点定义（retry.rs `Sleeper` 文档），本件只消费、
+//! 不复制第二套语义；`SystemClock` 对 `Duration::MAX` 量级的平台表达力
+//! 不在本件承诺面内（G27-D6，同注）。
 //!
 //! 姿态（骨架哲学 fail-visible/显式/禁静默）：
 //!
@@ -29,10 +32,23 @@
 //!   实现的泄漏），本件不采纳；
 //! - **acquire(n>capacity) 立即拒绝**（fail-visible）：等待也无法满足，
 //!   静默无限等 = 活锁面；阻塞版与快路径同判 `Err(ExceedsCapacity)`；
-//! - **公平性文档化**：多 acquirer 竞争非严格 FIFO（无排队序），活性
-//!   保证——令牌持续供给下每个 waiter 每轮睡满自身缺口时长，缺口
-//!   单调收敛，有限 acquirer 集合内无永久饥饿；严格 FIFO 预约队列
-//!   （Guava 单线程票序的多线程化）YAGNI 不做。
+//! - **公平性与活性（G27-D3 裁决措辞）**：多 acquirer 竞争**非严格 FIFO**
+//!   （无排队序，先到不保证先得）。活性论证按「有限总需求」而非 deficit
+//!   单调——并发 waiter 同醒时先扣者会增大后醒者的缺口，deficit 非单调；
+//!   正确命题：`refill_rate > 0`、每个请求 `n ≤ capacity`、waiter 集合有限、
+//!   且无无限新请求持续抢占时，有限总 permit demand 终将被回填供给（每轮
+//!   真实 park ≥1ns，时间与回填随之推进；2/4/8 waiter、不同 permit、同
+//!   wake/抢占顺序的确定性调度由 tests 钉住）。持续新流量场景**不作
+//!   FIFO/starvation-free/时限承诺**——老 waiter 可被新请求持续抢占而
+//!   饥饿；需要公平性必须新增 FIFO ticket/queue 设计，不能靠现有公式
+//!   声称。严格 FIFO 预约队列（Guava 单线程票序的多线程化）YAGNI 不做；
+//! - **waiter 资源责任在调用方（G27-D4 裁决）**：本件内部无 waiter
+//!   queue/count cap/async backpressure（内部内存 O(1) ≠ 系统 waiter 数
+//!   有界）——每个阻塞 `acquire` 由调用方线程承载，宿主让无限请求线程
+//!   直接调用时线程栈/调度资源由宿主承担；上游闸门示例见 [`TokenBucket`]
+//!   文档，非阻塞入口是 [`TokenBucket::try_acquire`]。单个 `acquire` 可能
+//!   多轮 sleep/recheck（轮数不保证恒 1），只保证不持锁睡眠、不主动
+//!   busy-spin。
 //!
 //! 坑面 armor（每坑一测，见 `tests/ratelimit.rs`）：
 //!
@@ -40,10 +56,10 @@
 //! |---|---|---|---|
 //! | 首桶不满 / 首票免费语义混淆 | Guava SmoothRateLimiter 构造注释（storedPermits=0） | 满桶启动，文档化差异 | `initial_bucket_is_full_up_to_capacity` |
 //! | 时间回拨 | NTP 挂钟回拨 | 只消费单调面 `now_instant`（clock armor #19；MockClock 后退类型层不可表达） | 结构性排除 |
-//! | 回填精度积累 | IEEE754 f64 结转雪球 | 回填 = 从 `last` 起点乘法重算 `min(cap, t + e·rate)`，单步误差 ≤1ulp 不跨步积累；禁 `tokens +=` 增量漂移写法 | `fractional_refill_accumulates_exactly` |
+//! | 回填精度积累 | IEEE754 f64 结转雪球 | 回填是逐步 f64 累加（`tokens = min(cap, tokens + elapsed·rate)` 且推进 `last`）：单步相对误差 ≤~2ulp（时长换算/乘法/加法各一次舍入），跨步漂移有界不发散——满桶封顶处重置、增量低于半 ULP 时丢弃（只少发不多发）；但存在可量化的累积偏差，**非「零跨步误差」**（无证据声明已撤，G27-D1：补偿累加 Kahan/定点归预注册配对批次，当前采纳有界误差契约） | `fractional_refill_accumulates_exactly` + `refill_credit_error_bounded_against_true_refill_reference` |
 //! | 巨步回填溢出 | clock.rs armor：Instant+巨大 Duration 平台 panic | 回填走差值 `elapsed`，从不对时刻做加法；封顶 `min` 吸收任意大步 | `huge_advance_saturates_at_capacity` |
 //! | 睡眠持锁 | 并发常识（阻塞他人 try_acquire） | 缺口时长锁内算完即 drop guard，sleep 在锁外 | `blocked_acquire_does_not_hold_lock` |
-//! | 醒后忙转（wait 下溢 0 → sleep(0) 自旋） | std `from_secs_f64` 小值截断 | 睡粒度下限 1ns（`wait.max(1ns)`） | `acquire_recheck_rounds_are_bounded` |
+//! | 醒后忙转（wait 下溢 0 → sleep(0) 自旋） | std `from_secs_f64` 小值截断 | 睡粒度下限 1ns（`wait.max(1ns)`）；轮数契约=至少一轮、醒后必重检、非整纳秒换算/竞争消费/早醒允许多轮（G27-D5） | `acquire_recheck_rounds_are_bounded` + `acquire_debug_rounds_match_actual_wait_timeline` |
 //! | 等待时长换算 panic（极小速率/极大缺口） | `from_secs_f64` 对 inf/超范围 panic | `try_from_secs_f64` + 饱和 `Duration::MAX`（issue#115/#148），`wait_ns` 遥测同步饱和 | `try_acquire_saturates_unrepresentable_wait` |
 //! | acquire(n>cap) 无限等 | Guava permits 无上限面 | 立即 `Err(ExceedsCapacity)` | `acquire_above_capacity_rejects_immediately` |
 //! | acquire(0) 阻塞 | Guava `acquire(0)` 文档 | 恒 Ok no-op | `acquire_zero_is_noop` |
@@ -169,6 +185,44 @@ struct BucketState {
 ///
 /// 线程安全（`Send + Sync`）：状态在 `Mutex` 内，快路径单次临界区。
 /// 多线程共享经 `Arc<TokenBucket>`。
+///
+/// # waiter 资源责任（G27-D4）
+///
+/// 本件内部无 waiter queue/count cap/async backpressure——内部内存 O(1)
+/// 不等于系统 waiter 数有界：每个阻塞 [`TokenBucket::acquire`] 由调用方
+/// 线程承载，宿主让无限请求线程直接调用 `acquire` 时，线程栈/调度资源
+/// 由宿主承担。非阻塞入口是 [`TokenBucket::try_acquire`]；需要限制并发
+/// 等待数时在上游收口（semaphore/固定 worker pool）：
+///
+/// ```no_run
+/// use std::sync::Arc;
+/// use std::sync::mpsc;
+/// use std::thread;
+///
+/// use skeleton::clock::SystemClock;
+/// use std_ext::ratelimit::TokenBucket;
+///
+/// let bucket = Arc::new(TokenBucket::new(Arc::new(SystemClock), 10.0, 5.0));
+/// let (tx, rx) = mpsc::channel::<u32>();
+/// let rx = Arc::new(std::sync::Mutex::new(rx));
+/// // 固定 4 个 worker：阻塞 acquire 的并发数（=潜在 waiter 数）被池大小钉死，
+/// // 洪峰在队列里排队而不是变成无限阻塞线程。
+/// let workers: Vec<_> = (0..4)
+///     .map(|_| {
+///         let rx = Arc::clone(&rx);
+///         let bucket = Arc::clone(&bucket);
+///         thread::spawn(move || {
+///             while let Ok(permits) = rx.lock().unwrap().recv() {
+///                 bucket.acquire(permits).expect("permits ≤ capacity 已在上游校验");
+///             }
+///         })
+///     })
+///     .collect();
+/// drop(tx); // 关队列：worker 取尽后退出
+/// for worker in workers {
+///     worker.join().expect("worker 正常收尾");
+/// }
+/// ```
 pub struct TokenBucket {
     clock: Arc<dyn Sleeper>,
     capacity: f64,
@@ -273,11 +327,20 @@ impl TokenBucket {
     /// 阻塞版：取 `permits` 个令牌，不足额则睡到可满足时刻再查（零自旋：
     /// 每轮真实 park，睡粒度下限 1ns）。
     ///
+    /// **轮数契约（G27-D5 裁决措辞）**：每轮构成「睡 ≥1ns → 醒后必重检」，
+    /// 至少一轮；等待时长的纳秒舍入、竞争消费、Sleeper 早/晚醒都会让醒来
+    /// 时仍略不足而进入下一轮——精确可表示且无竞争时可能恰一轮，其他参数
+    /// 下轮数不保证恒 1（也不设上限；不主动 busy-spin 是唯一轮次侧承诺）。
+    ///
     /// 睡眠绝不持锁——缺口时长锁内算完即放锁，他人 try_acquire 不被阻塞。
     ///
-    /// 公平性（issue#251 显式化）：多 acquirer 竞争**非严格 FIFO**（无排队序，
-    /// 见模块头注「公平性文档化」节）——先到不保证先得，调用方不得把阻塞
-    /// 返回序当作公平承诺；活性保证（令牌持续供给下无永久饥饿）同节。
+    /// 公平性与活性（issue#251 显式化，G27-D3 裁决措辞）：多 acquirer 竞争
+    /// **非严格 FIFO**（无排队序，见模块头「公平性与活性」节）——先到不保证
+    /// 先得，调用方不得把阻塞返回序当作公平承诺；活性按有限总需求论证
+    /// （非 deficit 单调），持续新流量下不作 starvation-free/时限承诺，同节。
+    ///
+    /// waiter 资源责任在调用方（G27-D4）：本件无 waiter 数上限/排队/异步
+    /// 背压，并发阻塞数由上游闸门约束（示例见 [`TokenBucket`] 文档）。
     ///
     /// # Errors
     ///
@@ -297,8 +360,8 @@ impl TokenBucket {
             embed_event!(warn, target: "skeleton::ratelimit::acquire", permits = permits, capacity = self.capacity, reason = "exceeds_capacity");
             return Err(err);
         }
-        // 睡到再查：缺口单调收敛（无归还语义下令牌只增不减，减只发生在
-        // 自己扣减），每轮睡满自身缺口，有限 acquirer 集合内必终止。
+        // 睡到再查：活性 = 有限总需求论证（deficit 非单调——其他 waiter 先扣
+        // 会增大自身缺口；G27-D3 裁决措辞见模块头「公平性与活性」节）。
         #[cfg(feature = "log-embed")]
         let mut round = 0u64;
         loop {
@@ -331,8 +394,9 @@ impl TokenBucket {
     fn settle_and_take(&self, n: f64) -> Result<(), f64> {
         let now = self.clock.now_instant();
         let mut s = self.lock();
-        // 回填 = 从上次结算点乘法重算（误差 ≤1ulp 不跨步积累），封顶吸收任意
-        // 大步；`now < last` = 旧样本晚提交 ⇒ elapsed 0（不 panic、不倒退 last）。
+        // 回填 = 逐步 f64 累加（单步舍入 ≤~2ulp、累计漂移有界非零——真实边界
+        // 见模块头「回填精度积累」行与 tests 量化，G27-D1）；封顶吸收任意大步；
+        // `now < last` = 旧样本晚提交 ⇒ elapsed 0（不 panic、不倒退 last）。
         if let Some(elapsed) = now.checked_duration_since(s.last) {
             if !elapsed.is_zero() {
                 s.tokens = (s.tokens + elapsed.as_secs_f64() * self.refill_rate).min(self.capacity);

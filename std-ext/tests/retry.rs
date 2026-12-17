@@ -1,8 +1,13 @@
 //! retry 编排域集成测试：坑面 armor 逐条钉死。
 //!
-//! 同步面时间线全部经 [`MockClock`] 虚拟推进（Sleeper 注入，实现=advance）：
+//! 时间线默认经 [`MockClock`] 虚拟推进（Sleeper 注入，实现=advance）：
 //! 若实现误走真实 `thread::sleep`，虚拟钟不前进，逐毫秒断言即红——确定性
-//! 不等式是 sleep 通路的证伪器。零真实 sleep，全套毫秒级完成。
+//! 不等式是 sleep 通路的证伪器。真实时钟仅两处例外（其余全虚拟、零真实
+//! sleep），都只验可达/越线方向、不验平台对极长时长（`Duration::MAX`
+//! 量级）的睡眠行为（G27-D6：未做平台集成验证，承诺边界见 `Sleeper`
+//! trait 文档）：`system_clock_smoke_end_to_end`（SystemClock 1ns 级实路
+//! 冒烟）与 `async_no_attempt_after_oversleep_past_budget_deadline`
+//! （BlockingOversleepSleeper 真实阻塞制造 oversleep）。
 //!
 //! 断言逐毫秒确定值的政策一律注入恒等抖动源（`with_jitter(identity)`）；
 //! 默认 full-jitter 的行为面（区间/非恒值）由专门测试钉死。异步面零三方

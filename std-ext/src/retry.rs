@@ -88,6 +88,13 @@ use skeleton::clock::{Clock, MockClock, SystemClock};
 ///
 /// 生产用 [`SystemClock`]（线程阻塞），测试注入 [`MockClock`]（虚拟推进，
 /// 零真实 sleep，时间线逐纳秒可断言）。
+///
+/// 极长时长边界（G27-D6 裁决采 (b) 案，零产品码）：[`SystemClock`] 后端
+/// 只委托 `thread::sleep`，平台对极长时长（`Duration::MAX` 量级）能否表达
+/// 并足额睡眠属平台实现细节，本 crate 未做真实平台集成验证、不作平台
+/// 承诺（足额等待合同语义归 G28 单点定义，此处不另设第二套）。跨平台
+/// 确定性的等待上界应经预算闸（[`RetryPolicy::with_budget`]）约束，
+/// 不依赖极长退避一次性睡满。
 pub trait Sleeper: Clock {
     /// 足额等待 `d`（欠睡=退避语义失真；实现禁静默缩短）。
     fn sleep(&self, d: Duration);
