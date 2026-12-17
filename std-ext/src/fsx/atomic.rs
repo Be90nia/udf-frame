@@ -61,6 +61,15 @@ use super::unique_temp_name;
 /// 父目录必须已存在（fail-visible，不隐式 mkdir）；错误路径只自清**本调用
 /// 创建**的临时件（`create_new` 失败时不动任何既有条目）。
 ///
+/// # 保证分层（gh-297 D5：可见原子性 ≠ 掉电持久性）
+///
+/// 成功返回承诺两级：A) **并发读者原子可见**——读者恒见旧内容或新内容，恒无
+/// 半写中间态；B) **临时件内容已 `sync_all`**（数据+元数据先于 rename）。不
+/// 承诺 C) **目录项掉电持久性**——rename 后 Unix 父目录 sync 是尽力面
+/// （Linux 有效、macOS 可能 EINVAL、Windows 无目录 fd 不做），失败不回滚已
+/// 成功的 rename、也不改返回值；突然断电后目录项是否持久由平台/文件系统决定
+/// ——不得把 A+B 推断成 C，需要强掉电持久性请另做 opt-in 平台方案。
+///
 /// # Examples
 ///
 /// ```no_run
@@ -84,8 +93,9 @@ pub enum AtomicWritePolicy {
     /// [`AtomicWritePolicy::PreserveExisting`]）。
     Inherit,
     /// 私有语义：Unix 临时件建时即 `0600`（umask 只能清位，故拿到的权限恒
-    /// 不多于 0600）；Windows 无 mode 通道，沿用父目录继承 ACL——**父目录 ACL
-    /// 非本用户独占时不构成私有**（如实声明，不谎称私有）。
+    /// 不多于 0600）；Windows 无 mode 通道，沿用父目录继承 ACL——best-effort
+    /// 继承、**非隐私保证**：父目录 ACL 非本用户独占时不构成私有（如实声明，
+    /// 不谎称私有）。
     Private,
     /// 保既有权限（仅 Unix）：以目标**现有** mode 创建临时件（`symlink_metadata`
     /// 读取，不穿链接）。

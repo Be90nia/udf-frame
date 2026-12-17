@@ -496,8 +496,14 @@ impl WalkState {
 pub enum SymlinkPolicy {
     /// 穿透复制：链接目标内容以常规文件/目录落入目标树（遍历走环检测）。
     Follow,
-    /// 保链复制：目标树内重建等价链接（悬空链接 Unix 原样保留；Windows 保
-    /// 链需可解析出目标类型，悬空显式报错——平台差异如实申报）。
+    /// 保链复制：**保留 raw link text**——`read_link` 原文在目标树同相对位置
+    /// 重建，不保证解析后指向同一对象（gh-297 D1）。树内相对链接在拓扑对应
+    /// 时自然解析到目标树自己的对应件；外部相对/绝对链接按目标落点重新解析，
+    /// 可能指向不同对象。悬空链接 Unix 原样保留；Windows 保链需可解析出目标
+    /// 类型，悬空显式报错（平台差异如实申报）；含 `..` 的相对 raw text
+    /// 同面——Win32 不解析该形态（`InvalidFilename`）⇒ 显式报错（gh-297
+    /// D1 申报面）。需要「重写相对目标保持
+    /// resolved identity」属另一策略，不改变本语义。
     Preserve,
 }
 
@@ -584,6 +590,16 @@ impl std::error::Error for CopyError {
 /// 新建的 `dst` 会成为 `src` 遍历的一部分，树被复制进自己（实测 `Sort::ByName`
 /// 的逐目录快照会把它压成「返回成功的错位/半截复制」，同样是坏结果）。判定与
 /// 建目录之间仍有 TOCTOU 窗口：本检查是纵深防御，**不是** OS 级沙箱。
+///
+/// Preserve 语义（gh-297 D1）：**保留 raw link text**，不保证解析后指向同一
+/// 对象——树内相对链接拓扑对应时自然保留；外部相对/绝对链接按目标落点重新
+/// 解析，可能指向不同对象（行为矩阵钉面：`tests/fsx_symlink_preserve.rs`）。
+///
+/// 元数据矩阵（gh-297 D4）：文件=内容 + `std::fs::copy` 权限语义；目录只
+/// 创建（不复制源目录 mode/ACL/owner/timestamps）；owner/ACL/timestamps/
+/// xattrs/hardlink identity 一律不保留；`Follow` 拷目标内容、`Preserve` 保
+/// raw link text。部分失败保留已处理前缀、**不自动回滚**——残留目标树由
+/// 调用方 [`rm_all`]（dst）收尾。
 ///
 /// # Examples
 ///
@@ -754,7 +770,9 @@ fn reject_dst_inside_src(src: &Path, dst: &Path) -> Result<(), CopyError> {
 }
 
 /// 保链复制：Unix `symlink(target)` 原样重建（悬空照留）；Windows 需解析出
-/// 目标类型选 `symlink_dir`/`symlink_file`（悬空显式报错——平台差异申报面）。
+/// 目标类型选 `symlink_dir`/`symlink_file`（悬空与 `..`-相对 raw text 显式
+/// 报错——平台差异申报面：Win32 不解析含 `..` 的链接目标
+/// `InvalidFilename`，gh-297 D1）。
 fn copy_link(link: &Path, target: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -941,6 +959,11 @@ impl From<TempDirError> for io::Error {
 /// 前缀校验：拼接结果必须恰是 `root` 下的**一个普通名字**（`Path::components`
 /// 单 `Normal` 分量），故 `..`/`.`/分隔符/绝对与前缀形式全部拒绝；空串合法
 /// （拼接结果仍是单个名字）。
+///
+/// 盘符/UNC/verbatim 拒绝是**平台无关**的（gh-297 D3）：裸 `C:`/`C:relative`
+/// 在 Unix 是合法文件名、在 Windows 是 prefix 组件——host `Path` 语义分叉会让
+/// 同一输入两平台结论不同，故在分隔符拒绝之外加显式 ASCII 盘符前缀检查
+/// （`^[A-Za-z]:`），两端同一矩阵显式 `InvalidPrefix`，不静默改写。
 fn validate_prefix(prefix: &str) -> Result<(), TempDirError> {
     let invalid = |reason| TempDirError::InvalidPrefix {
         prefix: prefix.to_owned(),
@@ -949,6 +972,11 @@ fn validate_prefix(prefix: &str) -> Result<(), TempDirError> {
     // 反斜杠在 Unix 是合法文件名字符，但前缀面跨平台一致更可预测：一并拒绝
     if prefix.contains('/') || prefix.contains('\\') {
         return Err(invalid("contains a path separator"));
+    }
+    // ASCII 盘符前缀（`C:`/`C:relative` 形）平台无关拒绝（doc 见上）
+    let bytes = prefix.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        return Err(invalid("contains a Windows drive prefix"));
     }
     let mut components = Path::new(prefix).components();
     match (components.next(), components.next()) {
@@ -976,11 +1004,25 @@ impl TempDir {
     }
 
     /// 显式清理（消费 self，删除结果可见）；Drop 为兜底（错误只记录）。
-    pub fn close(mut self) -> io::Result<()> {
+    ///
+    /// 失败语义（gh-297 D2）：本方法**消费句柄**——失败后不会由 Drop 自动
+    /// 二次清理；返回的 `io::Error` 不携带定位路径，调用方需**预先保存**
+    /// [`TempDir::path`] 才能人工恢复残留。要拿回 path+原始错误用
+    /// [`TempDir::close_detailed`]。
+    pub fn close(self) -> io::Result<()> {
+        self.close_detailed().map_err(|e| e.err)
+    }
+
+    /// [`TempDir::close`] 的详细版：失败返回完整 [`RmError`]（`path` 定位 +
+    /// 原始 `io::Error` source），残留树可直接人工恢复；成功=树已删净。
+    ///
+    /// 同样**消费句柄**且失败不自动重试（gh-297 D2）——恢复动作归调用方：
+    /// 修复失败原因（解除句柄占用/恢复权限）后对 `err.path` 重跑 [`rm_all`]。
+    pub fn close_detailed(mut self) -> Result<(), RmError> {
         // Disarm the fallback before performing the explicit, fallible cleanup.
         // No mem::forget: ownership and the PathBuf allocation are released normally.
         self.armed = false;
-        rm_all(&self.path).map_err(|e| e.err)
+        rm_all(&self.path)
     }
 }
 
@@ -988,7 +1030,8 @@ impl TempDir {
 /// API 形；命名/竞态/权限语义见模块头注）。
 ///
 /// `prefix` 必须是安全的单文件名前缀：含路径分隔符（`/`、`\`）、父/当前目录
-/// 组件（`..`、`.`）、绝对或 Windows 前缀形式一律
+/// 组件（`..`、`.`）、绝对、盘符/UNC/verbatim 前缀形式（**平台无关**拒绝——
+/// Unix 下的裸 `C:`/`C:relative` 同表 [`TempDirError::InvalidPrefix`]）一律
 /// [`TempDirError::InvalidPrefix`] 显式失败（禁静默改写——改写会造出撞名）；
 /// 空前缀合法（拼接结果仍是 `root` 下的一个普通名字）。要拼任意路径面请直接
 /// 用 [`Path::join`]。
