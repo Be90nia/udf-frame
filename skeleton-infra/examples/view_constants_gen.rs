@@ -5,6 +5,7 @@
 //!
 //! - 默认：写生成物；
 //! - `--check`：只比对不写（diff 非空 = 退出码 1——清单改了未重生成即红）。
+//! - `--manifest <path>`：改读指定清单（fixture 验收面；默认 = 仓内真源）。
 //!
 //! CI 一致性断言：`cargo run -p udf-skeleton-infra --example view_constants_gen -- --check`
 use std::fs;
@@ -32,6 +33,26 @@ struct Binding {
     fields: Vec<String>,
 }
 
+/// PayloadTag 命名空间装配闸（gh-292 P1 / DAR G16-D1）：清单（跨语言常量
+/// 唯一真源）里采用方声明只允许 `0`（自描述）与 `0x0001..=0x7FFF`（采用方
+/// 扩展）；`0x8000..=0xFFFF` 为框架保留段，仅 allowlist 内的号可出现。
+/// 分段真源 = `skeleton::view::PayloadTag` 文档（protobuf reserved 纪律）；
+/// 框架新增保留 tag 时登记进 allowlist，与协议规范同步演进。
+const FRAMEWORK_RESERVED_TAGS: &[u16] = &[];
+
+fn validate_payload_kind(kind: u16) -> Result<(), String> {
+    match kind {
+        // 0 = 自描述段（合法，读侧按 JSON 自描述处理）；0x0001..=0x7FFF = 采用方扩展段。
+        0..=0x7fff => Ok(()),
+        // 框架保留段：仅 allowlist（框架注册表）内号合法。
+        _ if FRAMEWORK_RESERVED_TAGS.contains(&kind) => Ok(()),
+        _ => Err(
+            "enters framework-reserved namespace 0x8000..=0xFFFF without framework allowlist \
+             (adopter kinds must be 0 or 0x0001..=0x7FFF)"
+                .to_string(),
+        ),
+    }
+}
 fn parse_unquote(v: &str) -> String {
     let t = v.trim();
     t.trim_matches('"').to_string()
@@ -80,9 +101,12 @@ fn parse_manifest(text: &str) -> Result<Manifest, String> {
                 m.bindings.last_mut().expect("binding opened").path = parse_unquote(v)
             }
             (false, true, "kind") => {
-                m.bindings.last_mut().expect("binding opened").kind = v
+                let kind: u16 = v
                     .parse()
-                    .map_err(|_| format!("manifest line {}: bad kind", n + 1))?
+                    .map_err(|_| format!("manifest line {}: bad kind", n + 1))?;
+                validate_payload_kind(kind)
+                    .map_err(|e| format!("manifest line {}: kind {kind:#06x} {e}", n + 1))?;
+                m.bindings.last_mut().expect("binding opened").kind = kind
             }
             (false, true, "fields") => {
                 let inner = v.trim_start_matches('[').trim_end_matches(']');
@@ -167,11 +191,25 @@ fn render(m: &Manifest) -> (String, String, String) {
 }
 
 fn main() {
-    let check = std::env::args().any(|a| a == "--check");
-    let text = fs::read_to_string(MANIFEST).unwrap_or_else(|e| panic!("read manifest: {e}"));
+    let mut check = false;
+    let mut manifest = MANIFEST.to_string();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--check" => check = true,
+            // fixture 面校验入口（gh-292 验收：注入坏 kind 的临时清单必须红）。
+            "--manifest" => {
+                manifest = args
+                    .next()
+                    .unwrap_or_else(|| panic!("--manifest needs a path"));
+            }
+            other => panic!("unknown arg {other:?} (usage: [--check] [--manifest <path>])"),
+        }
+    }
+    let text = fs::read_to_string(&manifest).unwrap_or_else(|e| panic!("read {manifest}: {e}"));
     let m = parse_manifest(&text).unwrap_or_else(|e| panic!("{e}"));
     let (ts, py, c) = render(&m);
-    let dir = Path::new(MANIFEST).parent().expect("manifest has parent");
+    let dir = Path::new(&manifest).parent().expect("manifest has parent");
     let mut dirty = false;
     for (name, body) in [
         ("view_bridge_constants.ts", ts),
