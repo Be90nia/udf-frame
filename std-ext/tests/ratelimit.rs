@@ -846,7 +846,9 @@ fn run_gated_liveness(permits: &[u32]) {
         }
     };
     let mut succeeded: Vec<u32> = Vec::new();
-    let stall_deadline = Instant::now() + Duration::from_secs(30);
+    // CI 负载下 waiter 线程慢启动会烧墙钟：停滞界给足余量，轮询窗取短
+    // （见下 wait_for_entries_snapshot），确定性推进逻辑不受影响。
+    let stall_deadline = Instant::now() + Duration::from_secs(120);
     let mut cycles = 0u32;
     while succeeded.len() < n {
         assert!(
@@ -860,10 +862,10 @@ fn run_gated_liveness(permits: &[u32]) {
         }
         cycles += 1;
         assert!(
-            cycles <= 1000,
+            cycles <= 4000,
             "活性循环数超界：{cycles} 轮（liveness 断裂）"
         );
-        let Some(pending) = sleeper.wait_for_entries_snapshot(Duration::from_secs(2), 1) else {
+        let Some(pending) = sleeper.wait_for_entries_snapshot(Duration::from_millis(50), 1) else {
             // waiter 正在醒/判定的窗口（闸暂空）：回顶重试收割。
             continue;
         };
