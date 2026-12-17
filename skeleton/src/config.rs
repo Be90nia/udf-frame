@@ -23,6 +23,13 @@
 //!
 //! 坑面 armor（std 文档/生态事实逐条对表，tests 钉死）：
 //!
+//! - 错误打印面脱敏（G09-D1，#285）：`EnvError`/`ConfigError` 手写 Debug，
+//!   非 Unicode 原始值不进 Debug/Display/source 默认面（类别 + 长度可辨）——
+//!   保真 ≠ 默认可打印，显式模式匹配才可无损取回；
+//! - 逐键读取一致性（G09-D2/G09-D3，#285）：`get` 是逐键读取，一次 `load` 的
+//!   多次 get **无跨键原子快照承诺**；`Send + Sync` 只约束实现可跨线程共享，
+//!   不等于环境读取具备事务性——需要一致快照的宿主在装载前冻结环境或注入
+//!   不可变快照实现（[`MockEnv`] 形），装载期间不得并发改进程环境；
 //! - env 值非 Unicode（`std::env::var_os` + `into_string` 判定）→
 //!   [`EnvError::NotUnicode`]（原始 [`OsString`](std::ffi::OsString) 保真），
 //!   **≠ Missing**：lossy 替换 U+FFFD 会无声损坏路径/密钥/URL，谎报 Missing
@@ -41,9 +48,11 @@ use std::fmt;
 
 /// env 读取失败的两态（fail-visible：非 Unicode 不再谎报 Missing）。
 ///
-/// 手写同形 `Display`/`Error`（同 config/journal 先例：thiserror 不入
-/// manifest，零依赖）。原始值在 [`EnvError::NotUnicode`] 内保真供诊断。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 手写 `Display`/`Error`/`Debug`（同 config/journal 先例：thiserror 不入
+/// manifest，零依赖）。原始值在 [`EnvError::NotUnicode`] 内保真供诊断——
+/// 但 Debug/Display/source 默认面不输出原始值（G09-D1，#285 脱敏：类别 +
+/// 长度可辨；显式模式匹配可无损取回）。
+#[derive(Clone, PartialEq, Eq)]
 pub enum EnvError {
     /// 键不存在。
     Missing,
@@ -61,6 +70,19 @@ impl fmt::Display for EnvError {
     }
 }
 
+// 手写 Debug（G09-D1，#285）：原始 OsString 不进 Debug——类别 + 长度可辨，
+// 载荷脱敏（保真 ≠ 默认可打印；显式模式匹配仍可无损取回）。
+impl fmt::Debug for EnvError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing => f.write_str("Missing"),
+            Self::NotUnicode(value) => {
+                write!(f, "NotUnicode(<redacted: {} bytes>)", value.len())
+            }
+        }
+    }
+}
+
 impl std::error::Error for EnvError {}
 
 /// env 读取抽象：配置域唯一环境入口（依赖注入 → 可测）。
@@ -71,6 +93,15 @@ impl std::error::Error for EnvError {}
 ///   [`EnvError::Missing`]；键在但值非 Unicode =
 ///   [`EnvError::NotUnicode`]（原始字节保真，禁 lossy 静默替换）；
 /// - 大小写语义实现自理（见模块 armor），契约层不归一。
+///
+/// # 逐键读取一致性（G09-D2/D3，#285）
+///
+/// `get` 是**逐键**读取：一次 `load` 内的多次 `get` 之间没有跨键原子快照
+/// 承诺。`load` 期间环境被修改时，装配出「旧键值 + 新键值」组合是逐键契约
+/// 的合法行为（`tests/config_env_sensitive.rs` 钉死），不是 framework bug。
+/// 需要一致快照的宿主：装载前冻结环境，或注入不可变快照实现（[`MockEnv`]
+/// 即不可变快照形状）。`Send + Sync` 只承诺实现可跨线程共享，不承诺环境
+/// 读取具备事务性。
 ///
 /// 对象安全：[`ConfigPort::load`] 以 `&dyn EnvSource` 收环境（方法零泛型、
 /// 零 `Self` 返回，编译期钉死）。`Send + Sync` 随 [`Clock`](crate::clock::Clock)
@@ -88,6 +119,57 @@ impl std::error::Error for EnvError {}
 /// assert_eq!(probe(&MockEnv::new().with("APP_PORT", "8080")).as_deref(), Ok("8080"));
 /// assert!(matches!(probe(&MockEnv::new()), Err(EnvError::Missing)));
 /// ```
+///
+/// 外部 crate 自定义 [`EnvSource`] + [`ConfigPort`]（对象安全、`Send + Sync`、
+/// 错误匹配兼容的编译期钉子，本 doctest 即下游 crate 视角）：
+///
+/// ```
+/// use skeleton::config::{ConfigError, ConfigPort, EnvError, EnvSource};
+///
+/// struct StaticEnv(&'static str);
+///
+/// impl EnvSource for StaticEnv {
+///     fn get(&self, key: &str) -> Result<String, EnvError> {
+///         if key == self.0 {
+///             Ok(String::from("8080"))
+///         } else {
+///             Err(EnvError::Missing)
+///         }
+///     }
+/// }
+///
+/// struct Port;
+///
+/// impl ConfigPort for Port {
+///     type Config = u16;
+///
+///     fn load(&self, env: &dyn EnvSource) -> Result<u16, ConfigError> {
+///         match env.get("PORT") {
+///             Ok(v) => v.parse().map_err(|_| ConfigError::Invalid {
+///                 key: "PORT".to_string(),
+///                 reason: "not a port".to_string(),
+///             }),
+///             Err(EnvError::Missing) => Err(ConfigError::Missing {
+///                 key: "PORT".to_string(),
+///             }),
+///             Err(EnvError::NotUnicode(value)) => Err(ConfigError::NotUnicode {
+///                 key: "PORT".to_string(),
+///                 value,
+///             }),
+///         }
+///     }
+/// }
+///
+/// fn assert_send_sync<T: Send + Sync + ?Sized>() {}
+/// assert_send_sync::<dyn EnvSource>();
+///
+/// let port = Port.load(&StaticEnv("PORT")).expect("自定义实现经 &dyn 装配");
+/// assert_eq!(port, 8080);
+/// assert!(matches!(
+///     Port.load(&StaticEnv("OTHER")),
+///     Err(ConfigError::Missing { .. })
+/// ));
+/// ```
 pub trait EnvSource: Send + Sync {
     /// 读一个环境值：缺失报 [`EnvError::Missing`]；键在但值非 Unicode 报
     /// [`EnvError::NotUnicode`]（≠ Missing，原始字节保真）。
@@ -104,6 +186,10 @@ pub trait EnvSource: Send + Sync {
 ///   `Err(EnvError::NotUnicode(原始 OsString))`（**拒绝，非 lossy**——静默
 ///   U+FFFD 替换会无声损坏路径/密钥；原始字节随错误保真，需要字节的采用方
 ///   直接取用，不再要求自持 `std::env::var_os` 面）。
+///
+/// 直读进程环境（每次 `get` 现读 [`std::env::var_os`]，无快照缓存）：多键
+/// `load` 的跨键一致性归宿主——装载期间不要并发改进程环境（平台对环境修改
+/// 另有安全限制，见 `std::env` 文档）；需要快照语义时改用不可变实现注入。
 ///
 /// # Examples
 ///
@@ -267,11 +353,11 @@ pub trait ConfigPort {
 
 /// 配置装配错误（fail-visible 面：Display 含键名，`source` 链保源头）。
 ///
-/// 手写同形 `Display`/`Error`（同 text/journal 先例：thiserror 不入
-/// manifest，文案与派生形态逐字一致，引入依赖时可换回派生）。`File`/
-/// `Serialize` 两变体服务 `skeleton_infra` 的文件装配面（`config-json`/
-/// `config-toml` feature），随契约枚举同住避免错误类型分叉。
-#[derive(Debug)]
+/// 手写 `Display`/`Error`/`Debug`（同 text/journal 先例：thiserror 不入
+/// manifest，零依赖）。`File`/`Serialize` 两变体服务 `skeleton_infra` 的
+/// 文件装配面（`config-json`/`config-toml` feature），随契约枚举同住避免
+/// 错误类型分叉。`Debug` 手写同形脱敏（G09-D1，#285）：含原始环境值的
+/// 变体只输出键名/类别/长度，原始值仅经显式模式匹配取得。
 pub enum ConfigError {
     /// 必填键缺失（fail-visible：禁静默默认值兜底）。
     Missing {
@@ -340,6 +426,38 @@ impl std::error::Error for ConfigError {
             Self::Serialize { source } => Some(source.as_ref()),
             Self::File { source, .. } => Some(source),
             Self::Missing { .. } | Self::Invalid { .. } | Self::NotUnicode { .. } => None,
+        }
+    }
+}
+// 手写 Debug（G09-D1，#285）：含原始环境值的变体不进载荷——键名/类别/长度
+// 可辨，原始值仅经显式模式匹配取得（保真 ≠ 默认可打印；Display/source 同口径）。
+impl fmt::Debug for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing { key } => f.debug_struct("Missing").field("key", key).finish(),
+            Self::NotUnicode { key, value } => f
+                .debug_struct("NotUnicode")
+                .field("key", key)
+                .field("value", &format_args!("<redacted: {} bytes>", value.len()))
+                .finish(),
+            Self::Invalid { key, reason } => f
+                .debug_struct("Invalid")
+                .field("key", key)
+                .field("reason", reason)
+                .finish(),
+            Self::Parse { key, source } => f
+                .debug_struct("Parse")
+                .field("key", key)
+                .field("source", source)
+                .finish(),
+            Self::File { path, source } => f
+                .debug_struct("File")
+                .field("path", path)
+                .field("source", source)
+                .finish(),
+            Self::Serialize { source } => {
+                f.debug_struct("Serialize").field("source", source).finish()
+            }
         }
     }
 }

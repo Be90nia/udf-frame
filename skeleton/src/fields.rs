@@ -8,7 +8,7 @@
 //! 住零依赖 crate，采用方单开 `udf-skeleton` 即可用，不必为字段袋把运行时拖进
 //! 依赖树。
 //!
-//! # 坑面 armor（生态事实逐条对表，7 条，`tests/fields.rs` + `tests/fields_alloc.rs` 钉死）
+//! # 坑面 armor（生态事实逐条对表，10 条，`tests/fields.rs` + `tests/fields_alloc.rs` + `tests/fields_cow_alloc.rs`/`tests/fields_sensitive.rs` 钉死）
 //!
 //! - **迭代顺序**：HashMap 形会丢序——本件 `Vec` + set 语义保**插入序**，[`FieldBag::iter`]
 //!   顺序稳定可断言（`iter_order_is_insertion_order_and_stable`）。
@@ -17,11 +17,34 @@
 //!   bag 构造即去重，**恒无重名**。
 //! - **浮点**：`Float(f64)` 破坏 `Eq`/`Hash`（NaN ≠ NaN）——只派生 `PartialEq`；
 //!   **Float 字段不可作 map 键/集元素**，含 NaN 的两 bag 比较恒 false
-//!   （`value_variants_construct_and_compare` 钉死文档行为）。
-//! - **`Arc` COW 克隆语义**：clone = 一次原子自增（O(1)，与字段数无关）；改写走
-//!   `Arc::make_mut`——bag 独占时原地改，有在飞共享时改写者付**一次性** O(n) 整表
-//!   克隆，共享副本不受影响；并发共享只读安全（`clone_is_isolated_from_later_writes`；
-//!   分配锚 `tests/fields_alloc.rs`，example 维④/维⑤）。
+//!   （`value_variants_construct_and_compare` 钉死文档行为）。非有限值
+//!   （NaN/±∞/±0）**合法存在**：insert 不拒绝/归零/字符串化（位级保留，
+//!   `float_non_finite_values_preserved_with_ieee_partial_eq`）；JSON 等不
+//!   支持非有限数的目标的转换责任归导出方，每 exporter 自选并测试策略
+//!   （拒绝/丢弃/字符串化/映射 null），serde 的偶然行为不是统一契约；
+//!   PartialEq 非 reflexive 是当前选择，**禁用作快照身份或缓存键**。
+//! - **Debug 脱敏（G10-D1，#286）**：[`FieldValue`] 手写 Debug——`SensitiveStr`
+//!   变体固定输出 redacted 标记，永不输出内容；`Str` 是「调用方承诺非敏感」
+//!   的普通文本（Debug 照常打印，行为不变），框架无法识别误放入 `Str` 的
+//!   秘密；[`FieldBag`] 的派生 Debug 经 `FieldValue` 继承脱敏。无 `Display`：
+//!   值面不经格式化面外泄，导出映射归消费方显式 `match`
+//!   （`sensitive_str_debug_is_redacted_in_value_and_bag`）。
+//! - **`Arc` COW 克隆语义与字节成本口径（G10-D2，#286）**：clone = 一次原子
+//!   自增（O(1)，零复制，与字段数/payload 无关）；改写走 `Arc::make_mut`——
+//!   bag 独占时原地改（线性查找，值替换成本另计）；有在飞共享时改写者付
+//!   **一次性 O(n + Σ payload 克隆字节)** 分离（新 Vec/Arc 分配 + 全部 String
+//!   载荷克隆，含未替换槽位），共享副本不受影响；后续写不再重复 COW 但仍
+//!   线性查找，追加可能触发 Vec 扩容；merge 逐项查找插入，最坏 O(m·n + m²)
+//!   比较量级且克隆被合并的字符串载荷——「个位数条目」不是硬上限。并发共享
+//!   只读安全（`clone_is_isolated_from_later_writes`；分配锚
+//!   `tests/fields_alloc.rs` + payload 字节锚 `tests/fields_cow_alloc.rs`，
+//!   example 维④/维⑤）。
+//! - **无内存预算（G10-D4，#286）**：字段数/字符串字节**无内部硬 cap**——
+//!   本件是值面，不是内存预算器；不做隐式截断或丢弃
+//!   （`no_implicit_truncation_large_payload_roundtrips_byte_exact`）。调用方
+//!   限制不可信输入的字符串长度；导出方在序列化/排队前实施 event bytes、
+//!   字段数、单值 bytes、批次 bytes 上限并显式报告截断/拒绝；统一受限构造
+//!   如确有多消费者需求，另以 additive API 评估，不改 `insert` 无损语义。
 //! - **字段名 `&'static str`**：可观测字段名是编译期常量（tracing 字段先例），
 //!   零分配——`String` 名会逼出每字段一次分配（`new_and_default_are_zero_alloc` /
 //!   `first_insert_allocates_at_least_one_event`）。
@@ -64,9 +87,10 @@
 //! assert_eq!(bag.len(), 4); // 原袋不受影响（COW 隔离）
 //! ```
 
+use std::fmt;
 use std::sync::{Arc, LazyLock};
 
-/// 可观测字段的值词表：观测面最常见的六种形态。
+/// 可观测字段的值词表：观测面最常见的七种形态。
 ///
 /// `#[non_exhaustive]`（仓内词表 enum 纪律，同 [`Effect`](crate::Effect)/
 /// [`Restore`](crate::Restore)，F-07）：加变体属非破坏演进，跨 crate 的 match
@@ -96,6 +120,7 @@ use std::sync::{Arc, LazyLock};
 ///         FieldValue::Float(v) => format!("float {v}"),
 ///         FieldValue::Bool(v) => format!("bool {v}"),
 ///         FieldValue::Str(v) => format!("str {v}"),
+///         FieldValue::SensitiveStr(_) => String::from("sensitive <redacted>"),
 ///         FieldValue::Duration(v) => format!("duration {v:?}"),
 ///         FieldValue::Count(v) => format!("count {v}"),
 ///         _ => String::from("future variant"),
@@ -103,27 +128,57 @@ use std::sync::{Arc, LazyLock};
 /// }
 ///
 /// assert_eq!(describe(&FieldValue::Count(3)), "count 3");
+/// assert_eq!(
+///     describe(&FieldValue::SensitiveStr(String::from("Bearer tok"))),
+///     "sensitive <redacted>",
+///     "敏感变体经显式臂映射，描述面不携带内容"
+/// );
 /// ```
 ///
 /// 只派生 `PartialEq` 不派生 `Eq`/`Hash`（armor 浮点条）：`Float(f64)` 的
 /// NaN ≠ NaN 使全值相等性不成立——`FieldValue` **不可作 map 键/集元素**，需要
 /// 键时用字段名（`&'static str`）。`Int`（有符号测量值）与 `Count`（无符号单调
 /// 计数）语义不同不混用：相等性也按变体区分（`Int(1) != Count(1)`）。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 #[non_exhaustive]
 pub enum FieldValue {
     /// 有符号测量值（温度、带符号的差值等 gauge 形态）。
     Int(i64),
     /// 浮点测量值。NaN ≠ NaN（armor 浮点条）：含 NaN 的两值/两 bag 比较恒 false。
+    /// 非有限值（NaN/±∞/±0）原样保留（位级）；JSON 等不支持非有限数的目标
+    /// 的转换（拒绝/丢弃/字符串化/null）由导出方显式负责并自测。
     Float(f64),
     /// 开关/标志位。
     Bool(bool),
     /// 文本值（标签、peer 名等）。构造计一次堆分配，随 bag 值语义克隆。
+    /// 调用方承诺**非敏感**——秘密/凭据走 [`FieldValue::SensitiveStr`]
+    /// （Debug 固定脱敏）；本变体 Debug 照常打印内容。
     Str(String),
     /// 时长（耗时观测；`Debug` 走 std 人类可读形态，如 `12ms`）。
     Duration(std::time::Duration),
     /// 无符号单调计数（请求数、重试次数——只增不减的 counter 形态）。
     Count(u64),
+    /// 敏感文本值（凭据、token、连接串等显式敏感载荷）。`Debug` 固定输出
+    /// redacted 标记，永不输出内容（armor Debug 条）；导出方经显式 `match`
+    /// 取回原值并执行自己的权限/脱敏策略。误放入 [`FieldValue::Str`] 的秘密
+    /// 框架无法识别——非敏感承诺归 [`FieldValue::Str`] 文档。
+    SensitiveStr(String),
+}
+
+// 手写 Debug（G10-D1，#286）：`SensitiveStr` 固定输出 redacted 标记，永不输出
+// 内容；其余变体与派生同形（FieldBag 的派生 Debug 经 FieldValue 继承脱敏）。
+impl fmt::Debug for FieldValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Int(v) => f.debug_tuple("Int").field(v).finish(),
+            Self::Float(v) => f.debug_tuple("Float").field(v).finish(),
+            Self::Bool(v) => f.debug_tuple("Bool").field(v).finish(),
+            Self::Str(v) => f.debug_tuple("Str").field(v).finish(),
+            Self::Duration(v) => f.debug_tuple("Duration").field(v).finish(),
+            Self::Count(v) => f.debug_tuple("Count").field(v).finish(),
+            Self::SensitiveStr(_) => f.write_str("SensitiveStr(<redacted>)"),
+        }
+    }
 }
 
 /// 进程级空表：所有空 bag 共享同一份 `Arc`（克隆 = 原子自增），`LazyLock` 懒建
@@ -207,8 +262,10 @@ impl FieldBag {
     /// 插入或覆盖一个字段（last-wins）：同名已存在 → **值原位替换、位置不动**；
     /// 否则按插入序追加。调用后 bag 仍恒无重名。
     ///
-    /// COW（armor COW 条）：`Arc::make_mut` 改写——bag 独占时原地改（零分配）；
-    /// 有在飞 clone 共享时先付一次性 O(n) 整表克隆再改（共享副本不受影响）。
+    /// COW（armor COW 条）：`Arc::make_mut` 改写——bag 独占时原地改（线性查找 +
+    /// 值替换，零分配）；有在飞 clone 共享时先付一次性 O(n + Σ payload 克隆字节)
+    /// 分离（新 Vec/Arc 分配 + 全部 String 载荷克隆，含未替换槽位），共享副本
+    /// 不受影响。
     ///
     /// # Examples
     ///
@@ -310,7 +367,9 @@ impl FieldBag {
     /// `other` 的插入序**追加**——merge 后 `self` 仍恒无重名。`other` 不被改动。
     ///
     /// 语义 = 对 `other` 逐项 [`insert`](FieldBag::insert)：COW 与分配口径同
-    /// `insert`（独占时追加段按 `Vec` 倍增摊销；`Str` 值随值克隆计分配）。
+    /// `insert`（独占时追加段按 `Vec` 倍增摊销）。最坏比较量级 O(m·n + m²)
+    /// （m=`other` 条数、n=`self` 条数），且克隆被合并的字符串载荷（含独占
+    /// 自体的既有载荷）——「个位数条目」不是硬上限。
     ///
     /// # Examples
     ///
