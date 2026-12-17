@@ -1041,6 +1041,10 @@ pub trait Sleeper: Clock {
     fn sleep(&self, d: Duration);   // 足额等待；欠睡=退避语义失真，实现禁静默缩短
 }
 // 实现：SystemClock（thread::sleep）/ MockClock（advance——虚拟推进零真实 sleep）
+// 极长时长边界：SystemClock 后端只委托 thread::sleep，平台对极长时长（Duration::MAX 量级）
+// 能否表达并足额睡眠属平台实现细节，本 crate 未做真实平台集成验证、不作平台承诺
+//（足额等待合同语义以 `Sleeper` trait 文档为单点定义，此处不另设第二套）。跨平台
+// 确定性的等待上界应经预算闸（`with_budget`）约束，不依赖极长退避一次性睡满。
 
 #[derive(Debug, Clone, Copy)]
 pub struct RetryPolicy { /* max_attempts/base/max_delay/budget */ }
@@ -1423,12 +1427,12 @@ pub struct ExceedsCapacity { pub requested: u32, pub capacity: f64 }
 语义拍板：
 
 - **满桶启动**（构造即满 `capacity` 个令牌）——与 Guava 构造后 `storedPermits = 0` 的差异文档化。
-- `try_acquire`/`acquire` 共享同一结算内核：锁内惰性回填 + 判定 + 扣减一次完成（线性化点=临界区内回填后判定通过那一刻）。回填=从 `last` 起点乘法重算（单步误差 ≤1ulp 不跨步积累；禁 `tokens +=` 增量漂移写法）。
-- `acquire` 阻塞形态=**锁外睡到再查**（零自旋：每轮真实 park，睡粒度下限 1ns 防忙转）；睡眠绝不持锁。
+- `try_acquire`/`acquire` 共享同一结算内核：锁内惰性回填 + 判定 + 扣减一次完成（线性化点=临界区内回填后判定通过那一刻）。回填是逐步 f64 累加（`tokens = min(cap, tokens + elapsed·rate)` 且推进 `last`）：单步相对误差 ≤~2ulp，跨步漂移有界不发散（满桶封顶处重置、增量低于半 ULP 时丢弃只少发），但存在可量化的累积偏差——非「零跨步误差」（误差界由 `tests/ratelimit.rs::refill_credit_error_bounded_against_true_refill_reference` 对照真实回填参考量化；补偿累加（Kahan/定点）未实现）。
+- `acquire` 阻塞形态=**锁外睡到再查**（零自旋：每轮真实 park，睡粒度下限 1ns 防忙转）；睡眠绝不持锁。轮数契约：至少一轮、醒后必重检，非整纳秒换算/竞争消费/Sleeper 早醒允许多轮（`acquire_debug_rounds_match_actual_wait_timeline` 钉住），不保证恒一轮；`Sleeper::sleep` 足额等待合同单点定义于 retry.rs 的 `Sleeper` trait 文档，`SystemClock` 对 `Duration::MAX` 量级的平台表达力不在本件承诺面内。
 - `acquire(0)` = 恒成功 no-op；`acquire(n>capacity)` 立即 `Err(ExceedsCapacity)`（等待也无法满足，禁静默无限等）。
 - 时间面只消费单调面 `now_instant`（回拨结构性排除）；测量与睡眠同钟（`Sleeper` 超 trait 绑 `Clock`）。
 - `new` Panics：`capacity`/`refill_rate` ≤0、NaN、inf（死桶/无限流不该经限流器表达）。数值域=任意**正有限**（不设最小速率门槛）；等待换算超出 `Duration` 表示范围时饱和到 `Duration::MAX`（不回绕、不 panic；`TryAcquireError::wait()` 原样返回饱和值）。
-- 公平性：多 acquirer 非 FIFO（无排队序，**禁暗示 FIFO**）；活性保证——缺口单调收敛，有限 acquirer 集合内无永久饥饿。并发记账守恒与注入钟回拨确定性由 `tests/ratelimit.rs` 钉住（#251）。
+- 公平性与活性：多 acquirer 非 FIFO（无排队序，**禁暗示 FIFO**）。活性按「有限总需求」论证而非 deficit 单调（并发 waiter 同醒时先扣者增大后醒者缺口）：`refill_rate > 0`、每个请求 ≤ capacity、waiter 集合有限、且无无限新请求持续抢占时，有限总 permit demand 终被回填供给；持续新流量场景不作 FIFO/starvation-free/时限承诺。waiter 资源责任在调用方：本件无 waiter 数上限/排队/异步背压，阻塞 `acquire` 由调用方线程承载，上游闸门（semaphore/worker pool）示例见 `TokenBucket` 文档；非阻塞入口是 `try_acquire`。确定性调度证据：2/4/8 waiter 闸门 Sleeper（`gated_liveness_*`）+ 并发记账守恒（无固定宽容差版）。
 
 ```rust
 use std::sync::Arc;
@@ -1503,6 +1507,7 @@ impl<K: Eq + Hash + Clone, V> TtlCache<K, V> {
 - **`K::clone` 路径结构性消失**（#80 → #251 更强形式）：map 不再存键副本（索引=预哈希桶表，键身份由槽内指纹链承载）⇒ 两阶段重验证插入机制**整体删除**，任何路径不再调 `K::clone`；`K: Clone` bound 保留（公开 API 兼容）。`remove`/`pop_lru` 仍移动出 owned `(K, V)`。
 - **键 `Eq` 在锁内**（#82 剩余面，#251 收窄）：查询指纹在**取锁前**由调用方线程算好（每缓存种子化 FNV-1a 64 + 2^n 桶 + 槽内指纹链，无二次哈希层）⇒ **键 `Hash`/`Q::Hash` 全部移出锁**；锁内只剩指纹相等候选槽上的 `K::Eq`/`Q::Eq` 全键比较（指纹只做候选过滤、不当身份——`Eq` 语义未被静默改动）。键 `Hash` 重入同一缓存不再死锁（行为证明=`tests/cache_hash_reentrant.rs`，旧契约下必死锁）。`Eq`/读侧 `V::clone` 实现仍须**快、不 panic、不得重入同一缓存**。
 - **读路径 `V::clone` 在锁内**（#83，共享面的显式限制）：`get`/`peek` 返 owned ⇒ `V::clone` 在内部 mutex 下执行 ⇒ 值实现须**快、不 panic、不得重入同一缓存**。与 #71 的精确对照：**#71 移出锁的是退休值的析构；读侧 `Clone` 仍在锁内**。「锁外 clone + 重验证」不可安全实现（放锁后槽位可被替换/移除/淘汰/复用 ⇒ 锁外引用不安全），而 `Arc<V>` 存储会改所有权模型（`remove`/`pop_lru` 需新增 `V: Clone` 或改返回类型）⇒ 属公共兼容性决策，留待未来大版本。
+- **共享面 `Debug` 不在锁内执行用户代码**（#294）：`SyncLruCache`/`SyncTtlCache` 的 `Debug` 是**结构摘要面**——未争用时锁内只读 `len`/`capacity` 两个整数（零用户代码），争用打 `<locked>`、poison 打 `<poisoned>`，不阻塞、不自锁、不因 poison panic；输出不含条目 ⇒ 用户 `K::Debug`/`V::Debug` 不会进临界区（derive/手写条目时代的未争用臂会在锁内跑槽内键值 Debug，用户 Debug panic 即投毒；该面已消除）。条目级视图只在无锁单线程 `LruCache`/`TtlCache`。行为证据=`tests/cache_sync_debug.rs`。
 - **注入 `Clock` 在锁外**（#101）：`SyncTtlCache` 的全部 `now_instant` 取样都在 cache mutex **之外**——含满插清扫用的时间快照（第二阶段**取锁前**读取，锁内只消费该不可变值）⇒ 用户 `Clock` 实现可在 `now_instant` 内重入本缓存的读面（`len`/`contains`/`get`）而不自锁、panic 也不投毒。代价：取样与取锁之间刚过期的条目留到下次惰性访问/清扫（惰性 TTL 语义，不为更晚的纳秒快照把调用方注入依赖带进锁内）。⚠️ 本条与上各条**分开记**：Clock 在锁外；键 `Hash` 也在锁外（#251）；键 `Eq` 与读路径 `V::clone` **仍在锁内**。
 - **既有 API 属性未变**：`remove`/`pop_lru` 仍移动出 owned `V`、**不需要 `V: Clone`**。
 - **单线程面区分**：`LruCache`/`TtlCache` 无共享 mutex，但 `Hash`/`Eq` 仍在调用方栈上同步执行。
@@ -1582,7 +1587,12 @@ pub fn copy_tree(src: impl AsRef<Path>, dst: impl AsRef<Path>, links: SymlinkPol
     -> Result<CopyReport, CopyError>;
 
 pub enum SymlinkPolicy { Follow, Preserve }
-// Preserve：Unix 悬空链接原样保留；Windows 保链需可解析出目标类型，悬空显式报错（平台差异申报）
+// Preserve = 保 raw link text：`read_link` 原文在目标树同相对位置重建，
+// **不保证解析后指向同一对象**。树内相对链接在拓扑对应时自然解析到目标树
+// 自己的对应件；外部相对/绝对链接按目标落点重新解析，可能指向不同对象。
+// 悬空链接 Unix 原样保留；Windows 保链需可解析出目标类型，悬空显式报错
+//（平台差异申报）。需要「重写相对目标保持 resolved identity」属另一策略，
+// 不改变 Preserve 既有行为。
 
 pub struct CopyReport { pub dirs: usize, pub files: usize, pub symlinks: usize, pub bytes: u64 }
 
@@ -1607,7 +1617,8 @@ pub enum TempDirError {
 pub struct TempDir { /* … */ }
 impl TempDir {
     pub fn path(&self) -> &Path;
-    pub fn close(self) -> io::Result<()>;   // 显式清理：清理错误返回调用方（不吞）
+    pub fn close(self) -> io::Result<()>;            // 显式清理：清理错误返回调用方（不吞）
+    pub fn close_detailed(self) -> Result<(), RmError>; // 详细版：失败带 path + 原始 io::Error
 }
 impl Drop for TempDir { /* rm_all；失败走可失败 stderr 写并忽略写错、上报器 panic 亦收容；不发事件（#221 §6 / #183） */ }
 
@@ -1616,11 +1627,13 @@ pub enum AtomicWritePolicy { Inherit, Private, PreserveExisting }
 pub fn atomic_write_with(path: impl AsRef<Path>, bytes: &[u8], policy: AtomicWritePolicy) -> io::Result<()>;
 ```
 
-- `copy_tree`：`dst` 必须不存在（create_dir 独占语义）；首错即停，已处理量以计数显式申报（禁静默半途）；遍历按文件名排序——报错点确定可复现；文件复制=`fs::copy` 本体语义（权限保留，时间戳不承诺）。**源根是符号链接 ⇒ `Prepare(InvalidInput)`**（`Follow`/`Preserve` 同面，#120；`dst` 不创建，不再出现「链接根被当目录、返回 `Ok(dirs:1,files:0)`」的假成功）。**落点解析后等于/位于源根内 ⇒ `Prepare(InvalidInput)`**（#108：`canonicalize` 源根 + 解析目标父 + 叶子，`..`/符号链接父一视同仁；判定在**建目标之前**，`dst` 不创建；与 `create_dir` 之间仍有 TOCTOU 窗口，已文档化，不是 OS 沙箱）。**实测修正**：`Sort::ByName` 的逐目录条目快照会把自我嵌套压成「返回 `Ok` 的半截/错位复制」——危害是**静默坏结果**而非磁盘爆掉；包含关系闸就是为此设。
+- `copy_tree`：`dst` 必须不存在（create_dir 独占语义）；首错即停，已处理量以计数显式申报（禁静默半途）；遍历按文件名排序——报错点确定可复现；文件复制=`fs::copy` 本体语义（权限保留，时间戳不承诺）。**源根是符号链接 ⇒ `Prepare(InvalidInput)`**（`Follow`/`Preserve` 同面，#120；`dst` 不创建，不再出现「链接根被当目录、返回 `Ok(dirs:1,files:0)`」的假成功）。**落点解析后等于/位于源根内 ⇒ `Prepare(InvalidInput)`**（#108：`canonicalize` 源根 + 解析目标父 + 叶子，`..`/符号链接父一视同仁；判定在**建目标之前**，`dst` 不创建；与 `create_dir` 之间仍有 TOCTOU 窗口，已文档化，不是 OS 沙箱）。**实测修正**：`Sort::ByName` 的逐目录条目快照会把自我嵌套压成「返回 `Ok` 的半截/错位复制」——危害是**静默坏结果**而非磁盘爆掉；包含关系闸就是为此设。**元数据矩阵**：文件=内容 + `fs::copy` 权限语义；**目录只创建**（不复制源目录 mode/ACL/owner/timestamps）；owner/ACL/timestamps/xattrs/hardlink identity 一律不保留；`Follow` 拷目标内容、`Preserve` 保 raw link text（见上）。部分失败保留已处理前缀、**不自动回滚**——残留目标树由调用方 `rm_all(dst)` 收尾（行为钉面：`tests/fsx_copy_metadata_boundary.rs`）。
+- **Preserve 行为矩阵**（已钉测试 `tests/fsx_symlink_preserve.rs`，Unix/Windows 分别申报）：内部相对 / 外部相对（raw 保留、resolved 指向目标侧不同对象）/ 绝对（raw 保留、解析对象恒一）/ 悬空（Unix raw 保留；Windows 显式 `CopyError::Partial`）/ dir 链接 / file 链接。Unix 臂 CI 权威闸（原生建链零特权，全矩阵通过）；Windows 臂需 symlink 特权，无特权环境打印 SKIP 证据跳过。**Windows `..`-相对申报面**：Win32 不解析含 `..` 的链接目标（创建与 `read_link` 均成功，仅穿透解析恒败 `ERROR_INVALID_NAME` ⇒ `InvalidFilename`）——`copy_link` 解析目标类型失败 ⇒ 与悬空同面的显式 `CopyError::Partial`（零中间态，Preserve 不改写目标）。Unix 全矩阵照常。
 - `rm_all`：引擎=std 硬化原语（CVE-2022-21658 防护+Windows DELETE_PENDING 等待）；加 Windows 只读属性装甲（首次 `PermissionDenied` 清只读后重试恰一轮，仍败原错误上浮）。Unix 只读目录 EACCES 属 OS 语义如实上浮（不自动 chmod）。
-- `temp_dir_in`：命名=前缀+pid+进程内原子序号+挂钟纳秒；创建走 `create_dir` 独占语义；**Unix 新建 0700**（umask 只能收窄），Windows 权限继承父目录 ACL（不宣称私有）。落点由调用方给定（禁系统 TEMP）。`prefix` 必须是**单个普通路径组件**：空串合法，含 `/`、`\`、`.`、`..`、绝对/盘符/UNC 前缀 ⇒ `TempDirError::InvalidPrefix`（拒绝后零残留，#182）。
+- `temp_dir_in`：命名=前缀+pid+进程内原子序号+挂钟纳秒；创建走 `create_dir` 独占语义；**Unix 新建 0700**（umask 只能收窄），Windows 权限继承父目录 ACL（不宣称私有）。落点由调用方给定（禁系统 TEMP）。`prefix` 必须是**单个普通路径组件**：空串合法，含 `/`、`\`、`.`、`..`、绝对、盘符/UNC/verbatim 前缀 ⇒ `TempDirError::InvalidPrefix`（拒绝后零残留，#182）。**盘符/UNC/verbatim 拒绝是平台无关的**：裸 `C:`/`C:relative` 在 Unix 是合法文件名、在 Windows 是 prefix 组件，host `Path` 语义分叉不再影响判定——显式 ASCII 盘符前缀检查（`^[A-Za-z]:`）+ 分隔符拒绝，同一矩阵（`C:`、`C:relative`、`C:\`、`\\server\share`、`\\?\C:\x`）在 Unix/Windows 两端同表 `InvalidPrefix`，不静默改写（测试 `tests/fsx_prefix_matrix.rs`，无 cfg 门两平台同跑）。
 - **Drop 严格 no-panic**（#183）：清理失败只做 best-effort stderr 报告——写入失败忽略、**上报器自身 panic 由 `catch_unwind` 收容**，故在既有 unwind 中 drop `TempDir` 不会二次 panic / abort；代价是诊断可能整体丢弃。要拿到清理错误请用 `TempDir::close(self) -> io::Result<()>`（错误原样返回）。两条声明上限：`panic = abort` 档收容不生效；stderr 锁被其它线程长时间持有时析构会等待该锁（未做非阻塞通道）。
-- `atomic_write` / `atomic_write_with`：同目录临时件（write+`sync_all`）→ rename 原子替换——读者恒见旧内容或新内容，恒无半写中间态。`atomic_write` = `Inherit`（umask 新建语义，**既有行为零改动**）；`atomic_write_with` 显式策略（#215）：`Private`（Unix 临时件建时即 0600、写首字节前生效；Windows 仅父目录 ACL 继承，**不宣称私有**）、`PreserveExisting`（Unix 以目标现有 mode 建临时件，`symlink_metadata` 不穿链接；目标缺失回落 `Inherit`；目标非普通文件 ⇒ `InvalidInput`；Windows ⇒ `Unsupported`）。**临时件所有权**（#216）：只在 `create_new` 成功后承认所有权，失败/撞名**不删**预置路径；错误路径只清本调用创建的那一条，清理失败不掩盖原错误。其余 armor 不变：**不先删旧**（删旧引入目标缺失窗口毁掉原子性）；`to` 为已存在目录恒败；同目录临时件从根上排除跨分区 rename；父目录必须已存在（不隐式 mkdir）；并发写同目标=最后赢（rename 原子线性化）。崩溃在 rename 前留 `atomic-{pid}-{seq}{nanos}` 临时件（可识别，手扫/启动扫）。
+- **close 失败语义**：`close`/`close_detailed` 均**消费句柄**——失败后不会由 Drop 自动二次清理，残留树归调用方恢复。`close_detailed` 失败返回完整 `RmError`（`path`=临时目录根 + 原始 `io::Error` source），可直接定位残留、修复原因后对 `err.path` 重跑 `rm_all`；旧 `close` 保持兼容（`io::Result`，**不携带 path**）——调用方需**预先保存** `path()` 才能定位残留。Drop 兜底语义不变（no-panic best-effort，NotFound 幂等，#332）。
+- `atomic_write` / `atomic_write_with`：同目录临时件（write+`sync_all`）→ rename 原子替换——读者恒见旧内容或新内容，恒无半写中间态。`atomic_write` = `Inherit`（umask 新建语义，**既有行为零改动**）；`atomic_write_with` 显式策略（#215）：`Private`（Unix 临时件建时即 0600、写首字节前生效；Windows 仅父目录 ACL 继承——**best-effort 继承、非隐私保证**，父目录 ACL 非本用户独占时不构成私有）、`PreserveExisting`（Unix 以目标现有 mode 建临时件，`symlink_metadata` 不穿链接；目标缺失回落 `Inherit`；目标非普通文件 ⇒ `InvalidInput`；读 mode 与 rename 之间的并发 chmod TOCTOU 声明项；Windows ⇒ `Unsupported` 显式失败，不静默降级到 Inherit）。同名策略跨平台**不宣称等价**：Windows `Private` 不等于 Unix `Private` 的私有强度，差异如实披露。**临时件所有权**（#216）：只在 `create_new` 成功后承认所有权，失败/撞名**不删**预置路径；错误路径只清本调用创建的那一条，清理失败不掩盖原错误。其余 armor 不变：**不先删旧**（删旧引入目标缺失窗口毁掉原子性）；`to` 为已存在目录恒败；同目录临时件从根上排除跨分区 rename；父目录必须已存在（不隐式 mkdir）；并发写同目标=最后赢（rename 原子线性化）。崩溃在 rename 前留 `atomic-{pid}-{seq}{nanos}` 临时件（可识别，手扫/启动扫）。**保证分层**：成功返回承诺两级——A) **并发读者原子可见**（读者恒见旧内容或新内容，恒无半写中间态）；B) **临时件内容已 `sync_all`**（数据+元数据先于 rename）。**不承诺 C) 目录项掉电持久性**：rename 后 Unix 父目录 sync 是尽力面（Linux 有效、macOS 可能 EINVAL、Windows 无目录 fd 不做），失败不回滚已成功的 rename、也不改返回值；突然断电后目录项是否持久由平台/文件系统决定——不得把 A+B 推断成 C，需要强掉电持久性请另做 opt-in 平台方案。
 
 ```rust
 use std_ext::fsx::{walk, Sort};
