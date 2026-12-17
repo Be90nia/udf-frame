@@ -228,6 +228,8 @@ mod random_id {
     }
 
     /// 批量 fill：零事件（调用方缓冲，框架不中转拷贝）。
+    // gh-299 兼容期：本测试仍钉旧 fill 批量兼容面语义，局部豁免弃用告警。
+    #[allow(deprecated)]
     #[test]
     fn random_id_fill_batch_zero_alloc() {
         let _serial = serial();

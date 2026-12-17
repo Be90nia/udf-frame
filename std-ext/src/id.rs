@@ -622,6 +622,10 @@ impl RandomId {
     /// 面具名）**）：一次 OS CSPRNG 调用填满 `dest`，字节原样直通，**不设
     /// ver/var 位面**（产出不是合法 v4 id，禁按 id 消费）。`dest` 两态落
     /// 地：`Ok` 全填；`Err` 按 getrandom 契约视为已消费，禁读。
+    #[deprecated(
+        since = "0.1.0",
+        note = "兼容别名（gh-299 拆分）：raw 面用 fill_bytes、v4 id 面用 fill_ids；旧名仅为既有调用保留，不再扩展"
+    )]
     pub fn fill(dest: &mut [u8]) -> Result<(), RngError> {
         Self::fill_bytes(dest)
     }

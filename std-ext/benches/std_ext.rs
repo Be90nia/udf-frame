@@ -150,6 +150,8 @@ fn retry_first_attempt(c: &mut Criterion) {
 
 // ---- random：RandomId v4 单枚 / fill 批量（random feature 门）----
 
+// gh-299 兼容期：random_fill_8x8 臂仍测旧 fill 批量兼容面，局部豁免弃用告警。
+#[allow(deprecated)]
 fn random_id(c: &mut Criterion) {
     #[cfg(feature = "random")]
     {

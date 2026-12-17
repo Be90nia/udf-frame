@@ -517,6 +517,8 @@ mod v4_random {
 
     // ---- 失败通道两态显式（fallback 在本域结构上不存在）----
 
+    // gh-299 兼容期：两态签名探针仍经旧 fill 兼容面取熵，局部豁免弃用告警。
+    #[allow(deprecated)]
     #[test]
     fn rng_failure_fails_closed_no_fallback() {
         // 编译面钉死：失败通道只能是 Result<_, RngError>——禁 Option 化、
@@ -568,6 +570,8 @@ mod v4_random {
 
     // ---- 批量面（armor：批量走一次 fill 大 buffer）----
 
+    // gh-299 兼容期：本测试钉旧 fill 批量/空 buffer 兼容面语义，局部豁免弃用告警。
+    #[allow(deprecated)]
     #[test]
     fn batch_fill_single_syscall_path() {
         // 批量合规路径：1e4 枚 id 的字节一次 fill 取齐（syscall 计数无法进
