@@ -1091,7 +1091,8 @@ impl<K: Eq + Hash + Clone, V> TtlCache<K, V> {
 ///
 /// - **取值返 owned**（`V: Clone`）：`&V` 引用不可跨越锁边界——守卫外泄等于把
 ///   全局锁交到调用方手里（非重入锁自锁死 + 临界区失控），moka 同款约定；
-///   同理 `iter`/`peek_mut` 引用面不设（诊断面走 [`Debug`]）。**该 `V::clone`
+///   同理 `iter`/`peek_mut` 引用面不设（诊断面走 [`Debug`] 结构摘要面，
+///   不含条目）。**该 `V::clone`
 ///   在锁内执行**（见下节「锁内用户代码契约」，issue#83）；
 /// - **析构在锁外**（issue#71）：就**退休面**而言临界区内只做簿记与所有权转移
 ///   ——被覆盖/被淘汰/被摘除的键值所有权在**解锁之后**才析构（用户 `K::drop`/
@@ -1124,6 +1125,11 @@ impl<K: Eq + Hash + Clone, V> TtlCache<K, V> {
 ///   owned `V`**、**不需要 `V: Clone`**；只有返回 owned 值的 `get`/`peek`
 ///   要求 `V: Clone`。`K: Clone` bound 保留（clone 路径已消失；移除属 API
 ///   放宽，留待破坏性窗口）。
+/// - **Debug 不在锁内执行用户代码**（issue#294）：[`Debug`] 是结构摘要面
+///   （len/capacity/计数器，不含条目）——`try_lock` 争用打 `<locked>`、
+///   poison 打 `<poisoned>`，不阻塞、不自锁 ⇒ 用户 Debug 代码不进临界区
+///   （derive 时代未争用臂会在锁内跑槽内键值 Debug，用户 Debug panic 即
+///   投毒；该面已消除）。
 ///
 /// 计数：命中（get 触碰命中）/淘汰（满插逐尾）各一个 `AtomicU64` 单点，锁内
 /// 无第二套计数；`Relaxed` 序（诊断面，等价性断言由线程 join 同步保证，见
@@ -1135,13 +1141,41 @@ impl<K: Eq + Hash + Clone, V> TtlCache<K, V> {
 ///
 /// ponytail: 全局单 Mutex 起步（读共享写短临界区）；命中率证据出现再分片
 ///（dashmap/moka 分面路线），不预造。
-#[derive(Debug)]
+///
+/// [`Debug`] 为**结构摘要面**（issue#294）：只输出 len/capacity/计数器，
+/// 不格式化条目——Debug 路径零用户 `K::Debug`/`V::Debug` 进临界区。
 pub struct SyncLruCache<K, V> {
     /// 指纹种子（与内核同一份，#251）：放锁外供「取锁前算查询指纹」。
     seed: u64,
     core: Mutex<LruCore<K, V>>,
     hits: AtomicU64,
     evictions: AtomicU64,
+}
+
+/// 手写 Debug（issue#294 结构摘要面）：`try_lock` 对齐 std `Mutex::fmt`
+/// 语义——未争用时锁内只读 len/capacity 两个整数（零用户代码），争用打
+/// `<locked>`、poison 打 `<poisoned>`，不阻塞、不自锁、不因 poison panic。
+/// （`K` bounds 系内核 `len`/`capacity` 所在 impl 块的域约束，非 Debug 面
+/// 要求；相对旧 derive 仍严格放宽——`K`/`V` 不再需要 `Debug`。）
+impl<K: Eq + Hash + Clone, V> std::fmt::Debug for SyncLruCache<K, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("SyncLruCache");
+        match self.core.try_lock() {
+            Ok(g) => {
+                s.field("len", &g.len());
+                s.field("capacity", &g.capacity());
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                s.field("core", &"<poisoned>");
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                s.field("core", &"<locked>");
+            }
+        }
+        s.field("hits", &self.hits.load(Ordering::Relaxed));
+        s.field("evictions", &self.evictions.load(Ordering::Relaxed));
+        s.finish()
+    }
 }
 
 impl<K: Eq + Hash + Clone, V> SyncLruCache<K, V> {
@@ -1346,6 +1380,11 @@ impl<K: Eq + Hash + Clone, V> SyncLruCache<K, V> {
 ///   owned `V`**、**不需要 `V: Clone`**；只有返回 owned 值的 `get`/`peek`
 ///   要求 `V: Clone`。`K: Clone` bound 保留（clone 路径已消失；移除属 API
 ///   放宽，留待破坏性窗口）。
+/// - **Debug 不在锁内执行用户代码**（issue#294）：[`Debug`] 是结构摘要面
+///   （len/capacity/计数器，不含条目；条目视图只在无锁单线程
+///   [`TtlCache`]）——`try_lock` 争用打 `<locked>`、poison 打 `<poisoned>`，
+///   不阻塞、不自锁 ⇒ 用户 Debug 代码不进临界区（旧版锁内收集条目呈现，
+///   用户 Debug panic 即投毒；该面已消除）。
 pub struct SyncTtlCache<K, V> {
     clock: Arc<dyn Clock>,
     /// 指纹种子（与内核同一份，#251）：放锁外供「取锁前算查询指纹」。
@@ -1356,24 +1395,33 @@ pub struct SyncTtlCache<K, V> {
     evictions: AtomicU64,
 }
 
-/// 手写 Debug：跳过时钟字段（`dyn Clock` 不可 Debug——注入件非状态），内容面
-/// 按逻辑条目（recency 序，含僵尸）呈现，形态对齐单线程版 [`TtlCache`]。
-impl<K: Eq + Hash + Clone + std::fmt::Debug, V: std::fmt::Debug> std::fmt::Debug
-    for SyncTtlCache<K, V>
-{
+/// 手写 Debug（issue#294 结构摘要面）：跳过时钟字段（`dyn Clock` 不可
+/// Debug——注入件非状态），只输出 len/capacity/计数器，不格式化条目 ⇒
+/// Debug 路径零用户 `K::Debug`/`V::Debug` 进临界区（旧版在锁内收集全部
+/// 条目，用户 Debug panic 即投毒；该面已消除，条目视图只在无锁单线程
+/// [`TtlCache`]）。`try_lock` 对齐 std `Mutex::fmt` 语义：争用打
+/// `<locked>`、poison 打 `<poisoned>`，不阻塞、不自锁、不因 poison panic。
+/// （`K` bounds 系内核 `len`/`capacity` 所在 impl 块的域约束，非 Debug 面
+/// 要求；相对旧 derive 仍严格放宽——`K`/`V` 不再需要 `Debug`。）
+impl<K: Eq + Hash + Clone, V> std::fmt::Debug for SyncTtlCache<K, V> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let g = self.lock_core();
-        f.debug_struct("SyncTtlCache")
-            .field("len", &g.len())
-            .field("capacity", &g.capacity())
-            .field("expired", &self.expired.load(Ordering::Relaxed))
-            .field("hits", &self.hits.load(Ordering::Relaxed))
-            .field("evictions", &self.evictions.load(Ordering::Relaxed))
-            .field(
-                "entries",
-                &g.iter().map(|(k, e)| (k, &e.value)).collect::<Vec<_>>(),
-            )
-            .finish()
+        let mut s = f.debug_struct("SyncTtlCache");
+        match self.core.try_lock() {
+            Ok(g) => {
+                s.field("len", &g.len());
+                s.field("capacity", &g.capacity());
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                s.field("core", &"<poisoned>");
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                s.field("core", &"<locked>");
+            }
+        }
+        s.field("expired", &self.expired.load(Ordering::Relaxed));
+        s.field("hits", &self.hits.load(Ordering::Relaxed));
+        s.field("evictions", &self.evictions.load(Ordering::Relaxed));
+        s.finish()
     }
 }
 
