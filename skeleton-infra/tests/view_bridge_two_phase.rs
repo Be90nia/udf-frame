@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use skeleton::view::{BindingDecl, IntentMap, PayloadTag, ViewMap};
-use skeleton::{EffectBuf, Infallible, NoFx, Reducer, Store as _};
+use skeleton::{EffectWriter, Infallible, NoFx, Reducer, Store as _};
 use skeleton_infra::runtime::SyncStore;
 use skeleton_infra::view::{
     Coverage, Encoders, IntentError, JsonEncoder, RegionBacking, RegionEncoder, RegionFailure,
@@ -62,7 +62,7 @@ impl Reducer for AppReducer {
     fn initial(&self) -> App {
         App::default()
     }
-    fn reduce(&self, s: &App, a: u32, _: &mut EffectBuf<u32, Infallible>) -> App {
+    fn reduce(&self, s: &App, a: u32, _: &mut EffectWriter<u32, Infallible>) -> App {
         App {
             count: s.count + a,
             other: s.other + a,

@@ -14,7 +14,7 @@ use skeleton::view::region_layout::{
     OFFSET_BINDING_COUNT, SEG_ALIGN,
 };
 use skeleton::view::{BindingDecl, IntentMap, PayloadTag, ViewMap};
-use skeleton::{EffectBuf, Infallible, NoFx, Reducer, Store as _};
+use skeleton::{EffectWriter, Infallible, NoFx, Reducer, Store as _};
 use skeleton_infra::runtime::SyncStore;
 use skeleton_infra::view::{
     BindError, BindingId, Coverage, Encoders, IntentError, JsonEncoder, MountError, RegionBacking,
@@ -37,7 +37,7 @@ impl Reducer for AppReducer {
     fn initial(&self) -> App {
         App::default()
     }
-    fn reduce(&self, s: &App, a: u32, _: &mut EffectBuf<u32, Infallible>) -> App {
+    fn reduce(&self, s: &App, a: u32, _: &mut EffectWriter<u32, Infallible>) -> App {
         App { count: s.count + a }
     }
 }
@@ -352,7 +352,7 @@ impl Reducer for PairReducer {
     fn initial(&self) -> Pair {
         Pair::default()
     }
-    fn reduce(&self, s: &Pair, a: PairAct, _: &mut EffectBuf<PairAct, Infallible>) -> Pair {
+    fn reduce(&self, s: &Pair, a: PairAct, _: &mut EffectWriter<PairAct, Infallible>) -> Pair {
         match a {
             PairAct::A => Pair { a: s.a + 1, b: s.b },
             PairAct::B => Pair { a: s.a, b: s.b + 1 },

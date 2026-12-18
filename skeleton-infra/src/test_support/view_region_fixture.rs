@@ -82,15 +82,21 @@ fn tlv_u64(id: u32) -> Vec<u8> {
 /// N 条目扫描夹具：每绑定一段 `u64` TLV（值 = binding_id，可对账），kind = 1。
 /// 段 13B（5B 头 + 8B 载荷），8 对齐后占 16B；arena 紧随索引区。
 pub fn region_scan_fixture(n: usize, dist: Dist) -> Vec<u8> {
+    region_scan_fixture_kinds(n, dist, |_| 1)
+}
+
+/// N 条目扫描夹具（kind 参数化变体，G39-D4 reader 资源臂）：同
+/// [`region_scan_fixture`]，段 kind 由 `kind_of(index)` 决定——声明词表规模 ×
+/// 已知率的可复现构造面（bench 与测试同源引一份，禁两份漂移的构造器）。
     const SEG_U64: usize = TLV_HEADER_LEN + 8; // 13B
     const PAD: usize = SEG_ALIGN - SEG_U64 % SEG_ALIGN; // 3B（补零到 16）
     let id_seq = ids(n, dist);
     let index_end = HEADER_LEN + n * ENTRY_LEN;
     let mut entries = Vec::with_capacity(n);
     let mut arena = Vec::with_capacity(n * (SEG_U64 + PAD));
-    for &id in &id_seq {
+    for (i, &id) in id_seq.iter().enumerate() {
         let off = index_end + arena.len();
-        entries.push((id, 1, off as u64, SEG_U64 as u32));
+        entries.push((id, kind_of(i), off as u64, SEG_U64 as u32));
         let seg = tlv_u64(id);
         arena.extend_from_slice(&seg);
         arena.extend_from_slice(&[0u8; PAD]);

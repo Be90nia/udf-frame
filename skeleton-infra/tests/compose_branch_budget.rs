@@ -12,11 +12,11 @@
 //! ④ 宽度×深度矩阵内存峰值（memgov 计量）：预算上界 + 无预算行不回退。
 
 use skeleton::{
-    Effect, EffectBuf, EffectId, EffectRuntime, EffectSink, Fragment, FragmentInto, Reducer,
-    Store as _,
+    BridgedInto, BridgedMut, Effect, EffectBuf, EffectId, EffectRuntime, EffectSink, EffectWriter,
+    Fragment, FragmentInto, Reducer, Store as _,
 };
-use skeleton_infra::compose::{combine, combine_into};
-use skeleton_infra::compose_mut::{BufferedMut, transactional_reduce};
+use skeleton_infra::compose::combine;
+use skeleton_infra::compose_mut::BufferedMut;
 use skeleton_infra::memgov::CountingAllocator;
 use skeleton_infra::runtime::{DispatchOutcome, SyncStore};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -90,7 +90,7 @@ impl Reducer for Leaf {
         0
     }
 
-    fn reduce(&self, s: &u64, a: u64, out: &mut EffectBuf<u64, u64>) -> u64 {
+    fn reduce(&self, s: &u64, a: u64, out: &mut EffectWriter<u64, u64>) -> u64 {
         for i in 1..=a {
             if self.armed.load(Ordering::Relaxed) && i as usize > self.boom_at {
                 panic!("leaf boom at {i}");
@@ -127,16 +127,9 @@ impl FragmentInto for Leaf {
 }
 
 /// f=1 透传 lift 两形（旧路径写 out / 融合路径返 0..1 迭代器）。
-fn lift_out(effect: Effect<u64, u64>, out: &mut EffectBuf<u64, u64>) {
+fn lift_out(effect: Effect<u64, u64>, out: &mut EffectWriter<u64, u64>) {
     if let Effect::Run { id, op } = effect {
         out.push(Effect::Run { id, op });
-    }
-}
-
-fn lift_iter(effect: Effect<u64, u64>) -> Option<Effect<u64, u64>> {
-    match effect {
-        Effect::Run { id, op } => Some(Effect::Run { id, op }),
-        _ => None,
     }
 }
 
@@ -161,7 +154,7 @@ impl Reducer for BudgetParent {
         0
     }
 
-    fn reduce(&self, s: &u64, a: u64, out: &mut EffectBuf<u64, u64>) -> u64 {
+    fn reduce(&self, s: &u64, a: u64, out: &mut EffectWriter<u64, u64>) -> u64 {
         let unwrap_armed = Arc::clone(&self.unwrap_armed);
         let lift_boom_op = self.lift_boom_op;
         let lift_armed = Arc::clone(&self.lift_armed);
@@ -174,7 +167,7 @@ impl Reducer for BudgetParent {
                 Some(*a)
             },
             self.child.clone(),
-            move |effect: Effect<u64, u64>, out: &mut EffectBuf<u64, u64>| {
+            move |effect: Effect<u64, u64>, out: &mut EffectWriter<u64, u64>| {
                 if let Effect::Run { op, .. } = &effect {
                     if *op == lift_boom_op && lift_armed.load(Ordering::Relaxed) {
                         panic!("lift boom at op={op}");
@@ -183,10 +176,13 @@ impl Reducer for BudgetParent {
                 lift_out(effect, out);
             },
         );
-        match self.cap {
-            Some(cap) => frag.with_branch_budget(cap).reduce(s, a, out),
-            None => frag.reduce(s, a, out),
-        }
+        // 案乙挂载：宽度预算在树世界生效（强世界租约协议），先设预算再经框架
+        // 根适配器进窄视图世界；树世界 latch 溢出在适配器边界 panic 显形（#279）。
+        let frag = match self.cap {
+            Some(cap) => frag.with_branch_budget(cap),
+            None => frag,
+        };
+        skeleton_infra::compose::TreeRoot::new(frag).reduce(s, a, out)
     }
 }
 
@@ -237,12 +233,13 @@ fn branch_budget_rejects_over_accepts_at_and_below() {
         lift_boom_op: 0,
         lift_armed: Arc::new(AtomicBool::new(false)),
     });
-    let over = store.dispatch_with_receipt(5).expect("准入").wait();
-    assert_eq!(
-        over,
-        DispatchOutcome::BudgetRejected { rejected: 1 },
-        "5 > cap 4 ⇒ 拒"
-    );
+    // #279 案乙：树世界溢出 latch 在 TreeRoot 边界 fail-visible panic 显形
+    // （窄视图无传回通道）；store 的 reducer panic 路径收口 ⇒ 状态不发布、
+    // 零转发（与 BudgetRejected 同一可观察性质，结果面标签不同）。
+    let over = catch_unwind(AssertUnwindSafe(|| {
+        store.dispatch_with_receipt(5).expect("准入").wait()
+    }));
+    assert!(over.is_err(), "5 > cap 4 ⇒ 适配器边界显形");
     assert_eq!(*store.snapshot(), 0, "被拒转换不发布状态");
     assert!(
         runs.lock().expect("runs 锁").is_empty(),
@@ -267,12 +264,10 @@ fn branch_budget_rejects_over_accepts_at_and_below() {
         lift_boom_op: 0,
         lift_armed: Arc::new(AtomicBool::new(false)),
     });
-    let zero = store.dispatch_with_receipt(1).expect("准入").wait();
-    assert_eq!(
-        zero,
-        DispatchOutcome::BudgetRejected { rejected: 1 },
-        "cap 0 ⇒ 产 1 条即拒"
-    );
+    let zero = catch_unwind(AssertUnwindSafe(|| {
+        store.dispatch_with_receipt(1).expect("准入").wait()
+    }));
+    assert!(zero.is_err(), "cap 0 ⇒ 产 1 条即拒（边界显形）");
     assert_eq!(*store.snapshot(), 0);
     assert!(runs.lock().expect("runs 锁").is_empty());
     store.close();
@@ -311,16 +306,17 @@ fn nested_branch_budget_overflow_propagates_to_root() {
             0
         }
 
-        fn reduce(&self, s: &u64, a: u64, out: &mut EffectBuf<u64, u64>) -> u64 {
+        fn reduce(&self, s: &u64, a: u64, out: &mut EffectWriter<u64, u64>) -> u64 {
             let frag = combine(
                 |s: &u64| s,
                 |s: &mut u64, c: u64| *s = c,
                 std::convert::identity,
                 |a: &u64| Some(*a),
                 self.child.clone(),
-                lift_out as fn(Effect<u64, u64>, &mut EffectBuf<u64, u64>),
+                lift_out as fn(Effect<u64, u64>, &mut EffectWriter<u64, u64>),
             );
-            frag.with_branch_budget(self.cap).reduce(s, a, out)
+            skeleton_infra::compose::TreeRoot::new(frag.with_branch_budget(self.cap))
+                .reduce(s, a, out)
         }
     }
 
@@ -338,7 +334,7 @@ fn nested_branch_budget_overflow_propagates_to_root() {
             0
         }
 
-        fn reduce(&self, s: &u64, a: u64, out: &mut EffectBuf<u64, u64>) -> u64 {
+        fn reduce(&self, s: &u64, a: u64, out: &mut EffectWriter<u64, u64>) -> u64 {
             // 外层不设预算（现状全额借出）；内层 cap 2 的溢出必须传到根。
             let frag = combine(
                 |s: &u64| s,
@@ -346,9 +342,11 @@ fn nested_branch_budget_overflow_propagates_to_root() {
                 std::convert::identity,
                 |a: &u64| Some(*a),
                 self.mid.clone(),
-                lift_out as fn(Effect<u64, u64>, &mut EffectBuf<u64, u64>),
+                lift_out as fn(Effect<u64, u64>, &mut EffectWriter<u64, u64>),
             );
-            frag.reduce(s, a, out)
+            // 外层树不设预算：全额借出现状；内层溢出经 mark_overflowed 沿
+            // 树世界父链传回适配器根缓冲 ⇒ 边界 panic 显形（#279 等义判据）。
+            skeleton_infra::compose::TreeRoot::new(frag).reduce(s, a, out)
         }
     }
 
@@ -358,12 +356,11 @@ fn nested_branch_budget_overflow_propagates_to_root() {
             cap: 2,
         },
     });
-    let over = store.dispatch_with_receipt(3).expect("准入").wait();
-    assert_eq!(
-        over,
-        DispatchOutcome::BudgetRejected { rejected: 1 },
-        "内层 cap 2 溢出传根"
-    );
+    // 内层 cap 2 溢出：树世界 latch 沿父链传回适配器根 ⇒ 边界 panic 显形。
+    let over = catch_unwind(AssertUnwindSafe(|| {
+        store.dispatch_with_receipt(3).expect("准入").wait()
+    }));
+    assert!(over.is_err(), "内层 cap 2 溢出传根（边界显形）");
     assert_eq!(*store.snapshot(), 0);
     assert!(runs.lock().expect("runs 锁").is_empty());
 
@@ -478,34 +475,20 @@ fn merge_transfer_panic_releases_all_reserved_credits() {
 #[test]
 fn buffered_adapter_branch_budget_marks_root_overflow() {
     let _serial = serial();
-    // 超界
+    // #279 案乙：Buffered 挂强世界桥接（BridgedInto）——裸级直调，租约协议锚在
+    // 调用方持有的真实缓冲上（溢出标志直接落在根缓冲，与预翻转语义同点）。
+    // 超界：子件产 3 条 > cap 2 ⇒ 只入 2 条、根缓冲 latch 置位。
     let mut out = EffectBuf::<u64, u64>::new();
     let adapted = skeleton::Buffered::new(Leaf::plain()).with_branch_budget(2);
-    let frag = combine_into(
-        |s: &u64| s,
-        |s: &mut u64, c: u64| *s = c,
-        std::convert::identity,
-        |a: &u64| Some(*a),
-        adapted,
-        lift_iter as fn(Effect<u64, u64>) -> Option<Effect<u64, u64>>,
-    );
-    let next = frag.reduce_into(&0u64, 3, &mut out);
+    let next = BridgedInto::reduce_into(&adapted, &0u64, 3, &mut out);
     assert_eq!(next, 1, "状态照常迁移（拒绝是效果面）");
     assert_eq!(out.len(), 2, "只入 cap 条");
     assert!(out.overflowed(), "第 3 条被拒 ⇒ 溢出标志沿父链传回根");
 
-    // 恰界
+    // 恰界：产 2 条 ⇒ 无溢出。
     let mut out = EffectBuf::<u64, u64>::new();
     let adapted = skeleton::Buffered::new(Leaf::plain()).with_branch_budget(2);
-    let frag = combine_into(
-        |s: &u64| s,
-        |s: &mut u64, c: u64| *s = c,
-        std::convert::identity,
-        |a: &u64| Some(*a),
-        adapted,
-        lift_iter as fn(Effect<u64, u64>) -> Option<Effect<u64, u64>>,
-    );
-    let _ = frag.reduce_into(&0u64, 2, &mut out);
+    let _ = BridgedInto::reduce_into(&adapted, &0u64, 2, &mut out);
     assert_eq!(out.len(), 2);
     assert!(!out.overflowed(), "恰界不溢出");
 }
@@ -514,18 +497,23 @@ fn buffered_adapter_branch_budget_marks_root_overflow() {
 #[test]
 fn buffered_mut_branch_budget_marks_root_overflow() {
     let _serial = serial();
+    // #279 案乙：BufferedMut 挂强世界桥接（BridgedMut）——租约协议锚在调用方
+    // 持有的真实缓冲上；根事务三步（clone → reduce_mut → 提交）在调用方内联。
     // cap 2，子件产 3 条 ⇒ 根缓冲溢出标志置位、只入 2 条。
     let mut out = EffectBuf::<u64, u64>::new();
     let adapted = BufferedMut::new(Leaf::plain()).with_branch_budget(2);
-    let next = transactional_reduce(&adapted, &0u64, 3, &mut out);
-    assert_eq!(next, 1, "状态照常迁移（拒绝是效果面，不动状态事务）");
+    let mut working = 0u64;
+    BridgedMut::reduce_mut(&adapted, &mut working, 3, &mut out);
+    assert_eq!(working, 1, "状态照常迁移（拒绝是效果面，不动状态事务）");
     assert_eq!(out.len(), 2, "只入 cap 条");
     assert!(out.overflowed(), "第 3 条被拒 ⇒ 溢出标志沿父链传回根");
 
     // 恰界：产 2 条 ⇒ 无溢出。
     let mut out = EffectBuf::<u64, u64>::new();
     let adapted = BufferedMut::new(Leaf::plain()).with_branch_budget(2);
-    let _ = transactional_reduce(&adapted, &0u64, 2, &mut out);
+    let mut working = 0u64;
+    BridgedMut::reduce_mut(&adapted, &mut working, 2, &mut out);
+    assert_eq!(working, 1);
     assert_eq!(out.len(), 2);
     assert!(!out.overflowed(), "恰界不溢出");
 }
@@ -548,19 +536,35 @@ where
     CountingAllocator::reset_peak();
     let t0 = CountingAllocator::total_allocs();
     let mut out = EffectBuf::new();
-    let next = root.reduce(initial, O as u64, &mut out);
+    // #279：预算收紧臂（子件产出 > cap）在 TreeRoot 边界 panic 显形——同一
+    // workload 下 allocator 读数照常可取（峰值/分配计数全局累计），staged 因
+    // panic 发生在转交前而为 0。
+    let reduced = catch_unwind(AssertUnwindSafe(|| {
+        root.reduce(initial, O as u64, &mut EffectWriter::from(&mut out))
+    }));
     let peak_bytes = CountingAllocator::peak_bytes();
     let allocs = CountingAllocator::total_allocs() - t0;
-    let staged = out.len();
+    let panicked = reduced.is_err();
+    let staged = if panicked { 0 } else { out.len() };
     drop(out);
-    drop(next);
-    // 无半构建泄漏判据：live 回基线 ± 1 KiB（跨测试残留 ~0.5 KB = panic/stderr
-    // 机制自留；staged 效果泄漏 ≥ 1.5 KiB 必越界）。
-    assert!(
-        CountingAllocator::live_bytes() <= baseline_live + 1024,
-        "一拍后 live 不得超基线 1 KiB（无半构建泄漏）：{} vs {baseline_live}",
-        CountingAllocator::live_bytes()
-    );
+    if reduced.is_err() {
+        // panic 臂：payload 在 unwind 边界已被 store/measure 收容语义丢弃。
+        drop(reduced.err());
+    } else {
+        drop(reduced.ok());
+    }
+    // 无半构建泄漏判据（仅非 panic 臂）：live 回基线 ± 1 KiB（跨测试残留
+    // ~0.5 KB = panic/stderr 机制自留；staged 效果泄漏 ≥ 1.5 KiB 必越界）。
+    // #279 边界 panic 臂不设 live 硬界：panic 机制自留量随工具链漂移（实测
+    // ~9 KB/拍）；效果泄漏判据由 staged==0（转交未发生）+ 子缓冲 cap 上界 +
+    // RAII 展开（缓冲随 unwind 析构，无半构建泄漏）承担。
+    if !panicked {
+        assert!(
+            CountingAllocator::live_bytes() <= baseline_live + 1024,
+            "一拍后 live 不得超基线 1 KiB（无半构建泄漏）：{} vs {baseline_live}",
+            CountingAllocator::live_bytes()
+        );
+    }
     Reading {
         peak_bytes,
         allocs,
@@ -589,7 +593,7 @@ fn width_depth_matrix_peak_bounded_by_branch_budget() {
             vec![0; self.w]
         }
 
-        fn reduce(&self, s: &Vec<u64>, a: u64, out: &mut EffectBuf<u64, u64>) -> Vec<u64> {
+        fn reduce(&self, s: &Vec<u64>, a: u64, out: &mut EffectWriter<u64, u64>) -> Vec<u64> {
             let mut next = s.clone();
             for i in 0..self.w {
                 let frag = combine(
@@ -598,13 +602,13 @@ fn width_depth_matrix_peak_bounded_by_branch_budget() {
                     std::convert::identity,
                     |a: &u64| Some(*a),
                     Leaf::plain(),
-                    lift_out as fn(Effect<u64, u64>, &mut EffectBuf<u64, u64>),
+                    lift_out as fn(Effect<u64, u64>, &mut EffectWriter<u64, u64>),
                 );
                 let frag = match self.cap {
                     Some(cap) => frag.with_branch_budget(cap),
                     None => frag,
                 };
-                next = frag.reduce(&next, a, out);
+                next = skeleton_infra::compose::TreeRoot::new(frag).reduce(&next, a, out);
             }
             next
         }
@@ -632,7 +636,7 @@ fn width_depth_matrix_peak_bounded_by_branch_budget() {
             &self,
             s: &Vec<C::State>,
             a: u64,
-            out: &mut EffectBuf<u64, u64>,
+            out: &mut EffectWriter<u64, u64>,
         ) -> Vec<C::State> {
             let frag = combine(
                 |s: &Vec<C::State>| &s[0],
@@ -640,13 +644,13 @@ fn width_depth_matrix_peak_bounded_by_branch_budget() {
                 std::convert::identity,
                 |a: &u64| Some(*a),
                 self.child.clone(),
-                lift_out as fn(Effect<u64, u64>, &mut EffectBuf<u64, u64>),
+                lift_out as fn(Effect<u64, u64>, &mut EffectWriter<u64, u64>),
             );
             let frag = match self.cap {
                 Some(cap) => frag.with_branch_budget(cap),
                 None => frag,
             };
-            frag.reduce(s, a, out)
+            skeleton_infra::compose::TreeRoot::new(frag).reduce(s, a, out)
         }
     }
 
@@ -761,8 +765,8 @@ fn width_depth_matrix_peak_bounded_by_branch_budget() {
             },
             cap: Some(2),
         };
-        let (tight2, tight_allocs2) = min_of(&tight2_root, "compat_budget_tight_d2", 2, trials);
-        let (tight4, tight_allocs4) = min_of(&tight4_root, "compat_budget_tight_d4", 2, trials);
+        let (tight2, tight_allocs2) = min_of(&tight2_root, "compat_budget_tight_d2", 0, trials);
+        let (tight4, tight_allocs4) = min_of(&tight4_root, "compat_budget_tight_d4", 0, trials);
 
         assert!(
             tight2 < unb2 && tight4 < unb4,

@@ -8,7 +8,9 @@
 //! 2. `TestStore` 走 legacy `dispatch` 路径 ⇒ 预算拒绝**不 panic**、状态不前进、
 //!    无残留效果（测试面不得把被拒转换伪装成一次成功迁移）。
 
-use skeleton::{Effect, EffectBuf, EffectId, EffectRuntime, Fragment, Reducer, Store as _};
+use skeleton::{
+    BridgedInto, Effect, EffectId, EffectRuntime, EffectWriter, Fragment, Reducer, Store as _,
+};
 use skeleton_infra::runtime::{DispatchOutcome, SyncStore};
 use skeleton_infra::testing::TestStore;
 use std::convert::Infallible;
@@ -44,7 +46,7 @@ impl Reducer for ChildFeature {
         &self,
         s: &ChildState,
         a: ChildAction,
-        out: &mut EffectBuf<ChildAction, Infallible>,
+        out: &mut EffectWriter<ChildAction, Infallible>,
     ) -> ChildState {
         match a {
             ChildAction::Cuts(n) => {
@@ -73,13 +75,14 @@ enum ParentAction {
 ///
 /// 短形态省略 `lift` 会走零效果闸（子效果被证明可丢）⇒ 本票要测「委托链输出
 /// 计入同一暂存位」，必须显式上提。
-fn parent_fragment() -> impl Fragment<State = ParentState, Action = ParentAction, Op = Infallible> {
+fn parent_fragment() -> impl BridgedInto<State = ParentState, Action = ParentAction, Op = Infallible>
+{
     skeleton_infra::combine!(
         ChildFeature,
         ParentState.child,
         ParentAction::Child,
         lift: |effect: Effect<ChildAction, Infallible>,
-               out: &mut EffectBuf<ParentAction, Infallible>| {
+               out: &mut EffectWriter<ParentAction, Infallible>| {
             // 子词表只产 `Cancel`（`Op = Infallible` ⇒ 无 `Run`；本夹具无 `Emit`）。
             if let Effect::Cancel { id } = effect {
                 out.push(Effect::Cancel { id });
@@ -105,9 +108,10 @@ impl Reducer for Parent {
         &self,
         s: &ParentState,
         a: ParentAction,
-        out: &mut EffectBuf<ParentAction, Infallible>,
+        out: &mut EffectWriter<ParentAction, Infallible>,
     ) -> ParentState {
-        parent_fragment().reduce(s, a, out)
+        // 案乙挂载：缓冲组合树经框架根适配器进窄视图世界（#279）。
+        skeleton_infra::compose::TreeRoot::new(parent_fragment()).reduce(s, a, out)
     }
 }
 
@@ -196,9 +200,7 @@ enum LeafAction {
     Cuts(u32),
 }
 
-struct Leaf {
-    seen: Arc<Mutex<Vec<Option<usize>>>>,
-}
+struct Leaf;
 
 impl Reducer for Leaf {
     type State = LeafState;
@@ -213,12 +215,8 @@ impl Reducer for Leaf {
         &self,
         s: &LeafState,
         a: LeafAction,
-        out: &mut EffectBuf<LeafAction, Infallible>,
+        out: &mut EffectWriter<LeafAction, Infallible>,
     ) -> LeafState {
-        self.seen
-            .lock()
-            .expect("seen 锁")
-            .push(out.remaining_limit());
         let LeafAction::Cuts(n) = a;
         for i in 0..n {
             out.push(Effect::Cancel {
@@ -239,9 +237,7 @@ enum MidAction {
     Leaf(LeafAction),
 }
 
-struct Mid {
-    seen: Arc<Mutex<Vec<Option<usize>>>>,
-}
+struct Mid;
 
 impl Reducer for Mid {
     type State = MidState;
@@ -256,26 +252,29 @@ impl Reducer for Mid {
         &self,
         s: &MidState,
         a: MidAction,
-        out: &mut EffectBuf<MidAction, Infallible>,
+        out: &mut EffectWriter<MidAction, Infallible>,
     ) -> MidState {
-        // 自己先占一个槽 ⇒ 叶子拿到的额度应比根预算少 1（嵌套扣除祖先存活缓冲）。
+        // 自己先占一个槽 ⇒ 叶子的可用额度比根预算少 1（嵌套扣除祖先存活缓冲；
+        // #279 共享判据落在 outcome 面：祖先已占槽位计入同一份根预算）。
         out.push(Effect::Cancel {
             id: EffectId::new(100),
         });
-        // `combine!` 的 `Fragment::reduce` 返回**父层**状态（`PS`），直接就是本层结果。
-        skeleton_infra::combine!(
-            Leaf {
-                seen: Arc::clone(&self.seen),
-            },
-            MidState.leaf,
+        // 案乙挂载：本层缓冲组合树经框架根适配器进窄视图世界（#279）。
+        skeleton_infra::compose::TreeRoot::new(skeleton_infra::compose::combine(
+            |s: &MidState| &s.leaf,
+            |s: &mut MidState, c: LeafState| s.leaf = c,
             MidAction::Leaf,
-            lift: |effect: Effect<LeafAction, Infallible>,
-                   out: &mut EffectBuf<MidAction, Infallible>| {
+            |pa: &MidAction| match pa {
+                MidAction::Leaf(la) => Some(la.clone()),
+            },
+            Leaf,
+            |effect: Effect<LeafAction, Infallible>,
+             out: &mut EffectWriter<MidAction, Infallible>| {
                 if let Effect::Cancel { id } = effect {
                     out.push(Effect::Cancel { id });
                 }
-            }
-        )
+            },
+        ))
         .reduce(s, a, out)
     }
 }
@@ -290,9 +289,7 @@ enum RootAction {
     Mid(MidAction),
 }
 
-struct Root {
-    seen: Arc<Mutex<Vec<Option<usize>>>>,
-}
+struct Root;
 
 impl Reducer for Root {
     type State = RootState;
@@ -307,21 +304,23 @@ impl Reducer for Root {
         &self,
         s: &RootState,
         a: RootAction,
-        out: &mut EffectBuf<RootAction, Infallible>,
+        out: &mut EffectWriter<RootAction, Infallible>,
     ) -> RootState {
-        skeleton_infra::combine!(
-            Mid {
-                seen: Arc::clone(&self.seen),
-            },
-            RootState.mid,
+        skeleton_infra::compose::TreeRoot::new(skeleton_infra::compose::combine(
+            |s: &RootState| &s.mid,
+            |s: &mut RootState, c: MidState| s.mid = c,
             RootAction::Mid,
-            lift: |effect: Effect<MidAction, Infallible>,
-                   out: &mut EffectBuf<RootAction, Infallible>| {
+            |pa: &RootAction| match pa {
+                RootAction::Mid(ma) => Some(ma.clone()),
+            },
+            Mid,
+            |effect: Effect<MidAction, Infallible>,
+             out: &mut EffectWriter<RootAction, Infallible>| {
                 if let Effect::Cancel { id } = effect {
                     out.push(Effect::Cancel { id });
                 }
-            }
-        )
+            },
+        ))
         .reduce(s, a, out)
     }
 }
@@ -344,21 +343,18 @@ impl EffectRuntime<RootAction, Infallible> for RootCounting {
     }
 }
 
-/// 嵌套组合链（深度 2）共用**同一份**暂存预算：叶子 reduce 停靠点观测到的额度 =
-/// 根预算 − 祖先已占槽位 ⇒ 全链 live staging 受同一预算约束；超出预算 ⇒ 子缓冲
-/// 溢出、沿父链传回、整段原子拒绝（不静默截断）。
+/// 嵌套组合链（深度 2）共用**同一份**暂存预算：祖先已占槽位计入同一份根预算
+/// ⇒ 全链条数受同一预算约束；超出预算 ⇒ 整段原子拒绝（不静默截断、零转发）。
+/// #279：叶子停靠点的额度读数随窄视图收窄消失，判据落在 outcome 面——
+/// 边界逐条钉：叶子恰用满「根预算 − 祖先已占」则收，多一条即拒。
 ///
-/// 判别：① 去掉子缓冲额度继承 ⇒ 叶子观测到 `None`（不限）即红；② 去掉溢出回传
-/// ⇒ 截断后的前缀被当成功提交（`BudgetRejected` 变成 `Completed`）即红；③ 去掉
-/// 动态额度回收 ⇒ 上限内的转换也会被拒即红。
+/// 判别：① 祖先槽位不计入共享预算 ⇒ 叶子恰界臂多收一条不拒即红；② 溢出回传
+/// 断裂 ⇒ 截断后的前缀被当成功提交（`BudgetRejected` 变成 `Completed`）即红。
 #[test]
 fn nested_compose_chain_shares_one_staging_budget() {
-    let seen = Arc::new(Mutex::new(Vec::new()));
     let cancelled = Arc::new(Mutex::new(0));
     let store = SyncStore::new(
-        Root {
-            seen: Arc::clone(&seen),
-        },
+        Root,
         RootCounting {
             cancelled: Arc::clone(&cancelled),
         },
@@ -376,21 +372,40 @@ fn nested_compose_chain_shares_one_staging_budget() {
         3,
         "1 + 2 条照常转发"
     );
-    assert_eq!(
-        *seen.lock().expect("seen 锁"),
-        vec![Some(5)],
-        "叶子的暂存额度必须是「根预算 6 − 中间已占 1」= 5（缺继承则是 None = 不限）"
-    );
-
-    // 超预算：叶子想产 9 条但只有 5 额度 ⇒ 子缓冲溢出 ⇒ 沿父链传回 ⇒ 整段拒绝。
-    let over = store
-        .dispatch_with_receipt(RootAction::Mid(MidAction::Leaf(LeafAction::Cuts(9))))
+    // 恰界：中间已占 1 ⇒ 叶子恰 5 条 = 根预算 6−1 ⇒ 整段收（祖先槽位计入共享）。
+    let at = store
+        .dispatch_with_receipt(RootAction::Mid(MidAction::Leaf(LeafAction::Cuts(5))))
         .expect("准入");
-    assert_eq!(over.wait(), DispatchOutcome::BudgetRejected { rejected: 1 });
-    assert_eq!(store.snapshot().mid.leaf.n, 1, "被拒转换不发布 next state");
+    assert_eq!(
+        at.wait(),
+        DispatchOutcome::Completed,
+        "恰用满共享额度：照常提交"
+    );
+    assert_eq!(store.snapshot().mid.leaf.n, 2);
     assert_eq!(
         *cancelled.lock().expect("cancelled 锁"),
-        3,
-        "被拒转换零转发（截断前缀也不得外泄）"
+        3 + 6,
+        "祖先 1 条 + 叶子 5 条照常转发（累计 3 + 6 = 9）"
+    );
+
+    // 多一条：1 + 6 = 7 > 6 ⇒ 整段拒绝（零转发、状态不发布）。
+    let over = store
+        .dispatch_with_receipt(RootAction::Mid(MidAction::Leaf(LeafAction::Cuts(6))))
+        .expect("准入");
+    assert_eq!(over.wait(), DispatchOutcome::BudgetRejected { rejected: 1 });
+    assert_eq!(store.snapshot().mid.leaf.n, 2, "被拒转换不发布 next state");
+    assert_eq!(
+        *cancelled.lock().expect("cancelled 锁"),
+        9,
+        "被拒转换零转发（截断前缀也不得外泄；恰界臂累计 9 不变）"
+    );
+
+    // 大超：1 + 9 条同样整段拒绝。
+    let over9 = store
+        .dispatch_with_receipt(RootAction::Mid(MidAction::Leaf(LeafAction::Cuts(9))))
+        .expect("准入");
+    assert_eq!(
+        over9.wait(),
+        DispatchOutcome::BudgetRejected { rejected: 1 }
     );
 }

@@ -5,8 +5,8 @@
 //! TestStore 验收形状（send/receive/state + ExpectedEffect）。
 //! tests 先行（TDD）：先有本文件失败用例，再有 lib.rs 实现。
 
-use skeleton::{Effect, EffectBuf, EffectId, Fragment, Reducer};
-use skeleton_infra::compose::combine;
+use skeleton::{BridgedInto, Effect, EffectBuf, EffectId, EffectWriter, Fragment, Reducer};
+use skeleton_infra::compose::{TreeRoot, combine};
 use skeleton_infra::testing::{ExpectedEffect, TestStore};
 use std::convert::Infallible;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -42,7 +42,7 @@ impl Reducer for ChildFeature {
         &self,
         s: &ChildState,
         a: ChildAction,
-        out: &mut EffectBuf<ChildAction, ChildOp>,
+        out: &mut EffectWriter<ChildAction, ChildOp>,
     ) -> ChildState {
         match a {
             ChildAction::Inc => {
@@ -77,7 +77,7 @@ enum ParentOp {
 
 /// 子切片分片（组合根显式构造）：get/set 镜头 + wrap/unwrap 路由 + lift_fx 效果上提
 fn parent_child_fragment()
--> impl Fragment<State = ParentState, Action = ParentAction, Op = ParentOp> {
+-> impl BridgedInto<State = ParentState, Action = ParentAction, Op = ParentOp> {
     combine(
         |ps: &ParentState| &ps.child,
         |ps: &mut ParentState, cs: ChildState| ps.child = cs,
@@ -87,7 +87,7 @@ fn parent_child_fragment()
             ParentAction::Finish => None,
         },
         ChildFeature,
-        |fx, out: &mut EffectBuf<ParentAction, ParentOp>| match fx {
+        |fx, out: &mut EffectWriter<ParentAction, ParentOp>| match fx {
             Effect::Run {
                 id,
                 op: ChildOp::Notify,
@@ -124,10 +124,10 @@ impl Reducer for ParentFeature {
         &self,
         s: &ParentState,
         a: ParentAction,
-        out: &mut EffectBuf<ParentAction, ParentOp>,
+        out: &mut EffectWriter<ParentAction, ParentOp>,
     ) -> ParentState {
         match a {
-            ParentAction::Child(_) => parent_child_fragment().reduce(s, a, out),
+            ParentAction::Child(_) => TreeRoot::new(parent_child_fragment()).reduce(s, a, out),
             ParentAction::Finish => {
                 out.push(Effect::Cancel {
                     id: EffectId::new(9),
@@ -184,7 +184,7 @@ fn combine_unrouted_action_leaves_child_slice() {
 // ── combine! 宏：六闭包生成（人体工学验收：变体短形态组合面一行）────────
 
 /// 宏显式形态（有 lift）：与 parent_child_fragment 逐参同义。
-fn macro_fragment() -> impl Fragment<State = ParentState, Action = ParentAction, Op = ParentOp> {
+fn macro_fragment() -> impl BridgedInto<State = ParentState, Action = ParentAction, Op = ParentOp> {
     skeleton_infra::combine!(
         ChildFeature,
         ParentState.child,
@@ -193,7 +193,7 @@ fn macro_fragment() -> impl Fragment<State = ParentState, Action = ParentAction,
             ParentAction::Child(ca) => Some(ca.clone()),
             ParentAction::Finish => None,
         },
-        lift: |fx, out: &mut EffectBuf<ParentAction, ParentOp>| match fx {
+        lift: |fx, out: &mut EffectWriter<ParentAction, ParentOp>| match fx {
             Effect::Run { id, op: ChildOp::Notify } => {
                 out.push(Effect::Run { id, op: ParentOp::ChildNotify });
             }
@@ -217,8 +217,8 @@ fn combine_macro_fragment_matches_function_semantics() {
     for a in cases {
         let mut o_macro = EffectBuf::new();
         let mut o_fn = EffectBuf::new();
-        let sm = macro_fragment().reduce(&s0, a.clone(), &mut o_macro);
-        let sf = parent_child_fragment().reduce(&s0, a.clone(), &mut o_fn);
+        let sm = macro_fragment().reduce_into(&s0, a.clone(), &mut o_macro);
+        let sf = parent_child_fragment().reduce_into(&s0, a.clone(), &mut o_fn);
         assert_eq!(sm, sf, "{a:?}: 宏产物与函数产物状态同义");
         let em: Vec<_> = std::iter::from_fn(|| o_macro.pop_front()).collect();
         let ef: Vec<_> = std::iter::from_fn(|| o_fn.pop_front()).collect();
@@ -249,12 +249,12 @@ fn combine_macro_short_form_one_line_assembly() {
         fn initial(&self) -> u32 {
             0
         }
-        fn reduce(&self, s: &u32, a: u32, _out: &mut EffectBuf<u32, Infallible>) -> u32 {
+        fn reduce(&self, s: &u32, a: u32, _out: &mut EffectWriter<u32, Infallible>) -> u32 {
             s + a
         }
     }
 
-    fn short_fragment() -> impl Fragment<State = P, Action = A, Op = Infallible> {
+    fn short_fragment() -> impl BridgedInto<State = P, Action = A, Op = Infallible> {
         skeleton_infra::combine!(Counter, P.child, A::Child)
     }
 
@@ -264,7 +264,7 @@ fn combine_macro_short_form_one_line_assembly() {
         child: 0,
     };
     let mut out = EffectBuf::new();
-    let s1 = f.reduce(&s0, A::Child(7), &mut out);
+    let s1 = f.reduce_into(&s0, A::Child(7), &mut out);
     assert_eq!(
         s1,
         P {
@@ -274,7 +274,7 @@ fn combine_macro_short_form_one_line_assembly() {
         "短形态：子迁移+切片写回"
     );
     let mut out2 = EffectBuf::new();
-    let s2 = f.reduce(&s1, A::Touch, &mut out2);
+    let s2 = f.reduce_into(&s1, A::Touch, &mut out2);
     assert_eq!(s2, s1, "短形态：未路由零漂移");
     assert!(out.is_empty() && out2.is_empty(), "零效果词表无效果可产");
 }
@@ -285,7 +285,7 @@ fn combine_macro_short_form_one_line_assembly() {
 #[test]
 fn combine_macro_discard_effects_is_explicit_opt_in() {
     fn discarding_fragment()
-    -> impl Fragment<State = ParentState, Action = ParentAction, Op = ParentOp> {
+    -> impl BridgedInto<State = ParentState, Action = ParentAction, Op = ParentOp> {
         skeleton_infra::combine!(
             ChildFeature,
             ParentState.child,
@@ -299,7 +299,8 @@ fn combine_macro_discard_effects_is_explicit_opt_in() {
         done: false,
     };
     let mut out = EffectBuf::new();
-    let s1 = discarding_fragment().reduce(&s0, ParentAction::Child(ChildAction::Inc), &mut out);
+    let s1 =
+        discarding_fragment().reduce_into(&s0, ParentAction::Child(ChildAction::Inc), &mut out);
     assert_eq!(s1.child.count, 1, "状态迁移照常");
     assert_eq!(
         std::iter::from_fn(|| out.pop_front()).count(),
@@ -309,7 +310,7 @@ fn combine_macro_discard_effects_is_explicit_opt_in() {
 
     // 与显式 lift 形态对拍：丢弃只影响效果面，状态迁移必须同义
     let mut lifted = EffectBuf::new();
-    let s2 = macro_fragment().reduce(&s0, ParentAction::Child(ChildAction::Inc), &mut lifted);
+    let s2 = macro_fragment().reduce_into(&s0, ParentAction::Child(ChildAction::Inc), &mut lifted);
     assert_eq!(s1, s2, "丢弃 vs 上提：状态同义");
     assert_eq!(
         std::iter::from_fn(|| lifted.pop_front()).count(),
@@ -399,7 +400,12 @@ impl Reducer for QuietFeature {
     fn initial(&self) -> u32 {
         0
     }
-    fn reduce(&self, s: &u32, _: LoopAction, _out: &mut EffectBuf<LoopAction, Infallible>) -> u32 {
+    fn reduce(
+        &self,
+        s: &u32,
+        _: LoopAction,
+        _out: &mut EffectWriter<LoopAction, Infallible>,
+    ) -> u32 {
         s + 1
     }
 }
@@ -413,7 +419,12 @@ impl Reducer for LoopOnceFeature {
     fn initial(&self) -> u32 {
         0
     }
-    fn reduce(&self, s: &u32, _: LoopAction, out: &mut EffectBuf<LoopAction, Infallible>) -> u32 {
+    fn reduce(
+        &self,
+        s: &u32,
+        _: LoopAction,
+        out: &mut EffectWriter<LoopAction, Infallible>,
+    ) -> u32 {
         if *s == 0 {
             out.push(Effect::Emit(LoopAction::Start));
         }

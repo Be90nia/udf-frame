@@ -14,7 +14,7 @@
 mod fx;
 
 use fx::*;
-use skeleton::{EffectBuf, EffectId, Reducer};
+use skeleton::{EffectBuf, EffectId, EffectWriter, Reducer};
 use std::iter::repeat_n;
 use std::mem::{size_of, size_of_val};
 
@@ -68,7 +68,7 @@ macro_rules! trace_fns {
                         ..Act::leaf(cfg, target)
                     };
                     out.clear();
-                    state = Reducer::reduce(&root, &state, act, &mut out);
+                    state = Reducer::reduce(&root, &state, act, &mut EffectWriter::from(&mut out));
                     assert!(
                         !out.overflowed(),
                         "{} {} {target:?}: 第 {n} 拍根缓冲溢出",

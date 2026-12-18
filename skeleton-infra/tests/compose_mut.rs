@@ -9,8 +9,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use skeleton::{
-    ActionSender, Effect, EffectBuf, EffectId, EffectRuntime, EffectSink, Reducer, Store as _,
+    ActionSender, Effect, EffectBuf, EffectId, EffectRuntime, EffectSink, EffectWriter, Reducer,
+    Store as _,
 };
+use skeleton_infra::compose::TreeRoot;
 use skeleton_infra::compose_mut::{BufferedMut, FragmentMut, combine_mut, transactional_reduce};
 use skeleton_infra::runtime::SyncStore;
 
@@ -60,7 +62,7 @@ impl Reducer for AddA {
         0
     }
 
-    fn reduce(&self, s: &u32, a: Act, out: &mut EffectBuf<Act, u64>) -> u32 {
+    fn reduce(&self, s: &u32, a: Act, out: &mut EffectWriter<Act, u64>) -> u32 {
         let Act::A(n) = a else {
             panic!("A 分片收到非 A 动作: {a:?}");
         };
@@ -81,7 +83,7 @@ impl Reducer for AddB {
         0
     }
 
-    fn reduce(&self, s: &u32, a: Act, out: &mut EffectBuf<Act, u64>) -> u32 {
+    fn reduce(&self, s: &u32, a: Act, out: &mut EffectWriter<Act, u64>) -> u32 {
         let Act::B(n) = a else {
             panic!("B 分片收到非 B 动作: {a:?}");
         };
@@ -102,7 +104,7 @@ impl Reducer for NeverCalled {
         0
     }
 
-    fn reduce(&self, _: &u32, a: Act, _: &mut EffectBuf<Act, u64>) -> u32 {
+    fn reduce(&self, _: &u32, a: Act, _: &mut EffectWriter<Act, u64>) -> u32 {
         panic!("兄弟分片被错误调用: {a:?}");
     }
 }
@@ -112,7 +114,7 @@ fn frag_a() -> impl FragmentMut<State = Pair, Action = Act, Op = u64> {
         |s: &mut Pair| &mut s.a,
         std::convert::identity,
         |a: &Act| matches!(a, Act::A(_)).then_some(*a),
-        BufferedMut::new(AddA),
+        TreeRoot::new(BufferedMut::new(AddA)),
         std::iter::once,
     )
 }
@@ -172,7 +174,7 @@ fn working_copy_isolates_siblings_and_parent_fields() {
         |s: &mut Pair| &mut s.b,
         std::convert::identity,
         |a: &Act| matches!(a, Act::B(_)).then_some(*a),
-        BufferedMut::new(NeverCalled),
+        TreeRoot::new(BufferedMut::new(NeverCalled)),
         std::iter::once,
     );
     let mut out_b: EffectBuf<Act, u64> = EffectBuf::new();
@@ -186,7 +188,7 @@ fn working_copy_isolates_siblings_and_parent_fields() {
         |s: &mut Pair| &mut s.b,
         std::convert::identity,
         |a: &Act| matches!(a, Act::B(_)).then_some(*a),
-        BufferedMut::new(AddB),
+        TreeRoot::new(BufferedMut::new(AddB)),
         std::iter::once,
     );
     let hit = transactional_reduce(&frag_b_hit, &state, Act::B(3), &mut out_b);
@@ -237,7 +239,7 @@ impl Reducer for BoomRoot {
         0
     }
 
-    fn reduce(&self, s: &u64, a: Act, out: &mut EffectBuf<Act, u64>) -> u64 {
+    fn reduce(&self, s: &u64, a: Act, out: &mut EffectWriter<Act, u64>) -> u64 {
         transactional_reduce(&BoomFrag, s, a, out)
     }
 }
@@ -299,7 +301,7 @@ impl Reducer for FloodRoot {
         0
     }
 
-    fn reduce(&self, s: &u64, a: Act, out: &mut EffectBuf<Act, u64>) -> u64 {
+    fn reduce(&self, s: &u64, a: Act, out: &mut EffectWriter<Act, u64>) -> u64 {
         transactional_reduce(&FloodFrag, s, a, out)
     }
 }
@@ -364,7 +366,7 @@ impl Reducer for TickRoot {
         Tick { n: 0, mirror: 0 }
     }
 
-    fn reduce(&self, s: &Tick, a: Act, out: &mut EffectBuf<Act, u64>) -> Tick {
+    fn reduce(&self, s: &Tick, a: Act, out: &mut EffectWriter<Act, u64>) -> Tick {
         transactional_reduce(&TickFrag, s, a, out)
     }
 }
@@ -442,7 +444,7 @@ impl Reducer for DeepBoom {
         0
     }
 
-    fn reduce(&self, s: &u32, a: Act, out: &mut EffectBuf<Act, u64>) -> u32 {
+    fn reduce(&self, s: &u32, a: Act, out: &mut EffectWriter<Act, u64>) -> u32 {
         match a {
             Act::Boom => {
                 out.push(run_effect(42));
@@ -459,7 +461,7 @@ fn nest_chain() -> impl FragmentMut<State = Nest, Action = Act, Op = u64> {
         |s: &mut Inner| &mut s.y,
         std::convert::identity,
         |a: &Act| matches!(a, Act::A(_) | Act::Boom | Act::Ok).then_some(*a),
-        BufferedMut::new(DeepBoom),
+        TreeRoot::new(BufferedMut::new(DeepBoom)),
         std::iter::once,
     );
     combine_mut(
@@ -485,7 +487,7 @@ impl Reducer for NestRoot {
         }
     }
 
-    fn reduce(&self, s: &Nest, a: Act, out: &mut EffectBuf<Act, u64>) -> Nest {
+    fn reduce(&self, s: &Nest, a: Act, out: &mut EffectWriter<Act, u64>) -> Nest {
         transactional_reduce(&nest_chain(), s, a, out)
     }
 }
@@ -543,7 +545,7 @@ fn nested_chain_direct_call_miss_then_panic_keeps_committed_intact() {
         |s: &mut Inner| &mut s.y,
         std::convert::identity,
         |a: &Act| matches!(a, Act::A(_) | Act::Boom | Act::Ok).then_some(*a),
-        BufferedMut::new(DeepBoom),
+        TreeRoot::new(BufferedMut::new(DeepBoom)),
         std::iter::once,
     );
     let chain = combine_mut(

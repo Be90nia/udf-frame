@@ -23,7 +23,7 @@ use skeleton::view::region_layout::{
     SEG_ALIGN, SEQ_STEP, TAG_F64, TAG_NULL, TAG_U64, TLV_HEADER_LEN,
 };
 use skeleton::view::{BindingDecl, IntentMap, PROTOCOL_VERSION, PayloadTag, ViewMap};
-use skeleton::{EffectBuf, Infallible, NoFx, Reducer};
+use skeleton::{EffectWriter, Infallible, NoFx, Reducer};
 use skeleton_infra::runtime::SyncStore;
 use skeleton_infra::view::read::{RegionRead, RegionReader, decode_batch};
 use skeleton_infra::view::{
@@ -47,7 +47,7 @@ impl Reducer for Red {
     fn initial(&self) -> App {
         App::default()
     }
-    fn reduce(&self, s: &App, a: u32, _: &mut EffectBuf<u32, Infallible>) -> App {
+    fn reduce(&self, s: &App, a: u32, _: &mut EffectWriter<u32, Infallible>) -> App {
         App { n: s.n + a }
     }
 }
