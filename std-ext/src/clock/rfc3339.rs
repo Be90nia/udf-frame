@@ -4,6 +4,17 @@
 //! 按月天数）+ §4.2 NOTE（小写 t/z 合法）。对标 humantime 2.x 的差异面在
 //! 各处 doc 注明（负时间/任意偏移/闰秒语义）。
 //!
+//! # 语义边界速览（#295 整改）
+//!
+//! - **表示域交集**：逻辑域 = RFC 3339 current era（0000–9999）∩ 目标平台
+//!   `SystemTime` 可表示范围（Windows 底层 FILETIME 自 1601-01-01 起算）
+//!   ——同一 RFC 合法日期可平台相关地 Ok / `OutOfRange`；`TimeParseError::OutOfRange`
+//!   不区分 era 越界与平台不可表示两种成因。
+//! - **`-00:00` 信息损失**：§4.3 unknown local offset 解析值与 `Z`/`+00:00`
+//!   完全相同，unknown 标记不可从 `SystemTime` 恢复；本 API 不声称无损
+//!   保留 RFC 3339 全部语义，需保留者须 opt-in 更富 API（本域不提供）。
+//! - **错误定位**：`at` 恒为 UTF-8 **字节**偏移（非字符数）。
+//!
 //! 测试先行（TDD）：本模块 tests 先于实现落地，红绿留痕。
 
 use std::fmt;
@@ -33,6 +44,10 @@ pub enum TimeParseError {
     },
     /// 字段值超界（月/日/时/分/偏移字段，或偏移换算越出 current era
     /// 0000-9999，RFC 3339 §1/§5.7）。
+    ///
+    /// 两种成因共用本变体、不区分：① RFC era 越界；② 结果时刻超出目标平台
+    /// [`SystemTime`] 可表示范围（如 Windows FILETIME 下界 1601-01-01）——
+    /// 同一 RFC 合法日期可平台相关地 Ok/OutOfRange（模块文档「表示域交集」）。
     OutOfRange {
         /// 出错字段（或偏移符号位）的字节偏移。
         at: usize,
@@ -69,9 +84,10 @@ impl std::error::Error for TimeParseError {}
 /// 小数秒**如实最小位**：纳秒为零输出整秒；否则 9 位数字去尾零
 ///（`.52` / `.123456789`）——RFC 3339 `time-secfrac = "." 1*DIGIT` 合法面，
 /// roundtrip 无损。表示域 = RFC 3339 current era
-/// `[0000-01-01T00:00:00Z, 9999-12-31T23:59:59.999999999Z]`（§1），越界
+/// `[0000-01-01T00:00:00Z, 9999-12-31T23:59:59.999999999Z]`（§1）∩ 目标平台
+/// `SystemTime` 可表示范围——入参恒平台可表示（类型保证），era 越界
 /// fail-closed panic（clock 域 armor 纪律同 [`skeleton::clock::MockClock::advance`]
-/// 溢出先例）。
+/// 溢出先例）；平台更窄下界（Windows 1601）只收窄 parse 面，见 [`parse_rfc3339`]。
 ///
 /// 排序限定（审计 F8）：「字符串序==时间序」仅在**同 frac 位数**下成立
 /// （R20 性质前提）；最小尾零形不保证同秒字典序——`.52Z` < `.5Z`（'2' <
@@ -167,6 +183,31 @@ pub fn format_rfc3339_seconds(time: SystemTime) -> String {
 ///（向过去取整，纳秒精度）；偏移换算越出 current era 报
 /// [`TimeParseError::OutOfRange`]。
 ///
+/// # 表示域（#295）
+///
+/// 接受域 = RFC 3339 current era（0000–9999）∩ 目标平台 [`SystemTime`] 可
+/// 表示范围的**交集**。Windows [`SystemTime`] 底层 FILETIME 自 1601-01-01
+/// 起算：同一 RFC 合法日期（如 1600 年）在非 Windows 可解析，Windows 返回
+/// [`TimeParseError::OutOfRange`]（该变体不区分 era 越界与平台不可表示，
+/// 见模块文档「表示域交集」）。
+///
+/// # `-00:00` 信息损失
+///
+/// RFC 3339 §4.3 的 `-00:00` 表示 unknown local offset；本 API 将其与
+/// `Z`/`+00:00` 映射到**相同**的 [`SystemTime`] 值，unknown 标记不可恢复。
+/// 需保留该语义的采用方须另行 opt-in 更富返回类型（本域不提供）；不得
+/// 假定本 API 无损保留 RFC 3339 全部语义。
+///
+/// # 有损/拒绝行为矩阵
+///
+/// | 输入 | 行为 |
+/// |---|---|
+/// | `:60` 秒 | `Err(LeapSecond)`——fail-closed 拒绝，不塌缩 `:59` |
+/// | `>9` 位小数 | 验证全部数字后**向过去截断**到纳秒（非四舍五入）：`.1234567891`→`.123456789`、`.9999999999`→`.999999999` |
+/// | `.0` 全零小数 | 整秒同值（format 侧规范形省略小数） |
+/// | `-00:00` | 零偏移值 == `Z`；unknown-offset 标记丢失（见上节） |
+/// | 错误 `at` | UTF-8 **字节**偏移（非字符数） |
+///
 /// # Examples
 ///
 /// ```
@@ -184,6 +225,9 @@ pub fn parse_rfc3339(s: &str) -> Result<SystemTime, TimeParseError> {
 /// 宽容档解析（人输面）：strict 全集之外再收——空格代 `T`（§5.6 NOTE 可读性
 /// 用法）、无冒号偏移 `±HHMM`（ISO basic 形）、缺偏移 = UTC（humantime weak
 /// 同语义）。
+///
+/// `-00:00` 的信息损失、表示域交集与有损/拒绝行为矩阵同 strict（见
+/// [`parse_rfc3339`]）；weak 缺偏移按 UTC 解释，与显式 `Z`/`-00:00` 同值。
 ///
 /// # Examples
 ///

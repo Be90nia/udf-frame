@@ -21,6 +21,23 @@
 //! avoid intentional collisions」。对抗性场景（不可信输入的完整性校验）用
 //! 加密摘要（sha2 等按 ADR 引依赖），本域类型不与加密摘要混用。
 //!
+//! # 版本与算法身份（消费者契约）
+//!
+//! [`HASH_VERSION`] 是**模块算法集合的协议版本**，不是单个摘要的算法 ID：
+//! version=1 同时冻结 `stable64` 与 `xxh64`，两者输出语义不同且都返回裸
+//! u64——`{version, digest}` 二元组不足以推断算法身份。持久化记录必须由
+//! 字段名 / record schema / 算法枚举**额外标识算法**；未来引入通用
+//! `DigestRecord` 时新增显式 AlgorithmId，禁把版本号偷当算法 ID。跨
+//! release 冻结向量见 `tests/fixtures/hash-v1-golden.tsv`（独立于实现文件，
+//! 只随显式新版本增补，不与实现同改预期）。
+//!
+//! # 纯函数边界（并发/可观测 N/A）
+//!
+//! `stable64`/`xxh64` 为不可变切片纯函数、`stable64_io` 只消费传入
+//! Reader：无共享状态、锁、事件或 metrics——Concurrency/Observability 属
+//! 架构 N/A（调用方可独立并发调用；IO 失败经 `io::Result` 可见），禁为凑
+//! 可观测分给每次 hash 加 tracing。
+//!
 //! # 坑面拍板（实现前系统排查，对照表见 hash 域性能锚（本地留存，未入库））
 //!
 //! 1. **std DefaultHasher 跨版本不稳**（std 文档原文：「The internal algorithm
@@ -63,7 +80,8 @@ use std::io::{self, Read};
 
 /// 稳定承诺版本号（见模块 doc「稳定承诺」）：1 = {`stable64` = FNV-1a 64
 /// （RFC 9923），`xxh64` = XXH64（spec v0.2.0、seed 0）}。算法集变化时递增并
-/// 以新函数名交付，历史函数输出永不变。
+/// 以新函数名交付，历史函数输出永不变。本常量是**模块算法集合的协议版本**
+/// 而非单算法 ID——持久化须额外记录算法身份（见模块 doc「版本与算法身份」）。
 pub const HASH_VERSION: u32 = 1;
 
 /// FNV-1a 64 offset basis（RFC 9923 §2.2，即空输入的摘要值）。

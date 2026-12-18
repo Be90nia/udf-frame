@@ -14,7 +14,11 @@
 //!   意义（tokio auto-advance 陷阱的反向对表：零自动前进，确定性面走
 //!   tick）。OS 线程创建失败可观察：走 [`Scheduler::try_spawn_worker`] 的
 //!   `io::Error`（失败零残留、调度器仍开放）；[`Scheduler::spawn_worker`]
-//!   是失败带因 panic 的便利入口（issue#87）。
+//!   是失败带因 panic 的便利入口（issue#87）。worker 数完全由宿主控制
+//!   （可多起、无 API 上限、无 worker registry）；task capacity 只约束任务
+//!   注册、**不限制** worker 数——生产建议单 worker（多 worker 互抢 pop，
+//!   共享 condvar 的 notify_all 有虚假唤醒放大；需要硬上限应另设 worker
+//!   admission，不复用 task capacity，G29-D10）。
 //!
 //! 姿态（骨架哲学：fail-visible/显式/禁静默；语义对标 JDK
 //! ScheduledThreadPoolExecutor 双形态、tokio `MissedTickBehavior`（gotchas
@@ -25,10 +29,19 @@
 //!   `prev_deadline + period`（零漂移）；回调超载（完成时刻已越过下锚）
 //!   则改锚 `完成时刻 + period`——无补发无追帧，持续超载退化为 JDK
 //!   scheduleWithFixedDelay 形态，绝不连发追赶；
+//! - **FIFO 承诺边界（G29-D1）**：同 deadline 条目按注册 seq 排序的 FIFO
+//!   只保证 heap pop/dispatch 预约顺序；多 worker / 并发 `tick` 下 callback
+//!   的 start/completion **不保证 FIFO**（先 pop 的线程可能被调度暂停，
+//!   后 pop 的先跑）。需要严格串行 FIFO ⇒ 单 worker + 单 tick owner；
+//!   本件不引入全局 callback 执行锁。多 worker 并发形态（允许乱序、每
+//!   任务 exactly-once）由测试钉死；
 //! - **cancel 线性化点 = 状态原子位**：CAS 置位成功即承诺「此后不再点火」；
 //!   已出堆条目的检查-执行窗口内落地的取消不可撤（本次照跑，文档化
 //!   语义；单线程 tick 确定性面无此窗口）；执行中取消 ⇒ 周期任务不再
-//!   重臂。`cancel` 幂等；句柄 RAII（Drop 即**静默** cancel：取消语义相同、
+//!   重臂。**`cancel()==true` 的承诺边界 = 阻止未来 rearm/dispatch**（G29-D2）：
+//!   若 fire 已过 PENDING 预检，已提交的这次 callback 不可撤——会在 cancel
+//!   返回后才进入用户代码（非中断语义；强取消需 RUNNING 态 + 协作
+//!   cancellation token，本件不承诺线程级中断）。`cancel` 幂等；句柄 RAII（Drop 即**静默** cancel：取消语义相同、
 //!   不发 tracing 事件——宿主 subscriber 回调不得在析构里同步执行），
 //!   [`TaskHandle::detach`]
 //!   是 fire-and-forget 逃生门（只解除取消、不接管所有权，TaskCell 随之
@@ -38,19 +51,32 @@
 //!   回调跑完为止（同步代码无中断面），驱动线程随后退出
 //!   （[`WorkerHandle::join`] = close + join；丢弃句柄（Drop）= 只停该
 //!   worker 的 per-worker 停信标——不关闸、不 join，其余 worker 与既有登记
-//!   不受影响——#72）；
+//!   不受影响——#72）；close 返回**不等待**在途回调完成（admission/queued-task
+//!   barrier，不是 in-flight completion barrier——已出堆条目不在堆内，close
+//!   不追踪它们，G29-D3）；join 只 join 自己的线程，join-all 必须逐个 join
+//!   全部句柄；
 //! - **回调 panic 不杀驱动**：点火 catch_unwind 摘除 + [`Scheduler::panic_count`]
 //!   留痕（池审计回调同款纪律）；周期任务 panic 后摘除不再臂（JDK 语义）；
-//!   驱动循环体另有兜底 catch（正常零命中）——「驱动线程 panic 静默死亡 =
-//!   全部任务静默停摆」的坑被结构性排除；
+//!   驱动循环对 `tick()` 点火驱动段另有兜底 catch：命中=框架自身 bug，计数后
+//!   退出该 worker（不静默带病续跑）——「驱动线程 panic 静默死亡 = 全部任务
+//!   静默停摆」在点火段被结构性排除；**循环其余框架步骤**（墓碑清扫、park
+//!   锚计算、时钟取样、condvar 等待）的 panic 不在此 catch 内：沿 OS 线程
+//!   unwind，经 [`WorkerHandle::join`] 原样重抛（丢弃句柄时不可观察）且**不
+//!   计入** [`Scheduler::panic_count`]（G29-D6）；点火段 panic 退出的 worker，
+//!   其出堆未退役条目的额度由该句柄 cancel/Drop 或调度器消亡释放（不在
+//!   close 清扫面内）；
 //! - **时钟回拨**：deadline 全程走单调面（SystemClock=Instant 不回拨；
 //!   MockClock 后退在类型层不可表达）——回拨坑不存在；**前跳**（advance
 //!   大步 / Instant 前跳）= 到期即火 + 周期任务按超载规则重锚（不补跳空
 //!   期，测试钉死）；
 //! - **重入安全**：点火在堆锁外——回调内 after/every/cancel/close 合法
 //!   （无自死锁），测试钉死；
-//! - **溢出 fail-closed**：注册/重臂恒 `checked_add`（clock.rs armor：
-//!   Instant + 巨大 Duration 平台 panic 坑），溢出带因 panic；
+//! - **溢出语义（G29-D12，fail-visible 分层）**：**注册** deadline
+//!   `now+delay` 溢出 ⇒ 带因 panic（clock.rs armor：Instant + 巨大 Duration
+//!   平台 panic 坑）；**周期重臂**锚 `prev+period` 溢出/越锚 ⇒ fallback
+//!   `完成时刻+period` 固定延迟（无补发），fallback 再溢出才 panic——单调
+//!   钟下锚溢出必连带 fallback 溢出（完成时刻 ≥ 锚），故锚溢出的实际表现
+//!   是 panic，fallback 分支承接的是超载越锚而非溢出；
 //! - **有界准入**（#58）：[`Scheduler::set_capacity`] 设活跃注册数上限
 //!   （0=无界；默认不盲设有界默认值——#56 已评审并拍板保持无界
 //!   2026-11-23，见 `docs/reference.md` §资源上限与默认值的决定记录）；
@@ -67,13 +93,19 @@
 //!   锁外析构）；扫描纪元在锁内发布 ⇒ 扫描期间落地的取消仍比已发布扫描新，
 //!   必然促成下次再扫（不会被归零抹掉）⇒ 已取消的远期条目在原 deadline
 //!   之前回收；执行语义不变（已出堆检查-执行窗口内落地的取消仍不可撤、
-//!   仍照跑）。
+//!   仍照跑）。**回收 liveness 前提（G29-D8）**：清扫只由 worker loop、
+//!   `tick` 或后续 `register` 维护驱动；无 driver（无 worker、不再
+//!   tick/register）时 cancel 只即时释放 live 额度，callback captures 留堆
+//!   至下一次维护或 [`Scheduler::close`]——不承诺即时回收（要即时回收需
+//!   同步清扫或显式 compact，与 cancel O(1) 互斥，本件不做）。
 //!
 //! log-embed 埋点（`log-embed` feature，默认关=宏消除零开销）：target
 //! `skeleton::scheduler::{register,cancel,close,fire,worker}`。级别规范
 //! （骨架默认：正常流转=debug / 异常路径=warn / 终态=info）：注册/取消/
 //! 点火/墓碑跳过=debug；关闸拒绝注册、容量触顶拒绝注册、回调 panic、
-//! 超载退化重臂、驱动内部 panic=warn；close（清 pending）与 worker 退出=info。seq（堆条目
+//! 超载退化重臂、驱动内部 panic=warn；close（清 pending）=info；**worker
+//! 退出不发事件**（teardown 有界路径禁止同步调 host subscriber，G29-D7）
+//! ——退出确认经 `WorkerHandle::join`/`panic_count`/`worker_passes` 读侧。seq（堆条目
 //! 序号）进字段承载 register↔fire 跨事件关联；埋点全部在状态锁外发射
 //!（订阅方 IO 不持锁，坑面同「睡眠持锁」）。
 //!
@@ -588,6 +620,9 @@ impl Scheduler {
     /// 与 `SyncStore::set_capacity` 同款口径（0 = 无界）；调低到当前活跃数
     /// 以下不驱逐既有注册，只让后续注册被拒。
     ///
+    /// **只约束任务注册，不约束 worker 数**（G29-D10）：worker 由
+    /// [`Scheduler::spawn_worker`] 宿主自控（可多起、无共享上限）。
+    ///
     /// # 与注册的线性化（issue#95）
     ///
     /// **线性化点 = `state` 锁内的发布**：本方法先取状态锁再写新值，而
@@ -841,8 +876,12 @@ impl Scheduler {
     }
 
     /// 关闸：此后注册显式 `Err(Closed)`；清空 pending（全部标 Cancelled，
-    /// 句柄侧可见）；在途回调跑完为止。幂等。驱动线程随之退出
-    /// （[`WorkerHandle::join`]）。
+    /// 句柄侧可见）；在途回调跑完为止。幂等。
+    ///
+    /// **close 返回即完成，不等待在途回调**（admission/queued-task barrier，
+    /// 不是 in-flight completion barrier，G29-D3）：已出堆条目不在堆内，
+    /// close 不追踪、不等待它们，回调照常跑完（同步代码无中断面）。驱动
+    /// 线程随之退出（[`WorkerHandle::join`] 只 join 自己的线程）。
     ///
     /// 回调内调用合法（重入安全，测试钉死）。
     pub fn close(&self) {
@@ -944,8 +983,13 @@ impl Scheduler {
         lock(&self.shared.state).closed
     }
 
-    /// 点火 catch_unwind 命中计数（fail-visible 留痕读侧；含驱动循环体
-    /// 兜底命中的框架内部 panic——正常零）。
+    /// 点火 catch_unwind 命中计数（fail-visible 留痕读侧；正常零）。
+    ///
+    /// 计入范围（G29-D6）：fire 层的 callback panic + 驱动循环对 `tick()`
+    /// 点火驱动段的兜底 catch。**不计入**循环其余框架步骤（墓碑清扫、
+    /// park 锚计算、时钟取样、condvar 等待）的 panic——那些沿 OS 线程
+    /// unwind，经 [`WorkerHandle::join`] 原样重抛；丢弃句柄（Drop detach）
+    /// 时不可观察。
     pub fn panic_count(&self) -> u64 {
         self.shared.panics.load(AtomicOrd::SeqCst)
     }
@@ -964,7 +1008,10 @@ impl Scheduler {
     /// 点火，直到再起 worker 或显式 [`Scheduler::close`]。
     ///
     /// MockClock 时间不自动流动，驱动线程对其无意义——确定性测试走
-    /// [`Scheduler::tick`]。
+    /// [`Scheduler::tick`]。**配对约束（G29-D11）**：`MockClock + tick`、
+    /// `SystemClock + worker`；禁止虚拟钟 + Condvar worker 组合（park 是
+    /// 真实 OS 等待，虚拟钟不随它流动）。若未来需要虚拟钟 worker，须
+    /// clock 提供 wait/notify 驱动接口，不得混用 OS timeout。
     ///
     /// # Panics
     ///
@@ -992,6 +1039,12 @@ impl Scheduler {
     /// 不污染内核，也绝不假装「生产调度已启动」）。
     ///
     /// 典型处理：记录错误后退回 `tick()` 驱动，或向宿主启动流程传播。
+    ///
+    /// **close 语义（G29-D5，决策 A）**：本方法是纯 OS 线程创建——不在创建前
+    /// 检查 `closed`；close 后调用仍返回 `Ok(WorkerHandle)`（worker 首轮发现
+    /// 关闸即退出空转），`Ok` **不承诺**「driver 已启动可处理任务」；close 与
+    /// spawn 并发同理（check-spawn race 不消除，worker 同样空转即退）。
+    /// `Err` 只来自 OS 创建失败。
     pub fn try_spawn_worker(self: &Arc<Self>) -> std::io::Result<WorkerHandle> {
         // 闭包只持 `Arc<Scheduler>` + 本 worker 停信标（#72）；spawn 失败时
         // std 丢弃闭包 ⇒ 两个克隆随闭包消失（不留残余所有权）。
@@ -1043,6 +1096,11 @@ impl TaskHandle {
     /// Cancelled/Done 返 false）。已出堆条目检查-执行窗口内落地的取消不可
     /// 撤（本次照跑，模块头注「cancel 线性化点」节）；执行中取消 ⇒ 周期
     /// 任务不再重臂。
+    ///
+    /// **承诺边界（G29-D2）**：`true` = 成功阻止未来 rearm/dispatch；若
+    /// fire 已过 PENDING 预检，已提交的这次 callback 不可撤——会在 cancel
+    /// 返回后才进入用户代码（非中断语义；强取消需 RUNNING 态 + 协作
+    /// cancellation token，本件不承诺线程级中断）。
     ///
     /// 显式调用发 `skeleton::scheduler::cancel` 埋点事件；[`Drop`] 走同一取消
     /// 语义但**不发任何事件**（宿主 subscriber 回调不得在析构里同步执行）。
@@ -1115,6 +1173,9 @@ impl Drop for TaskHandle {
 /// [`Scheduler::spawn_worker`] 或显式 [`Scheduler::close`]（显式状态，不是
 /// 泄漏）。
 ///
+/// **join 不是 join-all（G29-D3）**：确认全部 worker 终止必须逐个 join
+/// 所有句柄；任何一个 [`WorkerHandle::join`] 只等待它自己的线程。
+///
 /// 句柄**只在 OS 线程创建成功时存在**（issue#87）：[`Scheduler::try_spawn_worker`]
 /// 失败原样返回 `io::Error`、不产出半构造句柄，故不存在「有句柄没线程」的态。
 pub struct WorkerHandle {
@@ -1128,7 +1189,10 @@ pub struct WorkerHandle {
 }
 
 impl WorkerHandle {
-    /// 优雅停机：close（关闸+清 pending）+ 等驱动线程退出（在途回调跑完）。
+    /// 优雅停机：close（scheduler-wide 关闸+清 pending）+ 等**本 handle
+    /// 自己的**驱动线程退出（含等本线程正在跑的回调跑完，G29-D3）。
+    /// 多 worker 下其余线程会被 close 唤醒退出，但**不被本 join 等待**
+    /// ——join-all 必须逐个 join（[`WorkerHandle`] struct 文档）。
     /// worker 侧 panic 原样重抛（fail-visible，禁静默吞 JoinError）。
     ///
     /// 禁在驱动回调内 join 同一 worker（自等死锁）。
@@ -1155,6 +1219,10 @@ impl Drop for WorkerHandle {
     ///
     /// 禁 join：句柄可能在 worker 自身回调内被 drop ⇒ 自等死锁。
     ///
+    /// worker 正在长回调中时，须等回调返回才检查停信标——Drop 后线程仍在途
+    /// （回调未返回前不退出）；确认终止/传播 panic 必须显式
+    /// [`WorkerHandle::join`]（G29-D4）。
+    ///
     /// 丢弃路径**不确认**线程终止、**不传播** worker panic（仅
     /// [`WorkerHandle::join`] 确认终止并原样重抛 panic）。
     fn drop(&mut self) {
@@ -1169,6 +1237,12 @@ impl Drop for WorkerHandle {
 /// 驱动主循环：park 到最近 deadline（condvar，零自旋），到期点火；本 worker
 /// 的停信标置位（[`WorkerHandle`] Drop）或调度器关闸（[`Scheduler::close`] /
 /// [`WorkerHandle::join`]）即退。
+///
+/// panic catch 覆盖范围（G29-D6）：只包 `tick()` 点火驱动段（命中=计数+
+/// 退出，不静默带病续跑）；循环其余框架步骤（`reclaim_cancelled`、
+/// `next_pending_deadline`、时钟取样、condvar park）的 panic 沿线程 unwind
+/// ——经 [`WorkerHandle::join`] 重抛、Drop 弃置时不可观察、不计
+/// [`Scheduler::panic_count`]。
 fn worker_loop(sched: Arc<Scheduler>, stop: Arc<AtomicBool>) {
     loop {
         sched.shared.worker_passes.fetch_add(1, AtomicOrd::SeqCst);

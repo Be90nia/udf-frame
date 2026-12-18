@@ -1,4 +1,6 @@
-//! 路径词法归一、相对化、containment 与家目录/XDG 基目录解析（零 IO 面）。
+//! 路径词法归一、相对化、containment 与家目录/XDG 基目录解析（词法/env 解析
+//! 面——不创建、不验证目录；G26-D5：home lookup 可能调用平台用户数据库，
+//! 非恒零系统调用）。
 //!
 //! 常驻零依赖件：纯 std，无 feature 门。事故锚 F19（std `canonicalize` Windows
 //! 返回 `\\?\` verbatim，跨程序边界不兼容）+ F21（`..` 词法归一越根绕过白名单
@@ -27,6 +29,15 @@ use std::path::{Component, Path, PathBuf};
 /// 「Do not assume case sensitivity」）——策略必须由调用方按真实文件系统
 /// 语义拍板。`CaseInsensitive` 为 ASCII 折叠（非 ASCII Unicode 折叠不在此
 /// 面，如实声明上限）。
+///
+/// # Windows per-directory case-sensitive 假设（G26-D3）
+///
+/// `CaseInsensitive` 假设目标目录处于 Windows **默认**大小写不敏感语义。
+/// 目录可用 `fsutil file setCaseSensitiveInfo` 开启逐目录 POSIX 严格语义，
+/// 届时 `Foo` 与 `foo` 可以是不同目录——ASCII 折叠会把两个分支判成同一
+/// 前缀（词法假阳性）。该情形下结果**不具备真实 containment 证明**，安全
+/// 用途必须改用 open-handle identity 做最终判定。本域不做该 flag 的探测
+///（需 FFI，另立项）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaseStrategy {
     /// 逐组件严格比较（std 组件级 Eq：盘符大小写本就不敏感，其余敏感）。
@@ -120,6 +131,9 @@ impl std::error::Error for NotInside {}
 ///   后的 `..` 保留（依赖 drive-cwd，不可词法解析）；
 /// - **verbatim/设备路径原样返回**：`\\?\` 前缀关闭 OS 的字符串解析（MSDN），
 ///   其中 `.`/`..` 是字面文件名，文本归一会改语义。
+///
+/// 纯词法面（G26-D4）：不解析符号链接、不触碰文件系统——经 symlink 的
+/// `..` 实际落点可与词法消解不同，结果**不是** containment/security 证明。
 ///
 /// 分配如实申报（事件口径，`tests/paths_alloc.rs` 逐字钉死）：常规路径 2 次
 /// （组件栈 `Vec` + 输出 `PathBuf` 各 1，`.`→`.` 标记同）；verbatim 透传 /
@@ -230,6 +244,11 @@ pub fn simplify(path: &Path) -> &Path {
 /// IO 错误（路径不存在、非最终组件非目录——std T1 Errors 节）原样透传，
 /// 禁吞禁包装。非 Windows 即 `std::fs::canonicalize` 本体。
 ///
+/// 剥离范围（G26-D2）：Windows 侧仅对可安全剥除的 `\\?\` **盘符**路径去
+/// 前缀；VerbatimUNC/DeviceNS/GLOBALROOT 结果保持 verbatim 原样——`compat`
+/// 不等于「所有 verbatim 都 legacy 化」（UNC/设备路径剥除后语义等价性未
+/// 证明，见 [`simplify`] 四道闸）。
+///
 /// # Examples
 ///
 /// ```
@@ -258,7 +277,10 @@ pub fn canonicalize_compat(path: &Path) -> std::io::Result<PathBuf> {
 /// 流水线：两侧先 [`normalize_lexical`]（`..`/`.` 消解，混合分隔符归一），
 /// 再 [`simplify`]（verbatim 剥离使 F19 形态可与 legacy 基准比较），然后组
 /// 件级前缀匹配。失败模式全显式（见 [`RelError`]）：类型混杂、Windows 前
-/// 缀形制不同、非前缀——pathdiff 的 `Option` 静默坑逐项收编。
+/// 组件级前缀匹配。失败模式全显式（见 [`RelError`]）：类型混杂、Windows 前
+/// 缀形制不同、非前缀——pathdiff 的 `Option` 静默坑逐项收编。纯词法面
+///（G26-D4）：不解析 symlink、非 containment/security 证明——真实落点判定
+/// 需两侧 [`canonicalize_compat`]。
 ///
 /// `path == base` → `Ok(".")`（pathdiff 返回空串的坑位显式为当前目录标记）。
 ///
@@ -325,7 +347,12 @@ fn first_prefix(path: &Path) -> Option<Component<'_>> {
 /// **词法 containment，不是 OS 沙箱**（#111）：判定只做纯文本归一 + 组件比较，
 /// 不解析符号链接、不查文件系统（TOCTOU 无解面）。需要「真实同一路径」的
 /// 调用方必须两侧都 [`canonicalize_compat`] 后再判定，并自行承担"判定后路径
-/// 又被替换"的竞态——本函数不承诺任何跨权限边界保证。
+/// 又被替换"的竞态——本函数不承诺任何跨权限边界保证。symlink×`..` 反例
+///（词法判 inside、真实落点在外）见 `tests/g26_paths_guards.rs`。
+///
+/// Windows 逐目录 case-sensitive 语义下 [`CaseStrategy::CaseInsensitive`]
+/// 会产生词法假阳性（见 [`CaseStrategy`]，G26-D3）——安全用途不得依赖本
+/// 函数做最终判定。
 ///
 /// # Examples
 ///
@@ -434,6 +461,14 @@ fn os_ascii_fold_eq(a: &OsStr, b: &OsStr) -> bool {
 /// 当前用户家目录：[`std::env::home_dir`] 直包（薄封装，域语义与 None 处置
 /// 指引文档化）。纯解析面——返回路径不保证存在，存在性/创建归调用方 fs 面。
 ///
+/// # 系统查询口径（G26-D5）
+///
+/// 本函数**不创建、不 canonicalize、不验证目录**（存在性/权限/owner 归调用
+/// 方）；但「零系统调用」不成立——Unix 在 `$HOME` 缺失时回退 `getpwuid_r`
+/// 查询 passwd/NSS，Windows 回退 `GetUserProfileDirectory`，底层 home lookup
+/// 可能执行平台用户数据库查询。性能口径上与纯 `resolve_xdg_dir` env 解析
+/// 分开计量，不承诺 lookup 恒零开销。
+///
 /// # None 面（std T1 文档，1.85.0 恢复非废弃）
 ///
 /// - **Unix**：`$HOME`（设且非空）→ `getpwuid_r`（home 字段为空串也算有效
@@ -479,10 +514,10 @@ pub fn home_dir() -> Option<PathBuf> {
 /// XDG 用户基目录解析核（纯函数，无 env 访问——单测全矩阵零 env 竞争）。
 ///
 /// 语义（XDG Base Directory Spec v0.8 原文锚定）：
-/// - `home` 缺失**或非绝对** ⇒ `None`（链断传播——契约拍板比 spec 更保守的
-///   fail-closed：家锚缺失/相对不出路径；spec 仅在回退默认值时才需要
-///   `$HOME`。绝对性由本核独立校验，#179：即使平台解析器漏网，默认分支也
-///   不会拼出 cwd 相对路径）；
+/// - `home` 缺失**或非绝对** ⇒ `None`（链断传播——G26-D1 拍板 home_required：
+///   比 spec 更保守的 fail-closed，绝对 XDG env 值也因 HOME 缺失/相对被拒；
+///   这是有意偏离 spec，勿宣传为 spec-compliant。绝对性由本核独立校验，
+///   #179：即使平台解析器漏网，默认分支也不会拼出 cwd 相对路径）；
 /// - env 值**空 = 未设**（"either not set or empty"）；
 /// - **相对值 = invalid，忽略**回退默认（"All paths ... must be absolute ...
 ///   relative path ... invalid and ignore it"）；
@@ -532,6 +567,19 @@ fn xdg_base_dir(_var: &str, _default_suffix: &str) -> Option<PathBuf> {
 /// `resolve_xdg_dir`（家不可解析 ⇒ None；env 空串=未设、相对值=invalid
 /// 忽略；结果词法归一）。macOS 走本 XDG 面（std-only 约束，不引
 /// CoreFoundation FFI；XDG 变量在 macOS 亦被 git/cargo 等广泛尊重）。
+///
+/// # home_required（G26-D1 拍板：stricter-than-spec）
+///
+/// 即使 `$XDG_CONFIG_HOME` 是合法**绝对**值，HOME 缺失/相对仍返回 `None`
+///——家锚不可用即链断。XDG spec 本身允许绝对 env 值脱离 HOME 生效；本域
+/// 是有意偏离 spec 的 fail-closed 政策，**勿宣传为 spec-compliant**。
+///
+/// # resolution-only（G26-D6，安全契约）
+///
+/// 返回值只回答路径：不创建目录、不检查 exists/owner/mode/symlink/本地文件
+/// 系统属性。调用方在创建 socket/lock/secret 等敏感文件前必须自行验证权限、
+/// 所有权与符号链接（spec 对 runtime 类目录的 0700/owner 要求同样归调用
+/// 方）；本域不静默 mkdir/chmod/canonicalize。
 ///
 /// Windows 面恒 [`None`]（见 `xdg_base_dir` 拍板注）。
 ///

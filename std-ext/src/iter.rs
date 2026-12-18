@@ -8,7 +8,7 @@
 //! |---|---|
 //! | [`zip_longest`] | std `zip` 对不齐**静默截断**（坑面 #1，本域核心存在理由） |
 //! | [`interleave`] | 双流交错编排 std 无 |
-//! | [`minmax`] | std 需 `min()`+`max()` 两遍遍历；本域单遍 3n/2 比较+显式三态 |
+//! | [`minmax`] | std 需 `min()`+`max()` 两遍遍历；本域单趟成对法（比较数精确契约见 fn doc）+显式三态 |
 //! | [`dedup`] / [`dedup_by`] | std 只有 `Vec::dedup_by`（原地、要求 Vec）；惰性适配器版缺位 |
 //! | [`process_results`] | `Result` 流短路提升 std 无；`flatten()` 会**静默吞 Err** |
 //!
@@ -305,8 +305,14 @@ where
 
 // ── minmax ──
 
-/// 单遍历同时取最小与最大（std 需 `min()`+`max()` 两遍；本域成对法 2 元素 3
-/// 比较，itertools 算法）。显式三态（见 [`MinMaxResult`]）。
+/// 单遍历同时取最小与最大（std 需 `min()`+`max()` 两遍；本域单趟成对法，
+/// itertools 算法）。显式三态（见 [`MinMaxResult`]）。
+///
+/// 比较数精确契约（G24-D2）：n=0/1 为 0 次；n≥2 首对 1 次（pair 互比），
+/// 其后每完整 pair 恰 3 次（pair 互比 + 小者挑战 min + 大者挑战 max）；
+/// 末尾落单元素 1-2 次（先挑战 min，胜即止 1 次，否则再挑战 max 1 次）。
+/// 总比较数上界：偶数 n≥2 为 `1 + 3·((n-2)/2)`；奇数 n≥3 为
+/// `1 + 3·((n-3)/2) + 2`。
 ///
 /// 零分配。恰好遍历一次：消费恰好等于元素数次 `next`（坑面 #5 惰性纪律）。
 ///
@@ -337,7 +343,8 @@ where
             }
         }
     };
-    // 成对法：2 元素 3 比较（先互比，小者挑战 min、大者挑战 max）。
+    // 成对法比较数：首对 1 次，其后每完整 pair 恰 3 次（互比 + 挑战 min +
+    // 挑战 max）；末尾落单 1-2 次（先 min 后 max，胜 min 即止）。
     // 严格小于才换 min（min=首现）；不小于 max 即换（max=末现），与 std
     // min/max 等值语义对齐（itertools minmax_impl 同构）。
     loop {
@@ -584,7 +591,8 @@ where
 
 /// [`process_results`] processor 收到的迭代器：只产出 `Ok` 值，遇 `Err` 置外
 /// 置错误位并枯竭（itertools 同构）。size_hint lower 恒 0（`Err` 面不可预知，
-/// 防撒谎）。
+/// 防撒谎）；首 `Err` 后进入终态，size_hint 精确 `(0, Some(0))`——透传底源
+/// 剩余 upper 会诱导下游无效预分配（G24-D1）。
 #[derive(Debug)]
 pub struct ProcessResults<'a, I, E> {
     error: &'a mut Result<(), E>,

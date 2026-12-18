@@ -74,8 +74,14 @@ pub fn decode_bytes(bytes: &[u8], strategy: DecodeStrategy) -> Result<String, De
     }
 }
 
-/// 字符边界安全截断：最多 `max_chars` 个字符；空串/短串原样返回；永不 panic
+/// 字符边界安全截断：最多 `max_chars` 个 **Unicode scalar value**（不是
+/// grapheme cluster、不是显示宽度）；空串/短串原样返回；永不 panic
 ///（切片前边界由 `char_indices` 偏移结构性保证）。
+///
+/// scalar ≠ 用户感知字符：`"e\u{0301}"`（e + 组合尖音符）在 `max_chars=1`
+/// 时只留 `e`；ZWJ family emoji、国旗 regional indicator、variation
+/// selector、肤色修饰符同样会在 scalar 边界被拆开。需要视觉字符截断时另加
+/// 独立 grapheme API，不改变本函数与零分配契约（G30-D2）。
 ///
 /// 性能锚（2026-10-16 批 D 定性，release/std Instant 粗测，详见
 /// 批 D 性能锚（本地留存，未入库）；复跑载体 examples/text_multidim.rs，
@@ -114,8 +120,13 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> &str {
 ///    （`HTTP2Server` → `HTTP2|Server`）。
 /// 5. **非 ASCII 字符**：一律按无大小写的词内字符（与数字同档），原样保留、
 ///    不参与边界判定、不做任何大小写折叠（`caféLatte` → `café_latte`）。
-///    与 heck 的差异：heck 按 unicode 分类求值（`É` 触发边界并折叠、emoji 作
-///    分隔符）；本件只在 ASCII 字母上判定，语义自洽且零数据表。
+///    该档无差别覆盖**所有**非 ASCII code point：Unicode 空白（全角空格
+///    U+3000、NBSP U+00A0）、中文/全角标点（`，`、`、`、`—`）、emoji、组合
+///    附加符号都按 word char 保留、不当分隔符——本件是零依赖 ASCII 子集，
+///    不是完整 Unicode word segmentation；需要 Unicode 语义时另加独立 API，
+///    不改现有输出（G30-D1）。与 heck 的差异：heck 按 unicode 分类求值
+///    （`É` 触发边界并折叠、emoji 作分隔符）；本件只在 ASCII 字母上判定，
+///    语义自洽且零数据表。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WordCase {
     /// 全小写（仅 ASCII 折叠，非 ASCII 原样）。
@@ -339,6 +350,15 @@ pub fn to_screaming_snake_case(s: &str) -> String {
 /// 本域既定契约（零拷贝、`O(min(m,n))` 滚动数组仅一次分配）；字符级距离
 /// 需求出现时另加显式 API，不在本件内静默换语义。
 ///
+/// **不做 Unicode normalization**：NFC/NFD 同一视觉字符的字节序列不同即按
+/// 不同计（`"é"`(U+00E9) vs `"e\u{0301}"`(NFD) 字节距离 3，归一化相似度
+/// 0.0）；距离也不是 code point/grapheme 距离——1 个 CJK 字符替换 = 3 次
+/// 字节编辑，1 个 4 字节 emoji = 4 次。
+///
+/// **不可信输入预算（G30-D4）**：时间 `O(m·n)` 无 cutoff——两个 64KiB 输入
+/// 即数十亿 DP 格。调用方必须对不可信输入做长度预算；有距离上限语义时改用
+/// [`edit_distance_bounded`]（长度差剪枝 + 带状 DP + 行最小值提前退出）。
+///
 /// 内存：`O(min(m,n))`（短串决定行宽，单行滚动数组恰一次分配），时间
 /// `O(m·n)`（格数驱动，与长短侧摆放无关）。
 ///
@@ -381,6 +401,92 @@ pub fn edit_distance(a: &str, b: &str) -> usize {
         }
     }
     row[t.len()]
+}
+/// 有界 Levenshtein：距离超过 `max_distance` 时返回 `None`，否则
+/// `Some(距离)`——与 [`edit_distance`] 同字节面语义，命中时值恒等。
+///
+/// 三层剪枝（G30-D4）：长度差先剪（字节长度差 > max 必超）；DP 只算对角带
+/// `|i-j| ≤ max`（带外格距离 ≥ |i-j| 恒超阈，不影响判定）；每行取最小值
+/// 超阈提前退出（行最小值单调不减）。时间 `O(min(m,n)·max)`（带宽驱动），
+/// 空间 `O(min(m,n))` 双行单缓冲恰一次分配。不可信输入用它替代精确面，
+/// 把最坏工作量从 `O(m·n)` 压到带宽线性。
+///
+/// # Examples
+///
+/// ```
+/// use std_ext::text::edit_distance_bounded;
+///
+/// assert_eq!(edit_distance_bounded("kitten", "sitting", 3), Some(3));
+/// assert_eq!(edit_distance_bounded("kitten", "sitting", 2), None);
+/// ```
+pub fn edit_distance_bounded(a: &str, b: &str, max_distance: usize) -> Option<usize> {
+    // 行宽取短侧（O(min)），长侧作外层——与 edit_distance 同构。
+    let (s, t) = if a.len() >= b.len() {
+        (a.as_bytes(), b.as_bytes())
+    } else {
+        (b.as_bytes(), a.as_bytes())
+    };
+    let (m, n) = (s.len(), t.len());
+    // 剪枝 1：字节长度差 = 插入/删除下界，超阈必超（零分配早退）
+    if m - n > max_distance {
+        return None;
+    }
+    if n == 0 {
+        // 短侧空：距离 = 长侧长度（≤ max 由剪枝保证；edit_distance 早退同构）
+        return Some(m);
+    }
+    const INF: usize = usize::MAX;
+    // 双行单缓冲（恰一次分配）：带外格恒 INF——初值即 INF，写后复位残留
+    let mut buf = vec![INF; 2 * (n + 1)];
+    let (mut prev, mut cur) = buf.split_at_mut(n + 1);
+    for (j, cell) in prev.iter_mut().enumerate().take(n.min(max_distance) + 1) {
+        *cell = j; // D[0][j] = j；带外格留 INF
+    }
+    for (i0, &sc) in s.iter().enumerate() {
+        let i = i0 + 1;
+        let lo = i.saturating_sub(max_distance);
+        let hi = n.min(i.saturating_add(max_distance));
+        if lo > 0 {
+            cur[lo - 1] = INF; // 复位带外残留：本行读 cur[j-1] 的唯一带外格
+        }
+        let mut row_min = usize::MAX;
+        // diag = D[i-1][j-1]，left = D[i][j-1]；j=lo 处按基例/带外分别就位
+        let (start, mut diag, mut left) = if lo == 0 {
+            cur[0] = i; // 基例：D[i][0] = i
+            row_min = row_min.min(i);
+            (1, prev[0], i)
+        } else {
+            (lo, prev[lo - 1], INF)
+        };
+        for ((cell, &above), &tc) in cur[start..=hi]
+            .iter_mut()
+            .zip(prev[start..=hi].iter())
+            .zip(t[start - 1..hi].iter())
+        {
+            let d = above
+                .saturating_add(1)
+                .min(left.saturating_add(1))
+                .min(diag.saturating_add(usize::from(sc != tc)));
+            *cell = d;
+            row_min = row_min.min(d);
+            diag = above;
+            left = d;
+        }
+        if row_min > max_distance {
+            // 剪枝 3：行最小值单调不减，后续行只会更大，距离必超阈
+            return None;
+        }
+        if hi < n {
+            cur[hi + 1] = INF; // 复位带外残留：下一行读 prev[hi+1] 的带外格
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    // 带内终值仍可能超阈：行最小早退只拦「整行超阈」，拦不住「终格超阈」
+    if prev[n] <= max_distance {
+        Some(prev[n])
+    } else {
+        None
+    }
 }
 
 /// 归一化编辑相似度：`1 - edit_distance(a, b) / max(a, b)`（字节长）。

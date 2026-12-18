@@ -22,6 +22,12 @@
 //! - UTF-16 端序显式参数（Le/Be），无默认端序——无 BOM 的 UTF-16 字节流端序
 //!   不可判定，静默择一即静默出错。unpaired surrogate 显式 Err（text 域
 //!   Strict 同哲学，禁 U+FFFD 静默替换）。
+//! - UTF-32 BOM fail-visible：`FF FE 00 00`/`00 00 FE FF` 由
+//!   [`detect_unicode_scheme_checked`] 显式 Unsupported（本域不做 UTF-32，
+//!   禁静默当 UTF-16 解码）；旧 [`detect_unicode_scheme`] 保留兼容但会把
+//!   UTF-32LE 正向报成 Utf16Le，禁用于安全自动解码。UTF-16 错误 offset
+//!   统一为原始输入字节偏移（含已剥 BOM 的 2 字节，非 code-unit 序号）；
+//!   decode 分配面按 code-unit 数预留、非 ASCII 可能增长（锚+doc 同钉）。
 //!
 //! 常驻零依赖件：纯 std，无 feature 门。零依赖纪律要求手写同形 `Display`/
 //! `Error` impl（与 text 域同门风格）。
@@ -451,13 +457,19 @@ pub enum UnicodeScheme {
     /// UTF-16BE BOM（`FE FF`）。
     Utf16Be,
     /// 无 BOM 前缀。注意：`FF FE 00 00` 是 UTF-32LE BOM 前缀，本域不做
-    /// UTF-32，仍归 [`UnicodeScheme::Utf16Le`]。
+    /// UTF-32，兼容行为仍归 [`UnicodeScheme::Utf16Le`]——安全自动解码改走
+    /// [`detect_unicode_scheme_checked`]（UTF-32 BOM 显式 Unsupported）。
     None,
 }
 
-/// 按字节前缀嗅探 Unicode 编码方案（仅看前 2-3 字节；`FF FE 00 00` 这类
-/// UTF-32LE BOM 前缀不识别，仍报 [`UnicodeScheme::Utf16Le`]——本域不做
-/// UTF-32）。
+/// 按字节前缀嗅探 Unicode 编码方案（仅看前 2-3 字节，不做内容推断）。
+///
+/// **兼容保留，禁用于安全自动解码**：`FF FE 00 00`（UTF-32LE BOM）被正向
+/// 报成 [`UnicodeScheme::Utf16Le`]——据此喂 [`decode_utf16_bytes`] 会把
+/// UTF-32 字节流静默解成嵌 NUL 的错误文本；`00 00 FE FF`（UTF-32BE BOM）
+/// 又不对称地返回 [`UnicodeScheme::None`]。自动解码路径改走
+/// [`detect_unicode_scheme_checked`]（先识别两种 UTF-32 BOM，显式
+/// Unsupported）。
 ///
 /// 性能锚（2026-10-16 批 encode，release/std Instant 粗测，详见
 /// encode 域性能锚（本地留存，未入库））：零分配，~1.1ns（输入规模钝感）。
@@ -479,6 +491,72 @@ pub fn detect_unicode_scheme(bytes: &[u8]) -> UnicodeScheme {
         _ => UnicodeScheme::None,
     }
 }
+/// UTF-32 端序（仅用于 BOM 识别与 fail-visible 上报；本域不提供 UTF-32 编
+/// 解码）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Utf32Endianness {
+    /// `FF FE 00 00`（UTF-32LE BOM）。
+    Le,
+    /// `00 00 FE FF`（UTF-32BE BOM）。
+    Be,
+}
+
+/// 严格嗅探结果（[`detect_unicode_scheme_checked`]）：UTF-32 BOM 显式
+/// Unsupported，不再误报成可解码方案。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnicodeSchemeCheck {
+    /// 识别出的可解码方案（UTF-8/UTF-16LE/UTF-16BE）。
+    Supported(UnicodeScheme),
+    /// UTF-32 BOM 前缀：本域不做 UTF-32，显式 Unsupported（fail-visible，
+    /// 禁静默当 UTF-16 解成嵌 NUL 乱码）。
+    UnsupportedUtf32(Utf32Endianness),
+    /// 无 BOM 前缀。
+    None,
+}
+
+/// 按字节前缀嗅探 Unicode 编码方案（checked 版）：先识别 4 字节 UTF-32 BOM
+/// （`FF FE 00 00` / `00 00 FE FF`）→ [`UnicodeSchemeCheck::UnsupportedUtf32`]，
+/// 再识别 UTF-8/UTF-16 BOM。安全自动解码走本函数：UTF-32 输入得到显式
+/// Unsupported 而非被静默当 UTF-16；[`detect_unicode_scheme`] 为兼容保留
+/// （会把 UTF-32LE 正向报成 Utf16Le，不适合安全自动解码）。
+///
+/// 4 字节前缀不足时（如 `FF FE 00`）按 UTF-16 前缀语义回落——只声明「能
+/// 确认为 UTF-32 BOM」的最短证据长度。
+///
+/// 零分配（前缀匹配，输入规模钝感）。
+///
+/// # Examples
+///
+/// ```
+/// use std_ext::encode::{
+///     Utf32Endianness, UnicodeScheme, UnicodeSchemeCheck, detect_unicode_scheme_checked,
+/// };
+///
+/// // 两种 UTF-32 BOM 都显式 Unsupported（旧 API 把 LE 误报成 UTF-16LE）。
+/// assert_eq!(
+///     detect_unicode_scheme_checked(b"\xFF\xFE\x00\x00"),
+///     UnicodeSchemeCheck::UnsupportedUtf32(Utf32Endianness::Le)
+/// );
+/// assert_eq!(
+///     detect_unicode_scheme_checked(b"\x00\x00\xFE\xFF"),
+///     UnicodeSchemeCheck::UnsupportedUtf32(Utf32Endianness::Be)
+/// );
+/// assert_eq!(
+///     detect_unicode_scheme_checked(b"\xFF\xFE\x2D\x4E"),
+///     UnicodeSchemeCheck::Supported(UnicodeScheme::Utf16Le)
+/// );
+/// assert_eq!(detect_unicode_scheme_checked(b"plain"), UnicodeSchemeCheck::None);
+/// ```
+pub fn detect_unicode_scheme_checked(bytes: &[u8]) -> UnicodeSchemeCheck {
+    match bytes {
+        [0xFF, 0xFE, 0x00, 0x00, ..] => UnicodeSchemeCheck::UnsupportedUtf32(Utf32Endianness::Le),
+        [0x00, 0x00, 0xFE, 0xFF, ..] => UnicodeSchemeCheck::UnsupportedUtf32(Utf32Endianness::Be),
+        _ => match detect_unicode_scheme(bytes) {
+            UnicodeScheme::None => UnicodeSchemeCheck::None,
+            scheme => UnicodeSchemeCheck::Supported(scheme),
+        },
+    }
+}
 
 // ── UTF-16 ──
 
@@ -494,9 +572,10 @@ pub enum Utf16Endianness {
 /// UTF-16 解码失败。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Utf16Error {
-    /// 字节长度为奇数：不足完整码元。`len` = 输入字节长度。
+    /// 字节长度为奇数：不足完整码元。`len` = 原始输入字节长度（含 BOM，
+    /// 非 body 长度）。
     OddLength {
-        /// 输入字节长度。
+        /// 原始输入字节长度。
         len: usize,
     },
     /// 字节流带 BOM 且与显式端序参数矛盾（fail-visible：不静默按 BOM 翻转）。
@@ -506,10 +585,12 @@ pub enum Utf16Error {
         found: Utf16Endianness,
     },
     /// 孤立代理项（unpaired surrogate）：high 后非 low、孤立 low、或结尾悬置
-    /// high。Strict 哲学：显式 Err，禁 U+FFFD 静默替换。`at` = 码元起始字节
-    /// 偏移。
+    /// high。Strict 哲学：显式 Err，禁 U+FFFD 静默替换。`at` = 原始输入中的
+    /// 码元起始**字节**偏移（含已剥除 BOM 的 2 字节；是字节偏移，非 UTF-16
+    /// code-unit 或 Unicode scalar 序号——与 [`Utf16Error::OddLength`] 的
+    /// `len` 同坐标系，均为原始输入口径）。
     UnpairedSurrogate {
-        /// 孤立代理项码元的字节偏移。
+        /// 孤立代理项码元在原始输入中的字节偏移。
         at: usize,
     },
 }
@@ -563,8 +644,20 @@ pub fn encode_utf16_bytes(s: &str, endianness: Utf16Endianness) -> Vec<u8> {
 /// 数据覆盖调用方的显式决策）；无 BOM 按参数端序全量解码。unpaired surrogate
 /// 显式 Err。
 ///
-/// 性能锚（同上报告）：恒分配（输出 String），~169ns @76B（含代理项对合成
-/// 分支）；BOM 剥除/矛盾判定零额外成本。
+/// 错误 offset 契约：[`Utf16Error`] 各变体统一为**原始输入**字节偏移——
+/// `OddLength.len` 恒为 `bytes.len()`（含 BOM）；`UnpairedSurrogate.at` 含已
+/// 剥除 BOM 的 2 字节基数，是字节偏移而非 code-unit/scalar 序号。错误优先
+/// 序：BOM 矛盾 → 奇数长度 → 孤立代理项。
+///
+/// 分配面（alloc 锚：tests/g20_encode_contract.rs）：输出 String 容量按
+/// UTF-16 code-unit 数预留（body/2）——ASCII 输入恰 1 次分配；含 2/3 字节
+/// UTF-8 标量或代理项对时输出字节数超预留，会增长重分配（次数与 std 增长
+/// 策略相关）。两遍精确计数 / 最坏 3/2 预留为候选优化，未采用（避免全输入
+/// 域常态过备）；本段声明与 alloc 锚共同钉死实际行为。
+///
+/// 性能锚（2026-10-16 批 encode，release/std Instant 粗测，详见
+/// encode 域性能锚（本地留存，未入库））：~169ns @76B（含代理项对合成分支）；
+/// BOM 剥除/矛盾判定零额外成本。
 ///
 /// # Examples
 ///
@@ -583,15 +676,16 @@ pub fn encode_utf16_bytes(s: &str, endianness: Utf16Endianness) -> Vec<u8> {
 pub fn decode_utf16_bytes(bytes: &[u8], endianness: Utf16Endianness) -> Result<String, Utf16Error> {
     // BOM 是端序声明：与显式参数一致则剥除，矛盾则 Err——数据不覆盖调用方
     // 的显式决策（fail-visible，禁静默按 BOM 翻转）。只剥一层：双 BOM 的
-    // 第二个属正文。
-    let body = match bytes {
+    // 第二个属正文。body_offset = 已剥 BOM 字节数，错误 offset 加回它以统一
+    // 为原始输入字节偏移（与 OddLength.len 同坐标系）。
+    let (body, body_offset) = match bytes {
         [0xFF, 0xFE, rest @ ..] => {
             if endianness != Utf16Endianness::Le {
                 return Err(Utf16Error::BomMismatch {
                     found: Utf16Endianness::Le,
                 });
             }
-            rest
+            (rest, 2)
         }
         [0xFE, 0xFF, rest @ ..] => {
             if endianness != Utf16Endianness::Be {
@@ -599,9 +693,9 @@ pub fn decode_utf16_bytes(bytes: &[u8], endianness: Utf16Endianness) -> Result<S
                     found: Utf16Endianness::Be,
                 });
             }
-            rest
+            (rest, 2)
         }
-        _ => bytes,
+        _ => (bytes, 0),
     };
     if !body.len().is_multiple_of(2) {
         return Err(Utf16Error::OddLength { len: bytes.len() });
@@ -626,12 +720,16 @@ pub fn decode_utf16_bytes(bytes: &[u8], endianness: Utf16Endianness) -> Result<S
                 out.push(c);
                 pending_high = None;
             } else {
-                return Err(Utf16Error::UnpairedSurrogate { at: at - 2 });
+                return Err(Utf16Error::UnpairedSurrogate {
+                    at: body_offset + at - 2,
+                });
             }
         } else if (0xD800..=0xDBFF).contains(&unit) {
             pending_high = Some(unit);
         } else if (0xDC00..=0xDFFF).contains(&unit) {
-            return Err(Utf16Error::UnpairedSurrogate { at });
+            return Err(Utf16Error::UnpairedSurrogate {
+                at: body_offset + at,
+            });
         } else {
             // BMP 非 surrogate：恒为合法标量。
             out.push(char::from_u32(u32::from(unit)).expect("non-surrogate BMP is a scalar"));
@@ -639,7 +737,9 @@ pub fn decode_utf16_bytes(bytes: &[u8], endianness: Utf16Endianness) -> Result<S
         at += 2;
     }
     if pending_high.is_some() {
-        return Err(Utf16Error::UnpairedSurrogate { at: at - 2 });
+        return Err(Utf16Error::UnpairedSurrogate {
+            at: body_offset + at - 2,
+        });
     }
     Ok(out)
 }
