@@ -2124,6 +2124,7 @@ fn view_region_reader_resource(c: &mut Criterion) {
             b.iter(|| {
                 match RegionReader::read_lock_free(reader, &DECLS_KIND1, 64) {
                     Ok(r) => black_box(r.values.len()),
+                    Err(_) => black_box(0usize),
                 };
             })
         });
@@ -2131,6 +2132,7 @@ fn view_region_reader_resource(c: &mut Criterion) {
             b.iter(|| {
                 match RegionReader::read_lock_free(reader, &DECLS_KIND1, 1) {
                     Ok(r) => black_box(r.values.len()),
+                    Err(_) => black_box(0usize),
                 };
             })
         });
@@ -4715,6 +4717,8 @@ fn fxscope_resource_g34(c: &mut Criterion) {
                     })
                 },
                 |scope| {
+                    let report = rt.block_on(async { scope.shutdown().await });
+                    let _ = black_box(report);
                 },
                 BatchSize::PerIteration,
             )

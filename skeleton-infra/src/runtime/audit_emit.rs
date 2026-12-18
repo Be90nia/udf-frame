@@ -405,9 +405,11 @@ mod g33_exhaustion {
                 hits.fetch_add(1, Ordering::SeqCst);
             })
         };
+        assert!(!ticket.stream_state().expect("订阅在").seq_exhausted);
 
         // 注入近 MAX：本 dispatch 恰好用完整个 seq 空间（MAX-1 与 MAX 两件，
         // 两件都在耗尽前合法入账/投递）。
+        store.inner.audit_seq.store(u64::MAX - 2, Ordering::Relaxed);
         store.dispatch(1u64);
         // drain 前快照：历史窗停在耗尽点（两件 MAX-1、MAX 都在环内）。
         let pre_state = ticket.stream_state().expect("订阅在");
@@ -463,6 +465,7 @@ mod g33_exhaustion {
                 hits.fetch_add(1, Ordering::SeqCst);
             })
         };
+        store.inner.audit_gen.store(u64::MAX - 1, Ordering::Relaxed);
         let current_hits = Arc::new(AtomicUsize::new(0));
         let current = {
             let hits = Arc::clone(&current_hits);
@@ -477,6 +480,7 @@ mod g33_exhaustion {
         );
         drop(stale); // 代次失配：不碰新流
         store.dispatch(1u64);
+        assert!(!store.take_events().is_empty(), "MAX 代次照常录环/投递");
         assert!(
             current_hits.load(Ordering::SeqCst) > 0,
             "MAX 代次实时回调照常"
@@ -494,6 +498,7 @@ mod g33_exhaustion {
     fn generation_wrap_is_fail_closed_and_never_reactivates() {
         let store = SyncStore::new(Tick, NoFx);
         let hits = Arc::new(AtomicUsize::new(0));
+        store.inner.audit_gen.store(u64::MAX, Ordering::Relaxed);
         let wrapped = {
             let hits = Arc::clone(&hits);
             store.subscribe_events(16, move |_| {
