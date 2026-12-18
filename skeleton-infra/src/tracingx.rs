@@ -291,6 +291,7 @@ mod tests {
         fn initial(&self) -> u32 {
             0
         }
+        fn reduce(&self, s: &u32, _: Tick, out: &mut EffectWriter<Tick, CancelOp>) -> u32 {
             out.push(Effect::Cancel {
                 id: skeleton::EffectId::new(7),
             });
@@ -329,6 +330,7 @@ mod tests {
                 } else {
                     skeleton::EffectKind::Cancel
                 },
+                effect_id: effect_id.map(skeleton::EffectId::new),
             },
         };
         tracing::subscriber::with_default(subscriber, || {
@@ -371,6 +373,10 @@ mod tests {
             "effect_kind=Run",
             "effect_id=Some(1)",
         ] {
+            assert!(
+                out.contains(field),
+                "身份字段 golden 失约：{field:?} 于 {out}"
+            );
         }
     }
 
@@ -401,6 +407,10 @@ mod tests {
             "effect_kind=Cancel",
             "effect_id=Some(7)",
         ] {
+            assert!(
+                out.contains(field),
+                "身份字段 golden 失约：{field:?} 于 {out}"
+            );
         }
     }
 }

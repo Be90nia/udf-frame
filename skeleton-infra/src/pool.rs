@@ -71,6 +71,21 @@ fn note_exhausted(counter: &AtomicU64) {
     });
 }
 
+/// checked 领号（G15：审计 seq/订阅代次/resize 目标代次三处计数器共用）：
+/// 耗尽（`u64::MAX`）返回 `None`——禁静默回绕伪造新序。耗尽是稳定终态
+///（`checked_add` 恒 `None`，CAS 循环自然退出，无自旋）。调用方按各自语义
+/// fail-closed（审计停投 + 诊断留痕；resize 领号 panic fail-fast）。
+fn next_counter(counter: &AtomicU64) -> Option<u64> {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current.checked_add(1)?;
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some(next),
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 /// 入口校验（事前校验纪律，纯函数零锁零分配）：max==0 / idle_cap==0 /
 /// idle_cap>max 三类恒不合法配置。构造期（[`PoolBase::new`]）同规则 panic
 /// fail-fast，运行时（[`PoolBase::resize`]）显式 Err——同一套规则两档出口；
@@ -2700,6 +2715,11 @@ mod counter_exhaustion {
         let message = payload
             .downcast_ref::<String>()
             .cloned()
+            .or_else(|| {
+                payload
+                    .downcast_ref::<&'static str>()
+                    .map(|s| (*s).to_string())
+            })
             .unwrap_or_default();
         assert!(
             message.contains("epoch exhausted"),
