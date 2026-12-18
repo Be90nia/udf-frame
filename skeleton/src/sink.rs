@@ -1,9 +1,20 @@
-//! 效果写入端口与融合写入（ADR-0011 §2.2 / issue#235 二段）。
+//! 效果写入端口与融合写入（ADR-0011 §2.2 / issue#235 二段；#279 G02 REDESIGN 收窄）。
 //!
-//! 给「可融合」的 reducer/fragment 一条**无中间缓冲**的写入路径：根 sink 直接落到
-//! runtime 的 staged 缓冲，嵌套层只叠加静态映射适配器（不装箱、不分配、不加锁）。
-//! 旧 [`Fragment`] / `combine!` **完全不动**——融合路径是 opt-in 的静态分派 API，
-//! 旧实现经 [`Buffered`] 适配器进入新树（保留旧效果回调的时点）。
+//! **双世界划分（#279 P0-A.4 能力隔离）**：
+//!
+//! - **窄世界（用户面）**：[`EffectSink`] 只留 `push`/`push_batch`；reducer/fragment
+//!   经 [`EffectWriter`](crate::EffectWriter)（只写视图）或本 trait 拿到效果出口。
+//!   [`FragmentInto`] 与 mut 路径的 `FragmentMut`（infra `compose_mut` 域）的 sink
+//!   bound 是窄世界 ⇒ 用户 mapper 静态只可达只写面。
+//! - **强世界（框架 adapter 域）**：预算控制面（额度读数、溢出置位、credit 借还）
+//!   收口在 [`StagingEffectSink`]；租借协议（[`SinkLease`]）与缓冲组合器
+//!   （[`Buffered`]、`compose` 域的缓冲 combine）只在持有真实
+//!   [`EffectBuf`](crate::EffectBuf) 的框架层运行，经 [`BridgedInto`]/[`BridgedMut`]
+//!   桥接 trait 挂载。
+//!
+//! 融合写入：根 sink 直接落到 runtime 的 staged 缓冲，嵌套层只叠加静态映射适配器
+//! （不装箱、不分配、不加锁）。旧实现经 [`Buffered`] 适配器进入融合树（保留旧效果
+//! 回调的时点）。
 //!
 //! **纯映射约束**（opt-in 契约，类型系统不能证明）：融合路径的映射闭包不做 IO、
 //! 不写共享态、不依赖「回调在子 reduce 之后」这一时序；映射 panic 仍让根 transition
@@ -12,31 +23,16 @@
 //! **对象安全**：[`EffectSink`] 带方法级泛型 ⇒ 不承诺 `dyn` 兼容；旧 `Fragment`
 //! 仍可 dyn。
 
-use crate::{Effect, EffectBuf, Fragment};
+use crate::{Effect, EffectBuf, EffectWriter, Fragment};
 
-/// 效果写入端口（静态分派）。
+/// 效果写入端口（静态分派；#279 收窄后的**只写面**）。
 ///
-/// 预算协作（隐藏面，普通 reducer 不应直接调用）：
-/// - [`Self::remaining`] 是「考虑祖先活动缓冲之后」的精确可用额度（`None` = 不限，
-///   `Some(0)` = 精确零额度）；
-/// - [`Self::reserve_staging`] / [`Self::release_staging`] 是框架内部的额度租约协议
-///   （用 [`SinkLease`] 而非手写配对）；
-/// - [`Self::mark_overflowed`] 必须沿适配链**传回根**，不能只在适配层局部置位。
+/// 能力边界（G02 P0-A.4）：本 trait 是用户 mapper / 融合 fragment 可达的全部效果
+/// 出参能力——预算控制面（额度读数、溢出置位、credit 借还）不在本 trait 上，
+/// 见 [`StagingEffectSink`]。
 pub trait EffectSink<E> {
     /// 写一条效果（写入序 = 转发序）。
     fn push(&mut self, effect: E);
-
-    /// 当前可用额度：`None` = 不限、`Some(0)` = 精确零额度。
-    fn remaining(&self) -> Option<usize>;
-
-    /// 标记「本段已溢出」——整次转换将被框架按全有或全无原子拒绝。
-    fn mark_overflowed(&mut self);
-
-    /// 预留 `want` 条额度，返回**实际借到**的条数（有限额度下 ≤ `want`）。
-    fn reserve_staging(&mut self, want: usize) -> usize;
-
-    /// 归还 `n` 条额度（与 [`Self::reserve_staging`] 配对）。
-    fn release_staging(&mut self, n: usize);
 
     /// 批量写入：默认逐条 [`Self::push`]；根 `EffectBuf` 覆写为真正的批量路径。
     ///
@@ -62,6 +58,62 @@ impl<A, Op> EffectSink<Effect<A, Op>> for EffectBuf<A, Op> {
         EffectBuf::push(self, effect);
     }
 
+    fn push_batch<I>(&mut self, effects: I)
+    where
+        I: IntoIterator<Item = Effect<A, Op>>,
+    {
+        EffectBuf::push_batch(self, effects);
+    }
+}
+
+/// 只写视图的 sink 面：融合路径（[`FragmentInto`] / `combine_into!`）得以流经
+/// [`EffectWriter`](crate::EffectWriter)——reducer 拿到 writer 时，融合组合产物
+/// 直接把效果写进视图（零成本转发到权威缓冲）。
+impl<A, Op> EffectSink<Effect<A, Op>> for EffectWriter<'_, A, Op> {
+    fn push(&mut self, effect: Effect<A, Op>) {
+        EffectBuf::push(self.buf, effect);
+    }
+
+    fn push_batch<I>(&mut self, effects: I)
+    where
+        I: IntoIterator<Item = Effect<A, Op>>,
+    {
+        EffectBuf::push_batch(self.buf, effects);
+    }
+}
+
+/// 预算控制面（框架内部，受控 adapter 域，G02 REDESIGN / issue#279）：
+/// staging 额度租借协议的宿主 trait——[`EffectSink`] 的控制方法在此**显式收口**。
+///
+/// **能力边界**：用户 reducer / [`FragmentInto`] 实现只拿到 [`EffectSink`]
+/// （push / push_batch），预算控制（额度读数、溢出置位、credit 借还）静态
+/// 不可达；本 trait 只由框架 adapter（[`SinkLease`]、`Buffered`、组合器）在
+/// 持有完整控制面的类型上使用。overflow latch 单调：只能置位
+/// （[`Self::mark_overflowed`]），复位只在框架层（[`EffectBuf::clear`]），
+/// 用户面无入口。
+///
+/// 翻转注记（#279 迁移清单/H2，2026-12-18 已落）：四方法已自 [`EffectSink`]
+/// 移入本 trait，本 trait 是唯一的控制面入口。
+pub trait StagingEffectSink<E>: EffectSink<E> {
+    /// 当前可用额度：`None` = 不限、`Some(0)` = 精确零额度（语义同
+    /// [`EffectBuf::remaining_limit`]）。
+    fn remaining(&self) -> Option<usize>;
+
+    /// 标记「本段已溢出」——整次转换将被框架按全有或全无原子拒绝；latch
+    /// 单调置位，复位只在框架层。
+    fn mark_overflowed(&mut self);
+
+    /// 预留 `want` 条额度，返回**实际借到**的条数（有限额度下 ≤ `want`）。
+    fn reserve_staging(&mut self, want: usize) -> usize;
+
+    /// 归还 `n` 条额度（与 [`Self::reserve_staging`] 配对；checked 记账，
+    /// saturating 不 wrap）。
+    fn release_staging(&mut self, n: usize);
+}
+
+/// 根适配器的控制面半边：[`EffectBuf`] 同时实现 [`EffectSink`]（写入面）与
+/// 本 trait（预算控制面）——翻转后写入面仍是唯一用户可达半边。
+impl<A, Op> StagingEffectSink<Effect<A, Op>> for EffectBuf<A, Op> {
     fn remaining(&self) -> Option<usize> {
         self.remaining_limit()
     }
@@ -77,20 +129,12 @@ impl<A, Op> EffectSink<Effect<A, Op>> for EffectBuf<A, Op> {
     fn release_staging(&mut self, n: usize) {
         EffectBuf::release_staging(self, n);
     }
-
-    fn push_batch<I>(&mut self, effects: I)
-    where
-        I: IntoIterator<Item = Effect<A, Op>>,
-    {
-        EffectBuf::push_batch(self, effects);
-    }
 }
-
 /// 额度租约（RAII）：从 sink 借出**全部剩余额度**，逐条归还；`Drop` 归还剩余。
 ///
 /// 隐藏协作面的唯一正确用法——手写 `reserve_staging`/`release_staging` 配对会在
 /// panic 展开时漏还，留下被永久缩小的缓冲。
-pub struct SinkLease<'a, S: EffectSink<E>, E> {
+pub struct SinkLease<'a, S: StagingEffectSink<E>, E> {
     sink: &'a mut S,
     /// 尚未归还的 credits（`None` = 不限额度：租约是空操作）。
     reserved: Option<usize>,
@@ -99,7 +143,7 @@ pub struct SinkLease<'a, S: EffectSink<E>, E> {
 
 impl<'a, S, E> SinkLease<'a, S, E>
 where
-    S: EffectSink<E>,
+    S: StagingEffectSink<E>,
 {
     /// 借出 sink 当前的**全部**剩余额度。
     pub fn all(sink: &'a mut S) -> Self {
@@ -136,8 +180,16 @@ where
     }
 
     /// 子层只用了 `used` 条 ⇒ 归还多余额度。
+    ///
+    /// **checked 记账（G02，issue#279）**：`used` 超出借出额度 = 协议违规，
+    /// debug 面 assert 红；release 构建按 clamp 静默收口（fail-safe，不超发、
+    /// 不 wrap）——与 `StagingLease::release_unused`（同 crate EffectBuf 侧租约）同一纪律。
     pub fn release_unused(&mut self, used: usize) {
         if let Some(reserved) = self.reserved {
+            debug_assert!(
+                used <= reserved,
+                "子层用了 {used} 条，超出借出额度 {reserved}"
+            );
             let extra = reserved.saturating_sub(used);
             self.sink.release_staging(extra);
             self.reserved = Some(used.min(reserved));
@@ -180,7 +232,7 @@ where
     }
 }
 
-impl<S: EffectSink<E>, E> Drop for SinkLease<'_, S, E> {
+impl<S: StagingEffectSink<E>, E> Drop for SinkLease<'_, S, E> {
     fn drop(&mut self) {
         // RAII：panic 展开也必须归还剩余 credits。
         if let Some(reserved) = self.reserved.take() {
@@ -193,6 +245,9 @@ impl<S: EffectSink<E>, E> Drop for SinkLease<'_, S, E> {
 ///
 /// 与旧 [`Fragment`] 的差别只有效果出参的类型：旧形态钉死 `&mut EffectBuf`，
 /// 新形态接受任意 [`EffectSink`]——于是嵌套层可以只叠加静态映射、不建中间缓冲。
+/// 翻转后（#279）本 trait 是只写视图 trait：新形态接受任意只写 sink（含
+/// [`EffectWriter`](crate::EffectWriter) 视图）；预算控制面见 [`StagingEffectSink`]，
+/// 强世界桥接见 [`BridgedInto`]。
 pub trait FragmentInto {
     /// 同 [`Fragment::State`]
     type State: Clone + Send;
@@ -243,14 +298,52 @@ impl<F> Buffered<F> {
     }
 }
 
-impl<F: Fragment> FragmentInto for Buffered<F> {
+/// 强世界桥接（静态域）：`reduce_into` 拿**受控 sink**（含预算控制面）。
+///
+/// 与窄面 [`FragmentInto`] 的差别只有 sink bound：本 trait 的实现体可执行预算
+/// 租借协议（[`SinkLease`]），故只有框架 adapter（[`Buffered`]、缓冲 `combine`）
+/// 实现它；采用方代码不可达（`StagingEffectSink` 实现全部在框架内）。
+pub trait BridgedInto {
+    /// 同 [`Fragment::State`]
+    type State: Clone + Send;
+    /// 同 [`Fragment::Action`]
+    type Action: Send;
+    /// 同 [`Fragment::Op`]
+    type Op;
+
+    /// 纯函数纪律同 [`Fragment::reduce`]（禁 IO/时钟/随机/写共享态）。
+    fn reduce_into<S>(&self, state: &Self::State, action: Self::Action, out: &mut S) -> Self::State
+    where
+        S: StagingEffectSink<Effect<Self::Action, Self::Op>>;
+}
+
+/// 强世界桥接（原地域）：`reduce_mut` 拿**受控 sink**（含预算控制面）。
+///
+/// 与窄面 `FragmentMut`（infra `compose_mut` 域）的差别只有 sink bound：实现体
+/// 可执行预算租借协议；只有框架 adapter（`BufferedMut`）实现它。
+pub trait BridgedMut {
+    /// 本层状态（根层即根状态）。
+    type State: Send;
+    /// 同 [`Reducer::Action`](crate::Reducer::Action)
+    type Action: Send;
+    /// 同 [`Reducer::Op`](crate::Reducer::Op)
+    type Op;
+
+    /// 纯函数纪律同原地路径（禁 IO/时钟/随机/写共享态）：只改 `state` 里属于
+    /// 本层的切片。
+    fn reduce_mut<S>(&self, state: &mut Self::State, action: Self::Action, out: &mut S)
+    where
+        S: StagingEffectSink<Effect<Self::Action, Self::Op>>;
+}
+
+impl<F: Fragment> BridgedInto for Buffered<F> {
     type State = F::State;
     type Action = F::Action;
     type Op = F::Op;
 
     fn reduce_into<S>(&self, state: &Self::State, action: Self::Action, out: &mut S) -> Self::State
     where
-        S: EffectSink<Effect<Self::Action, Self::Op>>,
+        S: StagingEffectSink<Effect<Self::Action, Self::Op>>,
     {
         // 宽度预算（issue#250）：None = 现状（全额借出）；Some = 部分租借。
         let mut lease = match self.branch_cap {
@@ -259,7 +352,9 @@ impl<F: Fragment> FragmentInto for Buffered<F> {
         };
         let mut child: EffectBuf<Self::Action, Self::Op> = EffectBuf::new();
         child.set_staging_cap(lease.capacity());
-        let next = self.inner.reduce(state, action, &mut child);
+        let next = self
+            .inner
+            .reduce(state, action, &mut EffectWriter::from(&mut child));
         lease.release_unused(child.len());
         lease.drain_map(&mut child, |effect, sink| sink.push(effect));
         next

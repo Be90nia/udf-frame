@@ -18,6 +18,11 @@
 //! 可观测值面：[`fields`]（一组可观测字段（名+值）的纯值形状——插入序稳定、
 //! 同名覆盖、克隆 O(1)；只做值面，无导出/上报）。
 //!
+//! 契约扩展面（加法端口，存量实现零迁移）：[`dispatch_outcome`]（typed
+//! dispatch 终局面，issue#281）、[`journal_restore`]（有界恢复批游标 + 快照
+//! 串行前缀不变量 + append/flush/apply 统一事务协议，issue#282）、
+//! [`journal_durability`]（`flush` 耐久档机器可判定面，issue#282）。
+//!
 //! 可运行的实现（同步排空环、订阅/通知机器、审计事件流、组合器、测试替身）
 //! 在姊妹 crate `skeleton_infra`（仓库内 `skeleton-infra/`——0.1.0 未发布，
 //! docs.rs 页面随首次发布生效；`skeleton_infra::runtime::SyncStore` 等，按
@@ -28,7 +33,7 @@
 //! | 问 | 依据名 |
 //! |---|---|
 //! | 数据从哪进 | [`Store::dispatch`]；远处经 [`Store::sender`] 的 [`ActionSender::dispatch`] 回灌 |
-//! | 谁变形 | [`Reducer::reduce`]（纯函数：状态进出，效果写 [`EffectBuf`]） |
+//! | 谁变形 | [`Reducer::reduce`]（纯函数：状态进出，效果写 [`EffectWriter`]（只写视图；缓冲权威留框架）） |
 //! | 谁存储 | [`Store`]（[`Store::snapshot`] 取值语义快照） |
 //! | 谁消费 | [`Driver::render`] 下行呈现；[`Subscription`] 订阅票据收变更通知 |
 //! | 谁异步收变更信号 | [`notify::NotifySink`] 投递口收单调版本号水位（[`notify::Notify`] 登记面；见版本拉取现态，合并合法、丢拍可检出） |
@@ -81,7 +86,10 @@
 
 pub mod clock;
 pub mod config;
+pub mod dispatch_outcome;
 pub mod fields;
+pub mod journal_durability;
+pub mod journal_restore;
 pub mod lint;
 pub mod logpath;
 pub mod notify;
@@ -105,7 +113,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// 框架不通过 reducer 参数暴露 IO/运行时能力（trait 签名即边界，`Op = Infallible`
 /// 阻止用框架效果词汇描述效果）；但「禁 IO/时钟/随机」与状态不可变是**实现/架构
 /// 不变式，不是编译期保证**——下游实现仍可直接调用 std/OS，`Clone + Send + Sync`
-/// 也不排除内部可变性（issue#136）。子件（`combine` 产物）只需 [`Fragment`]：
+/// 也不排除内部可变性（issue#136）。reduce 的双输出（next state + 效果段）是
+/// **待提交描述值**，其提交边界（整段提交/整段作废）见 [`Store`] 契约
+/// 「每次迁移的事务边界」。子件（`combine` 产物）只需 [`Fragment`]：
 /// 每个 `Reducer` 都是合法子件（blanket impl），反之不成立——分片无根状态
 /// 工厂，作根 = E0277 编译期拒绝。
 #[diagnostic::on_unimplemented(
@@ -115,6 +125,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub trait Reducer {
     /// `Clone` 语义（值语义快照的前提）；panic-free 要求由实现方按其锁形态
     /// 声明（见实现方文档）。
+    ///
+    /// **Clone 约束依据（G01 调用点审计，issue#278）**：全仓真实 `State::clone`
+    /// 调用点集中在组合路径——`combine` 的 route-miss 返回旧态、子件 reduce
+    /// 前的 owned 副本（[`Fragment`] 语义 = 持旧态引用产出新态，组合器必须有
+    /// 副本手段）与 `combine_mut` 每装配点的工作副本；快照/订阅/账本/通知面
+    /// 均零 `State::clone`。根契约的 `Clone` bound 因此不可去；「根去 Clone、
+    /// 组合路径局部加 bound」属公开 API/semver 变更，列为后续实现票可选项
+    /// （0.1 不动）。
     type State: Clone + Send;
     /// enum；serde feature 下要求 Serialize + Deserialize（规划中）
     type Action: Send;
@@ -124,14 +142,22 @@ pub trait Reducer {
     /// 根状态构造：完整根状态的唯一合法来源（实现方装配时调用一次）。
     /// 状态分片没有本方法（[`Fragment`] 是 reduce-only 契约）——根状态由父
     /// Feature 的 `initial` 显式构造（含子切片初值），分片只承载 reduce 委托。
+    ///
+    /// **确定性与装配调用矩阵（G01，issue#278）**：`initial` 必须在**固定
+    /// reducer 配置**下确定、无副作用：不读时钟/随机/环境变量/全局可变状态；
+    /// 动态配置由调用方在 reducer 构造时显式注入，禁止 `initial` 隐式读取
+    /// 外部环境。装配矩阵：[`Restore::Empty`] ⇒ 恰调 `initial` 一次、零
+    /// apply；[`Restore::FromInitial`] ⇒ 恰调一次、自此全量重放；
+    /// [`Restore::FromSnapshot`] ⇒ **零调**（快照直取）；重放经 store 逐条
+    /// [`Store::dispatch`]，**不逐条重建 initial**。
     fn initial(&self) -> Self::State;
     /// 纯函数：禁 IO/时钟/随机/写共享态（实现纪律——本 crate 无此依赖，但编译器不强制下游实现）。
-    /// 效果写入 `out`（写入序 = 转发序），状态经返回值给出（效果出参化）。
+    /// 效果写入 `out`（写入序 = 转发序；只写视图，见 [`EffectWriter`]），状态经返回值给出（效果出参化）。
     fn reduce(
         &self,
         state: &Self::State,
         action: Self::Action,
-        out: &mut EffectBuf<Self::Action, Self::Op>,
+        out: &mut EffectWriter<Self::Action, Self::Op>,
     ) -> Self::State;
 }
 
@@ -153,12 +179,12 @@ pub trait Fragment {
     /// 同 [`Reducer::Op`]
     type Op;
     /// 纯函数：禁 IO/时钟/随机/写共享态（实现纪律——本 crate 无此依赖，但编译器不强制下游实现）。
-    /// 效果写入 `out`（写入序 = 转发序），状态经返回值给出（效果出参化）。
+    /// 效果写入 `out`（写入序 = 转发序；只写视图，见 [`EffectWriter`]），状态经返回值给出（效果出参化）。
     fn reduce(
         &self,
         state: &Self::State,
         action: Self::Action,
-        out: &mut EffectBuf<Self::Action, Self::Op>,
+        out: &mut EffectWriter<Self::Action, Self::Op>,
     ) -> Self::State;
 }
 
@@ -172,7 +198,7 @@ impl<T: Reducer> Fragment for T {
         &self,
         state: &Self::State,
         action: Self::Action,
-        out: &mut EffectBuf<Self::Action, Self::Op>,
+        out: &mut EffectWriter<Self::Action, Self::Op>,
     ) -> Self::State {
         Reducer::reduce(self, state, action, out)
     }
@@ -590,7 +616,7 @@ impl<A, Op> EffectBuf<A, Op> {
     /// 归还 `n` 条额度（与 [`Self::reserve_staging`] 配对；不限额度时是空操作）。
     pub fn release_staging(&mut self, n: usize) {
         if let Some(cap) = self.cap {
-            self.cap = Some(cap + n);
+            self.cap = Some(cap.saturating_add(n));
         }
     }
 
@@ -854,6 +880,15 @@ impl<A, Op> Drop for StagingLease<'_, A, Op> {
 ///   `fx::FxScope::spawn_tracked` 是先例），持 `back` 句柄立即返回——**返回 ≠
 ///   效果完成**。结果由任务经 `back.dispatch` 回灌成普通 action（显式消息
 ///   边界）；失败/取消面由托管层自报（如任务句柄的 `TaskError`、停机排空报告）。
+///   **交接语义（G03，issue#280）**：`run` 正常返回 = 解释器**已接管该效果的
+///   处置责任**——同步档 = 本次同步解释已在排空环内完成；托管档 = 工作已进入
+///   适配器的生命周期管理路径。unit 返回签名下**核心不得从返回值推断异步准入
+///   成败**；需要核心直接感知 handoff 失败属 typed outcome 演进，须同步重设计
+///   dispatch 失败与外部副作用 indeterminate 语义（票面显式延后，非本周期项）。
+///   **适配器准入失败（scope closed / 容量满 / 无 runtime）不得静默忽略**：
+///   必须进入适配器**自己的结构化错误/计数/审计面**（可观察读侧）；不得伪装
+///   已接管、不得静默 drop、不得谎称「未执行」；核心**不自动重试**。同步档
+///   采用条件不变：有界、非阻塞、无外部等待——阻塞 `run` = 阻塞整个排空环。
 ///
 /// 边界铁律（两档共用）：核心永不阻塞等待异步完成；异步结果只经
 /// [`ActionSender`] 回灌；同步档内禁 `await`、禁阻塞 IO——`run` 在排空环内执行，
@@ -1192,6 +1227,25 @@ pub trait Driver<S, A> {
 ///    进展）——返回**不代表** transition 已提交，也**不代表**失败。本 trait 不
 ///    规定拒绝的判定、数值与观测面：判定与数值由实现方配置，观测手段也由实现
 ///    定义（计数读侧 / 审计事件 / 结果面）。
+///
+///    **1.5 每次迁移的事务边界（跨 Store 必须兑现；G01 产生面 × G32 提交/排空
+///    面同一语义）**：
+///
+///    1. 每次 reducer 调用持有**独享 staging buffer**（入口清零、本段上限
+///       重设）；调用期间其中内容不得被解释器或外部观察为 committed。
+///    2. reducer **正常返回后**，Store 才进行预算/验证裁决（ADR-0011 溢出
+///       标志读侧）。
+///    3. 预算拒绝**全有或全无**：不发布 next_state、不转发该段任何效果（含
+///       已写入 staged 的前 k 条）、拒绝经实现方显形面（计数/审计）留痕。
+///    4. 正常成功必须整段提交：next_state 与完整 effect segment 同拍生效；
+///       提交点先于状态发布（参考实现口径）。
+///    5. reducer panic：本次 staging 整段作废、next_state 不发布；panic 传播
+///       到 dispatch 调用点或转为实现方声明的结构化失败——fail-visible，
+///       禁静默吞。
+///    6. 更早 action 已提交、尚待转发的效果后缀**不因当前拍 panic 被清空**；
+///       已转发前缀不重放，后缀按 FIFO 续转。
+///    7. 本条是 Store 对 Reducer 输出的**消费协议**；EffectRuntime 执行/异步
+///       完成语义归 G03/G34，不混入本条。
 /// 2. **快照一致性**：[`Store::snapshot`] 返回值语义 `Arc<State>`；同拍通知
 ///    共享同一 Arc（订阅者与快照持有者永见自洽状态）。
 /// 3. **订阅**：回调在 dispatch 线程同步执行；票据 Drop 即注销；`#[must_use]`
@@ -1210,6 +1264,22 @@ pub trait Driver<S, A> {
 ///    已释放，重入会夺得新租约并在展开栈上再跑排空环）；只读面（快照、计数
 ///    读侧）安全。正常运行期的 `A` 析构同样在实现方内部锁之外——不因此对一般
 ///    路径提出 panic-free 要求。被中断的 action **禁重放**。
+///
+/// **快照/订阅一致性（统一声明，G05-D3，issue#281）**：订阅回调收到的
+/// `&State` 是**本次已提交 transition 的 next state**（回调与同拍快照共享
+/// 同一 `Arc`，永见自洽状态）；多生产者并发下，**回调触发次序与各 store 实现
+/// 的 action 提交次序的关系由实现定义**——本契约不承诺全局通知序 = 全局
+/// action 序；回调内重入 [`Self::snapshot`] 合法（读已提交态）；回调 panic/
+/// 自注销/in-flight 语义归 G04；**effect forwarding 先于 notify 的管线顺序是
+/// `SyncStore`（G32）的实现顺序，不自动上推为所有 [`Store`] 的通用承诺**——
+/// 自定义 [`Store`] 只需满足「通知到达时状态已提交」。
+///
+/// **close 分层（G05-D4，issue#281）**：基础 [`Self::close`] 只关准入闸并
+/// best-effort drain——[`Self::is_closed`] 为 true 不代表所有 in-flight
+/// dispatch 已结束；`close` 返回不代表效果已解释、不构成 quiescence 证据。
+/// 需要显式等静止/终态报告的实现（如 `SyncStore::close_wait` /
+/// `close_wait_with_report`）属**扩展能力**，其 in-flight 语义由实现文档
+/// 声明；`Drop` **不得**隐式调用可能阻塞的 close_wait 族。
 ///
 /// # 闭门后的入口对照（停机闸）
 ///
@@ -1355,10 +1425,22 @@ impl std::error::Error for FlushUnsupported {}
 ///    apply 增量动作。重放协议：动作流**经同一装配的 store 逐条
 ///    [`Store::dispatch`]**（效果环照常运转）——[`Effect::Emit`] 回灌等派生
 ///    动作由排空环再生，终态与 live 收敛；裸 reduce 逐条套用会丢派生链
-///    （挂点矩阵与收敛回归见实现方 `skeleton_infra::journal`）。
+///    （挂点矩阵与收敛回归见实现方 `skeleton_infra::journal`）。`initial`
+///    调用次数矩阵见 [`Reducer::initial`]（`Empty` ⇒ 恰调一次零 apply、
+///    `FromInitial` ⇒ 恰调一次、`FromSnapshot` ⇒ 零调；G01，issue#278）。
 /// 4. **fail-visible**：持久化失败如实 `Err`，禁静默丢弃——静默丢 action =
 ///    真相源丢史。
 /// 5. **单写者**：本端口不设跨进程锁；多进程挂载同一账本的编排归上层。
+///
+/// # 协议扩展（G06，issue#282——全部为加法面，存量实现零迁移）
+///
+/// - **有界恢复批 + 快照前缀绑定 + 统一事务协议**：[`journal_restore`]
+///   （batch cursor 的 [`journal_restore::BoundedRestore`] /
+///   [`journal_restore::RestoreCursor`] / [`journal_restore::RestoreHead`]；
+///   快照串行前缀不变量钉死 `persist_snapshot` 的提交点与歧义裁决面）。
+/// - **耐久档机器可判定面**：[`journal_durability`]
+///   （[`journal_durability::DurabilityCapability`]，`flush` `Ok` 的承诺
+///   下界分档，消费方启动校验 `durability() >= 需求档`）。
 ///
 /// # 与实现层 `Journal` trait 的分工
 ///

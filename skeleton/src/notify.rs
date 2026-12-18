@@ -108,7 +108,7 @@ pub trait NotifySink: Send + Sync + 'static {
 ///
 /// ```
 /// use skeleton::notify::{Notify, NotifySink};
-/// use skeleton::{ActionSender, Effect, EffectBuf, EffectRuntime, Infallible, Reducer, Store, Subscription};
+/// use skeleton::{ActionSender, Effect, EffectRuntime, EffectWriter, Infallible, Reducer, Store, Subscription};
 /// use std::sync::atomic::{AtomicU64, Ordering};
 /// use std::sync::{Arc, Mutex};
 ///
@@ -118,7 +118,7 @@ pub trait NotifySink: Send + Sync + 'static {
 ///     type Action = u64;
 ///     type Op = Infallible;
 ///     fn initial(&self) -> u64 { 0 }
-///     fn reduce(&self, s: &u64, a: u64, _: &mut EffectBuf<u64, Infallible>) -> u64 { s + a }
+///     fn reduce(&self, s: &u64, a: u64, _: &mut EffectWriter<u64, Infallible>) -> u64 { s + a }
 /// }
 /// struct NoFx;
 /// impl EffectRuntime<u64, Infallible> for NoFx {

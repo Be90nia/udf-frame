@@ -1,6 +1,7 @@
 //! 配置后处理阶段编排：注册期登记的 lint 阶段表，按注册序一次跑完。
 //!
-//! 形状 = `register_stage`（登记）→ `post_process`（快照 + 锁外按序执行 + 短路）→
+//! 形状 = `register_stage`（登记）→ `post_process`（快照 + 锁外按序执行 + 短路）/
+//! [`post_process_transactional`]（事务化 opt-in）→
 //! `registered_stages`（诊断名单）/ `clear_stages`（清场）。**键 = 配置类型**：
 //! 每个 `C` 一张独立阶段表，不同 `C` 互不可见。
 //!
@@ -78,15 +79,30 @@
 //!   配置装载期冷路径，不值那个复杂度。
 //! - **阶段 panic**：不 `catch_unwind`、不吞——panic 原样传播给调用方；注册表与
 //!   全局锁不受影响（锁不在执行期持有）。
+//! - **递归无预算 = 栈溢出不可恢复**（G11-D1：阶段体内可递归 [`post_process`]，
+//!   同类型与 A→B→A 跨类型环都会耗尽线程栈——栈溢出是进程中止，不是可捕获的
+//!   `Err`）→ 跨**所有**配置类型共享的线程内深度预算（上限 64 层；`const Cell`
+//!   TLS + RAII guard，Ok / `Err` / panic unwind 三路归还）；超限在**执行阶段
+//!   之前**返回 [`LintError::recursion_depth_exceeded`]，被拒层零阶段执行、`cfg`
+//!   不动（`tests/g11_lint_recursion_budget.rs` 钉 64 层 Ok / 65 层 Err 边界）。
 //!
 //! # 收窄声明
 //!
 //! - 无卸载语义：阶段一旦注册只能整表 [`clear_stages`]（「谁注册谁负责」；需要
 //!   单点撤销的形态请自带 `Arc` 句柄与开关位，本件不做引用计数式的点名摘除）。
 //! - 无优先级/分组/依赖排序：只有一种顺序——**注册序**（先注册先跑）。
-//! - **同类型递归无防护**：阶段体内 `post_process::<C>` 合法（不死锁）但会重跑本阶段，
-//!   终止条件由阶段自设（无界递归 = 栈溢出，不是 `Err`）。
-//! - `name()` 不做唯一性校验：重复名合法（诊断面而已），排障时按注册序列数位。
+//! - **递归有预算（G11-D1）**：阶段体内 `post_process::<C>` 合法（不死锁），嵌套
+//!   （含跨类型环）由线程内深度预算兜底（上限 64 层）；超限 = 可恢复的
+//!   [`LintError::recursion_depth_exceeded`]，不再是栈溢出。
+//! - **`Err` 后的 `cfg` 是无效值（G11-D2 硬契约）**：短路保留「已发生」的改动而非
+//!   「完整通过」的状态——`Err` 返回后不得再把 `cfg` 当有效配置使用；不接受半处理
+//!   状态的调用方用 [`post_process_transactional`]（副本上跑，全成功才写回）。
+//! - **错误 message 禁含 secret（G11-D4）**：阶段作者不得把密码/令牌/连接串等 raw
+//!   credential 拼进 [`LintError`]——`message` 会被 `Debug`/`Display` 原样输出进
+//!   日志；错误只报字段名、失败类别与安全摘要，本件不做猜测式脱敏。
+//! - `name()` 不做唯一性校验：重复名合法（诊断面而已）；同名阶段靠
+//!   [`LintError::stage_ordinal`]（注册序，0 起）定位，[`LintError::stage`] 名字面
+//!   保持兼容（G11-D3）。
 //! - 线程安全边界：注册表自身线程安全（`RwLock` + `Arc`）；**`C` 不必 `Send`**，
 //!   跨线程并发 [`post_process`] 时由调用方保证各自 `&mut C` 独占。
 //! - **无阶段时的多线程吞吐是显式登记的上限**：读路径仍是一次全局锁（`RwLock` 读侧与
@@ -166,7 +182,8 @@ use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWrite
 ///   [`register_stage`]、可以递归 [`post_process`]（含本类型以外的类型）；
 /// - 拿到 `&mut C`：阶段**可改写**配置，不是纯校验面；
 /// - 返回 `Err` 即终止本拍（后续阶段不跑，已发生的改动保留）；错误
-///   [`LintError::stage`] 为空时由编排器补本阶段 [`name`](LintStage::name)；
+///   [`LintError::stage`] 为空时由编排器补本阶段 [`name`](LintStage::name) 与注册序
+///   [`LintError::stage_ordinal`]；
 /// - panic 原样传播（编排器不 `catch_unwind`、不吞）；
 /// - 生命周期：`Arc<dyn LintStage<C>>` 默认 `'static`，阶段项须自持全部数据
 ///   （配置 `C` 本身只需 `C: 'static`）。
@@ -215,24 +232,34 @@ pub trait LintStage<C>: Send + Sync {
     /// 契约：锁外执行、可改写 `cfg`、不得依赖「之后的阶段是否跑」——被短路
     /// 时后续阶段根本不会被调用。
     ///
-    /// **同类型递归**：体内 `post_process::<C>(cfg)` 是合法的（锁不在手，不会死锁），
-    /// 但本件**不做任何防护**——那会再跑一遍本阶段本身，无自设终止条件即无界递归
-    /// （栈溢出 = 进程中止，不是可捕获的 `Err`）。阶段须自带终止条件（如 `cfg` 上的
-    /// 深度/标志位），见 `same_type_recursion_is_allowed_and_self_limited`。
+    /// **递归（G11-D1）**：体内 `post_process::<C>(cfg)` 是合法的（锁不在手，不会
+    /// 死锁），同类型与跨类型嵌套由线程内深度预算兜底（跨**所有**配置类型共享，
+    /// 上限 64 层）——超限时更深一层在执行阶段表**之前**返回可恢复的
+    /// [`LintError::recursion_depth_exceeded`]（被拒层零执行、`cfg` 不动），不再是
+    /// 无界递归的栈溢出。自带终止条件仍是阶段的美德（预算只兜底，正常业务不该摸
+    /// 到 64 层），见 `same_type_recursion_is_allowed_and_self_limited`。
     fn run(&self, cfg: &mut C) -> Result<(), LintError>;
 }
 
-/// 阶段失败：`message`（发生了什么）+ `stage`（哪个阶段，编排器补）。
+/// 阶段失败：`message`（发生了什么）+ `stage`（哪个阶段，编排器补）+ `stage_ordinal`
+/// （本表注册序，重复名时定位）。
 ///
 /// 归属的两种来源：
 ///
 /// - 阶段内 [`LintError::new`] 构造 → `stage` 为空，[`post_process`] 补上**失败
-///   阶段**的 [`LintStage::name`]（排障无需瞎猜是谁报的错）；
+///   阶段**的 [`LintStage::name`] 与注册序 [`LintError::stage_ordinal`]（排障无需
+///   瞎猜是谁报的错；重复名靠序号定位）；
 /// - 错误本身来自嵌套的 [`post_process`]（已带归属）→ 外层**不覆盖**（否则外层
 ///   替内层的错背锅，归属链断掉）。
 ///
 /// 手写 `Display`/`Error`（同 `config`/`journal` 先例：thiserror 不入 manifest，
 /// 零依赖）。`Display`：带归属时 `"{stage}: {message}"`，否则 `"{message}"`。
+///
+/// **敏感性契约（G11-D4）**：`message` 会被 `Debug`/`Display` 原样输出进日志与错误
+/// 报告——阶段作者**禁止**把 secret / raw credential（密码、令牌、连接串、密钥
+/// 原文）拼进 message；错误只报字段名、失败类别与安全摘要。本件不做猜测式脱敏
+/// （无法可靠识别任意字符串中的秘密）；未来若需携带敏感上下文，另增显式 secret
+/// wrapper 类型，不并入普通 message。
 ///
 /// # Examples
 ///
@@ -248,6 +275,12 @@ pub trait LintStage<C>: Send + Sync {
 pub struct LintError {
     stage: Option<&'static str>,
     message: String,
+    /// 失败阶段的注册序号（0 起；由编排器按失败阶段在快照中的位置补齐，已带归属
+    /// 的嵌套错误不覆盖）。重复名阶段靠它区分（G11-D3）；`clear_stages` 后重建的
+    /// 阶段表从 0 重计（序号是本表生成内的注册序）。
+    stage_ordinal: Option<usize>,
+    /// 本错误是否为递归深度超限（见 [`LintError::recursion_depth_exceeded`]）。
+    recursion_depth_exceeded: bool,
 }
 
 impl LintError {
@@ -261,11 +294,72 @@ impl LintError {
     /// let err = LintError::new(String::from("层是加载链第 3 层"));
     /// assert_eq!(err.message(), "层是加载链第 3 层");
     /// assert_eq!(err.stage(), None);
+    /// assert_eq!(err.stage_ordinal(), None);
     /// ```
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             stage: None,
             message: message.into(),
+            stage_ordinal: None,
+            recursion_depth_exceeded: false,
+        }
+    }
+    /// 失败阶段在本表内的注册序号（0 起；由编排器按失败阶段在快照中的位置补齐，
+    /// 已带归属的嵌套错误不覆盖）。
+    ///
+    /// [`stage`](LintError::stage) 只给名字——重复名合法时两个同名阶段靠本序号
+    /// 定位（G11-D3）。`clear_stages` 后重建的阶段表从 0 重计（序号是本表生成内
+    /// 的注册序）。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use skeleton::lint::LintError;
+    ///
+    /// assert_eq!(LintError::new("x").stage_ordinal(), None);
+    /// ```
+    pub fn stage_ordinal(&self) -> Option<usize> {
+        self.stage_ordinal
+    }
+
+    /// 本错误是否为递归深度超限（G11-D1，[`LintError::recursion_depth_exceeded`]
+    /// 构造）：与配置内容无关的结构性失败——重试同构无效，应修结构（减嵌套）而
+    /// 不是修配置值。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use skeleton::lint::LintError;
+    ///
+    /// assert!(!LintError::new("x").is_recursion_depth_exceeded());
+    /// assert!(LintError::recursion_depth_exceeded().is_recursion_depth_exceeded());
+    /// ```
+    pub fn is_recursion_depth_exceeded(&self) -> bool {
+        self.recursion_depth_exceeded
+    }
+
+    /// （G11-D1）递归深度超限：[`post_process`] 在进入更深一层**之前**返回——被拒
+    /// 层的阶段表一个都不执行、`cfg` 不动。`stage`/`stage_ordinal` 留空，由外层
+    /// 编排器按报错路径补归属。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use skeleton::lint::LintError;
+    ///
+    /// let err = LintError::recursion_depth_exceeded();
+    /// assert_eq!(err.stage(), None);
+    /// assert!(err.is_recursion_depth_exceeded());
+    /// assert!(err.message().contains("递归深度超限"));
+    /// ```
+    pub fn recursion_depth_exceeded() -> Self {
+        Self {
+            stage: None,
+            stage_ordinal: None,
+            recursion_depth_exceeded: true,
+            message: format!(
+                "递归深度超限：嵌套深度已达上限 {MAX_RECURSION_DEPTH}，拒绝进入更深一层（被拒层阶段表未执行、cfg 未修改）"
+            ),
         }
     }
 
@@ -488,6 +582,40 @@ pub fn registered_stages<C: 'static>() -> Vec<&'static str> {
     }
 }
 
+/// 跨**所有**配置类型共享的线程内递归深度预算（G11-D1）：同类型递归与 A→B→A
+/// 跨类型环消耗同一份预算——环无论绕哪一型，都在同一深度被截断。
+const MAX_RECURSION_DEPTH: usize = 64;
+
+thread_local! {
+    /// 当前线程在飞的 [`post_process`] 嵌套层数。`const` 初始化 + 非 `Drop` 载体
+    /// （`Cell`）：无惰性堆分配、无析构注册——稳态零分配锚（`tests/lint_alloc.rs`）
+    /// 不受扰动。
+    static RECURSION_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 递归预算 guard：占一格；Ok / `Err` / panic unwind 三路退出都经 `Drop` 归还
+/// （深度不泄漏，panic 不毒化预算）。
+struct RecursionGuard;
+
+impl RecursionGuard {
+    /// 占一格；预算已满 → `None`（调用方换算成 [`LintError::recursion_depth_exceeded`]）。
+    fn try_acquire() -> Option<Self> {
+        RECURSION_DEPTH.with(|depth| {
+            let current = depth.get();
+            if current >= MAX_RECURSION_DEPTH {
+                return None;
+            }
+            depth.set(current + 1);
+            Some(RecursionGuard)
+        })
+    }
+}
+
+impl Drop for RecursionGuard {
+    fn drop(&mut self) {
+        RECURSION_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    }
+}
 /// 对 `cfg` 跑完 `C` 的整张阶段表（注册序），首个 `Err` 短路。
 ///
 /// 语义（`tests/lint.rs` 逐条钉死）：
@@ -499,9 +627,18 @@ pub fn registered_stages<C: 'static>() -> Vec<&'static str> {
 ///    [`LintError::stage`] 为空则由编排器补该阶段名（已带归属的不覆盖）。
 /// 4. **可改写**：阶段拿 `&mut C`，不只校验。
 /// 5. **类型隔离**：只跑 `C` 自己的阶段表，不同 `C` 互不可见。
+/// 6. **递归预算（G11-D1）**：每次调用占线程内深度预算一格（跨**所有**配置类型
+///    共享，上限 64 层）；超限在执行本层阶段表**之前**返回
+///    [`LintError::recursion_depth_exceeded`]（零阶段执行、`cfg` 不动）。Ok /
+///    `Err` / panic unwind 三路都经 RAII 归还预算。
+///
+/// **`Err` 后的 `cfg` 是无效值**（G11-D2 硬契约）：第 3 条保留的是「已发生」的
+/// 部分改动，不是「完整通过」的状态——`Err` 返回后不得再把 `cfg` 当有效配置使用
+/// （丢弃或重建）；需要「全成功才生效」用 [`post_process_transactional`]。
 ///
 /// 性能口径：稳态（表已注册、无注册并发）下每次调用 = 一次全局读锁 + 一次
-/// `Arc::clone`（原子自增）+ 各阶段自身开销——**零堆分配**（`tests/lint_alloc.rs`
+/// `Arc::clone`（原子自增）+ 一次 TLS 深度读写（`const Cell`，无堆分配）+ 各阶段
+/// 自身开销——**零堆分配**（`tests/lint_alloc.rs`
 /// 事件计数断言 0）。实测 = **单批运行**（`lint_multidim`，release，2026-10-29，本机 16 核，
 /// std `Instant` 粗测；原文 `verify/2026-10-29-lint-fix-round/example.txt`）：0/1/5 阶段
 /// **17.0 / 28.0 / 38.3 ns/拍**；空阶段 4 线程 **≈0.30x** —— 全局读锁的争用上限，见模块
@@ -557,15 +694,75 @@ pub fn registered_stages<C: 'static>() -> Vec<&'static str> {
 /// }
 /// ```
 pub fn post_process<C: 'static>(cfg: &mut C) -> Result<(), LintError> {
+    // G11-D1：进任何阶段**之前**先占递归预算——超限在本层什么都不执行、cfg 不动；
+    // guard 是 RAII，Ok / Err（含下方短路）/ panic unwind 都经 Drop 归还深度。
+    let _guard = RecursionGuard::try_acquire().ok_or_else(LintError::recursion_depth_exceeded)?;
     let Some(stages) = snapshot::<C>() else {
         return Ok(());
     };
-    for stage in stages.iter() {
+    for (ordinal, stage) in stages.iter().enumerate() {
         if let Err(mut err) = stage.run(cfg) {
+            // G11-D3：stage 名与注册序都由编排器补——已带归属的嵌套错误不覆盖
+            //（get_or_insert 语义），重复名阶段靠 ordinal 定位。
             err.stage.get_or_insert_with(|| stage.name());
+            err.stage_ordinal.get_or_insert(ordinal);
             return Err(err);
         }
     }
+    Ok(())
+}
+
+/// 事务化后处理（opt-in，G11-D2）：在 `cfg` 的副本上跑完整阶段表，**全部成功才**
+/// 把副本写回 `cfg`；任何一拍 `Err`（含递归超限）时 `cfg` 保持调用前的原值——
+/// 半处理状态不会漏进调用方。
+///
+/// 与原地 [`post_process`] 的取舍：
+///
+/// - 原地版零 Clone、保留 partial mutation 语义（`Err` 后已发生的改动留存，
+///   **调用方必须把 `Err` 后的 `cfg` 当无效值处理**）；
+/// - 事务版要求 `C: Clone`——成本 = 一次 `C::clone` + 阶段表照常开销（配置装载
+///   冷路径）；`C::clone` 的 panic 原样传播且 `cfg` 不动（克隆发生在任何阶段执行
+///   之前，panic 时副本从未写回）。
+///
+/// # Examples
+///
+/// ```
+/// use skeleton::lint::{
+///     clear_stages, post_process, post_process_transactional, register_stage, LintError,
+///     LintStage,
+/// };
+/// use std::sync::Arc;
+///
+/// #[derive(Clone, Default)]
+/// struct Cfg {
+///     port: u16,
+/// }
+///
+/// struct FillThenFail;
+/// impl LintStage<Cfg> for FillThenFail {
+///     fn name(&self) -> &'static str {
+///         "fill_then_fail"
+///     }
+///     fn run(&self, cfg: &mut Cfg) -> Result<(), LintError> {
+///         cfg.port = 8080; // 先改后败：事务版保证这个改动不落到原 cfg
+///         Err(LintError::new("下游不可用"))
+///     }
+/// }
+///
+/// register_stage::<Cfg>(Arc::new(FillThenFail));
+/// let mut cfg = Cfg { port: 0 };
+/// assert!(post_process_transactional(&mut cfg).is_err());
+/// assert_eq!(cfg.port, 0, "Err 时原 cfg 保持原值（副本上的改动被丢弃）");
+///
+/// // 对照：原地 post_process 保留部分改动（Err 后 cfg 是无效值，见其文档）。
+/// assert!(post_process(&mut cfg).is_err());
+/// assert_eq!(cfg.port, 8080);
+/// clear_stages::<Cfg>();
+/// ```
+pub fn post_process_transactional<C: Clone + 'static>(cfg: &mut C) -> Result<(), LintError> {
+    let mut staged = cfg.clone();
+    post_process(&mut staged)?;
+    *cfg = staged;
     Ok(())
 }
 

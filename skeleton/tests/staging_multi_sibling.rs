@@ -10,7 +10,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use skeleton::{Effect, EffectBuf, EffectSink, FragmentInto, Infallible, SinkLease};
+use skeleton::{BridgedInto, Effect, EffectBuf, Infallible, SinkLease, StagingEffectSink};
 
 type E = Effect<(), Infallible>;
 
@@ -145,14 +145,16 @@ impl TwoSiblings {
     }
 }
 
-impl FragmentInto for TwoSiblings {
+/// 框架视角 harness（#279 案乙）：直调生产租约协议的类型挂强世界桥接
+/// [`BridgedInto`]（受控 sink 上才有额度读数与租借）。
+impl BridgedInto for TwoSiblings {
     type State = RootState;
     type Action = RootAct;
     type Op = Infallible;
 
     fn reduce_into<S>(&self, state: &RootState, action: RootAct, out: &mut S) -> RootState
     where
-        S: EffectSink<Effect<RootAct, Infallible>>,
+        S: StagingEffectSink<Effect<RootAct, Infallible>>,
     {
         let (sibling, n, act_id) = match action {
             RootAct::A(n) => ('A', n, RootAct::A(1)),

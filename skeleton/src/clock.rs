@@ -33,6 +33,25 @@ use std::time::{Duration, Instant, SystemTime};
 /// [`MockClock`] 得到逐纳秒可断言的确定性时间线（tokio pause 同款形状：时间
 /// 只在测试显式推进时前进）。
 ///
+/// # 实现者契约（normative，#284）
+///
+/// 自定义 [`Clock`] 实现必须遵守的最低行为义务（确定性证明载体：本模块内联
+/// 测试 + `tests/g08_clock_contract.rs` 可复用契约模板）：
+///
+/// - **同实例单调**：对同一实例，[`Clock::now_instant`] 的全部读数必须来自
+///   同一条单调时间线，后续读取不得早于此前读取；允许相等、tick 不均匀及
+///   平台相关挂起计时语义。禁止每次读取重新锚定，禁止把挂钟回拨映射进
+///   单调口。
+/// - **跨源不可比**：不同实例、不同实现、不同进程的 `Instant` 不承诺可
+///   比较；调用方不得跨源混算。
+/// - **挂钟面可回拨**：[`Clock::now_system`] 是 wall-clock 展示/协议面，
+///   允许 NTP/管理员调整回拨；不得用它测量 elapsed/deadline（测量走
+///   [`Clock::now_instant`]）。
+/// - **无双面原子快照**：两个方法不构成跨方法原子快照保证；需要同一时刻
+///   双面快照的业务在本 API 下无此能力，不得假定相邻两次调用原子一致。
+/// - **线程安全**：实现必须满足 `Send + Sync`（trait 已约束）且并发调用
+///   安全；不得因内部读数或并发推进产生未文档化的静默回退。
+///
 /// # Examples
 ///
 /// ```
@@ -57,12 +76,18 @@ pub trait Clock: Send + Sync {
     ///
     /// 语义边界（std 文档）：单调非递减但不保证均匀（可前跳）；跨挂起是否
     /// 计时依平台而定。返回值只与同源 Instant 做相对比较。
+    ///
+    /// 实现者义务（normative）：同实例单调非递减、禁止重锚定与挂钟回拨混入
+    /// （完整清单见 trait 文档「实现者契约」）。
     fn now_instant(&self) -> Instant;
 
     /// 挂钟展示面：账本时间戳/对外协议时间用。
     ///
     /// 语义边界（std 文档）：非单调（可回拨）、不计闰秒、精度依平台（Windows
     /// 100ns）。逆序差值在 std 层就是显式 `Err`，禁用它测耗时。
+    ///
+    /// 实现者义务（normative）：如实透出挂钟（含回拨），不得伪装单调
+    /// （完整清单见 trait 文档「实现者契约」）。
     fn now_system(&self) -> SystemTime;
 }
 
@@ -99,6 +124,13 @@ impl Clock for SystemClock {
 ///   同实例内相对比较；与真实钟/他实例的 Instant 混比无意义）；
 /// - 后退不可表达（`advance` 入参 `Duration` 无符号）；累计推进溢出
 ///   `Duration` 表示范围 → fail-closed 带因 panic（测试写错了就炸，不静默）；
+/// - `now_instant` 的真实锚只在**实例生命周期内**有效（随实例消亡；跨实例/
+///   与真实钟/跨进程混比无意义）；`now_system` 自 `UNIX_EPOCH` 起算是
+///   **测试约定**，不代表真实日历时间；
+/// - 两层范围边界（#284）：`advance` 的 checked_add 只守护 Duration 累计
+///   范围；Duration 可表示 ≠ 当前平台 `Instant`/`SystemTime` 可表示——读取
+///   时 `checked_add` 失败带因 panic（fail-closed，不饱和/不回绕/不静默
+///   夹紧），累计可表示 ≠ 读取可表示；
 /// - 读取成本 ~11-13ns/次（非竞争 `Mutex`+`checked_add`，2026-10-16 粗测，
 ///   详见time 域性能锚（本地留存，未入库）；复跑载体 examples/time_multidim.rs，
 ///   2026-10-17 复验 11.3ns）——测试替身语义，非热路径件。注意 TtlCache
