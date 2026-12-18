@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use skeleton::{EffectBuf, Infallible, NoFx, Reducer, Store as _, Subscription};
+use skeleton::{EffectWriter, Infallible, NoFx, Reducer, Store as _, Subscription};
 use skeleton_infra::runtime::SyncStore;
 
 struct Counter;
@@ -25,7 +25,7 @@ impl Reducer for Counter {
         0
     }
 
-    fn reduce(&self, s: &u64, a: u64, _out: &mut EffectBuf<u64, Infallible>) -> u64 {
+    fn reduce(&self, s: &u64, a: u64, _out: &mut EffectWriter<u64, Infallible>) -> u64 {
         s + a
     }
 }

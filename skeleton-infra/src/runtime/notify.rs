@@ -127,7 +127,10 @@ pub(super) fn notify_async<S, A, Op>(inner: &StoreInner<S, A, Op>) {
                 Err(payload) => {
                     remove_sink(slot, &inner.notify_sinks, &inner.notify_subs);
                     inner.subscriber_panics.fetch_add(1, Ordering::Release);
-                    *lock(&inner.subscriber_panic_cause) = Some(panic_cause_summary(&*payload));
+                    // redactor 锁外调用：先克隆放锁，再映射、再取锁存（G32-D13）。
+                    let redactor = lock(&inner.panic_cause_redactor).clone();
+                    let cause = panic_cause_summary(&*payload, redactor.as_ref());
+                    *lock(&inner.subscriber_panic_cause) = Some(cause);
                 }
             }
         }

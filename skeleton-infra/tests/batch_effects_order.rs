@@ -11,7 +11,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use skeleton::{ActionSender, Effect, EffectBuf, EffectId, EffectRuntime, Reducer, Store};
+use skeleton::{ActionSender, Effect, EffectId, EffectRuntime, EffectWriter, Reducer, Store};
 use skeleton_infra::runtime::SyncStore;
 
 /// 每拍产 `per_action` 条 Run 效果的根特征。
@@ -32,7 +32,7 @@ impl Reducer for BatchProducer {
         &self,
         state: &Self::State,
         _action: Self::Action,
-        out: &mut EffectBuf<Self::Action, Self::Op>,
+        out: &mut EffectWriter<Self::Action, Self::Op>,
     ) -> Self::State {
         let seq = *state + 1;
         for i in 0..self.per_action {

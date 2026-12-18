@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-use skeleton::{ActionSender, Effect, EffectBuf, EffectId, EffectRuntime, Reducer, Store as _};
+use skeleton::{ActionSender, Effect, EffectId, EffectRuntime, EffectWriter, Reducer, Store as _};
 use skeleton_infra::audit::{AuditEvent, AuditEventKind};
 use skeleton_infra::runtime::SyncStore;
 
@@ -92,7 +92,7 @@ impl Reducer for Producer {
         0
     }
 
-    fn reduce(&self, state: &u64, action: Act, out: &mut EffectBuf<Act, u64>) -> u64 {
+    fn reduce(&self, state: &u64, action: Act, out: &mut EffectWriter<Act, u64>) -> u64 {
         match action {
             Act::Runs(n) => {
                 for i in 0..n {

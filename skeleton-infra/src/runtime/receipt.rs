@@ -124,6 +124,26 @@ struct LedgerState {
 
 /// 完成账本：`Mutex<LedgerState>` + `Condvar`（等待面与发布面同一把锁——
 /// 禁「裸原子终局旗 + 无关 Condvar」的丢唤醒形态）。
+///
+/// # 状态机（G32-D3 权威表；机器核对面见 `tests/` 的 ledger 归属/复用用例）
+///
+/// ```text
+/// Acquired（reset/new 后：terminal=None, released=false, waiter=归属token）
+///   → Root/Descendant Pending（try_add_descendant 预留 outstanding+work；
+///     finish_root/descendant_done 置 root_done 或递减 outstanding）
+///   → Terminal（publish：root_done && outstanding==0 时发布一次性不可变终局；
+///     优先级 Failed > BudgetRejected > Deferred > Completed）
+///   → Waiter Released（等待型根：owner 在 wait() 返回终局后调
+///     waiter_release/release_ledger_by_waiter——G32-D7 起经
+///     WaiterClaimBatch RAII 收口，unwind 也不漏）
+///   → Reusable（released=true 后入 ledger_pool；取出必经 reset 复位——
+///     reset 的 debug 断言咬住「终局前回池 / 在途后代未清 / 仍有沉睡等待者」
+///     三个提前复用现场）
+/// ```
+///
+/// 不变式：**终局发布先于池归还**（terminal=None 时两条 release 路径都拒绝）；
+/// 未终局账本绝不回池（安全弃权 = 随最后一个 `Arc` 消亡，不复用）；旧终局与
+/// 旧 seq 不会泄漏到新账本（reset 全字段清零 + released 恰好一次守卫）。
 pub(crate) struct Ledger {
     state: Mutex<LedgerState>,
     cv: Condvar,

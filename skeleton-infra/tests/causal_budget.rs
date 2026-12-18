@@ -7,7 +7,7 @@
 //! 分段预算的「暂存条数不过上限」判据落在 `skeleton` 的 `EffectBuf` 单测（直接观测
 //! `effects.len()`）；本文件只钉运行时面的边界、结局、计数与 `0 = 不限`。
 
-use skeleton::{ActionSender, Effect, EffectBuf, EffectId, EffectRuntime, Reducer, Store as _};
+use skeleton::{ActionSender, Effect, EffectId, EffectRuntime, EffectWriter, Reducer, Store as _};
 use skeleton_infra::runtime::{AdmissionOutcome, DispatchOutcome, SyncStore};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,7 +46,7 @@ impl Reducer for Fixture {
         0
     }
 
-    fn reduce(&self, s: &u64, a: Act, out: &mut EffectBuf<Act, u32>) -> u64 {
+    fn reduce(&self, s: &u64, a: Act, out: &mut EffectWriter<Act, u32>) -> u64 {
         self.seen.lock().unwrap().push(a);
         match a {
             Act::Fan(n) => {

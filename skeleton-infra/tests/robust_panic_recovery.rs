@@ -6,7 +6,7 @@
 //!   装着新值的新分配）⇒「clone 在 state 锁内 panic = 实例报废」这条旧契约路径
 //!   不可达。本文件钉死新语义：会 panic 的 clone 也打不坏实例（防未来实现漂移）。
 
-use skeleton::{ActionSender, Effect, EffectBuf, EffectId, EffectRuntime, Reducer, Store as _};
+use skeleton::{ActionSender, Effect, EffectId, EffectRuntime, EffectWriter, Reducer, Store as _};
 use skeleton_infra::runtime::SyncStore as Store;
 use std::convert::Infallible;
 use std::marker::PhantomData;
@@ -66,7 +66,7 @@ impl Reducer for PanicRunFeature {
     fn initial(&self) -> u32 {
         0
     }
-    fn reduce(&self, s: &u32, a: DemoAction, out: &mut EffectBuf<DemoAction, BoomOp>) -> u32 {
+    fn reduce(&self, s: &u32, a: DemoAction, out: &mut EffectWriter<DemoAction, BoomOp>) -> u32 {
         match a {
             // 配方：解释器对 Effect::Run 先记录后 panic!
             DemoAction::Run1 => {
@@ -155,7 +155,7 @@ impl Reducer for CloneBoomFeature {
         &self,
         s: &CloneBoomState,
         _: DemoAction,
-        _: &mut EffectBuf<DemoAction, Infallible>,
+        _: &mut EffectWriter<DemoAction, Infallible>,
     ) -> CloneBoomState {
         CloneBoomState {
             gate: Arc::clone(&s.gate),
@@ -203,7 +203,7 @@ impl Reducer for TrioFeature {
     fn initial(&self) -> u32 {
         0
     }
-    fn reduce(&self, s: &u32, a: TrioAction, out: &mut EffectBuf<TrioAction, BoomOp>) -> u32 {
+    fn reduce(&self, s: &u32, a: TrioAction, out: &mut EffectWriter<TrioAction, BoomOp>) -> u32 {
         match a {
             TrioAction::Noop => *s,
             TrioAction::Inc => s + 1,
@@ -254,7 +254,12 @@ impl Reducer for SpinFeature {
     fn initial(&self) -> u32 {
         0
     }
-    fn reduce(&self, s: &u32, _: SpinAction, out: &mut EffectBuf<SpinAction, Infallible>) -> u32 {
+    fn reduce(
+        &self,
+        s: &u32,
+        _: SpinAction,
+        out: &mut EffectWriter<SpinAction, Infallible>,
+    ) -> u32 {
         // 自指回灌：恒 Emit 自身——修复前排空环永不达空
         out.push(Effect::Emit(SpinAction::Spin));
         *s
@@ -314,7 +319,7 @@ impl Reducer for LoopbackFeature {
         &self,
         s: &u32,
         a: LoopbackAction,
-        out: &mut EffectBuf<LoopbackAction, LoopbackOp>,
+        out: &mut EffectWriter<LoopbackAction, LoopbackOp>,
     ) -> u32 {
         match a {
             LoopbackAction::Spin => {
@@ -407,7 +412,7 @@ impl Reducer for PlainB {
     fn initial(&self) -> u32 {
         0
     }
-    fn reduce(&self, s: &u32, a: u32, _out: &mut EffectBuf<u32, Infallible>) -> u32 {
+    fn reduce(&self, s: &u32, a: u32, _out: &mut EffectWriter<u32, Infallible>) -> u32 {
         s + a
     }
 }
@@ -506,7 +511,7 @@ impl Reducer for TxFeature {
     fn initial(&self) -> u32 {
         0
     }
-    fn reduce(&self, s: &u32, a: TxAction, out: &mut EffectBuf<TxAction, TxOp>) -> u32 {
+    fn reduce(&self, s: &u32, a: TxAction, out: &mut EffectWriter<TxAction, TxOp>) -> u32 {
         match a {
             TxAction::StageThenPanic => {
                 out.push(Effect::Run {

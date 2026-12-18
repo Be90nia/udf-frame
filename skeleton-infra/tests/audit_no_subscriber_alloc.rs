@@ -23,7 +23,7 @@ use std::hint::black_box;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use skeleton::{ActionSender, Effect, EffectBuf, EffectId, EffectRuntime, Reducer, Store as _};
+use skeleton::{ActionSender, Effect, EffectId, EffectRuntime, EffectWriter, Reducer, Store as _};
 use skeleton_infra::audit::AuditEvent;
 use skeleton_infra::runtime::SyncStore;
 
@@ -61,7 +61,7 @@ impl Reducer for Fixture {
         0
     }
 
-    fn reduce(&self, s: &u32, a: Msg, out: &mut EffectBuf<Msg, ()>) -> u32 {
+    fn reduce(&self, s: &u32, a: Msg, out: &mut EffectWriter<Msg, ()>) -> u32 {
         match a {
             Msg::Run(id) => out.push(Effect::Run {
                 id: EffectId::new(id),

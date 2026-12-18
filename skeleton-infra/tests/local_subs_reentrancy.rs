@@ -6,7 +6,7 @@
 //! 自注销）都会炸 `BorrowMutError`，被外层 `catch_unwind` 吞成「用户回调
 //! panic」→ 健康订阅被静默摘除。修复后：快照句柄、不持表借用调回调。
 
-use skeleton::{ActionSender, Effect, EffectBuf, EffectRuntime, Reducer, Store as _};
+use skeleton::{ActionSender, Effect, EffectRuntime, EffectWriter, Reducer, Store as _};
 use skeleton_infra::runtime::{LocalSubscription, SyncStore as Store};
 use std::cell::{Cell, RefCell};
 use std::convert::Infallible;
@@ -33,7 +33,7 @@ impl Reducer for CounterFeature {
         &self,
         s: &Count,
         a: CounterAction,
-        _out: &mut EffectBuf<CounterAction, Infallible>,
+        _out: &mut EffectWriter<CounterAction, Infallible>,
     ) -> Count {
         match a {
             CounterAction::Initial => s.clone(),
@@ -196,7 +196,7 @@ fn real_user_panic_still_fail_closed_removal() {
     assert!(
         a.subscriber_panic_last_cause()
             .unwrap()
-            .contains("boom-user"),
+            .contains("(redacted)"),
         "成因摘要应留痕"
     );
     a.dispatch(CounterAction::Inc);

@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use skeleton::{ActionSender, Effect, EffectBuf, EffectId, EffectRuntime, Reducer, Store as _};
+use skeleton::{ActionSender, Effect, EffectId, EffectRuntime, EffectWriter, Reducer, Store as _};
 use skeleton_infra::runtime::{CloseReport, CloseReportOutcome, PendingSegmentSummary, SyncStore};
 
 type UnderTest = Arc<SyncStore<u64, u64, u64>>;
@@ -46,7 +46,7 @@ impl Reducer for Producer {
         0
     }
 
-    fn reduce(&self, state: &u64, _action: u64, out: &mut EffectBuf<u64, u64>) -> u64 {
+    fn reduce(&self, state: &u64, _action: u64, out: &mut EffectWriter<u64, u64>) -> u64 {
         if *state == 0 {
             for i in 0..self.per_action {
                 out.push(Effect::Run {

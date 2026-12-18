@@ -14,7 +14,7 @@
 //!    同步排空。「Drop 不得重入同一 Store」因此是**宿主义务**。本测只演示边界
 //!    存在（生产代码这么写是契约禁止的，见上述契约段）。
 
-use skeleton::{EffectBuf, Infallible, NoFx, Reducer, Store as _};
+use skeleton::{EffectWriter, Infallible, NoFx, Reducer, Store as _};
 use skeleton_infra::runtime::SyncStore;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -145,7 +145,12 @@ impl Reducer for ProbeReducer {
         0
     }
 
-    fn reduce(&self, state: &u32, action: Probe, _out: &mut EffectBuf<Probe, Infallible>) -> u32 {
+    fn reduce(
+        &self,
+        state: &u32,
+        action: Probe,
+        _out: &mut EffectWriter<Probe, Infallible>,
+    ) -> u32 {
         match action.kind {
             Kind::Boom => {
                 // 同栈回灌：本线程正在排空 ⇒ 只入队即返（不入排空环、不自死锁）。

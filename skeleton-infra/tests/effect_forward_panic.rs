@@ -16,7 +16,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use skeleton::{ActionSender, Effect, EffectBuf, EffectId, EffectRuntime, Reducer, Store};
+use skeleton::{ActionSender, Effect, EffectId, EffectRuntime, EffectWriter, Reducer, Store};
 use skeleton_infra::audit::AuditEventKind;
 use skeleton_infra::runtime::SyncStore;
 
@@ -38,7 +38,7 @@ impl Reducer for BatchProducer {
         &self,
         state: &Self::State,
         _action: Self::Action,
-        out: &mut EffectBuf<Self::Action, Self::Op>,
+        out: &mut EffectWriter<Self::Action, Self::Op>,
     ) -> Self::State {
         let seq = *state + 1;
         // **只在第一拍产效果**：第二次 dispatch 只用于驱动「续转」，不产新效果

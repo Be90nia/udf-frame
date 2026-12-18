@@ -8,7 +8,7 @@
 //! 匹配本文件期望行号的记录」收敛，不受并发记录干扰。两个 panic 点各一：
 //! 队列空（no effect produced）与变体不符（effect mismatch）。
 
-use skeleton::{Effect, EffectBuf, EffectId, Reducer};
+use skeleton::{Effect, EffectId, EffectWriter, Reducer};
 use skeleton_infra::testing::{ExpectedEffect, TestStore};
 use std::convert::Infallible;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -29,7 +29,7 @@ impl Reducer for QuietFeature {
     fn initial(&self) -> u32 {
         0
     }
-    fn reduce(&self, s: &u32, _: Msg, _out: &mut EffectBuf<Msg>) -> u32 {
+    fn reduce(&self, s: &u32, _: Msg, _out: &mut EffectWriter<Msg>) -> u32 {
         s + 1
     }
 }
@@ -44,7 +44,7 @@ impl Reducer for NotifyFeature {
     fn initial(&self) -> u32 {
         0
     }
-    fn reduce(&self, s: &u32, _: Msg, out: &mut EffectBuf<Msg, u8>) -> u32 {
+    fn reduce(&self, s: &u32, _: Msg, out: &mut EffectWriter<Msg, u8>) -> u32 {
         out.push(Effect::Run {
             id: EffectId::new(1),
             op: 7,

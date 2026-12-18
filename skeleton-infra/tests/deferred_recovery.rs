@@ -5,7 +5,7 @@
 //!
 //! 并发编排一律确定性握手（闸/屏障），禁 sleep 竞速。
 
-use skeleton::{Effect, EffectBuf, Infallible, NoFx, Reducer, Store as _};
+use skeleton::{Effect, EffectWriter, Infallible, NoFx, Reducer, Store as _};
 use skeleton_infra::runtime::{DispatchOutcome, SyncStore};
 use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::thread;
@@ -97,7 +97,7 @@ impl Reducer for Fixture {
         0
     }
 
-    fn reduce(&self, s: &u64, a: Act, out: &mut EffectBuf<Act, Infallible>) -> u64 {
+    fn reduce(&self, s: &u64, a: Act, out: &mut EffectWriter<Act, Infallible>) -> u64 {
         self.seen.lock().unwrap().push(a);
         match a {
             Act::Loop => out.push(Effect::Emit(Act::Loop)),

@@ -4,7 +4,7 @@
 //! panic/close 让每个等待者恰好结算一次（无人悬挂）。
 
 use skeleton::{
-    ActionSender, Effect, EffectBuf, EffectId, EffectRuntime, NoFx, Reducer, Store as _,
+    ActionSender, Effect, EffectId, EffectRuntime, EffectWriter, NoFx, Reducer, Store as _,
 };
 use skeleton_infra::runtime::SyncStore;
 use std::convert::Infallible;
@@ -75,7 +75,7 @@ impl Reducer for Gated {
         0
     }
 
-    fn reduce(&self, s: &u32, a: Act, _out: &mut EffectBuf<Act, Infallible>) -> u32 {
+    fn reduce(&self, s: &u32, a: Act, _out: &mut EffectWriter<Act, Infallible>) -> u32 {
         match a {
             Act::Block => {
                 self.gate.mark_entered();
@@ -159,7 +159,7 @@ impl Reducer for Descendant {
         &self,
         s: &u32,
         a: DescendantAct,
-        out: &mut EffectBuf<DescendantAct, Infallible>,
+        out: &mut EffectWriter<DescendantAct, Infallible>,
     ) -> u32 {
         match a {
             DescendantAct::Hold => {
@@ -277,7 +277,7 @@ impl Reducer for Reentrant {
         0
     }
 
-    fn reduce(&self, s: &u32, depth: u32, _out: &mut EffectBuf<u32, Infallible>) -> u32 {
+    fn reduce(&self, s: &u32, depth: u32, _out: &mut EffectWriter<u32, Infallible>) -> u32 {
         // 只重入一次（depth 0 → 1），避免自指环把测试拖成预算止步。
         if depth == 0 {
             REENTRANT_DEPTH.fetch_add(1, Ordering::SeqCst);
@@ -326,7 +326,7 @@ impl Reducer for Fifo {
         0
     }
 
-    fn reduce(&self, s: &u32, a: u32, _out: &mut EffectBuf<u32, Infallible>) -> u32 {
+    fn reduce(&self, s: &u32, a: u32, _out: &mut EffectWriter<u32, Infallible>) -> u32 {
         self.order.lock().unwrap().push(a);
         s + 1
     }
@@ -413,7 +413,7 @@ impl Reducer for PanicGated {
         0
     }
 
-    fn reduce(&self, s: &u32, a: PanicAct, _out: &mut EffectBuf<PanicAct, Infallible>) -> u32 {
+    fn reduce(&self, s: &u32, a: PanicAct, _out: &mut EffectWriter<PanicAct, Infallible>) -> u32 {
         match a {
             PanicAct::Boom => {
                 self.gate.mark_entered();
@@ -539,7 +539,7 @@ impl Reducer for MixedReducer {
         0
     }
 
-    fn reduce(&self, s: &u32, a: Mixed, out: &mut EffectBuf<Mixed, u64>) -> u32 {
+    fn reduce(&self, s: &u32, a: Mixed, out: &mut EffectWriter<Mixed, u64>) -> u32 {
         match a {
             Mixed::Hold => {
                 self.gate.mark_entered();
@@ -625,7 +625,7 @@ impl Reducer for Counting {
         0
     }
 
-    fn reduce(&self, s: &u32, a: u32, _out: &mut EffectBuf<u32, Infallible>) -> u32 {
+    fn reduce(&self, s: &u32, a: u32, _out: &mut EffectWriter<u32, Infallible>) -> u32 {
         s + a
     }
 }
@@ -687,7 +687,7 @@ impl Reducer for JoinCounter {
         0
     }
 
-    fn reduce(&self, _s: &u64, action: JoinAct, out: &mut EffectBuf<JoinAct, JoinOp>) -> u64 {
+    fn reduce(&self, _s: &u64, action: JoinAct, out: &mut EffectWriter<JoinAct, JoinOp>) -> u64 {
         self.processed.fetch_add(1, Ordering::SeqCst);
         if let JoinAct::Start = action {
             out.push(Effect::Run {

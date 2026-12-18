@@ -15,7 +15,7 @@
 //! 5. 拒绝后实例仍可用（不报废）。
 
 use skeleton::{
-    ActionSender, Effect, EffectBuf, EffectId, EffectKind, EffectRuntime, Reducer, Store as _,
+    ActionSender, Effect, EffectId, EffectKind, EffectRuntime, EffectWriter, Reducer, Store as _,
 };
 use skeleton_infra::audit::{AuditEvent, AuditEventKind, AuditTicket};
 use skeleton_infra::runtime::{
@@ -57,7 +57,7 @@ impl Reducer for Fixture {
         0
     }
 
-    fn reduce(&self, s: &u64, a: Act, out: &mut EffectBuf<Act, u32>) -> u64 {
+    fn reduce(&self, s: &u64, a: Act, out: &mut EffectWriter<Act, u32>) -> u64 {
         self.seen.lock().expect("seen 锁").push(a);
         match a {
             Act::Fan(n) => {
@@ -360,7 +360,7 @@ fn drain_interruption_reports_failed_outcome_to_waiting_receipt() {
         fn initial(&self) -> u64 {
             0
         }
-        fn reduce(&self, s: &u64, a: Act, out: &mut EffectBuf<Act, u32>) -> u64 {
+        fn reduce(&self, s: &u64, a: Act, out: &mut EffectWriter<Act, u32>) -> u64 {
             if a == Act::PoisonRun {
                 self.entered
                     .lock()

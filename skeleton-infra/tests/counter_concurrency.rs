@@ -19,7 +19,8 @@ use std::sync::{Arc, mpsc};
 
 use skeleton::notify::{Notify as _, NotifySink};
 use skeleton::{
-    ActionSender, Effect, EffectBuf, EffectId, EffectRuntime, Fragment, Reducer, Store as _,
+    ActionSender, BridgedInto as _, Effect, EffectBuf, EffectId, EffectRuntime, EffectWriter,
+    Reducer, Store as _,
 };
 use skeleton_infra::logx::{Channel, ChannelRegistry, ChannelSink};
 use skeleton_infra::runtime::{StoreClosed, SyncStore as Store};
@@ -38,7 +39,7 @@ impl Reducer for Counter {
     fn initial(&self) -> u64 {
         0
     }
-    fn reduce(&self, s: &u64, a: u64, _out: &mut EffectBuf<u64, Infallible>) -> u64 {
+    fn reduce(&self, s: &u64, a: u64, _out: &mut EffectWriter<u64, Infallible>) -> u64 {
         s + a
     }
 }
@@ -65,7 +66,7 @@ impl Reducer for RunCancel {
     fn initial(&self) -> u32 {
         0
     }
-    fn reduce(&self, s: &u32, a: CMsg, out: &mut EffectBuf<CMsg, ()>) -> u32 {
+    fn reduce(&self, s: &u32, a: CMsg, out: &mut EffectWriter<CMsg, ()>) -> u32 {
         match a {
             CMsg::Run1 => {
                 out.push(Effect::Run {
@@ -119,7 +120,7 @@ impl Reducer for ChildFragment {
     fn initial(&self) -> u32 {
         0
     }
-    fn reduce(&self, s: &u32, a: u32, _out: &mut EffectBuf<u32, Infallible>) -> u32 {
+    fn reduce(&self, s: &u32, a: u32, _out: &mut EffectWriter<u32, Infallible>) -> u32 {
         s + a
     }
 }
@@ -143,7 +144,7 @@ fn route_misses_concurrent_misses_are_exact() {
     let s0 = ParentState { child: 0 };
     assert_eq!(frag.route_misses(), 0, "基线");
     let mut out: EffectBuf<ParentAct, Infallible> = EffectBuf::new();
-    let _ = frag.reduce(&s0, ParentAct::Stray, &mut out);
+    let _ = frag.reduce_into(&s0, ParentAct::Stray, &mut out);
     assert_eq!(frag.route_misses(), 1, "单发 miss 留痕");
 
     let joins: Vec<_> = (0..THREADS)
@@ -153,7 +154,7 @@ fn route_misses_concurrent_misses_are_exact() {
             std::thread::spawn(move || {
                 let mut out = EffectBuf::new();
                 for _ in 0..PER_THREAD {
-                    let _ = frag.reduce(&s0, ParentAct::Stray, &mut out);
+                    let _ = frag.reduce_into(&s0, ParentAct::Stray, &mut out);
                 }
             })
         })
@@ -167,7 +168,7 @@ fn route_misses_concurrent_misses_are_exact() {
         "并发 miss 必须精确留痕（丢失/重复计即红）"
     );
 
-    let hit = frag.reduce(&s0, ParentAct::Child(5), &mut out);
+    let hit = frag.reduce_into(&s0, ParentAct::Child(5), &mut out);
     assert_eq!(hit.child, 5, "命中路径语义不变");
     assert_eq!(
         frag.route_misses(),

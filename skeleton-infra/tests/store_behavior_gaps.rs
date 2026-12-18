@@ -8,9 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
 use skeleton::{
-    ActionSender, Effect, EffectBuf, EffectId, EffectRuntime, Fragment, Reducer, Store as _,
+    ActionSender, Effect, EffectBuf, EffectId, EffectRuntime, EffectWriter, Fragment, Reducer,
+    Store as _,
 };
-use skeleton_infra::compose::combine;
+use skeleton_infra::compose::{TreeRoot, combine};
 use skeleton_infra::runtime::SyncStore as Store;
 use skeleton_infra::testing::{ExpectedEffect, TestStore};
 
@@ -33,7 +34,7 @@ impl Reducer for Counter {
     fn initial(&self) -> u32 {
         0
     }
-    fn reduce(&self, s: &u32, a: Msg, out: &mut EffectBuf<Msg, Infallible>) -> u32 {
+    fn reduce(&self, s: &u32, a: Msg, out: &mut EffectWriter<Msg, Infallible>) -> u32 {
         match a {
             Msg::Bump => s + 1,
             Msg::Ping => {
@@ -88,7 +89,7 @@ impl Reducer for Child {
     fn initial(&self) -> u32 {
         0
     }
-    fn reduce(&self, s: &u32, a: ChildAct, out: &mut EffectBuf<ChildAct, ()>) -> u32 {
+    fn reduce(&self, s: &u32, a: ChildAct, out: &mut EffectWriter<ChildAct, ()>) -> u32 {
         match a {
             ChildAct::Inc => s + 1,
             ChildAct::EmitSelf => {
@@ -105,7 +106,8 @@ impl Reducer for Child {
     }
 }
 
-fn fragment() -> impl Fragment<State = ParentState, Action = ParentAct, Op = ParentOp> {
+fn fragment() -> impl skeleton::BridgedInto<State = ParentState, Action = ParentAct, Op = ParentOp>
+{
     combine(
         |ps: &ParentState| &ps.child,
         |ps: &mut ParentState, child: u32| ps.child = child,
@@ -114,7 +116,7 @@ fn fragment() -> impl Fragment<State = ParentState, Action = ParentAct, Op = Par
             ParentAct::Child(ca) => Some(ca.clone()),
         },
         Child,
-        |fx: Effect<ChildAct, ()>, out: &mut EffectBuf<ParentAct, ParentOp>| match fx {
+        |fx: Effect<ChildAct, ()>, out: &mut EffectWriter<ParentAct, ParentOp>| match fx {
             Effect::Run { id, op: () } => out.push(Effect::Run {
                 id,
                 op: ParentOp::Notified,
@@ -149,7 +151,7 @@ where
         &self,
         ps: &ParentState,
         a: ParentAct,
-        out: &mut EffectBuf<ParentAct, ParentOp>,
+        out: &mut EffectWriter<ParentAct, ParentOp>,
     ) -> ParentState {
         self.fragment.reduce(ps, a, out)
     }
@@ -164,7 +166,7 @@ where
 #[test]
 fn combine_child_emitted_action_wraps_and_reenters_parent() {
     let mut ts = TestStore::new(Root {
-        fragment: fragment(),
+        fragment: TreeRoot::new(fragment()),
     });
     ts.dispatch(ParentAct::Child(ChildAct::EmitSelf));
     assert_eq!(ts.state().child, 2, "子产 Emit 必须经 wrap 上浮回灌：+1+1");
@@ -193,7 +195,7 @@ fn combine_child_emitted_action_wraps_and_reenters_parent() {
 #[test]
 fn combine_child_cancel_lifts_through_lift_fx() {
     let mut ts = TestStore::new(Root {
-        fragment: fragment(),
+        fragment: TreeRoot::new(fragment()),
     });
     ts.dispatch(ParentAct::Child(ChildAct::Abort));
     ts.receive(ExpectedEffect::Cancel {
@@ -425,23 +427,24 @@ fn combine_route_miss_is_counted_not_silent() {
         fn initial(&self) -> u32 {
             0
         }
-        fn reduce(&self, s: &u32, a: u32, _out: &mut EffectBuf<u32, Infallible>) -> u32 {
+        fn reduce(&self, s: &u32, a: u32, _out: &mut EffectWriter<u32, Infallible>) -> u32 {
             s + a
         }
     }
 
     // 分片装配一次持有（计数随实例：按调用重建则读数随新实例清零）
+    use skeleton::BridgedInto as _;
     let frag = skeleton_infra::combine!(ChildAdd, S.child, A::Child);
     let s0 = S { child: 0 };
     let mut out: EffectBuf<A, Infallible> = EffectBuf::new();
 
     // miss：Unrouted 不在 unwrap 词表——状态原样克隆、零效果、计数 +1
-    let s1 = frag.reduce(&s0, A::Unrouted, &mut out);
+    let s1 = frag.reduce_into(&s0, A::Unrouted, &mut out);
     assert_eq!(s1, s0, "miss 语义不变：状态克隆原样返回");
     assert_eq!(frag.route_misses(), 1, "路由 miss 必须显式留痕");
 
     // 命中：正常下沉路由，计数不动
-    let s2 = frag.reduce(&s1, A::Child(5), &mut out);
+    let s2 = frag.reduce_into(&s1, A::Child(5), &mut out);
     assert_eq!(s2.child, 5);
     assert_eq!(frag.route_misses(), 1, "命中路径不计数");
 }

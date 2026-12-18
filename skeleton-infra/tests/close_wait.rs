@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use skeleton::{EffectBuf, Infallible, NoFx, Reducer, Store as _};
+use skeleton::{EffectWriter, Infallible, NoFx, Reducer, Store as _};
 use skeleton_infra::runtime::{AdmissionOutcome, CloseWaitOutcome, SyncStore};
 
 type GatedStore = Arc<SyncStore<u64, u64, Infallible>>;
@@ -30,7 +30,7 @@ impl Reducer for Gated {
         0
     }
 
-    fn reduce(&self, s: &u64, a: u64, _out: &mut EffectBuf<u64, Infallible>) -> u64 {
+    fn reduce(&self, s: &u64, a: u64, _out: &mut EffectWriter<u64, Infallible>) -> u64 {
         if a == 1 {
             self.entered.lock().unwrap().send(()).unwrap();
             self.release.lock().unwrap().recv().unwrap();
@@ -127,7 +127,7 @@ impl Reducer for SelfWaiter {
         0
     }
 
-    fn reduce(&self, s: &u64, a: u64, _out: &mut EffectBuf<u64, Infallible>) -> u64 {
+    fn reduce(&self, s: &u64, a: u64, _out: &mut EffectWriter<u64, Infallible>) -> u64 {
         if a == 1 {
             let store = self
                 .store
@@ -180,7 +180,7 @@ impl Reducer for Panicky {
         0
     }
 
-    fn reduce(&self, s: &u64, a: u64, _out: &mut EffectBuf<u64, Infallible>) -> u64 {
+    fn reduce(&self, s: &u64, a: u64, _out: &mut EffectWriter<u64, Infallible>) -> u64 {
         assert_ne!(a, 2, "reducer 主动 panic（模拟排空环内展开）");
         s + a
     }

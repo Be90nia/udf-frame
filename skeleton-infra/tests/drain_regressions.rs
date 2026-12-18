@@ -3,7 +3,7 @@
 //! 死 Weak 回收与并发孤儿压力测试需私有态断言，在 src/runtime.rs 单测模块
 //! （不变量监视线程 + 去 barrier 自由竞争）。
 
-use skeleton::{ActionSender, Effect, EffectBuf, EffectId, EffectRuntime, Reducer, Store as _};
+use skeleton::{ActionSender, Effect, EffectId, EffectRuntime, EffectWriter, Reducer, Store as _};
 use skeleton_infra::audit::AuditEventKind;
 use skeleton_infra::runtime::SyncStore as Store;
 use std::convert::Infallible;
@@ -66,7 +66,7 @@ impl Reducer for Counting {
     fn initial(&self) -> u32 {
         0
     }
-    fn reduce(&self, s: &u32, a: Act, _out: &mut EffectBuf<Act, Infallible>) -> u32 {
+    fn reduce(&self, s: &u32, a: Act, _out: &mut EffectWriter<Act, Infallible>) -> u32 {
         match a {
             Act::Inc => s + 1,
         }
@@ -87,7 +87,7 @@ impl Reducer for BoomFeature {
     fn initial(&self) -> u32 {
         0
     }
-    fn reduce(&self, s: &u32, a: Boom, _out: &mut EffectBuf<Boom, Infallible>) -> u32 {
+    fn reduce(&self, s: &u32, a: Boom, _out: &mut EffectWriter<Boom, Infallible>) -> u32 {
         match a {
             Boom::Fine => s + 1,
             Boom::Detonate => panic!("reducer detonation (regression test)"),
@@ -350,7 +350,7 @@ impl Reducer for CondCounter {
         0
     }
 
-    fn reduce(&self, s: &usize, a: CondAct, out: &mut EffectBuf<CondAct, CondOp>) -> usize {
+    fn reduce(&self, s: &usize, a: CondAct, out: &mut EffectWriter<CondAct, CondOp>) -> usize {
         self.processed.fetch_add(1, Ordering::SeqCst);
         if let CondAct::Start = a {
             out.push(Effect::Run {
@@ -512,7 +512,7 @@ impl Reducer for RevReducer {
         0
     }
 
-    fn reduce(&self, s: &usize, a: RevAct, _out: &mut EffectBuf<RevAct, Infallible>) -> usize {
+    fn reduce(&self, s: &usize, a: RevAct, _out: &mut EffectWriter<RevAct, Infallible>) -> usize {
         match a {
             RevAct::Hold => {
                 self.entered.set();

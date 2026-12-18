@@ -186,7 +186,7 @@ fn mutex_guard_direct_append_zero_turbofish() {
 #[cfg(feature = "runtime")]
 mod emit_journal_convergence {
     use serde::{Deserialize, Serialize};
-    use skeleton::{Effect, EffectBuf, NoFx, Reducer, Restore, Store as _};
+    use skeleton::{Effect, EffectWriter, NoFx, Reducer, Restore, Store as _};
     use skeleton_infra::audit::AuditEventKind;
     use skeleton_infra::journal::JsonlJournal;
     use skeleton_infra::runtime::SyncStore as Store;
@@ -214,7 +214,7 @@ mod emit_journal_convergence {
         fn initial(&self) -> u64 {
             0
         }
-        fn reduce(&self, s: &u64, a: Draw, out: &mut EffectBuf<Draw, Infallible>) -> u64 {
+        fn reduce(&self, s: &u64, a: Draw, out: &mut EffectWriter<Draw, Infallible>) -> u64 {
             match a {
                 Draw::Begin => {
                     out.push(Effect::Emit(Draw::Stroke));

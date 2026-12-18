@@ -6,7 +6,8 @@
 //! ② 该拒绝发生在全局订阅者状态之前（即使本进程已装过全局 logger，仍报
 //!    `RelativeRoot` 而不是 `AlreadyInit`）；
 //! ③ `PerChannelPathResolver` → `ChannelFileSink::new` 同样拒绝（`InvalidInput`）；
-//! ④ 绝对根通过校验（走到订阅者安装面，故已装过全局 logger 时报 `AlreadyInit`）。
+//! ④ 绝对根通过校验（走到订阅者安装面，故已装过全局 logger 时报 `AlreadyInit`）；
+//! ⑤ G12-D1 消费口径：对 resolver **恰好一次** `log_root` 调用，其返回值上拒相对根。
 
 #![cfg(feature = "log")]
 
@@ -117,4 +118,54 @@ fn channel_file_sink_rejects_relative_resolver_root() {
         "诊断必须点名原路径: {err}"
     );
     assert_absent(&relative_base);
+}
+
+// ⑤ G12-D1 消费口径：init_with_file 对 resolver **恰好调用一次** `log_root`，
+// 该次返回值（相对根）在无任何文件系统副作用下被拒。
+struct CountingRoot {
+    root: PathBuf,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl LogPathResolver for CountingRoot {
+    fn log_root(&self) -> PathBuf {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.root.clone()
+    }
+}
+
+#[test]
+fn init_with_file_calls_resolver_exactly_once_before_rejecting() {
+    let relative = rel("call-count");
+    assert_absent(&relative);
+    let resolver = CountingRoot {
+        root: relative.clone(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    assert!(matches!(
+        init_with_file(&resolver, log::LevelFilter::Info),
+        Err(LogInitError::RelativeRoot { .. })
+    ));
+    assert_eq!(
+        resolver.calls.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "对 resolver 恰好调用一次（G12-D1 消费口径）"
+    );
+    assert_absent(&relative);
+}
+
+/// Windows 根驱动器相对形（`\x`：has_root 但非 absolute）——本机探针证
+/// `is_absolute()==false`（verify/2026-12-17-wave3/gh-288/probe_winpath.out §1，
+/// 禁凭记忆），消费边界按 #218 契约拒绝，无任何文件系统副作用。
+#[cfg(windows)]
+#[test]
+fn windows_rooted_driveless_root_is_rejected_as_relative() {
+    let rooted = PathBuf::from(format!(r"\g12-driveless-{}", std::process::id()));
+    assert_absent(&rooted);
+    assert!(matches!(
+        init_with_file(&FixedRoot(rooted.clone()), log::LevelFilter::Info),
+        Err(LogInitError::RelativeRoot { .. })
+    ));
+    assert_absent(&rooted);
 }

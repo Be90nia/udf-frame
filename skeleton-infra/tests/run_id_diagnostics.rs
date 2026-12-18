@@ -16,7 +16,7 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use skeleton::{ActionSender, Effect, EffectBuf, EffectId, EffectRuntime, Reducer, Store as _};
+use skeleton::{ActionSender, Effect, EffectId, EffectRuntime, EffectWriter, Reducer, Store as _};
 use skeleton_infra::runtime::{DEFAULT_RUN_ID_TRACKING_CAPACITY, RunIdClass, SyncStore};
 
 /// 效果计数（转发路径不依赖诊断的直接可观测面）。
@@ -62,7 +62,7 @@ impl Reducer for Fixture {
         0
     }
 
-    fn reduce(&self, s: &u32, a: Msg, out: &mut EffectBuf<Msg, ()>) -> u32 {
+    fn reduce(&self, s: &u32, a: Msg, out: &mut EffectWriter<Msg, ()>) -> u32 {
         match a {
             Msg::Run(id) => out.push(Effect::Run {
                 id: EffectId::new(id),

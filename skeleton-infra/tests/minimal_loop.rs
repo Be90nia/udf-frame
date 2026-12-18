@@ -2,7 +2,7 @@
 //! 最小运转环验收：
 //! Op = Infallible 的零效果程序，编译期证明 Run 不可构造（Cancel 恒可构造、无注册时空转）。
 
-use skeleton::{ActionSender, Effect, EffectBuf, EffectId, EffectRuntime, Reducer, Store as _};
+use skeleton::{ActionSender, Effect, EffectId, EffectRuntime, EffectWriter, Reducer, Store as _};
 use skeleton_infra::runtime::SyncStore as Store;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,7 +30,7 @@ impl Reducer for CounterFeature {
         &self,
         s: &Count,
         a: CounterAction,
-        _out: &mut EffectBuf<CounterAction, Infallible>,
+        _out: &mut EffectWriter<CounterAction, Infallible>,
     ) -> Count {
         match a {
             CounterAction::Initial => s.clone(),
@@ -97,7 +97,7 @@ fn emit_effect_loops_back_through_queue() {
         fn initial(&self) -> u32 {
             0
         }
-        fn reduce(&self, s: &u32, a: Echo, out: &mut EffectBuf<Echo, Infallible>) -> u32 {
+        fn reduce(&self, s: &u32, a: Echo, out: &mut EffectWriter<Echo, Infallible>) -> u32 {
             match a {
                 Echo::Ping => {
                     out.push(Effect::Emit(Echo::Pong));
@@ -142,7 +142,7 @@ fn reducer_effects_forward_in_push_order() {
         fn initial(&self) -> u32 {
             0
         }
-        fn reduce(&self, s: &u32, _: Burst, out: &mut EffectBuf<Burst, u32>) -> u32 {
+        fn reduce(&self, s: &u32, _: Burst, out: &mut EffectWriter<Burst, u32>) -> u32 {
             out.push(Effect::Run {
                 id: EffectId::new(1),
                 op: 1,

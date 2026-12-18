@@ -1,11 +1,13 @@
-//! 迁移指引的可编译校验（#239 §4）：旧 `combine!` + `Fragment` 与新
-//! `combine_into!` + `FragmentInto` 在等义输入下产生相同 state/effects；
-//! `Buffered<F>` 作为旧子件的兼容桥。`docs/reference.md`「融合写入迁移」引用本文件。
+//! 迁移指引的可编译校验（#239 §4）：旧 `combine!` 与新 `combine_into!` +
+//! `FragmentInto` 在等义输入下产生相同 state/effects；
+//! `BufferedInto<F>` 作为旧子件进融合树的兼容桥（#279：强世界租约版
+//! `Buffered` 经 `TreeRoot` 挂窄视图，本文件桥的是融合树位点）。
+//! `docs/reference.md`「融合写入迁移」引用本文件。
 #![cfg(feature = "compose")]
 
 use std::convert::Infallible;
 
-use skeleton::{Buffered, Effect, EffectBuf, EffectSink, Fragment, FragmentInto, Reducer};
+use skeleton::{BridgedInto, Effect, EffectBuf, EffectSink, EffectWriter, FragmentInto, Reducer};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Parent {
@@ -28,7 +30,7 @@ impl Reducer for Child {
     fn initial(&self) -> u32 {
         0
     }
-    fn reduce(&self, s: &u32, a: u32, out: &mut EffectBuf<u32, Infallible>) -> u32 {
+    fn reduce(&self, s: &u32, a: u32, out: &mut EffectWriter<u32, Infallible>) -> u32 {
         out.push(Effect::Emit(s + 1));
         s + a
     }
@@ -49,8 +51,8 @@ impl FragmentInto for ChildInto {
     }
 }
 
-// ---- 旧写法：combine! ----
-fn old_form() -> impl Fragment<State = Parent, Action = PAct, Op = Infallible> {
+// ---- 旧写法：combine!（#279：缓冲组合产物挂强世界桥接 BridgedInto）----
+fn old_form() -> impl BridgedInto<State = Parent, Action = PAct, Op = Infallible> {
     skeleton_infra::combine!(Child, Parent.child, PAct::Child)
 }
 
@@ -68,10 +70,10 @@ fn new_form() -> impl FragmentInto<State = Parent, Action = PAct, Op = Infallibl
     )
 }
 
-// ---- 兼容桥：子件只有 Fragment（不适合改写成 FragmentInto）时包 Buffered ----
+// ---- 兼容桥：子件只有旧 Fragment（不适合改写成 FragmentInto）时包 BufferedInto ----
 fn bridge_form() -> impl FragmentInto<State = Parent, Action = PAct, Op = Infallible> {
     skeleton_infra::combine_into!(
-        Buffered::new(Child),
+        skeleton_infra::compose::BufferedInto::new(Child),
         Parent.child,
         wrap: PAct::Child,
         unwrap: |p: &PAct| match p {
@@ -93,7 +95,7 @@ fn drain(out: &mut EffectBuf<PAct, Infallible>) -> Vec<String> {
 
 fn run_old(p: &Parent, a: PAct) -> (Parent, Vec<String>) {
     let mut out = EffectBuf::new();
-    let s = old_form().reduce(p, a, &mut out);
+    let s = old_form().reduce_into(p, a, &mut out);
     (s, drain(&mut out))
 }
 

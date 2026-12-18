@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
-use skeleton::{Effect, EffectBuf, EffectRuntime, Reducer, Store as _};
+use skeleton::{Effect, EffectRuntime, EffectWriter, Reducer, Store as _};
 use skeleton_infra::runtime::{StoreClosed, SyncStore as Store};
 
 // ── 固定装置：计数器 reducer + 空解释器 ─────────────────────────────────────
@@ -35,7 +35,7 @@ impl Reducer for Counter {
     fn initial(&self) -> u64 {
         0
     }
-    fn reduce(&self, s: &u64, a: u64, _out: &mut EffectBuf<u64, Infallible>) -> u64 {
+    fn reduce(&self, s: &u64, a: u64, _out: &mut EffectWriter<u64, Infallible>) -> u64 {
         s + a
     }
 }
@@ -182,7 +182,7 @@ impl Reducer for BlockingReducer {
     fn initial(&self) -> u64 {
         0
     }
-    fn reduce(&self, s: &u64, a: u64, _out: &mut EffectBuf<u64, Infallible>) -> u64 {
+    fn reduce(&self, s: &u64, a: u64, _out: &mut EffectWriter<u64, Infallible>) -> u64 {
         let _ = self.entered.send(());
         let _ = self.release.lock().expect("release 通道未毒").recv();
         s + a

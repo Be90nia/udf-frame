@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use skeleton::notify::{Notify, NotifySink};
-use skeleton::{Effect, EffectBuf, EffectRuntime, Reducer, Store as _, Subscription};
+use skeleton::{Effect, EffectRuntime, EffectWriter, Reducer, Store as _, Subscription};
 use skeleton_infra::runtime::SyncStore as Store;
 
 // ── 固定装置：计数器 reducer + 空解释器 ─────────────────────────────────────
@@ -22,7 +22,7 @@ impl Reducer for Counter {
     fn initial(&self) -> u64 {
         0
     }
-    fn reduce(&self, s: &u64, a: u64, _out: &mut EffectBuf<u64, Infallible>) -> u64 {
+    fn reduce(&self, s: &u64, a: u64, _out: &mut EffectWriter<u64, Infallible>) -> u64 {
         s + a
     }
 }
@@ -147,7 +147,7 @@ fn sink_panic_removed_with_count_and_cause() {
     );
     assert_eq!(
         store.subscriber_panic_last_cause().as_deref(),
-        Some("boom: poison sink"),
+        Some("string panic payload (redacted)"),
         "成因摘要留痕（回答「为什么」）"
     );
     assert_eq!(

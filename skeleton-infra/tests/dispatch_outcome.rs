@@ -11,7 +11,7 @@
 //!
 //! 外加：无关并发生产者不得改变哪个根回执报出结果（归属 = 各自账本）。
 
-use skeleton::{Effect, EffectBuf, Infallible, NoFx, Reducer, Store as _};
+use skeleton::{Effect, EffectWriter, Infallible, NoFx, Reducer, Store as _};
 use skeleton_infra::runtime::{AdmissionOutcome, DispatchOutcome, SyncStore};
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -28,7 +28,7 @@ impl Reducer for Counter {
         0
     }
 
-    fn reduce(&self, s: &u64, a: u64, _out: &mut EffectBuf<u64, Infallible>) -> u64 {
+    fn reduce(&self, s: &u64, a: u64, _out: &mut EffectWriter<u64, Infallible>) -> u64 {
         s + a
     }
 }
@@ -45,7 +45,7 @@ impl Reducer for EmitSelf {
         0
     }
 
-    fn reduce(&self, s: &u64, _a: u64, out: &mut EffectBuf<u64, Infallible>) -> u64 {
+    fn reduce(&self, s: &u64, _a: u64, out: &mut EffectWriter<u64, Infallible>) -> u64 {
         out.push(Effect::Emit(1));
         s + 1
     }
@@ -63,7 +63,7 @@ impl Reducer for Mixed {
         0
     }
 
-    fn reduce(&self, s: &u64, a: u64, out: &mut EffectBuf<u64, Infallible>) -> u64 {
+    fn reduce(&self, s: &u64, a: u64, out: &mut EffectWriter<u64, Infallible>) -> u64 {
         if a == 0 {
             out.push(Effect::Emit(0));
         }

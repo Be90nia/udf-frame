@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use super::panic_cause_summary;
+use super::{SubscriberPanicRedactor, panic_cause_summary};
 
 /// 本地订阅序号：注销定位键（与 store_id 联合唯一定位一条登记）。
 static NEXT_LOCAL_SUB_ID: AtomicU64 = AtomicU64::new(1);
@@ -143,6 +143,7 @@ pub(super) fn local_notify(
     store_id: u64,
     state: &dyn std::any::Any,
     gate: &AtomicUsize,
+    redactor: Option<&SubscriberPanicRedactor>,
 ) -> LocalNotifyOutcome {
     LOCAL_SUBS.with(|table| {
         let snapshot: Vec<(u64, LocalNotifyHandle)> = {
@@ -174,7 +175,7 @@ pub(super) fn local_notify(
             invoked += 1;
             if let Err(payload) = catch_unwind(AssertUnwindSafe(|| slot.notify(state))) {
                 dead.push(sub_id);
-                last_cause = Some(panic_cause_summary(&*payload));
+                last_cause = Some(panic_cause_summary(&*payload, redactor));
             }
         }
         let removed = dead.len() as u64;
@@ -322,7 +323,7 @@ mod tests {
         );
         assert_eq!(count.load(Ordering::Acquire), 0, "票据 Drop 的闸计数回落");
         assert_eq!(
-            local_notify(STORE, &0u8, &count).matched,
+            local_notify(STORE, &0u8, &count, None).matched,
             0,
             "注销后不再命中"
         );
@@ -366,7 +367,7 @@ mod tests {
                 }
             }),
         );
-        let round = catch_unwind(AssertUnwindSafe(|| local_notify(STORE, &0u8, &gate)));
+        let round = catch_unwind(AssertUnwindSafe(|| local_notify(STORE, &0u8, &gate, None)));
         let outcome = round.expect("中途退订的闭包析构重入不得炸 RefCell 借用");
         assert_eq!(
             (outcome.matched, outcome.invoked, outcome.removed),
@@ -380,7 +381,7 @@ mod tests {
             "被注销的后续订阅本轮不再命中"
         );
         assert_eq!(
-            local_notify(STORE, &0u8, &gate).matched,
+            local_notify(STORE, &0u8, &gate, None).matched,
             1,
             "下一轮只剩仍持有的登记"
         );
@@ -406,7 +407,7 @@ mod tests {
                 panic!("issue#90 探针：用户回调 panic 走 fail-closed 摘除");
             }),
         );
-        let round = catch_unwind(AssertUnwindSafe(|| local_notify(STORE, &0u8, &gate)));
+        let round = catch_unwind(AssertUnwindSafe(|| local_notify(STORE, &0u8, &gate, None)));
         let outcome = round.expect("摘除路径的闭包析构重入不得炸 RefCell 借用");
         assert_eq!(
             (outcome.matched, outcome.invoked, outcome.removed),
@@ -416,7 +417,7 @@ mod tests {
         assert!(outcome.cause.is_some(), "摘除留痕成因摘要");
         assert_eq!(gate.load(Ordering::Acquire), 0, "摘除即回落闸");
         assert_eq!(
-            local_notify(STORE, &0u8, &gate).matched,
+            local_notify(STORE, &0u8, &gate, None).matched,
             0,
             "摘除后不再触发"
         );
@@ -438,7 +439,7 @@ mod tests {
             Box::new(|_: &u8| panic!("issue#162 探针：毒回调")),
         );
         let ticket = LocalSubscription::new(STORE, sub_id, Arc::clone(&gate), active);
-        let outcome = local_notify(STORE, &0u8, &gate);
+        let outcome = local_notify(STORE, &0u8, &gate, None);
         assert_eq!((outcome.matched, outcome.removed), (1, 1), "毒回调摘除");
         assert_eq!(
             gate.load(Ordering::Acquire),
@@ -451,7 +452,11 @@ mod tests {
             0,
             "已被摘除的票据 Drop 不得二次回落（否则下溢 = 门控恒真）"
         );
-        assert_eq!(local_notify(STORE, &0u8, &gate).matched, 0, "表内已无登记");
+        assert_eq!(
+            local_notify(STORE, &0u8, &gate, None).matched,
+            0,
+            "表内已无登记"
+        );
     }
 
     /// issue#162 + #90 后续：捕获对象析构 panic 必须原样传播，而闸已在析构
@@ -475,6 +480,10 @@ mod tests {
         let dropped = catch_unwind(AssertUnwindSafe(move || drop(ticket)));
         assert!(dropped.is_err(), "捕获对象析构 panic 必须如实传播");
         assert_eq!(gate.load(Ordering::Acquire), 0, "闸回落先于捕获析构");
-        assert_eq!(local_notify(STORE, &0u8, &gate).matched, 0, "登记已摘除");
+        assert_eq!(
+            local_notify(STORE, &0u8, &gate, None).matched,
+            0,
+            "登记已摘除"
+        );
     }
 }

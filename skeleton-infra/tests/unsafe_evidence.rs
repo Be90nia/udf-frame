@@ -26,7 +26,7 @@ use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use skeleton::{ActionSender, Effect, EffectBuf, NoFx, Reducer, Store as _};
+use skeleton::{ActionSender, Effect, EffectWriter, NoFx, Reducer, Store as _};
 use skeleton_infra::runtime::SyncStore;
 
 type TestStore = SyncStore<Tally, Cmd, Infallible>;
@@ -64,7 +64,7 @@ impl Reducer for TallyReducer {
         Tally::default()
     }
 
-    fn reduce(&self, state: &Tally, action: Cmd, out: &mut EffectBuf<Cmd, Infallible>) -> Tally {
+    fn reduce(&self, state: &Tally, action: Cmd, out: &mut EffectWriter<Cmd, Infallible>) -> Tally {
         match action {
             Cmd::Add(n) => Tally {
                 total: state.total + n,
@@ -296,7 +296,7 @@ fn subscriber_panic_is_quarantined_without_poisoning_drain() {
     assert_eq!(store.subscriber_panics(), 1);
     assert_eq!(
         store.subscriber_panic_last_cause().as_deref(),
-        Some("subscriber boom")
+        Some("string panic payload (redacted)")
     );
     assert_eq!(store.subscriber_count(), 1, "中毒订阅者已摘除");
 
@@ -326,7 +326,12 @@ impl Reducer for Reentrant {
         Tally::default()
     }
 
-    fn reduce(&self, state: &Tally, action: Cmd, _out: &mut EffectBuf<Cmd, Infallible>) -> Tally {
+    fn reduce(
+        &self,
+        state: &Tally,
+        action: Cmd,
+        _out: &mut EffectWriter<Cmd, Infallible>,
+    ) -> Tally {
         // 重入：reducer 内同栈 dispatch。此时排空权已在本线程手里，`enqueue` 的
         // swap 见 true ⇒ 只入队即返，故不会二次进入独占区间——这正是
         // 「重入路径到不了三处可变面」的断言面。

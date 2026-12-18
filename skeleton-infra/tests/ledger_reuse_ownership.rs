@@ -11,7 +11,7 @@
 //! 编排纪律：全部用两段闸 + 队列深轮询做确定性握手（禁 sleep 竞速）；同一
 //! store 上「持排空权者闸在 reducer 内」⇒ 其他线程的入队只入队、不排空。
 
-use skeleton::{Effect, EffectBuf, NoFx, Reducer, Store as _};
+use skeleton::{Effect, EffectWriter, NoFx, Reducer, Store as _};
 use skeleton_infra::runtime::{AdmissionOutcome, SyncStore};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -119,7 +119,7 @@ impl Reducer for Fixture {
         0
     }
 
-    fn reduce(&self, s: &u32, a: Act, out: &mut EffectBuf<Act, Infallible>) -> u32 {
+    fn reduce(&self, s: &u32, a: Act, out: &mut EffectWriter<Act, Infallible>) -> u32 {
         match a {
             Act::Hold => {
                 self.hold.mark_entered();
@@ -360,7 +360,7 @@ fn deferred_detach_keeps_old_ledger_until_terminal() {
             0
         }
 
-        fn reduce(&self, s: &u32, depth: u32, out: &mut EffectBuf<u32, Infallible>) -> u32 {
+        fn reduce(&self, s: &u32, depth: u32, out: &mut EffectWriter<u32, Infallible>) -> u32 {
             if depth <= 70 {
                 out.push(Effect::Emit(depth + 1));
             }

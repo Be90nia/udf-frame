@@ -3,7 +3,7 @@
 //! 队列容量上限（只约束外部准入）、close 与准入的线性化、重入在容量满时
 //! 不自死锁、过载显式化（禁静默弃 action）。
 
-use skeleton::{EffectBuf, NoFx, Reducer, Store as _};
+use skeleton::{EffectWriter, NoFx, Reducer, Store as _};
 use skeleton_infra::runtime::{AdmissionOutcome, SyncStore};
 use std::convert::Infallible;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -72,7 +72,7 @@ impl Reducer for Gated {
         0
     }
 
-    fn reduce(&self, s: &u32, a: Act, _out: &mut EffectBuf<Act, Infallible>) -> u32 {
+    fn reduce(&self, s: &u32, a: Act, _out: &mut EffectWriter<Act, Infallible>) -> u32 {
         match a {
             Act::Block => {
                 self.gate.mark_entered();
@@ -192,7 +192,7 @@ impl Reducer for Reenter {
         0
     }
 
-    fn reduce(&self, s: &u32, a: u32, _out: &mut EffectBuf<u32, Infallible>) -> u32 {
+    fn reduce(&self, s: &u32, a: u32, _out: &mut EffectWriter<u32, Infallible>) -> u32 {
         if a == 0 {
             self.gate.mark_entered();
             self.gate.wait_release();

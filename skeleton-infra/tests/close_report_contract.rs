@@ -31,7 +31,7 @@ use std::thread;
 use std::time::Duration;
 
 use skeleton::{
-    ActionSender, Effect, EffectBuf, EffectId, EffectKind, EffectRuntime, Reducer, Store as _,
+    ActionSender, Effect, EffectId, EffectKind, EffectRuntime, EffectWriter, Reducer, Store as _,
 };
 use skeleton_infra::runtime::{CloseReport, CloseReportOutcome, PendingSegmentSummary, SyncStore};
 
@@ -65,7 +65,7 @@ impl Reducer for Producer {
         0
     }
 
-    fn reduce(&self, state: &u64, action: u64, out: &mut EffectBuf<u64, u64>) -> u64 {
+    fn reduce(&self, state: &u64, action: u64, out: &mut EffectWriter<u64, u64>) -> u64 {
         if let Some(gate) = &self.gate {
             if action == GATED {
                 gate.entered
@@ -340,7 +340,7 @@ impl Reducer for Counter {
         0
     }
 
-    fn reduce(&self, s: &u64, a: u64, _out: &mut EffectBuf<u64, u64>) -> u64 {
+    fn reduce(&self, s: &u64, a: u64, _out: &mut EffectWriter<u64, u64>) -> u64 {
         s + a
     }
 }
@@ -392,7 +392,7 @@ impl Reducer for EmitSelf {
         0
     }
 
-    fn reduce(&self, state: &u64, _action: u64, out: &mut EffectBuf<u64, u64>) -> u64 {
+    fn reduce(&self, state: &u64, _action: u64, out: &mut EffectWriter<u64, u64>) -> u64 {
         // 无条件回灌自身 ⇒ 深度预算（64）止步 ⇒ 停放一条 deferred record。
         out.push(Effect::Emit(1));
         *state + 1

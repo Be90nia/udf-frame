@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use skeleton::notify::{Notify, NotifySink};
 use skeleton::{
-    ActionSender, Effect, EffectBuf, EffectId, EffectRuntime, Reducer, Store as _, Subscription,
+    ActionSender, Effect, EffectId, EffectRuntime, EffectWriter, Reducer, Store as _, Subscription,
 };
 use skeleton_infra::audit::AuditEventKind;
 use skeleton_infra::runtime::SyncStore as Store;
@@ -32,7 +32,7 @@ impl Reducer for Counter {
     fn initial(&self) -> u64 {
         0
     }
-    fn reduce(&self, s: &u64, a: u64, _out: &mut EffectBuf<u64, Infallible>) -> u64 {
+    fn reduce(&self, s: &u64, a: u64, _out: &mut EffectWriter<u64, Infallible>) -> u64 {
         s + a
     }
 }
@@ -125,7 +125,7 @@ impl Reducer for EmitRun {
     fn initial(&self) -> u64 {
         0
     }
-    fn reduce(&self, s: &u64, a: u64, out: &mut EffectBuf<u64, ()>) -> u64 {
+    fn reduce(&self, s: &u64, a: u64, out: &mut EffectWriter<u64, ()>) -> u64 {
         out.push(Effect::Run {
             id: EffectId::new(1),
             op: (),

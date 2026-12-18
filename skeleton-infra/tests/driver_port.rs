@@ -10,7 +10,7 @@
 
 use std::convert::Infallible;
 
-use skeleton::{ActionSender, Driver, Effect, EffectBuf, EffectRuntime, Reducer, Store as _};
+use skeleton::{ActionSender, Driver, Effect, EffectRuntime, EffectWriter, Reducer, Store as _};
 use skeleton_infra::runtime::SyncStore as Store;
 
 enum Msg {
@@ -26,7 +26,7 @@ impl Reducer for Counter {
     fn initial(&self) -> u32 {
         0
     }
-    fn reduce(&self, s: &u32, _: Msg, _out: &mut EffectBuf<Msg, Infallible>) -> u32 {
+    fn reduce(&self, s: &u32, _: Msg, _out: &mut EffectWriter<Msg, Infallible>) -> u32 {
         s + 1
     }
 }

@@ -16,7 +16,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use skeleton::{ActionSender, Effect, EffectBuf, EffectId, EffectRuntime, Reducer, Store as _};
+use skeleton::{ActionSender, Effect, EffectId, EffectRuntime, EffectWriter, Reducer, Store as _};
 use skeleton_infra::fx::{FxScope, Spawned, TaskError};
 use skeleton_infra::runtime::SyncStore;
 use tokio::sync::oneshot;
@@ -50,7 +50,7 @@ impl Reducer for Counter {
         0
     }
 
-    fn reduce(&self, s: &u64, action: Act, out: &mut EffectBuf<Act, Op>) -> u64 {
+    fn reduce(&self, s: &u64, action: Act, out: &mut EffectWriter<Act, Op>) -> u64 {
         match action {
             Act::Add(n) => {
                 out.push(Effect::Run {

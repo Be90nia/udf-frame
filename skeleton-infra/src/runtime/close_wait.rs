@@ -17,7 +17,11 @@ use super::{SyncStore, drain, lock, reentrant_context};
 /// [`SyncStore::close_wait`] / [`SyncStore::close_wait_timeout`] 的结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseWaitOutcome {
-    /// 排空至静止：排空租约已释放且活跃队列已空。
+    /// 排空至静止：排空租约已释放且**活跃队列已空**（active queue quiescent）。
+    ///
+    /// ≠ 停放区清空（G32-D10）：预算止步的 deferred 记录可在 `Drained` 返回时
+    /// 非零（读侧 [`SyncStore::deferred_actions`]）；闭门后它们不再恢复、随
+    /// store 生命周期消亡，`CloseReport` 只给出计数、不提供 payload 恢复。
     Drained,
     /// 超时仍有排空在跑。**只界调用方等待**——不取消同步 reducer、不声称已停
     /// （超时后那些工作可能仍在推进并提交状态）。
@@ -45,6 +49,13 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Sy
 
     /// 关闭准入并等待排空至静止，至多 `timeout`。超时只结束**本次等待**，不
     /// 取消在跑的同步 reducer、也不声称已停。
+    ///
+    /// **timeout 的边界（G32-D8）**：deadline 只约束下方 `Condvar` 的**被动
+    /// 等待**——本调用若成为排空 owner（静默态 `drain` 会夺租约），会在本线程
+    /// **同步执行 reducer / 效果转发 / 订阅回调**，用户 callback 不可中断，
+    /// 实际耗时可超 `timeout`（callback 返回后才轮到 deadline 观察）。需要硬
+    /// wall-clock 上限的宿主须自行以独立线程包本方法并以有界 join 兜底（库
+    /// 当前不提供「不夺租约、不执行用户代码」的 passive-wait 入口）。
     ///
     /// 与 [`Self::close_wait`] 同序：**闭门先于重入判定**（`Reentrant` 时准入已关）。
     ///
@@ -127,8 +138,11 @@ fn finite_deadline(timeout: Duration) -> WaitDeadline {
 /// 平台时间轴尽头，也不能把「有限」静默变成「无限」。
 ///
 /// `Instant` 未公开上界 ⇒ 折半逼近：`now + lo` 可表示、`now + timeout` 不可
-/// 表示，每轮把区间折半；`Duration` 纳秒量级 ≤2^64 ⇒ 64 轮必然收到 1ns 内。
-/// 只在溢出臂付这点算术（常见路径 `checked_add` 成功即返回）。
+/// 表示，每轮把区间折半。**轮数上限有证明**（G32-D9）：`Duration::MAX`
+/// 总纳秒量约 2^94（secs:u64 × 10^9），区间每轮严格减半且 `Duration`
+/// 纳秒格有限 ⇒ `while hi - lo > 1ns` 必然终止（≤~94 轮）——旧实现固定
+/// 64 轮在 MAX 量级差一轮数量级、到不了注释声称的 1ns 精度，故改循环
+/// 自然收敛。只在溢出臂付这点算术（常见路径 `checked_add` 成功即返回）。
 fn saturating_deadline(timeout: Duration) -> Instant {
     let now = Instant::now();
     if let Some(exact) = now.checked_add(timeout) {
@@ -136,10 +150,7 @@ fn saturating_deadline(timeout: Duration) -> Instant {
     }
     // 不变量：`now + lo` 可表示、`now + hi` 不可表示。
     let (mut lo, mut hi) = (Duration::ZERO, timeout);
-    for _ in 0..64 {
-        if hi - lo <= Duration::from_nanos(1) {
-            break;
-        }
+    while hi - lo > Duration::from_nanos(1) {
         let mid = lo + (hi - lo) / 2;
         if now.checked_add(mid).is_some() {
             lo = mid;
