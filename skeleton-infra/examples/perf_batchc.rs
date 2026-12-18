@@ -19,7 +19,7 @@ use std::hint::black_box;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use skeleton::{EffectBuf, Fragment, NoFx, Reducer, Store as _};
+use skeleton::{BridgedInto as _, EffectBuf, EffectWriter, Fragment, NoFx, Reducer, Store as _};
 use skeleton_infra::runtime::SyncStore as Store;
 use skeleton_infra::{AuditEvent, bridge_events_to_tracing, combine, mask_secrets};
 
@@ -69,14 +69,14 @@ impl Reducer for ChildCounter {
     fn initial(&self) -> u32 {
         0
     }
-    fn reduce(&self, s: &u32, a: u32, _out: &mut EffectBuf<u32, Infallible>) -> u32 {
+    fn reduce(&self, s: &u32, a: u32, _out: &mut EffectWriter<u32, Infallible>) -> u32 {
         s + a
     }
 }
 
 /// 等义手装：子逻辑内联进父 Feature（child lens 加法；Touch 恒等 = combine
 /// 的 unwrap 未命中分支同形——两臂在被测 Child 路径与 Touch 路径逐语义等价）。
-fn hand_reduce(s: &Parent, a: PAction, _out: &mut EffectBuf<PAction, Infallible>) -> Parent {
+fn hand_reduce(s: &Parent, a: PAction, _out: &mut EffectWriter<PAction, Infallible>) -> Parent {
     match a {
         PAction::Child(n) => {
             let mut next = s.clone();
@@ -102,7 +102,12 @@ impl Reducer for ParentHand {
             child: 0,
         }
     }
-    fn reduce(&self, s: &Parent, a: PAction, out: &mut EffectBuf<PAction, Infallible>) -> Parent {
+    fn reduce(
+        &self,
+        s: &Parent,
+        a: PAction,
+        out: &mut EffectWriter<PAction, Infallible>,
+    ) -> Parent {
         hand_reduce(s, a, out)
     }
 }
@@ -121,8 +126,14 @@ impl Reducer for ParentCombo {
             child: 0,
         }
     }
-    fn reduce(&self, s: &Parent, a: PAction, out: &mut EffectBuf<PAction, Infallible>) -> Parent {
-        combine!(ChildCounter, Parent.child, PAction::Child).reduce(s, a, out)
+    fn reduce(
+        &self,
+        s: &Parent,
+        a: PAction,
+        out: &mut EffectWriter<PAction, Infallible>,
+    ) -> Parent {
+        skeleton_infra::compose::TreeRoot::new(combine!(ChildCounter, Parent.child, PAction::Child))
+            .reduce(s, a, out)
     }
 }
 
@@ -141,7 +152,11 @@ fn perf_compose() {
         batch_mean(
             || {
                 let mut out: EffectBuf<PAction, Infallible> = EffectBuf::new();
-                hand_reduce(black_box(&parent), black_box(PAction::Child(1)), &mut out)
+                hand_reduce(
+                    black_box(&parent),
+                    black_box(PAction::Child(1)),
+                    &mut EffectWriter::from(&mut out),
+                )
             },
             BATCH,
         )
@@ -150,7 +165,7 @@ fn perf_compose() {
         batch_mean(
             || {
                 let mut out: EffectBuf<PAction, Infallible> = EffectBuf::new();
-                frag.reduce(black_box(&parent), black_box(PAction::Child(1)), &mut out)
+                frag.reduce_into(black_box(&parent), black_box(PAction::Child(1)), &mut out)
             },
             BATCH,
         )
@@ -216,7 +231,7 @@ impl Reducer for Count {
     fn initial(&self) -> u64 {
         0
     }
-    fn reduce(&self, s: &u64, (): (), _out: &mut EffectBuf<(), Infallible>) -> u64 {
+    fn reduce(&self, s: &u64, (): (), _out: &mut EffectWriter<(), Infallible>) -> u64 {
         s + 1
     }
 }

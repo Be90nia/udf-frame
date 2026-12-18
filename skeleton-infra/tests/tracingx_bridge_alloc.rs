@@ -21,7 +21,7 @@
 
 #![cfg(feature = "tracing")]
 
-use skeleton::{ActionSender, Effect, EffectBuf, EffectRuntime, Reducer, Store as _};
+use skeleton::{ActionSender, Effect, EffectRuntime, EffectWriter, Reducer, Store as _};
 use skeleton_infra::runtime::SyncStore;
 use skeleton_infra::tracingx;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -44,7 +44,7 @@ impl Reducer for PushRun {
     fn initial(&self) -> u32 {
         0
     }
-    fn reduce(&self, s: &u32, _: Interrupt, out: &mut EffectBuf<Interrupt, Interrupt>) -> u32 {
+    fn reduce(&self, s: &u32, _: Interrupt, out: &mut EffectWriter<Interrupt, Interrupt>) -> u32 {
         out.push(Effect::Run {
             id: skeleton::EffectId::new(1),
             op: Interrupt::Interrupt,

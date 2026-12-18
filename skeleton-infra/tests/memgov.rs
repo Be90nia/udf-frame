@@ -403,7 +403,9 @@ mod skeleton_alloc_twin {
     use std::hint::black_box;
 
     use super::*;
-    use skeleton::{ActionSender, Effect, EffectBuf, EffectId, EffectRuntime, Reducer, Store as _};
+    use skeleton::{
+        ActionSender, Effect, EffectId, EffectRuntime, EffectWriter, Reducer, Store as _,
+    };
     use skeleton_infra::runtime::SyncStore as Store;
 
     enum Bump {
@@ -419,7 +421,7 @@ mod skeleton_alloc_twin {
         fn initial(&self) -> u32 {
             0
         }
-        fn reduce(&self, s: &u32, _: Bump, out: &mut EffectBuf<Bump, Infallible>) -> u32 {
+        fn reduce(&self, s: &u32, _: Bump, out: &mut EffectWriter<Bump, Infallible>) -> u32 {
             // 恒产一条 Cancel 效果：把效果缓冲的复用面一并纳入测量
             out.push(Effect::Cancel {
                 id: EffectId::new(1),
@@ -509,7 +511,7 @@ mod perf_anchor_alloc {
 
     use super::*;
     use skeleton::notify::{Notify as _, NotifySink};
-    use skeleton::{Effect, EffectBuf, EffectRuntime, Reducer, Store as _};
+    use skeleton::{Effect, EffectRuntime, EffectWriter, Reducer, Store as _};
     use skeleton_infra::runtime::SyncStore as Store;
 
     /// 测量窗读数：(live 净增, live 字节净增, total 累计)。
@@ -537,7 +539,7 @@ mod perf_anchor_alloc {
             0
         }
 
-        fn reduce(&self, s: &u32, _a: u32, _out: &mut EffectBuf<u32, Infallible>) -> u32 {
+        fn reduce(&self, s: &u32, _a: u32, _out: &mut EffectWriter<u32, Infallible>) -> u32 {
             s + 1
         }
     }
@@ -652,7 +654,7 @@ mod perf_anchor_alloc {
                 0
             }
 
-            fn reduce(&self, s: &u32, a: u32, _out: &mut EffectBuf<u32, Infallible>) -> u32 {
+            fn reduce(&self, s: &u32, a: u32, _out: &mut EffectWriter<u32, Infallible>) -> u32 {
                 s + a
             }
         }
@@ -674,7 +676,12 @@ mod perf_anchor_alloc {
                 Parent { total: 0, child: 0 }
             }
 
-            fn reduce(&self, s: &Parent, a: PAct, out: &mut EffectBuf<PAct, Infallible>) -> Parent {
+            fn reduce(
+                &self,
+                s: &Parent,
+                a: PAct,
+                out: &mut EffectWriter<PAct, Infallible>,
+            ) -> Parent {
                 self.frag.reduce(s, a, out)
             }
         }
@@ -687,7 +694,11 @@ mod perf_anchor_alloc {
 
         let store = Store::new(
             Delegate {
-                frag: skeleton_infra::combine!(ChildAdd, Parent.child, PAct::Child),
+                frag: skeleton_infra::compose::TreeRoot::new(skeleton_infra::combine!(
+                    ChildAdd,
+                    Parent.child,
+                    PAct::Child
+                )),
             },
             NoFx2,
         );

@@ -16,7 +16,7 @@ use skeleton::view::region_layout::{
     OFFSET_PROTOCOL, OFFSET_PUBLISH_SEQ, OFFSET_REGION_ID, SEQ_STEP,
 };
 use skeleton::view::{BindingDecl, IntentMap, PROTOCOL_VERSION, PayloadTag, ViewMap};
-use skeleton::{EffectBuf, Infallible, NoFx, Reducer};
+use skeleton::{EffectWriter, Infallible, NoFx, Reducer};
 use skeleton_infra::runtime::SyncStore;
 use skeleton_infra::view::{
     Coverage, Derived, Encoders, IntentError, JsonEncoder, RegionBacking, RegionEncoder,
@@ -48,7 +48,7 @@ impl Reducer for AppReducer {
     fn initial(&self) -> App {
         App::default()
     }
-    fn reduce(&self, s: &App, a: Msg, _out: &mut EffectBuf<Msg, Infallible>) -> App {
+    fn reduce(&self, s: &App, a: Msg, _out: &mut EffectWriter<Msg, Infallible>) -> App {
         match a {
             Msg::Add(n) => App {
                 count: s.count + n,

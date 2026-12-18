@@ -3,7 +3,7 @@
 //! ②`render`：唯一呈现入口（render(state) 纪律：状态快照进视图层）。
 //! 核心没有驱动循环——Driver 由宿主调用：状态变更后 render、事件到达后 send。
 
-use skeleton::{ActionSender, Driver, EffectBuf, NoFx, Reducer, Store as _};
+use skeleton::{ActionSender, Driver, EffectWriter, NoFx, Reducer, Store as _};
 use skeleton_infra::runtime::SyncStore as Store;
 use std::convert::Infallible;
 
@@ -23,7 +23,7 @@ impl Reducer for Counter {
     fn initial(&self) -> Count {
         Count(0)
     }
-    fn reduce(&self, s: &Count, a: Msg, _out: &mut EffectBuf<Msg>) -> Count {
+    fn reduce(&self, s: &Count, a: Msg, _out: &mut EffectWriter<Msg>) -> Count {
         match a {
             Msg::Inc => Count(s.0 + 1),
         }

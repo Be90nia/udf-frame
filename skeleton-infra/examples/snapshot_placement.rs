@@ -18,7 +18,7 @@
 //! cargo run --release -p udf-skeleton-infra --example snapshot_placement
 //! ```
 
-use skeleton::{EffectBuf, Infallible, NoFx, Reducer, Store as _};
+use skeleton::{EffectWriter, Infallible, NoFx, Reducer, Store as _};
 use skeleton_infra::memgov::CountingAllocator;
 use skeleton_infra::runtime::SyncStore as Store;
 use std::hint::black_box;
@@ -82,7 +82,7 @@ impl Reducer for SmallReducer {
         Small { v: 0 }
     }
 
-    fn reduce(&self, s: &Small, _: Tick, _: &mut EffectBuf<Tick>) -> Small {
+    fn reduce(&self, s: &Small, _: Tick, _: &mut EffectWriter<Tick>) -> Small {
         Small { v: s.v + 1 }
     }
 }
@@ -121,7 +121,7 @@ impl Reducer for BigReducer {
         }
     }
 
-    fn reduce(&self, s: &Big, _: Tick, _: &mut EffectBuf<Tick>) -> Big {
+    fn reduce(&self, s: &Big, _: Tick, _: &mut EffectWriter<Tick>) -> Big {
         // reducer 自身克隆（字段级 Vec::clone，不经 Big::clone ⇒ 不进 CLONES 计数）
         Big {
             payload: s.payload.clone(),

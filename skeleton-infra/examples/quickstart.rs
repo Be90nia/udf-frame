@@ -2,7 +2,7 @@
 //! 零效果最小环，`Op = Infallible` 使 `Effect::Run` 编译期不可构造。
 //! 效果解释器直接配框架缺省件 `NoFx`——零手写空运行时样板。
 
-use skeleton::{EffectBuf, Infallible, NoFx, Reducer, Store as _};
+use skeleton::{EffectWriter, Infallible, NoFx, Reducer, Store as _};
 use skeleton_infra::runtime::SyncStore as Store;
 
 #[derive(Clone)]
@@ -21,7 +21,7 @@ impl Reducer for Counter {
     fn initial(&self) -> Count {
         Count(0)
     }
-    fn reduce(&self, s: &Count, a: Msg, _out: &mut EffectBuf<Msg, Infallible>) -> Count {
+    fn reduce(&self, s: &Count, a: Msg, _out: &mut EffectWriter<Msg, Infallible>) -> Count {
         match a {
             Msg::Inc => Count(s.0 + 1),
         }

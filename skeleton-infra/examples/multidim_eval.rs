@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use skeleton::{ActionSender, Effect, EffectBuf, EffectRuntime, Reducer, Store as _};
+use skeleton::{ActionSender, Effect, EffectRuntime, EffectWriter, Reducer, Store as _};
 use skeleton_infra::memgov::CountingAllocator;
 use skeleton_infra::runtime::SyncStore as Store;
 
@@ -41,7 +41,7 @@ impl Reducer for Count {
     fn initial(&self) -> u64 {
         0
     }
-    fn reduce(&self, s: &u64, (): (), _out: &mut EffectBuf<(), Infallible>) -> u64 {
+    fn reduce(&self, s: &u64, (): (), _out: &mut EffectWriter<(), Infallible>) -> u64 {
         s + 1
     }
 }

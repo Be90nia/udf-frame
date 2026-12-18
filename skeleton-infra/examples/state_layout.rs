@@ -9,7 +9,7 @@
 //!
 //! 跑法：`cargo run -p udf-skeleton-infra --example state_layout`
 
-use skeleton::{EffectBuf, Infallible, NoFx, Reducer, Store as _};
+use skeleton::{EffectWriter, Infallible, NoFx, Reducer, Store as _};
 use skeleton_infra::runtime::SyncStore as Store;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -54,7 +54,7 @@ impl Reducer for MonoReducer {
         Mono(Payload(vec![0; PARTS * PART_BYTES]))
     }
 
-    fn reduce(&self, s: &Mono, _a: Msg, _out: &mut EffectBuf<Msg, Infallible>) -> Mono {
+    fn reduce(&self, s: &Mono, _a: Msg, _out: &mut EffectWriter<Msg, Infallible>) -> Mono {
         let mut next = s.clone(); // 整体布局固有税：全量深拷贝
         next.0.0[0] = 1;
         next
@@ -76,7 +76,7 @@ impl Reducer for ShardedReducer {
         )
     }
 
-    fn reduce(&self, s: &Sharded, _a: Msg, _out: &mut EffectBuf<Msg, Infallible>) -> Sharded {
+    fn reduce(&self, s: &Sharded, _a: Msg, _out: &mut EffectWriter<Msg, Infallible>) -> Sharded {
         let mut next = s.clone(); // 根浅拷贝：只加 `Arc` 计数
         Arc::make_mut(&mut next.0[0]).0[0] = 1; // 只深拷贝被碰到的片
         next

@@ -15,7 +15,7 @@
 #![cfg(feature = "tracing")]
 
 use skeleton::{
-    ActionSender, Effect, EffectBuf, EffectRuntime, Infallible, NoFx, Reducer, Store as _,
+    ActionSender, Effect, EffectRuntime, EffectWriter, Infallible, NoFx, Reducer, Store as _,
 };
 use skeleton_infra::runtime::{AdmissionOutcome, SyncStore};
 use skeleton_infra::tracingx;
@@ -41,7 +41,7 @@ impl Reducer for Forwarder {
     fn initial(&self) -> u32 {
         0
     }
-    fn reduce(&self, s: &u32, _: Tick, out: &mut EffectBuf<Tick, Sweep>) -> u32 {
+    fn reduce(&self, s: &u32, _: Tick, out: &mut EffectWriter<Tick, Sweep>) -> u32 {
         out.push(Effect::Run {
             id: skeleton::EffectId::new(1),
             op: Sweep::Sweep,
@@ -67,7 +67,7 @@ impl Reducer for Crasher {
     fn initial(&self) -> u32 {
         0
     }
-    fn reduce(&self, _: &u32, _: Tick, _o: &mut EffectBuf<Tick>) -> u32 {
+    fn reduce(&self, _: &u32, _: Tick, _o: &mut EffectWriter<Tick>) -> u32 {
         panic!("reducer drill");
     }
 }
@@ -82,7 +82,7 @@ impl Reducer for Step {
     fn initial(&self) -> u32 {
         0
     }
-    fn reduce(&self, s: &u32, a: u32, _o: &mut EffectBuf<u32>) -> u32 {
+    fn reduce(&self, s: &u32, a: u32, _o: &mut EffectWriter<u32>) -> u32 {
         s + a
     }
 }
@@ -98,7 +98,7 @@ impl Reducer for SelfFeed {
     fn initial(&self) -> u32 {
         0
     }
-    fn reduce(&self, s: &u32, a: u32, out: &mut EffectBuf<u32>) -> u32 {
+    fn reduce(&self, s: &u32, a: u32, out: &mut EffectWriter<u32>) -> u32 {
         out.push(Effect::Emit(a));
         s + 1
     }
@@ -115,7 +115,7 @@ impl Reducer for Burst {
     fn initial(&self) -> u32 {
         0
     }
-    fn reduce(&self, s: &u32, _: u32, out: &mut EffectBuf<u32>) -> u32 {
+    fn reduce(&self, s: &u32, _: u32, out: &mut EffectWriter<u32>) -> u32 {
         for _ in 0..3 {
             out.push(Effect::Emit(1));
         }

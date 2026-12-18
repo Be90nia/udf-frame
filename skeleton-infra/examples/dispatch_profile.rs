@@ -5,7 +5,7 @@
 //! 量级不看个位数。段清单对应契约：闸检查 / queue push / drain 循环内 reduce dyn、
 //! 快照 Arc::new / notify 段（notify_slots 锁+遍历）/ EffectBuf take-还 / back 克隆。
 
-use skeleton::{Effect, EffectBuf, EffectRuntime, Reducer, Store as _};
+use skeleton::{Effect, EffectBuf, EffectRuntime, EffectWriter, Reducer, Store as _};
 use skeleton_infra::runtime::SyncStore as Store;
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
@@ -49,7 +49,7 @@ impl Reducer for Count {
         0
     }
 
-    fn reduce(&self, state: &u64, action: Tick, _out: &mut EffectBuf<Tick>) -> u64 {
+    fn reduce(&self, state: &u64, action: Tick, _out: &mut EffectWriter<Tick>) -> u64 {
         match action {
             Tick::Tick => state + 1,
         }
@@ -152,9 +152,11 @@ fn main() {
     println!(
         "reduce_dyn_only={:.1}",
         median3(
-            || black_box(reducer.reduce(black_box(&7u64), Tick::Tick, unsafe {
-                &mut *buf_cell.get()
-            })),
+            || {
+                black_box(reducer.reduce(black_box(&7u64), Tick::Tick, unsafe {
+                    &mut EffectWriter::from(&mut *buf_cell.get())
+                }))
+            },
             N
         )
     );

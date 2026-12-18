@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use skeleton::{
-    ActionSender, Driver, Effect, EffectBuf, EffectId, EffectRuntime, Fragment, Reducer, Store as _,
+    ActionSender, Driver, Effect, EffectId, EffectRuntime, EffectWriter, Fragment, Reducer,
+    Store as _,
 };
 use skeleton_infra::compose::combine;
 use skeleton_infra::runtime::SyncStore as Store;
@@ -72,7 +73,7 @@ impl Reducer for TallyFeature {
         &self,
         s: &TallyState,
         a: TallyAct,
-        out: &mut EffectBuf<TallyAct, TallyFx>,
+        out: &mut EffectWriter<TallyAct, TallyFx>,
     ) -> TallyState {
         match a {
             TallyAct::Increment(n) => {
@@ -95,7 +96,7 @@ impl Reducer for TallyFeature {
 
 /// 子切片分片（combine 六参，零 dyn 零装箱）——产物只实现 `Fragment`（reduce-only，
 /// 无 `initial`）：根状态归 [`BoardFeature`] 显式构造，分片作根 = E0277。
-fn make_fragment() -> impl Fragment<State = Board, Action = BoardAct, Op = BoardFx> {
+fn make_fragment() -> impl skeleton::BridgedInto<State = Board, Action = BoardAct, Op = BoardFx> {
     combine(
         |b: &Board| &b.tally,
         |b: &mut Board, t: TallyState| b.tally = t,
@@ -105,7 +106,7 @@ fn make_fragment() -> impl Fragment<State = Board, Action = BoardAct, Op = Board
             BoardAct::Ping => None,
         },
         TallyFeature,
-        |fx: Effect<TallyAct, TallyFx>, out: &mut EffectBuf<BoardAct, BoardFx>| match fx {
+        |fx: Effect<TallyAct, TallyFx>, out: &mut EffectWriter<BoardAct, BoardFx>| match fx {
             // combine 契约：Emit 由核心经 wrap 上浮，lift_fx 只收 Run/Cancel
             Effect::Emit(_) => unreachable!("Emit is up-floated by core via wrap"),
             Effect::Run { id, op } => out.push(Effect::Run {
@@ -135,9 +136,11 @@ impl Reducer for BoardFeature {
         }
     }
 
-    fn reduce(&self, s: &Board, a: BoardAct, out: &mut EffectBuf<BoardAct, BoardFx>) -> Board {
+    fn reduce(&self, s: &Board, a: BoardAct, out: &mut EffectWriter<BoardAct, BoardFx>) -> Board {
         match a {
-            BoardAct::Tally(_) => make_fragment().reduce(s, a, out),
+            BoardAct::Tally(_) => {
+                skeleton_infra::compose::TreeRoot::new(make_fragment()).reduce(s, a, out)
+            }
             BoardAct::Ping => s.clone(),
         }
     }

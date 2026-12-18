@@ -10,8 +10,8 @@
 //! - 不写 `namespaces:` 的 `combine!` 照常装配并运行 —— 宏臂掰成必填则红
 
 use skeleton::{
-    EffectBuf, EffectId, EffectNamespace, EffectNamespaceConflict, Fragment, Infallible, Reducer,
-    validate_effect_namespaces,
+    BridgedInto, EffectBuf, EffectId, EffectNamespace, EffectNamespaceConflict, EffectWriter,
+    Infallible, Reducer, validate_effect_namespaces,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -36,13 +36,13 @@ impl Reducer for Counter {
     fn initial(&self) -> u32 {
         0
     }
-    fn reduce(&self, s: &u32, a: u32, _out: &mut EffectBuf<u32, Infallible>) -> u32 {
+    fn reduce(&self, s: &u32, a: u32, _out: &mut EffectWriter<u32, Infallible>) -> u32 {
         s + a
     }
 }
 
 /// 声明式装配（#163 新增面）。
-fn declared() -> impl Fragment<State = Parent, Action = PAction, Op = Infallible> {
+fn declared() -> impl BridgedInto<State = Parent, Action = PAction, Op = Infallible> {
     skeleton_infra::combine!(
         Counter,
         Parent.timer,
@@ -57,7 +57,7 @@ fn declared() -> impl Fragment<State = Parent, Action = PAction, Op = Infallible
 }
 
 /// 未声明装配（#163 之前的写法，一字不动）。
-fn undeclared() -> impl Fragment<State = Parent, Action = PAction, Op = Infallible> {
+fn undeclared() -> impl BridgedInto<State = Parent, Action = PAction, Op = Infallible> {
     skeleton_infra::combine!(
         Counter,
         Parent.timer,
@@ -71,12 +71,12 @@ fn undeclared() -> impl Fragment<State = Parent, Action = PAction, Op = Infallib
 }
 
 fn drive(
-    frag: &impl Fragment<State = Parent, Action = PAction, Op = Infallible>,
+    frag: &impl BridgedInto<State = Parent, Action = PAction, Op = Infallible>,
     action: PAction,
     state: Parent,
 ) -> Parent {
     let mut buf = EffectBuf::new();
-    let next = frag.reduce(&state, action, &mut buf);
+    let next = frag.reduce_into(&state, action, &mut buf);
     assert!(buf.is_empty(), "零效果子件不得产出效果");
     next
 }

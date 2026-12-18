@@ -9,7 +9,7 @@
 //!
 //! 编排纪律：有界等待（OS 时钟截止）+ mpsc 握手，禁 sleep 竞速。
 
-use skeleton::{Effect, EffectBuf, Infallible, NoFx, Reducer, Store as _};
+use skeleton::{Effect, EffectWriter, Infallible, NoFx, Reducer, Store as _};
 use skeleton_infra::runtime::{AdmissionOutcome, DispatchOutcome, SyncStore};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -40,7 +40,7 @@ impl Reducer for Fixture {
         0
     }
 
-    fn reduce(&self, s: &u64, a: Act, out: &mut EffectBuf<Act, Infallible>) -> u64 {
+    fn reduce(&self, s: &u64, a: Act, out: &mut EffectWriter<Act, Infallible>) -> u64 {
         self.seen.lock().unwrap().push(a);
         if let Act::Fan(n) = a {
             for i in 0..n {

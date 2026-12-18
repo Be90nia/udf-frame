@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
 
-use skeleton::{Effect, EffectBuf, Infallible, Reducer, Store as _};
+use skeleton::{Effect, EffectWriter, Infallible, Reducer, Store as _};
 use skeleton_infra::logx::{
     Channel, ChannelRegistry, ChannelSink, FileSink, FileSinkWriter, RetentionPolicy,
     SoftFailureReporter, mask_secrets,
@@ -60,7 +60,7 @@ impl Reducer for Hit {
         0
     }
 
-    fn reduce(&self, s: &u64, _a: u64, _out: &mut EffectBuf<u64>) -> u64 {
+    fn reduce(&self, s: &u64, _a: u64, _out: &mut EffectWriter<u64>) -> u64 {
         s + 1
     }
 }
@@ -619,9 +619,137 @@ fn observability_log_g40_g41(c: &mut Criterion) {
     group.finish();
 }
 
+/// G33-D5/D9 补臂（issue#309）：订阅竞争 / 待投递溢出 / 重入 ring-only / 换代次
+/// 的订阅态成本，emit 内部成本与 callback user time 分账（blocked 臂量 pending
+/// 入队路径，fast 臂量 emit 全周期）。组内配对：pending_window_64 ↔ pending_
+/// overflow_1025（有界窗 vs 溢出路径）、reentrant_ring_only ↔ 现有
+/// audit_on_one_subscriber（+一次重入抑制）、replace_generation ↔ unsubscribed
+/// 装槽成本、parallel_emit ↔ audit_on_one_subscriber（并发串行化成本）。
+/// 至少 10 组配对：与 observability_audit 既有四臂合并计数。
+fn observability_audit_g33(c: &mut Criterion) {
+    let mut group = c.benchmark_group("observability_audit_g33");
+    group.sample_size(20);
+    group.warm_up_time(Duration::from_millis(300));
+    group.measurement_time(Duration::from_secs(1));
+    group.throughput(Throughput::Elements(1));
+
+    // ① 回调在途窗口：64 件并发 emit 全部进待投递 FIFO（无溢出路径；callback
+    //    user time 被阻塞在窗口线程外，此处量 sender 纯准入 + pending 入队）。
+    // ② 同窗 1025 件：第 1025 件起走溢出丢最旧（drop+计数路径）。
+    for (name, n) in [
+        ("g33_pending_window_64", 64usize),
+        ("g33_pending_overflow_1025", 1025),
+    ] {
+        let store = std::sync::Arc::new(SyncStore::new(Hit, NullFx));
+        warm(&store);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let _ticket = store.subscribe_events(1024, move |_| {
+            entered_tx.send(()).expect("entered channel");
+            release_rx.recv().expect("window released");
+        });
+        let window_store = std::sync::Arc::clone(&store);
+        let window = std::thread::spawn(move || window_store.dispatch(0u64));
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("callback entered (window open)");
+        let sender = store.sender();
+        let drops_before = store.audit_delivery_drops();
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                for _ in 0..n {
+                    assert!(sender.dispatch(black_box(0)), "windowed admission ok");
+                }
+            })
+        });
+        release_tx.send(()).expect("release window");
+        window.join().expect("window emitter joined");
+        let drained =
+            (store.take_events().len() as u64) + store.audit_delivery_drops() - drops_before;
+        drop(_ticket);
+        assert!(
+            drained >= n as u64,
+            "装置闸：{n} 件要么补投要么计丢弃（实测 {drained}）"
+        );
+        store.close();
+    }
+
+    // ③ 重入 ring-only：回调闭包经 Weak 升级后 sender 重入一件（只录环不递归）
+    //    ——与既有 audit_on_one_subscriber（同拍 2 事件 2 回调）对照，差值 =
+    //    重入抑制 + 额外录环成本。装置形态同 tests/audit_dispatch_delivery.rs。
+    let reent = std::sync::Arc::new(SyncStore::new(Hit, NullFx));
+    warm(&reent);
+    let weak = std::sync::Arc::downgrade(&reent);
+    let once = std::sync::atomic::AtomicBool::new(false);
+    let _ticket4 = reent.subscribe_events(1024, move |_e| {
+        if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if let Some(st) = weak.upgrade() {
+                let _ = st.sender().dispatch(1u64);
+            }
+        }
+    });
+    group.bench_function("g33_reentrant_ring_only", |b| {
+        b.iter(|| reent.dispatch(black_box(0)))
+    });
+    drop(_ticket4);
+    reent.close();
+
+    // ④ 换代次：每 iter 一次订阅替换（装槽 + 派发状态换代 + 旧整槽锁外析构）。
+    let replace = SyncStore::new(Hit, NullFx);
+    warm(&replace);
+    group.bench_function("g33_replace_generation", |b| {
+        b.iter(|| {
+            let _t = replace.subscribe_events(64, |_| {});
+        })
+    });
+    replace.close();
+
+    // ⑤ 并行 emit（4 线程订阅态并发）：barrier 逐轮同步（cache_contention
+    //    persistent 同形——裸线程，spawn 成本在计时区段外）。
+    let par = std::sync::Arc::new(SyncStore::new(Hit, NullFx));
+    warm(&par);
+    let seen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counter = std::sync::Arc::clone(&seen);
+    let _ticket5 = par.subscribe_events(4096, move |_| {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+    const PAR_N: usize = 4;
+    const PAR_ROUNDS: u64 = 64;
+    group.throughput(Throughput::Elements(PAR_ROUNDS));
+    group.bench_function("g33_parallel_emit_4t", |b| {
+        b.iter(|| {
+            let start = std::sync::Arc::new(std::sync::Barrier::new(PAR_N + 1));
+            let done = std::sync::Arc::new(std::sync::Barrier::new(PAR_N + 1));
+            let mut handles = Vec::with_capacity(PAR_N);
+            for _ in 0..PAR_N {
+                let st = std::sync::Arc::clone(&par);
+                let start = std::sync::Arc::clone(&start);
+                let done = std::sync::Arc::clone(&done);
+                handles.push(std::thread::spawn(move || {
+                    start.wait();
+                    for _ in 0..PAR_ROUNDS {
+                        st.dispatch(0u64);
+                    }
+                    done.wait();
+                }));
+            }
+            start.wait();
+            done.wait();
+            for h in handles {
+                h.join().expect("parallel emitter joined");
+            }
+        })
+    });
+    drop(_ticket5);
+    par.close();
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     observability_audit,
+    observability_audit_g33,
     observability_tracing,
     observability_log,
     observability_log_g40_g41,
