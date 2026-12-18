@@ -630,6 +630,11 @@ where
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
+        // Err 终态：适配器已不再产出任何元素，upper 必须精确归零——透传
+        // 底源剩余 upper 数学上合法但无意义，下游按其预分配却零产出（G24-D1）
+        if self.error.is_err() {
+            return (0, Some(0));
+        }
         // lower 恒 0：Err 面不可预知，承诺即撒谎
         (0, self.iter.size_hint().1)
     }

@@ -50,6 +50,15 @@ impl std::error::Error for BoundError {}
 /// 有界注册表：上限+策略必填（无默认无界构造——构造签名层类型强制，不经约定自觉）。
 /// 迭代恒升序确定序；缓存形态别名 BoundedCache=本类型（文档级别名，不另造类型）。
 ///
+/// 资源语义（G43-D5）：容量构造期定死不变；满额行为由策略显式裁决
+/// （[`Eviction::Reject`]=fail-closed `Err(BoundError)`，[`Eviction::EvictOldest`]
+/// =先 `pop_first` 再插）——禁静默超额。本件**无内部锁**：evicted/removed
+/// 值在调用方线程的公共调用点同步析构，「用户 Drop 在内部锁内重入」面结构性
+/// 不存在（宿主自包 `Mutex` 的重入纪律归宿主）；借用形 `get`/`get_mut`/
+/// `remove` 零分配（锚测 `borrow_lookup_allocates_nothing`/
+/// `borrow_remove_allocates_nothing`）；`remove` 腾位后同键可重插，`Reject`
+/// 语义不被 `remove` 改写。
+///
 /// Clone=深拷贝（值容器语义，非共享句柄）：map/上限/策略逐字段完整拷贝，克隆体与
 /// 原件的容量语义、确定序互不影响。运行期只读共享由调用方外包 `Arc<BoundedRegistry>`
 /// ——本件不内嵌 Arc（与 `get_mut`/`insert` 的 `&mut self` 结构性冲突）。
@@ -185,6 +194,10 @@ static TOTAL_DEALLOCS: AtomicUsize = AtomicUsize::new(0);
 /// `peak_bytes`，累计面 `total_allocs`/`total_deallocs`（Relaxed 序）。
 /// **仅测试/基准侧声明**：`#[global_allocator] static A: CountingAllocator = CountingAllocator;`
 /// 发布构建不声明=零开销（内存红线「泄漏=断言兜底+计数器可观测」的配置面）。
+///
+/// 计数器语义边界（G43-D4）：Relaxed 序仅作**计量**观测面，不提供跨计数器
+/// 同步、不构成事务快照（逐计数器独立涨落，并发读只见近似净额）；usize
+/// 回绕属运行寿命极限场景，不为此引入热路径锁。
 pub struct CountingAllocator;
 
 impl CountingAllocator {
@@ -286,6 +299,14 @@ unsafe impl GlobalAlloc for CountingAllocator {
 
 /// 泄漏断言 guard（三类判据之一：allocs/bytes 回基线）。
 ///
+/// **全进程快照边界（G43-D1）**：baseline/check 读的是全进程 LIVE 计数器
+/// ——无线程/任务归因，**不是**线程局部/作用域 leak profiler。armed 窗口必须
+/// 静止（quiescent）或由调用方外部串行化：窗内他线程的分配会**计入** delta
+/// （误报形态），他线程的释放可**抵消**真泄漏（漏报形态）——`Err`/`Ok` 都
+/// 只是全进程净额，非归因证据。Weak 悬置使 ArcInner 分配在 strong 归零后
+/// 仍计活（#259 documented trade-off）——判据是分配账不是可达引用账，禁改用
+/// strong_count 口径。
+///
 /// Drop 兜底**绝不 panic**：只做 best-effort stderr 写入，格式化/写入失败即放弃
 /// 诊断（正在 unwind 时尤其不能升级成二次 panic）；stderr 不可写则泄漏报告静默
 /// 丢弃。**规范用法=测试尾显式 [`LeakGuard::check`]**/`expect_empty`/fx 侧
@@ -330,6 +351,9 @@ impl LeakGuard {
     ///
     /// 未启用观测（[`Self::is_enabled`]=false）时恒 `Ok`——「没泄漏」与「根本没在
     /// 观测」在返回值上不可区分，严格断言须先查 [`Self::is_enabled`]。
+    ///
+    /// 返回值是全进程净额（窗口边界语义见 struct 文档「全进程快照边界」）：
+    /// 非归因证据；并发窗口内 `Ok` 可含被抵消的真泄漏。
     pub fn check(&self) -> Result<(), LeakReport> {
         if !self.enabled {
             return Ok(());

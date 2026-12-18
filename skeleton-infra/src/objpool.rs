@@ -70,6 +70,13 @@
 //! 判定（thread_local 记在途池地址，仅同地址判重入）——红线只封钩子嵌套，
 //! 不是「不许借对象」。
 //!
+//! **factory 体内不得 `acquire`/`acquire_owned` 同一池**（issue#324）：递归链
+//! 会先耗尽 `max` 的正常配额，再经降级路径无限递归（降级分支仍调同一
+//! factory）。借出路径在**进入 factory 之前**按活动池身份栈判重入，同池
+//! fail-fast（debug 与 release 同判；路径③检查 panic 前先回卷本路径刚认领的
+//! 宇宙预留，账面零残留）；跨池工厂组合合法。factory panic 的宇宙预留恰好
+//! 回滚一次、`constructed` 保持「调用次数」口径、降级路径不虚构 `alive`。
+//!
 //! # 释放三路径（内存换性能不会变成泄漏）
 //!
 //! idle_cap 满 ⇒ 归还即丢弃（`dropped_overflow` +1）；[`ObjectPool::prune_idle`]
@@ -207,10 +214,14 @@
 //! 槽存档；借出/prune/resize/池析构的回卷一律用存储值，**不再对已记账对象调
 //! 用户代码**（钩子在移出后 panic 曾让字节永久漏记 + 计数悬挂）。**weight 钩子
 //! 体内仍不得 acquire/insert 同一池**（重入 = 递归面——插入路径会再次触发计量）。
-//! 该红线**按池身份**判定（issue#117）：debug 构建在片锁取锁点比较本线程在途
-//! 钩子的池身份，只有**同池**重入 fail-fast；钩子内访问**另一个池**的
-//! `acquire` / `metrics` / `insert` 是合法组合（release 零开销，同池重入仍禁，
-//! 见 `WeightHook`）。
+//! 该红线**按池身份**判定（issue#117，升级于 issue#324）：weight 钩子执行窗以
+//! per-thread **活动池身份栈**维护（RAII，panic unwind 逐层弹出），调用用户
+//! 钩子**之前**先查本池是否已在栈中——同池递归（含锁前递归面：钩子内同池
+//! `insert` / 归还会在任何片锁之前再次触发计量）与间接 A→B→A（旧单值槽会被
+//! 内层身份覆盖）都在 **debug 与 release 同判 fail-fast**（检查只在入池慢路径，
+//! 快路径零开销）；钩子内访问**另一个池**的 `acquire` / `metrics` / `insert`
+//! 是合法组合。片锁取锁点的检查保留为第二道边界（仅 debug，拦钩子体内取本池
+//! 片锁的读路径如 `metrics`）。
 //!
 //! # 强制清零（缺口：reset 钩子可选，忘配 = 明文驻留）
 //!
@@ -384,11 +395,13 @@ type ResetHook<T> = Box<dyn Fn(&mut T) + Send + Sync>;
 /// 单件字节计量钩子：`Fn(&T) -> usize`——调用点仅**入池计量**（归还/插入路径、
 /// 片锁外；issue#35 起一次计量随 `IdleSlot` 存槽，释放路径不再调用）。
 ///
-/// **重入契约按池身份判定**（issue#117）：钩子体内不得 acquire/insert **同一池**
-/// （重入 = 递归面——插入路径会再次触发计量）；debug 构建在片锁取锁点比较在途
-/// 钩子的池身份，同池即 fail-fast panic（release 零开销仍禁）。**跨池组合合法**：
-/// 钩子内调用另一个池的 `acquire` / `metrics` / `insert` 不被拦（旧实现用线程级
-/// 布尔标志，把任何池的取锁都判成重入 = debug/release 语义分叉）。
+/// **重入契约按池身份判定**（issue#117，升级于 issue#324）：钩子体内不得
+/// acquire/insert **同一池**（重入 = 递归面——插入路径会再次触发计量）。执行窗
+/// 以 per-thread 活动池身份栈维护：调用用户钩子**之前**查本池是否已在栈中，
+/// 同池递归与间接 A→B→A 都 fail-fast panic（**debug 与 release 同判**——检查
+/// 只在入池慢路径；panic unwind 逐层弹出恢复，不留脏身份）。**跨池组合合法**：
+/// 钩子内调用另一个池的 `acquire` / `metrics` / `insert` 不被拦。片锁取锁点的
+/// 检查保留为第二道边界（仅 debug）。
 ///
 /// 返回值按**对象当前真实驻留字节**计（`Vec` 类 = `capacity()`，不是 `size_of`）。
 type WeightHook<T> = Box<dyn Fn(&T) -> usize + Send + Sync>;
@@ -526,6 +539,24 @@ impl std::fmt::Debug for ByteBudget {
     }
 }
 
+/// 按值插入的结果（issue#324）：区分「成功入槽」「容量拒收并交回」「钩子失败
+/// 销毁」三态——旧 `insert` 的 `Option` 把「入槽」与「销毁」折叠成同一个
+/// `None`，不可判定。模块级公开件，经 `skeleton_infra::objpool::InsertOutcome`
+/// 取用（crate 根导出清单不在此扩——lib.rs 归属另行接线）。
+#[derive(Debug)]
+pub enum InsertOutcome<T> {
+    /// 池已收下：对象入 idle 槽（宇宙 `alive` 认领、字节预算认领、`audit
+    /// Returned`），调用方不再持有它。
+    Stored,
+    /// 池拒收（容量因：片 idle 配额 / 宇宙配额 / 字节预算全无空位）：对象所有权
+    /// 交回调用方（`dropped_overflow` + `audit OverflowDropped` 已记账）。
+    /// `OnReturn` 相位下 reset 钩子已跑过（与归还路径同序）。
+    Rejected(T),
+    /// `OnReturn` 相位 reset 钩子 panic：对象**已销毁**（`reset_panicked` +1；
+    /// payload 就地消化不携带，故障可见性走计数）——绝不把已销毁对象假装退还。
+    ResetFailed,
+}
+
 /// 空闲槽：对象值 + 最近使用时间戳（归还时刷新；[`ObjectPool::prune_idle`]
 /// 按龄释放的判据）+ 入池计量值。
 ///
@@ -590,43 +621,125 @@ thread_local! {
     /// 判重入（保守语义；按池身份判定是未来升级路径）。
     static RESET_IN_FLIGHT: Cell<bool> = const { Cell::new(false) };
 }
-
-// weight 钩子在途的**池身份**（仅 debug 构建，release 零开销）：issue#35 起计量
-// 在片锁**外**执行，剩余红线只有**同池**重入（插入路径会再次触发计量 = 递归面）。
-// `lock` 取锁点按池身份判重入（issue#117）——跨池组合（钩子内访问另一个池的
-// `acquire` / `metrics`）是合法用法，不再被旧实现的线程级布尔标志一律拦下。
-#[cfg(debug_assertions)]
+// 回调重入防护的**活动池身份栈**（issue#324，升级 issue#117 的单值槽）：weight
+// 钩子与 factory 各一条 per-thread 栈。旧实现是「当前池身份」单值槽（仅
+// debug），两个可复现盲区：①同池 insert/归还的**锁前递归面**——weight 钩子内
+// 同池 insert 会在任何片锁之前再次触发计量，取锁点防呆来不及拦；②间接 A→B→A
+// **身份覆盖**——B 的钩子把单值槽覆盖成 B，仍在执行的外层 A 从检查视野消失。
+// 升级为 RAII 活动栈后：调用用户钩子 / 进入 factory **之前**先查本池是否已在
+// 栈中，在 = 递归面 fail-fast（debug 与 release 同判——计量与构造都只发生在
+// miss 慢路径）；跨池组合（A→B）仍合法；`lock` 取锁点的检查保留为第二道边界
+// （仅 debug，拦钩子体内取本池片锁的读路径如 `metrics`）。
+// **栈体是定容数组**（同 `AFFINITY` / `SCAN_HINT` 的 const `Cell` 数组先例）：
+// 零堆分配——`Vec` 首推会让 factory-miss 冷窗多一次分配（objpool_alloc 冷窗
+// 纪律钉死「TLS 首访零分配」）。容量 16 足够合法嵌套：同池递归在深度 2 即
+// fail-fast；跨池嵌套超过 16 层本身即病态，溢出 fail-fast。
 thread_local! {
-    static WEIGHT_HOOK_POOL: Cell<Option<usize>> = const { Cell::new(None) };
+    /// weight 钩子活动池身份栈：每层在途计量推入一个池身份，guard Drop 逐层
+    /// 弹出（panic unwind 路径同样逐层恢复，不留脏身份）。
+    static ACTIVE_WEIGHT_POOLS: Cell<([usize; 16], usize)> = const { Cell::new(([0; 16], 0)) };
+    /// factory 活动池身份栈：factory 体内同池 acquire 会再次走到 factory 调用
+    /// 点（先耗尽 max 正常配额、再经降级路径无限递归）——调用点在进入 factory
+    /// 之前按栈判重入。
+    static ACTIVE_FACTORY_POOLS: Cell<([usize; 16], usize)> = const { Cell::new(([0; 16], 0)) };
 }
 
-/// weight 钩子执行窗（RAII：钩子 panic 时 unwind 路径恢复上一层身份，不留脏状态）。
-#[cfg(debug_assertions)]
-struct WeightInFlightGuard(Option<usize>);
+/// weight 钩子执行窗（RAII：钩子 panic 时 unwind 路径逐层弹出，活动栈恢复到
+/// 钩子前状态，不留脏身份）。
+struct WeightInFlightGuard(usize);
 
-#[cfg(debug_assertions)]
 impl WeightInFlightGuard {
-    /// 标记「本线程正在 `pool` 的 weight 钩子体内」，返回上一层身份供 Drop 还原
-    /// （钩子嵌套时逐层还原，跨池嵌套退出内层后仍指向外层池）。
+    /// 本池是否已在活动栈（含外层嵌套窗）：在 = 同池递归面（含间接 A→B→A——
+    /// 外层身份仍留在栈上，不被内层覆盖）。
+    fn is_active(pool: usize) -> bool {
+        ACTIVE_WEIGHT_POOLS.with(|cell| {
+            let (slots, len) = cell.get();
+            slots[..len].contains(&pool)
+        })
+    }
+    /// 推入「本线程正在 `pool` 的 weight 钩子体内」。调用前必须已通过
+    /// `is_active` 检查（检查与推入分离：检查先于用户钩子，推入紧随其后）。
     fn enter(pool: usize) -> Self {
-        Self(WEIGHT_HOOK_POOL.with(|c| c.replace(Some(pool))))
+        ACTIVE_WEIGHT_POOLS.with(|cell| {
+            let (mut slots, len) = cell.get();
+            assert!(
+                len < slots.len(),
+                "objpool: weight hook nesting overflow (>16 distinct pools)"
+            );
+            slots[len] = pool;
+            cell.set((slots, len + 1));
+        });
+        Self(pool)
     }
 }
 
-#[cfg(debug_assertions)]
 impl Drop for WeightInFlightGuard {
     fn drop(&mut self) {
-        WEIGHT_HOOK_POOL.with(|c| c.set(self.0));
+        ACTIVE_WEIGHT_POOLS.with(|cell| {
+            let (mut slots, len) = cell.get();
+            assert!(len > 0, "objpool: weight hook guard stack underflow");
+            assert_eq!(
+                slots[len - 1],
+                self.0,
+                "objpool: weight hook guard stack corrupted (LIFO violation)"
+            );
+            slots[len - 1] = 0;
+            cell.set((slots, len - 1));
+        });
+    }
+}
+
+/// factory 执行窗（RAII，同 weight 栈机制）：factory panic 时 unwind 路径逐层
+/// 弹出。并发 factory（不同线程）各持独立线程栈，互不误判。
+struct FactoryInFlightGuard(usize);
+
+impl FactoryInFlightGuard {
+    /// 本池是否已有 factory 在途（含外层嵌套窗：A→B→A 间接递归同样在册）。
+    fn is_active(pool: usize) -> bool {
+        ACTIVE_FACTORY_POOLS.with(|cell| {
+            let (slots, len) = cell.get();
+            slots[..len].contains(&pool)
+        })
+    }
+    /// 推入「本线程正在 `pool` 的 factory 体内」。
+    fn enter(pool: usize) -> Self {
+        ACTIVE_FACTORY_POOLS.with(|cell| {
+            let (mut slots, len) = cell.get();
+            assert!(
+                len < slots.len(),
+                "objpool: factory nesting overflow (>16 distinct pools)"
+            );
+            slots[len] = pool;
+            cell.set((slots, len + 1));
+        });
+        Self(pool)
+    }
+}
+
+impl Drop for FactoryInFlightGuard {
+    fn drop(&mut self) {
+        ACTIVE_FACTORY_POOLS.with(|cell| {
+            let (mut slots, len) = cell.get();
+            assert!(len > 0, "objpool: factory guard stack underflow");
+            assert_eq!(
+                slots[len - 1],
+                self.0,
+                "objpool: factory guard stack corrupted (LIFO violation)"
+            );
+            slots[len - 1] = 0;
+            cell.set((slots, len - 1));
+        });
     }
 }
 
 /// std Mutex 取锁（**片锁口径**：全部分片锁必经此口）：中毒 = 持锁方已
-/// panic——fail-fast 传播（同 `pool::lock` 纪律）。debug 构建额外检出**同池**
-/// weight 钩子重入（`pool` = 该片所属池身份；跨池取锁合法，issue#117）。
+/// panic——fail-fast 传播（同 `pool::lock` 纪律）。debug 构建额外检出 weight
+/// 钩子在途时取**本池**片锁的重入（第二道边界——主检查在 `weight_of` 调用
+/// 用户钩子前，debug 与 release 同判；跨池取锁合法，issue#117）。
 fn lock<T>(pool: usize, mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     #[cfg(debug_assertions)]
     debug_assert!(
-        WEIGHT_HOOK_POOL.with(Cell::get) != Some(pool),
+        !WeightInFlightGuard::is_active(pool),
         "ObjectPool: weight hook must not re-enter the same pool (recursion face: insert re-triggers the hook)"
     );
     mutex
@@ -977,6 +1090,17 @@ impl<T> ObjectPool<T> {
         let home = self.home_shard();
         // ③ 确有片仍有宇宙空位：工厂锁外新建（新对象不调 reset）。
         if let Some(home) = self.claim_growth(home) {
+            // 同池 factory 递归检查在**进入 factory 之前**（issue#324）：重入链
+            // 会先耗尽 max 正常配额、再经降级路径无限递归。检查 panic 前**先回卷
+            // 本路径刚认领的预留**（否则无人回卷 = 宇宙账面泄漏）；①② 快路径零
+            // 新增成本（检查只在 miss 慢路径）。
+            if FactoryInFlightGuard::is_active(self.identity()) {
+                self.unclaim_growth(home);
+                panic!(
+                    "ObjectPool: factory must not re-enter the same pool via acquire (recursion face: recursive acquire re-enters the factory)"
+                );
+            }
+            let _factory_window = FactoryInFlightGuard::enter(self.identity());
             // 计数在工厂调用前落账：工厂 panic 时 constructed 已 +1（调用留痕）。
             self.constructed.fetch_add(1, Ordering::Relaxed);
             let obj = match catch_unwind(AssertUnwindSafe(|| (self.factory)())) {
@@ -992,6 +1116,14 @@ impl<T> ObjectPool<T> {
         }
         // ④ 全片宇宙已满：降级直构——不入池宇宙（alive 不记账）、归还即释放。
         // 计数口径与路径③同源：调用发生即留痕（工厂 panic 时已计数、不产生对象）。
+        // 同池 factory 递归检查（issue#324，同路径③；降级路径无预留可回卷，
+        // 直接 fail-fast）。跨池工厂组合（A→B）合法。
+        if FactoryInFlightGuard::is_active(self.identity()) {
+            panic!(
+                "ObjectPool: factory must not re-enter the same pool via acquire (recursion face: recursive acquire re-enters the factory)"
+            );
+        }
+        let _factory_window = FactoryInFlightGuard::enter(self.identity());
         self.constructed.fetch_add(1, Ordering::Relaxed);
         self.degraded.fetch_add(1, Ordering::Relaxed);
         let obj = match catch_unwind(AssertUnwindSafe(|| (self.factory)())) {
@@ -1024,29 +1156,55 @@ impl<T> ObjectPool<T> {
     /// 混账）。故 `max` 是「idle + 正常借出」的硬上界：宇宙已满时即使 idle 有空
     /// 位也拒收（溢出到宇宙外就是击穿上界）。
     ///
-    /// 返回值：`None` = 池已接管（已入 idle；或钩子失败被销毁——两种情形调用方都
-    /// 不该再持有它）；`Some(obj)` = 池没收下（容量因），对象交回（`OnReturn` 相位
-    /// 下已跑过 reset，与归还路径同序）。
+    /// 返回值（兼容映射）：`None` = 池已接管（已入 idle；或钩子失败被销毁——
+    /// 两种情形调用方都不该再持有它，`None` 保留历史双义）；`Some(obj)` = 池
+    /// 没收下（容量因），对象交回（`OnReturn` 相位下已跑过 reset）。需要可判定
+    /// 区分「成功入槽 / 拒收交回 / 钩子失败销毁」用 `insert_report`
+    /// （`InsertOutcome` 三态，issue#324）。
     #[must_use = "Some(obj) 表示池未收下，对象所有权回到调用方"]
-    pub fn insert(&self, mut obj: T) -> Option<T> {
+    pub fn insert(&self, obj: T) -> Option<T> {
+        match self.insert_report(obj) {
+            InsertOutcome::Stored => None,
+            InsertOutcome::Rejected(obj) => Some(obj),
+            InsertOutcome::ResetFailed => None,
+        }
+    }
+
+    /// 按值插入的**显式结果版**（issue#324）：旧 `insert` 的 `None` 是双义——
+    /// 「成功入槽」与「OnReturn reset 钩子 panic 后对象被销毁」折叠成同一个
+    /// `None`，调用方只能另读可能并发变化的 `reset_panicked` 才能区分。本口
+    /// 三态可判定，钩子锁外、双配额片锁内 check-and-act、所有权逐态清楚：
+    ///
+    /// - `Stored`：池已收下入 idle 槽（发 `audit Returned`），调用方不再持有；
+    /// - `Rejected(obj)`：池拒收（容量因：片 idle 配额 / 宇宙配额 / 字节预算
+    ///   全无空位），对象所有权交回（`dropped_overflow` + `audit OverflowDropped`
+    ///   已记账）；`OnReturn` 相位下 reset 钩子已跑过（与归还路径同序）；
+    /// - `ResetFailed`：reset 钩子 panic，对象**已销毁**（`reset_panicked` +1；
+    ///   payload 就地消化不携带——与归还路径 Drop 期纪律同款，故障可见性走
+    ///   计数）。绝不把已销毁对象假装退还。
+    ///
+    /// 旧 `insert` 保留为兼容映射：`Stored` / `ResetFailed` ⇒ `None`，
+    /// `Rejected(obj)` ⇒ `Some(obj)`。
+    #[must_use = "Rejected(obj) 表示池未收下，对象所有权回到调用方"]
+    pub fn insert_report(&self, mut obj: T) -> InsertOutcome<T> {
         if self.phase == ResetPhase::OnReturn {
             if let Some(reset) = self.reset.as_ref() {
                 if run_reset_hook(reset.as_ref(), &mut obj).is_err() {
                     self.reset_panicked.fetch_add(1, Ordering::Relaxed);
                     drop(obj);
-                    return None;
+                    return InsertOutcome::ResetFailed;
                 }
             }
         }
         match self.push_inserted(obj) {
             Ok(()) => {
                 self.sink.emit(PoolAuditKind::Returned);
-                None
+                InsertOutcome::Stored
             }
             Err(obj) => {
                 self.dropped_overflow.fetch_add(1, Ordering::Relaxed);
                 self.sink.emit(PoolAuditKind::OverflowDropped);
-                Some(obj)
+                InsertOutcome::Rejected(obj)
             }
         }
     }
@@ -1192,6 +1350,17 @@ impl<T> ObjectPool<T> {
     /// 本件共用 `PoolAuditSink`，公开面同款呈现。**与 ring 溢出分账**。
     pub fn audit_delivery_drops(&self) -> u64 {
         self.sink.audit_delivery_drops()
+    }
+    /// [`PoolBase::audit_seq_exhausted`](crate::pool::PoolBase) 同名同义
+    ///（G15：审计 seq `u64::MAX` 耗尽 fail-closed 的诊断读数）。
+    pub fn audit_seq_exhausted(&self) -> u64 {
+        self.sink.audit_seq_exhausted()
+    }
+
+    /// [`PoolBase::audit_gen_exhausted`](crate::pool::PoolBase) 同名同义
+    ///（G15：订阅代次耗尽后新订阅惰性票据的诊断读数）。
+    pub fn audit_gen_exhausted(&self) -> u64 {
+        self.sink.audit_gen_exhausted()
     }
 
     /// 取走环内审计事件（随取随清；实时回调是持续观测面，本方法是批量对账面）。
@@ -1562,13 +1731,23 @@ impl<T> ObjectPool<T> {
     /// [`Self::push_inserted`]（插入计量）——值随 [`IdleSlot`] 存槽，释放路径
     /// （`pop_idle` / prune / resize / 池析构）一律用存储值，不再对已记账对象
     /// 调用户代码（issue#35）。钩子体内仍禁 acquire/insert **同一池**（重入递归
-    /// 面）；跨池组合合法（issue#117，见 `WeightHook`）。
+    /// 面）：调用用户钩子**之前**按活动池身份栈判重入（issue#324——锁前递归面
+    /// 与间接 A→B→A 由此拦截，debug 与 release 同判）；跨池组合合法
+    /// （issue#117，见 `WeightHook`）。
     fn weight_of(&self, obj: &T) -> usize {
         let Some(w) = self.weight.as_ref() else {
             return 0;
         };
-        #[cfg(debug_assertions)]
-        let _in_flight = WeightInFlightGuard::enter(self.identity());
+        let identity = self.identity();
+        // 重入检查必须在调用用户钩子**之前**（issue#324 锁前递归面：钩子内同池
+        // insert / 归还会在任何片锁之前再次到达本函数——取锁点防呆来不及拦）。
+        // 活动身份栈令间接 A→B→A 同样在册（旧单值槽会被内层 B 覆盖外层 A）；
+        // debug 与 release 同判（计量只在入池慢路径，快路径零开销）。
+        assert!(
+            !WeightInFlightGuard::is_active(identity),
+            "ObjectPool: weight hook must not re-enter the same pool (recursion face: insert re-triggers the hook)"
+        );
+        let _in_flight = WeightInFlightGuard::enter(identity);
         w(obj)
     }
 

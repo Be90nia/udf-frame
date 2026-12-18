@@ -18,6 +18,27 @@
 //!   锁外调用——接口形态（方法面不变）不堵无锁演进。锁获取收口 `lock`
 //!   helper（fail-fast，同 `runtime::lock` 纪律）。
 //!
+//! # ThreadPool worker 账本状态表（G47 #323 固化）
+//!
+//! 调度内核（单权威锁内）的账本不变量；状态转移点以锁内 `debug_assert`
+//! 守护、交错测试以确定性 barrier/channel 复验（禁 sleep 猜测）：
+//!
+//! - `reservations <= workers`：预留与提交/回滚同锁成对增减（`reserve_worker`
+//!   / `ReservationGuard` / `rollback_reservations`），禁幻影席位。
+//! - `workers <= max` 的过渡规则：扩容按 `core <= max` 预留（不越上限）；缩容
+//!   目标刚提交、退役未完成时 `workers` 可短暂高于新 `max`，收敛后
+//!   `live == core`（真实存活 = `workers - reservations`）。
+//! - `shrinking <= live`：退出令牌按最新 core 与真实存活对账
+//!   （`reconcile_shrink`）；worker 消费令牌的前提是真实存活仍高于当前 core
+//!   （退出守卫）；shutdown 是唯一允许无视保活下限清零的终态。
+//! - 对外读数口径：`metrics().workers` 只含真实存活（剔除 `reservations`）；
+//!   内部 `max` 上限裁决与 `join` 等待面按总席位 `workers` 计（join 不漏等
+//!   在途创建）。
+//! - 每条预留路径恰一次结账：成功 handoff（预留转 live）、gate Err
+//!   （rollback）、gate panic（`ReservationGuard::drop`）、OS spawn Err
+//!   （rollback）、批次被 shutdown 截断（`rollback_reservations`）、startup
+//!   交接失败（减员 + `spawn_failures`）——各路径一次提交或回滚，禁双重结账。
+//!
 //! feature `pool`（纯 std + 契约词汇，零三方增量）；由 lib.rs 以
 //! `#[cfg(feature = "pool")] pub mod pool;` 接线。
 
@@ -41,6 +62,14 @@ pub const AUDIT_RING_DEFAULT_CAP: usize = 1024;
 /// 溢出丢**最旧**并计入**投递丢弃计数**（与 ring 溢出分账：ring 溢出丢历史侧，
 /// 投递丢弃丢实时流）。
 pub(crate) const AUDIT_PENDING_CAP: usize = 1024;
+
+/// 耗尽诊断留痕（饱和计数——诊断计数器自身禁二次回绕，同骨架
+/// `record_pool_audit_ticket_drop_panic` 纪律）。seq/代次两处耗尽分支共用。
+fn note_exhausted(counter: &AtomicU64) {
+    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+        Some(count.saturating_add(1))
+    });
+}
 
 /// 入口校验（事前校验纪律，纯函数零锁零分配）：max==0 / idle_cap==0 /
 /// idle_cap>max 三类恒不合法配置。构造期（[`PoolBase::new`]）同规则 panic
@@ -169,6 +198,14 @@ pub(crate) struct PoolAuditSink {
     /// FIFO 溢出丢最旧）。**与 ring 溢出分账**——ring 溢出丢历史侧（容量因），
     /// 投递丢弃丢实时流（背压因）；两套证据互不替代。
     audit_delivery_drops: AtomicU64,
+    /// **seq 耗尽计数**（G15）：审计 seq 到 `u64::MAX` 耗尽后本实例审计流
+    /// fail-closed 终止（后续 emit 不录环不投递——回绕序即伪造对账键）的
+    /// 留痕；饱和计数不回绕。
+    audit_seq_exhausted: AtomicU64,
+    /// **订阅代次耗尽计数**（G15）：订阅代次到 `u64::MAX` 耗尽后本实例订阅
+    /// 面 fail-closed 终止（新订阅返回惰性票据，现役订阅不动——无 wrap ABA
+    /// 面）的留痕；饱和计数不回绕。
+    audit_gen_exhausted: AtomicU64,
 }
 
 impl PoolAuditSink {
@@ -181,6 +218,8 @@ impl PoolAuditSink {
             gen: AtomicU64::new(0),
             audit_callback_panics: AtomicU64::new(0),
             audit_delivery_drops: AtomicU64::new(0),
+            audit_seq_exhausted: AtomicU64::new(0),
+            audit_gen_exhausted: AtomicU64::new(0),
         }
     }
 
@@ -192,12 +231,20 @@ impl PoolAuditSink {
     /// 闸未开」的窗口——此间的 emit 读到旧闸值直接返回，事件既不进环也不进回调。
     /// 旧槽（含用户闭包）移入局部 `retired` 后**锁外**析构（#88）：本线性化不把
     /// 闭包析构挪回锁内。
+    ///
+    /// **订阅代次耗尽**（G15）：代次经 [`next_counter`] checked 领号——
+    /// `u64::MAX` 耗尽后本实例订阅面 fail-closed 终止：新订阅返回惰性票据
+    ///（close/Drop 均无副作用），现役订阅不动（无 wrap ABA 面），诊断留痕见
+    /// [`Self::audit_gen_exhausted`]。禁回绕到 0/1 伪造新代次。
     pub(crate) fn subscribe_audit(
         &self,
         cap: usize,
         f: impl FnMut(&PoolAuditEvent) + Send + 'static,
     ) -> PoolAuditTicket {
-        let gen = self.gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let Some(gen) = next_counter(&self.gen) else {
+            note_exhausted(&self.audit_gen_exhausted);
+            return PoolAuditTicket::new(|| {});
+        };
         let retired;
         {
             let mut guard = lock(&self.audit);
@@ -269,6 +316,19 @@ impl PoolAuditSink {
         self.audit_delivery_drops.load(Ordering::Relaxed)
     }
 
+    /// **审计 seq 耗尽计数**（G15）：0 = 未耗尽；>0 = 本实例已发满 `u64::MAX`
+    /// 个事件、审计流 fail-closed 终止（后续 emit 不录环不投递——回绕序即
+    /// 伪造对账键）。饱和计数不回绕。
+    pub(crate) fn audit_seq_exhausted(&self) -> u64 {
+        self.audit_seq_exhausted.load(Ordering::Relaxed)
+    }
+
+    /// **审计订阅代次耗尽计数**（G15）：>0 = 本实例订阅代次已耗尽，后续
+    /// 订阅返回惰性票据（现役订阅不受影响——无 wrap ABA 面）。
+    pub(crate) fn audit_gen_exhausted(&self) -> u64 {
+        self.audit_gen_exhausted.load(Ordering::Relaxed)
+    }
+
     /// 审计发射唯一收口：未订阅 = 一次 gate load 即返（热路径零分配零锁）；
     /// 订阅态 = seq 单调入账（容量环溢出丢最旧）+ **锁外**实时回调（回调可
     /// 重入本池一切入口，持锁即死锁）。热路径禁格式化。
@@ -294,10 +354,13 @@ impl PoolAuditSink {
                 return;
             };
             // seq 在入环临界区内分配（与骨架 audit 同款）：环序 = seq 序。
-            let event = PoolAuditEvent {
-                seq: self.seq.fetch_add(1, Ordering::Relaxed) + 1,
-                kind,
+            // G15：checked 领号——`u64::MAX` 耗尽后 fail-closed（不录环不
+            // 投递：回绕序即伪造对账键），诊断留痕（[`Self::audit_seq_exhausted`]）。
+            let Some(seq) = next_counter(&self.seq) else {
+                note_exhausted(&self.audit_seq_exhausted);
+                return;
             };
+            let event = PoolAuditEvent { seq, kind };
             if slot.ring.len() >= slot.cap {
                 slot.ring.pop_front();
             }
@@ -330,10 +393,12 @@ impl PoolAuditSink {
         let Some(slot) = guard.as_mut() else {
             return;
         };
-        let event = PoolAuditEvent {
-            seq: self.seq.fetch_add(1, Ordering::Relaxed) + 1,
-            kind,
+        // G15：checked 领号（同 [`Self::emit`]）——耗尽 fail-closed 只停录。
+        let Some(seq) = next_counter(&self.seq) else {
+            note_exhausted(&self.audit_seq_exhausted);
+            return;
         };
+        let event = PoolAuditEvent { seq, kind };
         if slot.ring.len() >= slot.cap {
             slot.ring.pop_front();
         }
@@ -639,6 +704,19 @@ impl PoolBase {
     pub fn take_audit_events(&self) -> Vec<PoolAuditEvent> {
         self.sink.take_events()
     }
+    /// **审计 seq 耗尽诊断读数**（G15）：本实例审计事件发满 `u64::MAX` 后
+    /// 审计流 fail-closed 终止（后续事件不录环不投递，禁回绕伪造 seq），
+    /// 读数 >0 即耗尽证据；正常生命周期恒 0。与 [`Self::audit_delivery_drops`]
+    /// 分账——投递丢弃是背压/作废因，耗尽是序号域终结因。
+    pub fn audit_seq_exhausted(&self) -> u64 {
+        self.sink.audit_seq_exhausted()
+    }
+
+    /// **审计订阅代次耗尽诊断读数**（G15）：>0 = 本实例订阅代次已耗尽，
+    /// 后续 [`Self::subscribe_audit`] 返回惰性票据（现役订阅不受影响）。
+    pub fn audit_gen_exhausted(&self) -> u64 {
+        self.sink.audit_gen_exhausted()
+    }
 
     /// 审计回调 panic 摘除计数（fail-visible 留痕：回调 panic 后该回调被摘除、
     /// 环照录、池行为不变——观测面禁改变被观测者，摘除必留痕禁静默）。
@@ -846,6 +924,25 @@ impl ThreadPoolTuning {
 /// `on_reject` 在**锁外**调用（CallerRuns 可能内联执行任意用户代码）；返回
 /// `Err(task)` = 任务原样退还调用方（[`ThreadPool::execute`] 透传）。
 /// 无论返回什么，`rejected` 计数在策略触发时已 +1（策略触发即事件）。
+///
+/// # 结果语义（G47 #323 唯一口径）
+///
+/// - `rejected` = **策略触发次数**：与返回值无关（CallerRuns / Discard /
+///   DiscardOldest 均可返回 `Ok`，不等于 `execute` 返回 `Err`），也不是退还
+///   或丢弃的任务数。
+/// - 触发缘由两档同走本回调：队列满且 worker 到 `max`、**shutdown 后提交**
+///   ——shutdown 是终态但不改写策略分派（逐策略停机矩阵见四件套文档）。
+/// - `Ok(())` = 策略已消化（内联执行/丢弃/换血入队），**不等于任务被执行**
+///   （Discard 消费但不执行）。
+/// - CallerRuns 的内联执行**不计入** worker 侧 `completed`/`task_panics`
+///   （两字段只统计 worker 执行）；内联任务 panic 在提交线程自然传播。
+///
+/// # Panics
+///
+/// 自定义策略 panic：在**提交线程**原样传播（不经池摘除）；`rejected` 已在
+/// 触发时计数，任务在 unwind 中析构（所有权随调用栈消失，不退还调用方），
+/// **不计入** worker 侧 `task_panics`，队列与其他账本不动。回调始终在调度
+/// 锁外执行。
 pub trait RejectPolicy: Send + Sync + 'static {
     /// 处置被拒任务。`Ok(())` = 策略已消化（内联执行/丢弃/换血入队）；
     /// `Err(task)` = 退还调用方。
@@ -926,12 +1023,20 @@ impl PoolHandle {
     }
 }
 
-/// 默认拒绝四件套（Java TPE 同名语义）：
-/// Abort 退还调用方；CallerRuns 提交线程内联执行（任务 panic 按普通调用
-/// 传播——调用方自己的线程，自然语义）；Discard 静默丢弃（计数留痕）；
-/// DiscardOldest 弃队头换本任务入队（**仅队列满且未 shutdown**；判满与换血
-/// 同临界区原子完成，见 [`PoolHandle::replace_oldest`]）。停机后提交一律退还
-/// 调用方（issue#118）——已接收任务的 graceful drain 不被拒绝路径破坏。
+/// 默认拒绝四件套（Java TPE 同名语义）。结果矩阵（G47 #323 唯一表；两档触发
+/// 缘由——队列满、shutdown 后提交——行为一致）：
+///
+/// | 策略 | `execute` 返回 | 任务去向 | 队列 |
+/// |---|---|---|---|
+/// | Abort | `Err(task)` 原样退还 | 调用方自行处置 | 不动 |
+/// | CallerRuns | `Ok(())` | **提交线程**内联执行（panic 在提交线程传播） | 不动 |
+/// | Discard | `Ok(())` | 静默丢弃（不执行） | 不动 |
+/// | DiscardOldest | 未停机 `Ok(())` / 已停机 `Err(task)` | 未停机换血入队（弃队头 +1 `discarded`）；停机退还 | 未停机换队头 |
+///
+/// 停机保护的是**已接收**任务的 graceful drain（issue#118）：
+/// `pop_oldest`/`offer`/`replace_oldest` 在 shutdown 后拒绝取走/新增队列条目
+/// ——既有队列工作不被拒绝路径吃掉；**新**提交仍按上表走策略分派
+/// （CallerRuns/Discard 不退还，Abort/DiscardOldest 退还）。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AbortPolicy;
 
@@ -1064,7 +1169,10 @@ fn reconcile_shrink(g: &mut Inner) {
 pub struct ThreadPoolMetrics {
     /// 保活下限（resize 目标）。
     pub core: usize,
-    /// 存活 worker 数（恒等于真实存在的 worker——创建失败不留幻影计数）。
+    /// 真实存活 worker 数（内部总席位减在途创建预留；创建失败不留幻影计数）。
+    /// 内部 `max` 上限按**总席位**（含预留）裁决，与本读数口径不同——spawn 窗口
+    /// 内 core 与 workers 的差值可能是在途预留、创建失败或 shutdown 截断，单次
+    /// 快照不能区分根因（G47 #323）。
     pub workers: usize,
     /// 执行中 worker 数。
     pub busy: usize,
@@ -1091,7 +1199,10 @@ pub struct ThreadPoolMetrics {
     pub spawn_failures: u64,
     /// 共享核心形（可见性与 [`MemoryPoolMetrics`](crate::memgov::MemoryPoolMetrics)
     /// 的 `pub core` 同一形态；名不从 `core`——本池 `core` 已承载保活数语义，
-    /// 三池命名不对称的唯一处）。
+    /// 三池命名不对称的唯一处）。`shape.dropped_overflow` 是 `rejected` 的
+    /// **兼容映射**（共享形名下的策略触发数），不是被丢弃的队列任务——策略主动
+    /// 消灭的已接收任务记 [`Self::discarded`]（G47 #323：映射语义如实揭示，
+    /// 防字段名误导采用方）。
     pub shape: PoolMetrics,
 }
 
@@ -1386,10 +1497,11 @@ impl<G: SpawnGate> ThreadPool<G> {
     /// 纯函数 + `ResizeRejected` 事件）；queue_cap 零值在进基座前拒绝（直通管道
     /// 语义复用 `IdleCapZero`——此路径不进审计流，非法参数病理面如实降档）。
     ///
-    /// 生效语义：扩容补建至新 core（返回即到数）；缩容发退出令牌（差额 worker
-    /// 处理完当前任务即退；差额按真实存活计——在途创建席位不计，issue#34
-    /// stale 令牌防护）；回扩重算待退令牌（撤销未消费的缩容）；queue_cap
-    /// 只拦未来入队（既有积压照常排空）。
+    /// 生效语义（唯一结果表，G47 #323）：`Ok` = **目标边界已提交**——不承诺
+    /// 返回时 worker 已到数（扩容补建异步收敛；创建失败走 typed Err，见下）；
+    /// 缩容发退出令牌（差额 worker 处理完当前任务即退；差额按真实存活计——
+    /// 在途创建席位不计，issue#34 stale 令牌防护）；回扩重算待退令牌（撤销
+    /// 未消费的缩容）；queue_cap 只拦未来入队（既有积压照常排空）。
     ///
     /// **提交与事件时序（issue#69/#99）**：代次在**入口**领取（任何执行用户回调
     /// 的步骤之前）⇒「最后发起的目标生效」按调用发起顺序定代次；base 边界与
@@ -1407,7 +1519,13 @@ impl<G: SpawnGate> ThreadPool<G> {
     /// **与 shutdown 并发**：已经进入 OS 创建阶段的单个 reservation 可以完成
     /// reservation→live 交接，随后 worker 观察 shutdown 并退役；尚未尝试的批次
     /// reservation 会回滚，后续增长轮次停止。shutdown 后调用 resize 只提交配置
-    /// 边界，不会重新启动 worker。
+    /// 边界，不会重新启动 worker——此时仍返回 `Ok`（= 目标边界已提交；shutdown
+    /// 是终态，零 worker 复活，实际存活数由 `metrics()` 如实呈现）。`Resized`
+    /// 审计事件同样只声称「目标边界已提交」。
+    ///
+    /// 锁外性证明纪律（#261）：回调锁外由重入语义测试证明（回调内再入公开入口
+    /// 不挂死、读到已提交配置）；全池 `try_lock` 探针只能观察瞬时锁态、无法归因
+    /// 调用栈归属——禁以探针替代语义测试（已移除无用探针 seam）。
     pub fn resize(&self, t: ThreadPoolTuning) -> Result<(), PoolResizeError> {
         // ① 纯校验（零锁、零状态变更）：此刻没有任何内部锁在持，拒绝事件可就地
         //    发射（issue#99：拒绝事件也必须在锁外）。
@@ -1420,7 +1538,15 @@ impl<G: SpawnGate> ThreadPool<G> {
         }
         // ② 目标代次（issue#69/#99）：**入口领号**——任何用户回调（审计回调/
         //    创建闸）之前领取，保证「最后发起的目标生效」按调用发起顺序定代次。
-        let epoch = self.shared.next_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        // G15：目标代次 checked 领号——耗尽 panic fail-fast（回绕会破坏
+        // last-writer-wins 收敛判据；`u64::MAX` 次 resize 必是调度内核异常
+        // 状态，同 [`Self::new` 非法参数] panic 纪律）。
+        let epoch = next_counter(&self.shared.next_epoch).unwrap_or_else(|| {
+            panic!(
+                "ThreadPool::resize: resize target epoch exhausted at u64::MAX \
+                 (fail-fast: wrapping would corrupt last-writer-wins convergence)"
+            )
+        });
         #[cfg(feature = "testing")]
         {
             // 测试 seam（issue#99 确定性交错）：领号后、目标提交前的窗。
@@ -1603,17 +1729,6 @@ impl<G: SpawnGate> ThreadPool<G> {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(hook));
     }
 
-    /// 测试面（`feature = "testing"`）：调度锁与 base 账本锁当前是否空闲——供
-    /// 审计回调重入探针证明回调运行时内部锁均未被调用栈持有（issue#99）。
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn resize_locks_free(&self) -> (bool, bool) {
-        (
-            self.shared.inner.try_lock().is_ok(),
-            self.base.core_lock_free(),
-        )
-    }
-
     /// 关闭入口：停止接收新提交（后续提交走拒绝策略），已入队任务排空后
     /// worker 退役。幂等。
     pub fn shutdown(&self) {
@@ -1624,8 +1739,15 @@ impl<G: SpawnGate> ThreadPool<G> {
         self.shared.work.notify_all();
     }
 
-    /// 等待全部 worker 退役（shutdown 或缩容到 0 后才有确定终点；在活跃池上
-    /// 调用会阻塞到池关闭）。幂等。
+    /// 等待 worker 账本归零（**逻辑退役屏障**，G47 #323：队列排空、在途预留
+    /// 结清、全部 worker 完成退员记账——不是逐个 OS `JoinHandle::join`；本池
+    /// 不保存 OS JoinHandle，不提供「操作系统线程确已终止」的强承诺）。确定
+    /// 终点 = `shutdown` 后全体退役；正常 resize 不可能把 core 降到 0（构造
+    /// 校验 `core >= 1`），旧注释「缩容到 0」路径不存在。幂等。
+    ///
+    /// 归零次序保证：任务完成记账（`completed`/`task_panics`）与 worker 退员
+    /// 在同一调度锁内先入账再递减 `workers`，且 `workers` 含在途预留——join
+    /// 返回前不可能留下未结清的 reservation 或未执行的已接收任务。
     ///
     /// 存活计数只含**真实存在**的 worker（创建失败不留幻影）——本方法不会因
     /// 创建失败而永久等待。
@@ -2509,5 +2631,81 @@ mod reservation_handoff_regressions {
             2,
             "new worker enters only after commit"
         );
+    }
+}
+/// G15 计数器耗尽注入测试（gh-291，G15-D5）：seq/订阅代次/resize 目标代次
+/// 三处 checked 领号的边界行为。公共面无法注入 `u64::MAX`——sink 与调度
+/// 内核是 crate 私有，白盒直改原子（可控计数器验证边界）。
+#[cfg(test)]
+mod counter_exhaustion {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::AtomicUsize;
+
+    /// seq 耗尽：fail-closed——不录环不投递、seq 停在 MAX 不回绕、诊断 +1。
+    #[test]
+    fn seq_exhaustion_fails_closed_and_never_wraps() {
+        let sink = PoolAuditSink::new();
+        // 绑定持有（裸调用 = must_use Drop 立即关流，emit 会在 gate load 即返）。
+        let _ticket = sink.subscribe_audit(8, |_event| {
+            panic!("耗尽后不得有事件投递（回绕序即伪造对账键）");
+        });
+        sink.seq.store(u64::MAX, Ordering::Relaxed);
+        sink.emit(PoolAuditKind::Borrowed);
+        assert_eq!(sink.audit_seq_exhausted(), 1);
+        assert!(sink.take_events().is_empty(), "耗尽后事件不录环");
+        assert_eq!(
+            sink.seq.load(Ordering::Relaxed),
+            u64::MAX,
+            "seq 禁回绕（停 MAX = 稳定终态）"
+        );
+    }
+
+    /// 订阅代次耗尽：新订阅惰性（不接线、不碰现役槽），现役订阅照常投递，
+    /// 现役票据 Drop 的生命周期不受耗尽影响。
+    #[test]
+    fn gen_exhaustion_fails_closed_without_touching_live_subscription() {
+        let sink = PoolAuditSink::new();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&hits);
+        let ticket = sink.subscribe_audit(8, move |_event| {
+            hits_cb.fetch_add(1, Ordering::Relaxed);
+        });
+        sink.gen.store(u64::MAX, Ordering::Relaxed);
+        let lazy = sink.subscribe_audit(8, |_event| {
+            panic!("代次耗尽后的新订阅必须惰性（不得接线）");
+        });
+        drop(lazy); // 惰性票据 close no-op：不落闸不清槽
+        assert_eq!(sink.audit_gen_exhausted(), 1);
+        sink.emit(PoolAuditKind::Resized);
+        assert_eq!(hits.load(Ordering::Relaxed), 1, "现役订阅不受代次耗尽影响");
+        drop(ticket);
+        sink.emit(PoolAuditKind::Resized);
+        assert!(
+            sink.take_events().is_empty(),
+            "现役票据 Drop 后闸已落（耗尽未破坏既有生命周期）"
+        );
+    }
+
+    /// resize 目标代次耗尽：panic fail-fast（回绕会破坏 last-writer-wins
+    /// 收敛判据——issue#69 的 epoch 比较失真即 ABA）。
+    #[test]
+    fn resize_epoch_exhaustion_panics_fail_fast() {
+        let pool = ThreadPool::new(ThreadPoolTuning::new(1, 2, 8));
+        pool.shared.next_epoch.store(u64::MAX, Ordering::Relaxed);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let _ = pool.resize(ThreadPoolTuning::new(2, 2, 8));
+        }));
+        let payload = result.expect_err("epoch 耗尽必须 panic fail-fast");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            message.contains("epoch exhausted"),
+            "panic 消息点名耗尽事实，实际：{message}"
+        );
+        pool.shutdown();
+        pool.join();
     }
 }

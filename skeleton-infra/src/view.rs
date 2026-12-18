@@ -549,8 +549,8 @@ impl<T> CellState<T> {
         lock(cell).generation == generation
     }
 
-    /// 锁内发布：代际未变 ⇒ 换入 `next`、代际 +1，返回被换出的旧值；代际已变 ⇒
-    /// 缓存不动，`next` 原样退回。返回的句柄由调用方在锁外析构。
+    /// 锁内发布：代际未变 ⇒ 换入 `next`、代际 +1，返回被换出的旧值；代际已变或
+    /// 代际耗尽 ⇒ 缓存不动，`next` 原样退回。返回的句柄由调用方在锁外析构。
     fn publish(
         cell: &Mutex<Self>,
         generation: u64,
@@ -561,8 +561,12 @@ impl<T> CellState<T> {
             if state.generation != generation {
                 return Err(next);
             }
-            // 回绕需 2^64 次发布（不可达）；wrapping 只为不留溢出 panic 路径。
-            state.generation = state.generation.wrapping_add(1);
+            // 代际推进 checked（G38-D3，禁 wrapping）：u64::MAX 耗尽 ⇒ 拒绝本次
+            // 发布（与 stale 拒绝同形），缓存保持 last-known-good，旧代次永不复用。
+            let Some(next_gen) = state.generation.checked_add(1) else {
+                return Err(next);
+            };
+            state.generation = next_gen;
             state.current.replace(next)
         };
         Ok(displaced)
@@ -2736,7 +2740,7 @@ mod bridge_lock_boundary {
 
     use serde_json::{Value, json};
     use skeleton::view::{BindingDecl, IntentMap, PayloadTag, ViewMap};
-    use skeleton::{EffectBuf, Infallible, NoFx, Reducer};
+    use skeleton::{EffectWriter, Infallible, NoFx, Reducer};
 
     use super::*;
 
@@ -2754,7 +2758,7 @@ mod bridge_lock_boundary {
         fn initial(&self) -> App {
             App { n: 0 }
         }
-        fn reduce(&self, s: &App, a: u32, _: &mut EffectBuf<u32, Infallible>) -> App {
+        fn reduce(&self, s: &App, a: u32, _: &mut EffectWriter<u32, Infallible>) -> App {
             App { n: s.n + a }
         }
     }
@@ -3333,5 +3337,237 @@ mod cell_lock_boundary {
             assert!(cell.changed(&7));
             assert!(!cell.changed(&7));
         });
+    }
+}
+#[cfg(test)]
+mod g38_exhaustion_fail_closed {
+    //! G38-D3/D5 耗尽 fail-closed 注入测试（同模块 ⇒ 可直取私有态注入近界值）：
+    //! 机制胞代际禁回绕（CellState / Sentinel / Derived 三面）、region_id 耗尽禁
+    //! wrap、桥水位耗尽 poison 可见。公共面并发场景见
+    //! `tests/view_cells_two_phase.rs` 与 `tests/g38_view_bridge_refine.rs`。
+
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    fn cell_at(gen: u64, value: i32) -> Mutex<CellState<i32>> {
+        Mutex::new(CellState {
+            current: Some(Arc::new(value)),
+            generation: gen,
+        })
+    }
+
+    fn cell_pair_at(gen: u64, key: i32, out: i32) -> Mutex<CellState<(i32, i32)>> {
+        Mutex::new(CellState {
+            current: Some(Arc::new((key, out))),
+            generation: gen,
+        })
+    }
+
+    /// 耗尽（u64::MAX）：发布被拒，代际不回绕不复用，last-known-good 保持。
+    #[test]
+    fn cell_publish_refuses_at_max_and_never_reuses() {
+        let cell = cell_at(u64::MAX, 41);
+        let rejected = CellState::publish(&cell, u64::MAX, Arc::new(42)).expect_err("exhausted");
+        assert_eq!(*rejected, 42);
+        {
+            let state = lock(&cell);
+            assert_eq!(state.generation, u64::MAX, "禁回绕");
+            assert_eq!(**state.current.as_ref().expect("last-known-good"), 41);
+        }
+        assert!(
+            CellState::publish(&cell, u64::MAX, Arc::new(43)).is_err(),
+            "旧代次永不复用"
+        );
+        let state = lock(&cell);
+        assert_eq!(**state.current.as_ref().unwrap(), 41);
+    }
+
+    /// MAX-1 可发布一次进入 MAX；随后拒绝——代际停在 MAX，不回绕到 0。
+    /// （OLD wrapping 在此回绕复用代次空间，本测试是 wrapping→checked 的咬合点。）
+    #[test]
+    fn cell_publish_max_minus_one_then_exhausted_without_wrap() {
+        let cell = cell_at(u64::MAX - 1, 41);
+        let displaced = CellState::publish(&cell, u64::MAX - 1, Arc::new(42)).expect("publish");
+        assert_eq!(*displaced.expect("old value"), 41);
+        assert_eq!(lock(&cell).generation, u64::MAX);
+        assert!(CellState::publish(&cell, u64::MAX, Arc::new(43)).is_err());
+        assert_eq!(lock(&cell).generation, u64::MAX);
+    }
+
+    /// 近界/界上并发序（确定性交错）：过期计算（快照后他人已发布）不可能覆盖
+    /// 新值；耗尽后任何发布都不可能——current 恒为最后成功发布的 v2。
+    #[test]
+    fn stale_computation_never_overwrites_near_and_at_max() {
+        let cell = cell_at(u64::MAX - 1, 41);
+        // A：过期计算的快照（snapshot 返回 (值句柄, 代际)；token = MAX-1，看到 v1=41）。
+        let (stale_seen, stale_token) = CellState::snapshot(&cell);
+        assert_eq!(**stale_seen.as_ref().unwrap(), 41);
+        // B：新计算抢先发布（v2=42，代际 MAX-1 → MAX）。
+        CellState::publish(&cell, stale_token, Arc::new(42)).expect("fresh wins");
+        // A 尝试覆盖：代际已变 ⇒ 拒。
+        assert!(CellState::publish(&cell, stale_token, Arc::new(999)).is_err());
+        // C：耗尽窗口内的发布（token = MAX）也必须被拒。
+        assert!(CellState::publish(&cell, u64::MAX, Arc::new(1000)).is_err());
+        let state = lock(&cell);
+        assert_eq!(**state.current.as_ref().unwrap(), 42, "恒为 v2");
+        assert_eq!(state.generation, u64::MAX);
+    }
+
+    /// Sentinel 在耗尽处：同键恒「未变」；异键恒「多报 true」且缓存冻结
+    /// （漏报才是违约——多报只是多做一次投影）。
+    #[test]
+    fn sentinel_at_max_freezes_and_overreports_without_commit() {
+        let s = Sentinel {
+            cell: cell_at(u64::MAX, 41),
+            extract: Box::new(|s: &i32| *s),
+        };
+        assert!(!s.changed(&41), "同键 + 代际复核（冻结）⇒ 未变");
+        assert!(s.changed(&42), "异键：发布被拒 ⇒ 多报 true");
+        {
+            let state = lock(&s.cell);
+            assert_eq!(**state.current.as_ref().unwrap(), 41, "缓存冻结");
+            assert_eq!(state.generation, u64::MAX);
+        }
+        assert!(!s.changed(&41), "判定面不翻转");
+        assert!(s.changed(&42));
+    }
+
+    /// Derived 在耗尽处：返回本次计算值（正确性不折损），缓存冻结——同键两次
+    /// `get` 各重算一次，永不把冻结缓存当新值、也永不覆盖。
+    #[test]
+    fn derived_at_max_returns_fresh_value_with_cache_frozen() {
+        let computes = Arc::new(AtomicUsize::new(0));
+        let c2 = Arc::clone(&computes);
+        let d = Derived {
+            cell: cell_pair_at(u64::MAX, 41, 410),
+            input: Box::new(|s: &i32| *s),
+            compute: Box::new(move |k: &i32| {
+                c2.fetch_add(1, Ordering::Relaxed);
+                k * 10
+            }),
+        };
+        assert_eq!(d.get(&42), 420, "未命中 → compute → 发布被拒 → 返回现算值");
+        assert_eq!(d.get(&42), 420, "缓存冻结 ⇒ 再算一次");
+        assert_eq!(computes.load(Ordering::Relaxed), 2);
+        let state = lock(&d.cell);
+        assert_eq!(**state.current.as_ref().unwrap(), (41, 410));
+        assert_eq!(state.generation, u64::MAX);
+    }
+
+    struct NoopEnc;
+    impl RegionEncoder for NoopEnc {
+        type View = u32;
+        fn covers(&self) -> Coverage {
+            Coverage::All
+        }
+        fn encode(&self, _v: &u32, _w: &mut RegionWriter) {}
+    }
+
+    /// region_id 耗尽：全量重编计划 typed 拒绝（`GenerationExhausted`），禁 wrap
+    /// 复用旧代次；plan 层拒绝不动通道状态（已知良好元数据保持有效，#172）。
+    #[test]
+    fn region_id_exhaustion_is_fail_closed() {
+        let backing = Arc::new(VecBacking::new(4096)) as Arc<dyn RegionBacking>;
+        let mut ch = RegionChannel::new(Arc::new(NoopEnc), Arc::clone(&backing));
+        let bound = [Bound {
+            index: 0,
+            id: BindingId(0),
+            path: "/x",
+            kind: PayloadTag(1),
+            segments: vec!["x".to_string()],
+            json_cover: true,
+            region_cover: true,
+        }];
+        ch.begin_seal(&bound).expect("seal");
+        ch.region_id = u32::MAX;
+        let segs = [Seg {
+            entry: 0,
+            len: 8,
+            at: 0,
+        }];
+        let err = match ch.plan_reseed(&segs, skeleton::view::region_layout::INITIAL_SEQ) {
+            Err(e) => e,
+            Ok(_) => panic!("exhausted region_id must reject reseed plan"),
+        };
+        assert_eq!(err, RegionFailure::GenerationExhausted);
+        assert_eq!(ch.region_id, u32::MAX, "禁 wrap");
+        assert!(ch.ready(), "plan 层拒绝不动通道状态");
+    }
+
+    struct IdMap;
+    impl ViewMap<u32> for IdMap {
+        type View = u32;
+        fn bindings(&self) -> &[BindingDecl] {
+            const DECLS: &[BindingDecl] = &[BindingDecl {
+                path: "/x",
+                kind: PayloadTag(1),
+            }];
+            DECLS
+        }
+        fn project(&self, index: usize, s: &u32) -> u32 {
+            s.wrapping_add(index as u32)
+        }
+        fn input_changed(&self, _index: usize, _s: &u32) -> bool {
+            true
+        }
+    }
+
+    struct IdJson;
+    impl JsonEncoder for IdJson {
+        type View = u32;
+        fn covers(&self) -> Coverage {
+            Coverage::All
+        }
+        fn to_json(&self, v: &u32) -> Value {
+            serde_json::json!(v)
+        }
+    }
+
+    fn notifier_at(version: u64) -> Notifier<u32, IdMap, IdJson, NoopEnc> {
+        Notifier {
+            map: Arc::new(IdMap),
+            json: None,
+            region: Mutex::new(None),
+            core: Mutex::new(Core {
+                decls: Arc::from(vec![]),
+                registered: vec![],
+                bound: None,
+                sealing: false,
+                last: vec![],
+                dirty: vec![],
+                dirty_rev: vec![],
+                poisoned: false,
+                version,
+                delivered_epoch: 0,
+                commit_gen: 0,
+            }),
+            json_covers: None,
+            region_covers: None,
+            projection_runs: AtomicU64::new(0),
+            projection_panics: AtomicU64::new(0),
+            region_encodes: AtomicU64::new(0),
+            region_ver: AtomicU64::new(0),
+            region_id_cur: AtomicU32::new(0),
+            region_failure: Mutex::new(None),
+            region_failures: AtomicU64::new(0),
+            pre_seal_notifications: AtomicU64::new(0),
+            scratch: Mutex::new(None),
+            _s: std::marker::PhantomData,
+        }
+    }
+
+    /// 桥水位耗尽：typed 可见降级（poisoned），禁 wrapping 复用旧代次。
+    /// 两个近界都测：`u64::MAX`（奇）与 `u64::MAX - 1`（偶对齐界）。
+    #[test]
+    fn bridge_version_exhaustion_poisons_without_wrap() {
+        for version in [u64::MAX, u64::MAX - 1] {
+            let n = notifier_at(version);
+            assert!(n.advance_uncommitted(false).is_none(), "耗尽 ⇒ None");
+            let core = lock(&n.core);
+            assert!(core.poisoned, "fail-visible");
+            assert_eq!(core.version, version, "禁 wrap");
+        }
     }
 }

@@ -44,6 +44,31 @@
 //! [`SizeClassPool::metrics`] 给「按档明细（与档位表同序）+ 档外降级计数」，
 //! 不只有总数——档位错配的诊断前提是能看出**哪一档**在涨。O(档数 × 分片数)
 //! 取锁求和、非热路径；借还热路径不新增原子与分配（档外直构才多一次原子加）。
+//!
+//! **共享预算下的字节读数是全局镜像，禁止按档求和**（issue#326）：启用
+//! `with_byte_budget` 时全部档池共用同一份 `Arc<ByteBudget>`，因此
+//! `SizeClassMetrics.idle_bytes`（顶层）与每档 `SizeClassStat::pool` 的
+//! `idle_bytes` 是**同一个全局 held 的多次读出**——各档值相同（含 0 留存的
+//! 档），不是按档归因；把它们相加 = 重复计数。按档归因需要单独的归因计量
+//! 设计，不在本件。此外 metrics 是 O(档数 × 分片数) 的逐面快照：各档读数与
+//! 顶层计数不在同一个线性化时点，不能当准入权威。
+//!
+//! **`idle() + borrowed()` 不构成宇宙不变量**：`borrowed()` 含档内降级借出，
+//! 不含档外直构 handle；`class_degraded()` 是累计次数而非当前在借数——不存在
+//! 「从聚合读数反推正常宇宙活件数」的读法，不要用算术拼一个不存在的读数
+//! （`borrowed()` 也不是 `K × per_class_max` 的对手面）。
+//!
+//! **档数 K 与档位间隔是调用方受控的资源维度**：每档一套 `ObjectPool`
+//! （含分片锁与槽位元数据）、metrics 逐档分配读数，K 线性放大这些成本——
+//! 档位表必须来自受信任的静态配置，不照搬不受控外部输入。向上取整只保证
+//! 「不小于请求」；浪费上界完全取决于相邻档比值（任意间隔的档位表没有统一
+//! 浪费上界），需要硬上界的部署应自行约束档位表比例。
+//!
+//! **无自动 reset 归一（当前 API 刻意不暴露）**：档池一律走 `ObjectPool::new`
+//! ——没有注入 reset 钩子的构造入口，需要归还期自动归一容量/重量的部署应
+//! 自行组合 `ObjectPool::with_reset` 池（等重纪律归调用方）。借出期增容的件
+//! 按 origin 档归还后，下一位该档使用者会观察到超额容量——这是「按原档归还
+//! + 等重纪律归调用方」的已知行为，不是自动保持等重。
 
 use std::{
     ops::{Deref, DerefMut},
@@ -61,7 +86,9 @@ pub struct SizeClassStat {
     /// 档字节（档位表原值）。
     pub class_bytes: usize,
     /// 该档池读数。`pool.core.borrowed` 含池内降级借出（同单池口径）；
-    /// `pool.degraded` = 池内降级直构次数（与档外降级分账）。
+    /// `pool.degraded` = 池内降级直构次数（与档外降级分账）；
+    /// `pool.idle_bytes` 在共享预算构造下是**全局 held 的镜像**（各档同值、
+    /// 含 0 留存档——非按档归因，禁求和，见模块文档「读数口径」）。
     pub pool: ObjectPoolMetrics,
 }
 
@@ -72,7 +99,9 @@ pub struct SizeClassStat {
 pub struct SizeClassMetrics {
     /// 按档明细，与 [`SizeClassPool::class_bytes`] 同序同长。
     pub classes: Vec<SizeClassStat>,
-    /// 超最大档的档外直构次数（不入任何档池、归还即释放）。
+    /// 超最大档的档外直构**尝试**次数：调用 factory **之前**计数——factory
+    /// panic 的尝试同样计入（不是成功交付数；与单档池 `constructed` 的调用
+    /// 口径同源，issue#326 锁定）。不计入任何档池、归还即释放。
     pub over_max_degraded: u64,
     /// 全档 idle 常驻字节合计（**共享预算**构造下 = 全局 [`ByteBudget`] 的
     /// held，含各档认领合计；未配预算恒 0）。与单池读数同口径：共享账本
@@ -156,7 +185,8 @@ impl<T: 'static> SizeClassPool<T> {
     /// `per_class_max` / `idle_cap` 为**每档**池深（聚合宇宙 = 档数 ×
     /// `per_class_max`，issue#248 C 命名消歧——「全池对象总数上限」的误读由此
     /// 显式排除）。`factory` 收**字节数**（池化路 = 档字节；档外直构路 =
-    /// 请求字节）造对象。
+    /// 请求字节）造对象。泛型 `T` 无可供库检查的容量——「factory 产物满足
+    /// 请求字节」是消费方 factory 的责任，本件不做等重校验。
     /// 工厂要求 `'static`（同 [`ObjectPool::new`]）⇒ `T` 随之受 `'static` 约束。
     pub fn new(
         class_bytes: impl IntoIterator<Item = usize>,
@@ -240,7 +270,8 @@ impl<T: 'static> SizeClassPool<T> {
     /// **「永不失败」指不存在容量/超时拒绝路径**（不像阻塞池那样在期限窗内
     /// 无件可借）——分配本身仍可能 OOM abort，那不属于本 API 的失败语义。
     /// 档外直构路径的开销 = 一次 `Relaxed` 原子加 + 一次 `dyn Fn` 调用
-    /// （`factory` 经 `Arc<dyn Fn>` 擦除，非单态化）。
+    /// （`factory` 经 `Arc<dyn Fn>` 擦除，非单态化）。档外路径在调用 factory
+    /// **之前**计数：`over_max_degraded` = 尝试口径（factory panic 也计入）。
     pub fn acquire(&self, need: usize) -> SizeClassHandle<'_, T> {
         match self.class_index(need) {
             Some(index) => SizeClassHandle {
@@ -276,6 +307,11 @@ impl<T: 'static> SizeClassPool<T> {
     ///
     /// O(档数 × 分片数) 取锁求和，非热路径（每次调用分配一个 `Vec`：档数固定、
     /// 诊断面才读）。
+    ///
+    /// **各档 `pool.idle_bytes` 是全局 held 的镜像（非按档归因，禁求和）**：
+    /// `with_byte_budget` 下全部档池共用同一份 `Arc<ByteBudget>`，含 0 留存档
+    /// 在内的每档读数都等于全局 held——相加 = 重复计数（issue#326）。各档读数
+    /// 与顶层计数逐面取自不同时点，非原子复合快照，不作准入权威。
     pub fn metrics(&self) -> SizeClassMetrics {
         let (byte_budget, idle_bytes) = self
             .pools

@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use skeleton::notify::{Notify, NotifySink};
 use skeleton::{
-    ActionSender, Effect, EffectBuf, EffectId, EffectKind, EffectRuntime, Infallible, Reducer,
-    Restore, Store, Subscription,
+    ActionSender, Effect, EffectBuf, EffectId, EffectKind, EffectRuntime, EffectWriter, Infallible,
+    Reducer, Restore, Store, Subscription,
 };
 
 use crate::audit::{AuditEvent, AuditEventKind, AuditSink, AuditTicket};
@@ -147,9 +147,13 @@ struct DrainExclusive<T> {
 // （dispatch 排空环）的访问点与开销零变化。
 // `effect_buf` 一个字段内含暂存区与已提交待转发队列两段（见 [`EffectBufs`]）：
 // 一次 with_mut 取两段的 &mut——不新增独占字段。
-// 「调用点全集」即本约束的检查清单：排空环三处（`effect_buf`/`notify_cache`/
-// `notify_sink_buf`）+ 关闭路径静止窗一处（`effect_buf`，见上）；新增访问点必须
-// 同时扩清单。
+// 「调用点全集」即本约束的检查清单（G32 P0；机器核对 =
+// `tests/g32_unsafe_inventory.rs`）。按 **`with_mut` 调用点**计共 **6 处**：
+// 排空环五处——`effect_buf` 两次（reducer 段、转发环）、`notify_cache` 两次
+// （快照冷重建、快照消费）、`notify_sink_buf` 一次（runtime/notify.rs
+// `notify_async`）——加关闭路径静止窗一处（`effect_buf`，
+// `with_quiescent_effect_bufs`）。每个调用点必须带逐点 SAFETY 注释；新增访问点
+// 必须同时扩本清单与机器核对测试。
 // SAFETY（违反后果）：两线程同时拿到 `&mut T`（排空旗旁路，或 `&mut` 活到排空权
 // 释放之后）= `UnsafeCell` 别名写，Vec 扩容/清空撕裂、迭代器失效，属未定义行为
 // 而非可兜底的 panic；`tests/unsafe_evidence.rs` 的不变量测试与其变异验证是该
@@ -716,10 +720,17 @@ struct StoreInner<S, A, Op> {
     /// 订阅回调 panic 摘除的成因留痕计数（摘除留痕+显式计数读侧可见）：`subscriber_count` 下跌只表明有人没了，本计数回答「为什么」。
     /// 毒订阅者摘除即 +1，已摘除者不重复计入。
     subscriber_panics: AtomicU64,
-    /// 最近一次订阅回调 panic 的成因摘要：
-    /// payload 为 `&str`/`String` 时存原文（200 字符截断），其余载荷类型不可
-    /// 静态提取，存占位说明。只存最近一次；跨线程与本地两条摘除路径同一纪律。
+    /// 最近一次订阅回调 panic 的成因摘要（**默认脱敏**，G32-D13）：
+    /// payload 为 `&str`/`String` 时默认只存静态类别（原文不落存储面——截断
+    /// ≠ 脱敏），经 [`SyncStore::set_subscriber_panic_redactor`] opt-in 后存
+    /// 映射结果（200 字符截断恒生效）；其余载荷类型不可静态提取，存占位说明。
+    /// 只存最近一次；跨线程订阅、本地订阅、异步投递口三条摘除路径同一纪律。
     subscriber_panic_cause: Mutex<Option<String>>,
+    /// 成因原文的 opt-in redactor（G32-D13）：`None` = 默认脱敏（静态类别）；
+    /// `Some(f)` = 字符串载荷经 `f` 映射后截断留存。`f` 在摘除路径**锁外**
+    /// 调用（调用点先克隆 `Arc` 放锁，再调 [`panic_cause_summary`]），映射自带
+    /// panic 边界（f panic = 该次回落静态类别）。
+    panic_cause_redactor: Mutex<Option<SubscriberPanicRedactor>>,
     /// 闭门后登记的订阅笔数：
     /// 登记照常、永不触发——本计数让该状态显形。与 [`StoreInner::rejected_after_close`]
     /// 分立：登记不是拒绝（票据有效、可注销、count 可查），并数会污染拒绝语义。
@@ -902,6 +913,13 @@ struct StoreInner<S, A, Op> {
 /// 解释器失败仍是 fail-visible 的 panic（`DispatchOutcome::Failed`）。
 /// 各自的计入口径、耗尽语义与计数见这三个 setter 的文档；数值见
 /// `docs/reference.md` §资源上限与默认值。
+///
+/// **计数/工作量口径，不是堆字节**（G32-D12）：六轴预算（主队列容量、停放
+/// 容量、回灌深度、per-root 因果工作量、per-reducer 分段效果条数、per-drain
+/// 租约工作量）计的都是**记录数 / 工作单元 / 效果条数**——泛型
+/// `Action`/`Effect` 载荷可含任意大的堆分配（`Vec`/`String`/`Box`），本表
+/// **不构成 heap bytes 上限**；字节治理属对象池 `ByteBudget` 面，不自动覆盖
+/// 本 store 的队列与效果缓冲。
 pub struct SyncStore<S, A, Op = Infallible> {
     inner: Arc<StoreInner<S, A, Op>>,
 }
@@ -1284,8 +1302,46 @@ fn release_ledger<S, A, Op>(inner: &Arc<StoreInner<S, A, Op>>, ledger: &Arc<Ledg
 /// 等待者归还（等待型根的 owner）：`wait()` 返回终局后调用——**消费** `Outcome`
 /// 之后账本才可复用（issue#84：后代结算绝不把等待型根的账本放进池子）。
 fn release_ledger_by_waiter<S, A, Op>(inner: &Arc<StoreInner<S, A, Op>>, ledger: &Arc<Ledger>) {
+    release_ledger_to_pool(&inner.ledger_pool, ledger);
+}
+
+/// 等待者归还的池操作核心（[`WaiterClaimBatch`] RAII 与
+/// `release_ledger_by_waiter` 共用）：`waiter_release` 成功（已终局且首次）
+/// 才入池——未终局活账本绝不提前回池（issue#84 不变式）。
+fn release_ledger_to_pool(ledger_pool: &Mutex<Vec<Arc<Ledger>>>, ledger: &Arc<Ledger>) {
     if ledger.waiter_release() {
-        lock(&inner.ledger_pool).push(Arc::clone(ledger));
+        lock(ledger_pool).push(Arc::clone(ledger));
+    }
+}
+
+/// 恢复搬运的有界块（G32-D11）：`resume_deferred` 每个锁窗至多搬多少条——
+/// `usize::MAX` 的 limit 不再等于单锁窗内的全量 reserve/pop/push（一次性大
+/// 分配 + 长临界区）。
+const WAITER_CLAIM_CHUNK: usize = 64;
+
+/// `resume_deferred` 批量等待者归还权的 RAII 收口（G32-D7）：正常路径逐项
+/// `pop_front` + 等终局 + `release_ledger_to_pool`；本函数任何 unwind 退出点
+/// （drain 展开 / `wait()` 返回 Failed 的 fail-visible panic）由 `Drop` 处理
+/// 剩余条目——已终局 ⇒ 归还池；未终局 ⇒ `waiter_release` 拒绝（活账本绝不
+/// 提前回池），账本随最后一个 `Arc` 消亡（安全弃权，不产生跨归属记账）。
+struct WaiterClaimBatch<'a> {
+    ledger_pool: &'a Mutex<Vec<Arc<Ledger>>>,
+    pending: std::collections::VecDeque<Arc<Ledger>>,
+}
+
+impl WaiterClaimBatch<'_> {
+    /// FIFO 取出下一条待等账本（无则 `None`）；取出后该条脱离 batch，调用方
+    /// 负责在其终局后 `release_ledger_to_pool`。
+    fn pop_front(&mut self) -> Option<Arc<Ledger>> {
+        self.pending.pop_front()
+    }
+}
+
+impl Drop for WaiterClaimBatch<'_> {
+    fn drop(&mut self) {
+        for ledger in &self.pending {
+            release_ledger_to_pool(self.ledger_pool, ledger);
+        }
     }
 }
 
@@ -1490,13 +1546,13 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> St
     ///
     /// ```compile_fail
     /// # #![deny(unused_must_use)]
-    /// # use skeleton::{EffectBuf, Infallible, NoFx, Reducer, Store as _};
+    /// # use skeleton::{EffectBuf, EffectWriter, Infallible, NoFx, Reducer, Store as _};
     /// # use skeleton_infra::runtime::SyncStore;
     /// # struct Counter;
     /// # impl Reducer for Counter {
     /// #     type State = u32; type Action = u32; type Op = Infallible;
     /// #     fn initial(&self) -> u32 { 0 }
-    /// #     fn reduce(&self, s: &u32, a: u32, _out: &mut EffectBuf<u32, Infallible>) -> u32 { s + a }
+    /// #     fn reduce(&self, s: &u32, a: u32, _out: &mut EffectWriter<u32, Infallible>) -> u32 { s + a }
     /// # }
     /// # let store = SyncStore::new(Counter, NoFx);
     /// store.subscribe(|_| {}); // ERROR: unused `Subscription` that must be used——丢弃即死订阅
@@ -1505,13 +1561,13 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> St
     /// 绑定持有即持续收通知：
     ///
     /// ```
-    /// # use skeleton::{EffectBuf, Infallible, NoFx, Reducer, Store as _};
+    /// # use skeleton::{EffectBuf, EffectWriter, Infallible, NoFx, Reducer, Store as _};
     /// # use skeleton_infra::runtime::SyncStore;
     /// # struct Counter;
     /// # impl Reducer for Counter {
     /// #     type State = u32; type Action = u32; type Op = Infallible;
     /// #     fn initial(&self) -> u32 { 0 }
-    /// #     fn reduce(&self, s: &u32, a: u32, _out: &mut EffectBuf<u32, Infallible>) -> u32 { s + a }
+    /// #     fn reduce(&self, s: &u32, a: u32, _out: &mut EffectWriter<u32, Infallible>) -> u32 { s + a }
     /// # }
     /// # let store = SyncStore::new(Counter, NoFx);
     /// let _ticket = store.subscribe(|_| {}); // 绑定即持有，Drop 才注销
@@ -1636,7 +1692,7 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> No
     ///
     /// ```
     /// use skeleton::notify::{Notify, NotifySink};
-    /// use skeleton::{EffectBuf, Infallible, NoFx, Reducer, Store as _};
+    /// use skeleton::{EffectBuf, EffectWriter, Infallible, NoFx, Reducer, Store as _};
     /// use skeleton_infra::runtime::SyncStore;
     /// use std::sync::atomic::{AtomicU64, Ordering};
     /// use std::sync::Arc;
@@ -1645,7 +1701,7 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> No
     /// impl Reducer for Counter {
     ///     type State = u64; type Action = u64; type Op = Infallible;
     ///     fn initial(&self) -> u64 { 0 }
-    ///     fn reduce(&self, s: &u64, a: u64, _out: &mut EffectBuf<u64, Infallible>) -> u64 { s + a }
+    ///     fn reduce(&self, s: &u64, a: u64, _out: &mut EffectWriter<u64, Infallible>) -> u64 { s + a }
     /// }
     ///
     /// #[derive(Clone)]
@@ -1714,7 +1770,7 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Sy
     /// 本例是产品语境的手写形）：
     ///
     /// ```
-    /// use skeleton::{ActionSender, Effect, EffectBuf, EffectId, EffectRuntime, Reducer, Store as _};
+    /// use skeleton::{ActionSender, Effect, EffectBuf, EffectWriter, EffectId, EffectRuntime, Reducer, Store as _};
     /// use skeleton_infra::runtime::SyncStore;
     /// use std::convert::Infallible;
     /// use std::sync::{Arc, Mutex};
@@ -1728,7 +1784,7 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Sy
     ///     type Action = u32;
     ///     type Op = Op;
     ///     fn initial(&self) -> u32 { 0 }
-    ///     fn reduce(&self, s: &u32, _a: u32, out: &mut EffectBuf<u32, Op>) -> u32 {
+    ///     fn reduce(&self, s: &u32, _a: u32, out: &mut EffectWriter<u32, Op>) -> u32 {
     ///         out.push(Effect::Run { id: EffectId::new(1), op: Op::Ping });
     ///         *s
     ///     }
@@ -1768,7 +1824,7 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Sy
     /// `skeleton::ActionSender::dispatch` 的契约。
     ///
     /// ```
-    /// use skeleton::{ActionSender, Effect, EffectBuf, EffectId, EffectRuntime, Reducer, Store as _};
+    /// use skeleton::{ActionSender, Effect, EffectBuf, EffectWriter, EffectId, EffectRuntime, Reducer, Store as _};
     /// use skeleton_infra::runtime::SyncStore;
     /// use std::sync::atomic::{AtomicUsize, Ordering};
     /// use std::sync::{Arc, mpsc};
@@ -1785,7 +1841,7 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Sy
     /// impl Reducer for Start {
     ///     type State = u64; type Action = u64; type Op = Op;
     ///     fn initial(&self) -> u64 { 0 }
-    ///     fn reduce(&self, s: &u64, a: u64, out: &mut EffectBuf<u64, Op>) -> u64 {
+    ///     fn reduce(&self, s: &u64, a: u64, out: &mut EffectWriter<u64, Op>) -> u64 {
     ///         self.processed.fetch_add(1, Ordering::SeqCst);
     ///         if a == 1 {
     ///             out.push(Effect::Run { id: EffectId::new(1), op: Op::Work });
@@ -1857,7 +1913,7 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Sy
     /// 快照态 100 + 增量 [10, 5]：快照直入、增量重放，重建后照常 live：
     ///
     /// ```
-    /// use skeleton::{EffectBuf, NoFx, Reducer, Restore, Store as _};
+    /// use skeleton::{EffectBuf, EffectWriter, NoFx, Reducer, Restore, Store as _};
     /// use skeleton_infra::runtime::SyncStore;
     /// use std::convert::Infallible;
     ///
@@ -1867,7 +1923,7 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Sy
     ///     type Action = u64;
     ///     type Op = Infallible;
     ///     fn initial(&self) -> u64 { 0 }
-    ///     fn reduce(&self, s: &u64, a: u64, _out: &mut EffectBuf<u64, Infallible>) -> u64 { s + a }
+    ///     fn reduce(&self, s: &u64, a: u64, _out: &mut EffectWriter<u64, Infallible>) -> u64 { s + a }
     /// }
     ///
     /// let store = SyncStore::restore_from(
@@ -1965,6 +2021,7 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Sy
             rejected_after_close: AtomicU64::new(0),
             subscriber_panics: AtomicU64::new(0),
             subscriber_panic_cause: Mutex::new(None),
+            panic_cause_redactor: Mutex::new(None),
             subscriptions_after_close: AtomicU64::new(0),
             runtime_panics: AtomicU64::new(0),
             reducer_panics: AtomicU64::new(0),
@@ -2052,13 +2109,13 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Sy
     /// # Examples
     ///
     /// ```
-    /// # use skeleton::{EffectBuf, Infallible, NoFx, Reducer, Store as _};
+    /// # use skeleton::{EffectBuf, EffectWriter, Infallible, NoFx, Reducer, Store as _};
     /// # use skeleton_infra::runtime::{StoreClosed, SyncStore};
     /// # struct Counter;
     /// # impl Reducer for Counter {
     /// #     type State = u32; type Action = u32; type Op = Infallible;
     /// #     fn initial(&self) -> u32 { 0 }
-    /// #     fn reduce(&self, s: &u32, a: u32, _out: &mut EffectBuf<u32, Infallible>) -> u32 { s + a }
+    /// #     fn reduce(&self, s: &u32, a: u32, _out: &mut EffectWriter<u32, Infallible>) -> u32 { s + a }
     /// # }
     /// let store = SyncStore::new(Counter, NoFx);
     /// let ticket = store.try_subscribe(|_| {}).expect("未闭门登记必成功");
@@ -2113,13 +2170,13 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Sy
     ///
     /// ```compile_fail
     /// # #![deny(unused_must_use)]
-    /// # use skeleton::{EffectBuf, Infallible, NoFx, Reducer, Store as _};
+    /// # use skeleton::{EffectBuf, EffectWriter, Infallible, NoFx, Reducer, Store as _};
     /// # use skeleton_infra::runtime::SyncStore;
     /// # struct Counter;
     /// # impl Reducer for Counter {
     /// #     type State = u32; type Action = u32; type Op = Infallible;
     /// #     fn initial(&self) -> u32 { 0 }
-    /// #     fn reduce(&self, s: &u32, a: u32, _out: &mut EffectBuf<u32, Infallible>) -> u32 { s + a }
+    /// #     fn reduce(&self, s: &u32, a: u32, _out: &mut EffectWriter<u32, Infallible>) -> u32 { s + a }
     /// # }
     /// # let store = SyncStore::new(Counter, NoFx);
     /// store.subscribe_local(|_| {}); // ERROR: unused `LocalSubscription` that must be used——丢弃即死订阅
@@ -2217,7 +2274,7 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Sy
     /// # Examples
     ///
     /// ```
-    /// use skeleton::{EffectBuf, Infallible, NoFx, Reducer, Store as _};
+    /// use skeleton::{EffectBuf, EffectWriter, Infallible, NoFx, Reducer, Store as _};
     /// use skeleton_infra::runtime::{DispatchOutcome, SyncStore};
     ///
     /// struct Counter;
@@ -2226,7 +2283,7 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Sy
     ///     type Action = u32;
     ///     type Op = Infallible;
     ///     fn initial(&self) -> u32 { 0 }
-    ///     fn reduce(&self, s: &u32, a: u32, _out: &mut EffectBuf<u32>) -> u32 { s + a }
+    ///     fn reduce(&self, s: &u32, a: u32, _out: &mut EffectWriter<u32>) -> u32 { s + a }
     /// }
     ///
     /// let store = SyncStore::new(Counter, NoFx);
@@ -2563,6 +2620,24 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Sy
     /// （主队列 / 停放队列 / 活动排空 / 终态拒收或丢弃）。**闭门后拒绝恢复**
     /// （返回 `resumed == 0`，记录仍归 store——不偷偷放行闭门后的工作）。
     ///
+    /// # limit 的计量单位与有界搬运窗（G32-D11）
+    ///
+    /// `limit` 限制的是**本次恢复的 root 记录条数**（resumed roots），不是
+    /// total 工作量/时间预算：每条记录仍各耗其 causal work budget、每个排空
+    /// 租约仍受 drain work budget 让出阈值约束、记录内的回调时长无界。需要
+    /// total-work 上限时由调用方分多次小 `limit` 调用自组（框架不引入第二个
+    /// 混合预算轴）。搬运按有界块（`WAITER_CLAIM_CHUNK`）分多个锁窗完成，每窗
+    /// 复检闭门——`usize::MAX` 不再等于单锁窗内的全量搬运；块间 close 可插入
+    /// （闭门即停搬，与「闭门后拒绝恢复」同一语义，`resumed` 只计实际搬入数）。
+    ///
+    /// # 等待者归还权的 unwind 收口（G32-D7）
+    ///
+    /// 批量 claim 的归还权由 `WaiterClaimBatch` RAII 持有：正常路径逐项等
+    /// 终局并归还；`drain_owned` 展开（本线程为排空 owner 时记录失败）或某条
+    /// `wait()` 返回 `Failed` 触发 fail-visible panic 时，剩余条目由 `Drop`
+    /// 统一收口——已终局的照常回池（fail-visible panic 不泄漏可复用账本），
+    /// 未终局的被 `waiter_release` 拒绝、绝不提前回池（issue#84 不变式）。
+    ///
     /// # 禁止在排空回调内调用
     ///
     /// 本方法等恢复记录的终局 ⇒ 排空回调内调用必然自死锁，故 **panic**
@@ -2573,52 +2648,78 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Sy
             "udf-frame: 禁止在排空回调内恢复停放记录（等待自己所在的排空环 = 自死锁）"
         );
         let mut resume = DeferredResume::default();
-        // 与 close / 准入串行（同一把 queue 锁）：闭门复检与搬运同临界区。
-        let mut queue = lock(&self.inner.queue);
-        if limit == 0 || self.inner.closed.load(Ordering::Acquire) {
-            drop(queue);
+        if limit == 0 {
             resume.remaining = self.deferred_actions();
             return resume;
         }
+        // 有界块搬运（G32-D11）：每窗一批 `WAITER_CLAIM_CHUNK` 条，窗间复检
+        // 闭门——一次性大分配与长临界区不再随 `limit` 线性增长。全部搬完才夺
+        // 排空权（swap 在 queue 锁内，与 enqueue 同协议：出口持锁放旗 ⇒ 无孤儿）。
         let mut ledgers: Vec<Arc<Ledger>> = Vec::new();
-        {
-            // 锁序 queue → deferred（停放路径只取 deferred，无反向持有 ⇒ 无环）。
-            let mut parked = lock(&self.inner.deferred_queue);
-            let take = limit.min(parked.len());
-            ledgers.reserve(take);
-            for _ in 0..take {
-                let Some(mut record) = parked.pop_front() else {
-                    break;
-                };
-                // 停放来源留痕（`Resumed` 的深度恒 0 ⇒ 新 epoch，见 record_depth）。
-                record.origin = ActionOrigin::Resumed {
-                    prior_depth: match record.origin {
-                        ActionOrigin::Resumed { prior_depth } => prior_depth,
-                        origin => record_depth(origin),
-                    },
-                };
-                // 续接回执的等待者认领：本调用持有归还权（issue#84 的归属 token）。
-                record.ledger.claim_as_waiter();
+        let mut limit_left = limit;
+        loop {
+            let mut queue = lock(&self.inner.queue);
+            if self.inner.closed.load(Ordering::Acquire) {
+                drop(queue);
+                break;
+            }
+            let chunk = {
+                // 锁序 queue → deferred（停放路径只取 deferred，无反向持有 ⇒ 无环）。
+                let mut parked = lock(&self.inner.deferred_queue);
+                let take = limit_left.min(WAITER_CLAIM_CHUNK.min(parked.len()));
+                let mut chunk = Vec::with_capacity(take);
+                for _ in 0..take {
+                    let Some(mut record) = parked.pop_front() else {
+                        break;
+                    };
+                    // 停放来源留痕（`Resumed` 的深度恒 0 ⇒ 新 epoch，见 record_depth）。
+                    record.origin = ActionOrigin::Resumed {
+                        prior_depth: match record.origin {
+                            ActionOrigin::Resumed { prior_depth } => prior_depth,
+                            origin => record_depth(origin),
+                        },
+                    };
+                    // 续接回执的等待者认领：本调用持有归还权（issue#84 的归属 token）。
+                    record.ledger.claim_as_waiter();
+                    chunk.push(record);
+                }
+                chunk
+            };
+            let chunk_len = chunk.len();
+            for record in chunk {
                 ledgers.push(Arc::clone(&record.ledger));
                 queue.push_back(record);
             }
-            resume.resumed = ledgers.len();
+            drop(queue);
+            resume.resumed += chunk_len;
+            limit_left -= chunk_len;
+            if chunk_len < WAITER_CLAIM_CHUNK || limit_left == 0 {
+                break;
+            }
         }
         if ledgers.is_empty() {
             // 无记录可恢复：不夺排空权（本方法不该顺带排空别人的主队列）。
-            drop(queue);
             resume.remaining = self.deferred_actions();
             return resume;
         }
-        // 夺排空权（与 enqueue 同协议：swap 在 queue 锁内，出口持锁放旗 ⇒ 无孤儿）。
-        let drained = !self.inner.draining.swap(true, Ordering::AcqRel);
-        drop(queue);
+        // 等待者归还权 RAII 收口（G32-D7）：正常路径逐项 release；任何 unwind
+        // 退出点由 batch 的 `Drop` 处理剩余条目（已终局 ⇒ 回池；未终局 ⇒ 拒绝
+        // 回池、安全弃权）。
+        let mut batch = WaiterClaimBatch {
+            ledger_pool: &self.inner.ledger_pool,
+            pending: ledgers.into(),
+        };
+        let drained = {
+            // 持 queue 锁做 swap（与 enqueue 同协议）——guard 本身无读用。
+            let _queue = lock(&self.inner.queue);
+            !self.inner.draining.swap(true, Ordering::AcqRel)
+        };
         if drained {
             drain_owned(&self.inner, None, None);
         }
         // 每条恢复记录等自己的续接回执终局（Completed / 再次停放 / 容量拒收）。
         // 不等待 ⇒ 三项计数只能是猜测；等待边界 = 这些记录各自的因果子树终局。
-        for ledger in ledgers {
+        while let Some(ledger) = batch.pop_front() {
             match ledger.wait() {
                 Outcome::Completed => {}
                 Outcome::Deferred { retained, rejected } => {
@@ -2632,14 +2733,20 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Sy
                 Outcome::BudgetRejected { .. } => {}
                 // 与 legacy dispatch 同一 fail-visible 口径（已接受但失败禁伪装成
                 // 成功）。同线程排空时 panic 已经过排空环上浮到这里，此臂只见
-                // 「他线程排空」的路径。
-                Outcome::Failed(failure) => panic!(
-                    "udf-frame: resume_deferred 恢复的记录失败——seq={} phase={:?} state_committed={} cause={}",
-                    failure.seq, failure.phase, failure.state_committed, failure.cause
-                ),
+                // 「他线程排空」的路径。本条账本此刻已终局 ⇒ 先按等待者身份归还
+                // （G32-D7：fail-visible panic 不得泄漏可复用账本），剩余条目由
+                // batch `Drop` 收口，然后才 panic。
+                Outcome::Failed(failure) => {
+                    release_ledger_to_pool(&self.inner.ledger_pool, &ledger);
+                    panic!(
+                        "udf-frame: resume_deferred 恢复的记录失败——seq={} phase={:?} state_committed={} cause={}",
+                        failure.seq, failure.phase, failure.state_committed, failure.cause
+                    );
+                }
             }
-            release_ledger_by_waiter(&self.inner, &ledger);
+            release_ledger_to_pool(&self.inner.ledger_pool, &ledger);
         }
+        drop(batch);
         resume.remaining = self.deferred_actions();
         resume
     }
@@ -2653,11 +2760,28 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Sy
 
     /// 最近一次订阅回调 panic 的成因摘要（成因面读侧；摘除计数见
     /// [`Self::subscriber_panics`]——计数回答「谁死了」，本读侧回答「为什么」）。
-    /// `None` = 从无 panic 摘除；`Some` = payload 为 `&str`/`String` 的原文
-    /// （200 字符截断）或非字符串载荷的占位说明。只保留最近一次，多次摘除以
-    /// 最后为准；跨线程与本地订阅两条摘除路径同一纪律。
+    /// `None` = 从无 panic 摘除。**默认脱敏**（G32-D13）：`Some` 时 payload 为
+    /// `&str`/`String` 者只存静态类别「string panic payload (redacted)」
+    /// （截断 ≠ 脱敏——payload 原文可能含 token/路径/请求内容，默认面不假设
+    /// 宿主消息无密，原文不落任何存储面）；宿主经
+    /// [`Self::set_subscriber_panic_redactor`] 显式 opt-in 后存映射结果
+    /// （200 字符截断恒生效）；非字符串载荷恒为占位说明。只保留最近一次，
+    /// 多次摘除以最后为准；跨线程订阅、本地订阅、异步投递口三条摘除路径
+    /// 同一纪律。
     pub fn subscriber_panic_last_cause(&self) -> Option<String> {
         lock(&self.inner.subscriber_panic_cause).clone()
+    }
+
+    /// 订阅回调 panic 成因的**原文留存策略**（G32-D13 的显式 opt-in 面）。
+    ///
+    /// 默认 `None` = 成因读侧（[`Self::subscriber_panic_last_cause`]）只给静态
+    /// 类别，payload 原文不落任何存储面。传入闭包 = 字符串载荷（`&str`/
+    /// `String`）经其映射后留存；输出 200 字符截断**恒生效**（redactor 自己也
+    /// 不得依赖这个上限之外的无界输出）；映射在摘除路径**锁外**调用，且自带
+    /// panic 边界（映射 panic = 该次回落静态类别，不毒化订阅摘除、不上浮）。
+    /// 非字符串载荷不经映射，恒为占位说明。置回 `None` 即关闭原文留存。
+    pub fn set_subscriber_panic_redactor(&self, redactor: Option<SubscriberPanicRedactor>) {
+        *lock(&self.inner.panic_cause_redactor) = redactor;
     }
 
     /// 闭门后登记的订阅笔数：登记照常生效（票据可注销、
@@ -2858,7 +2982,7 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Sy
     /// 一笔 dispatch 的生命周期从事件流重建（取证锚）：
     ///
     /// ```
-    /// use skeleton::{Effect, EffectBuf, NoFx, Reducer, Store as _};
+    /// use skeleton::{Effect, EffectBuf, EffectWriter, NoFx, Reducer, Store as _};
     /// use skeleton_infra::audit::AuditEventKind;
     /// use skeleton_infra::runtime::SyncStore;
     ///
@@ -2868,7 +2992,7 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Sy
     ///     type Action = u32;
     ///     type Op = skeleton::Infallible;
     ///     fn initial(&self) -> u32 { 0 }
-    ///     fn reduce(&self, s: &u32, a: u32, out: &mut EffectBuf<u32>) -> u32 {
+    ///     fn reduce(&self, s: &u32, a: u32, out: &mut EffectWriter<u32>) -> u32 {
     ///         let n = s + a;
     ///         if n == 8 { out.push(Effect::Emit(4)); } // 单次回灌
     ///         n
@@ -2893,13 +3017,13 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Sy
     ///
     /// ```compile_fail
     /// # #![deny(unused_must_use)]
-    /// # use skeleton::{EffectBuf, Infallible, NoFx, Reducer, Store as _};
+    /// # use skeleton::{EffectBuf, EffectWriter, Infallible, NoFx, Reducer, Store as _};
     /// # use skeleton_infra::runtime::SyncStore;
     /// # struct T;
     /// # impl Reducer for T {
     /// #     type State = u32; type Action = u32; type Op = Infallible;
     /// #     fn initial(&self) -> u32 { 0 }
-    /// #     fn reduce(&self, s: &u32, a: u32, _o: &mut EffectBuf<u32>) -> u32 { s + a }
+    /// #     fn reduce(&self, s: &u32, a: u32, _o: &mut EffectWriter<u32>) -> u32 { s + a }
     /// # }
     /// # let store = SyncStore::new(T, NoFx);
     /// store.subscribe_events(16, |_| {}); // ERROR: unused `AuditTicket`——丢弃即静默关闭事件流
@@ -2924,6 +3048,9 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Sy
                 cap,
                 gen,
                 notify: Some(Box::new(on_event)),
+                // G33 新装槽从零起算（G33-D6/D4）：覆盖计数未发生、序耗尽未发生。
+                ring_overwrites: 0,
+                seq_exhausted: false,
             });
             // 派发状态换代次（issue#65 主路线①）：旧代次排队事件作废（禁泄漏
             // 进替换订阅，作废件数计入投递丢弃计数）；在途标记复位（新代次可
@@ -3139,7 +3266,7 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Sy
     ///
     /// ```
     /// use std::time::Duration;
-    /// use skeleton::{EffectBuf, Infallible, NoFx, Reducer, Store as _};
+    /// use skeleton::{EffectBuf, EffectWriter, Infallible, NoFx, Reducer, Store as _};
     /// use skeleton_infra::runtime::{CloseReportOutcome, SyncStore};
     ///
     /// struct Counter;
@@ -3148,7 +3275,7 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Sy
     ///     type Action = u32;
     ///     type Op = Infallible;
     ///     fn initial(&self) -> u32 { 0 }
-    ///     fn reduce(&self, s: &u32, a: u32, _out: &mut EffectBuf<u32>) -> u32 { s + a }
+    ///     fn reduce(&self, s: &u32, a: u32, _out: &mut EffectWriter<u32>) -> u32 { s + a }
     /// }
     ///
     /// let store = SyncStore::new(Counter, NoFx);
@@ -3235,8 +3362,8 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Sy
     /// 静止窗专属访问（issue#61）：持 `queue` 锁复核 #64 谓词（无排空租约 +
     /// 活跃队列空），成立后才触达效果缓冲。
     ///
-    /// SAFETY（[`ExclusiveCell::with_mut`] 的第四处访问点，安全纪要见
-    /// [`DrainExclusive`]）：静止窗内本 cell **无写者**——闭门后无生产者（push 在
+    /// SAFETY（[`ExclusiveCell::with_mut`] 生产调用点之六（静止窗唯一一处），
+    /// 清单与安全纪要见 [`DrainExclusive`]）：静止窗内本 cell **无写者**——闭门后无生产者（push 在
     /// `queue` 锁内复检 `closed`），排空者要有记录才会进 `with_mut`（队列空 ⇒ 它
     /// `pop_front` 到 `None` 即放旗返回，不触达本 cell），`Effect::Emit` 回灌也只
     /// 发生在排空者的转发环内；读者经本函数的 `queue` 锁串行 ⇒ 同一时刻至多一个
@@ -3598,9 +3725,11 @@ fn drain_owned<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + '
             bufs.staged
                 .set_effect_cap(inner.segment_effect_budget.load(Ordering::Relaxed));
             match catch_unwind(AssertUnwindSafe(|| {
-                inner
-                    .reducer
-                    .reduce(&current, record.action, &mut bufs.staged)
+                inner.reducer.reduce(
+                    &current,
+                    record.action,
+                    &mut EffectWriter::from(&mut bufs.staged),
+                )
             })) {
                 Ok(next) => {
                     // 全有或全无（ADR-0011 §2.2）：溢出 ⇒ 整次转换被拒。暂存输出
@@ -3700,6 +3829,8 @@ fn drain_owned<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + '
         // action）的入队序号——与 pending 效果各自的来源序号（可能更早）区分
         // （issue#48）。
         guard.phase = DispatchPhase::ForwardingEffects;
+        // SAFETY: 持排空权（DrainGuard armed 区间）；转发段仅在排空权下进入，
+        // 独占访问成立，见 DrainExclusive 安全纪要（六点清单）
         inner.effect_buf.with_mut(|bufs| {
             forward_effects(inner, bufs, feedback_depth, &record.ledger, record.seq)
         });
@@ -3710,6 +3841,8 @@ fn drain_owned<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + '
         guard.phase = DispatchPhase::Notifying;
         notify_async(inner);
         // 通知段（本地先行、跨线程随后；返回当拍是否有订阅者收到快照）。
+        // SAFETY: 持排空权（DrainGuard armed 区间）；本地通知段仅在排空权下
+        // 进入，独占访问成立，见 DrainExclusive 安全纪要（六点清单）
         let snapshot_notified = inner
             .notify_cache
             .with_mut(|cache| notify_snapshot_consumers(inner, cache, &notified_next));
@@ -4110,7 +4243,15 @@ fn notify_snapshot_consumers<
     // 序：本地先行、跨线程随后（确定性）。
     if inner.local_subs.load(Ordering::Relaxed) > 0 {
         let snapshot = Arc::clone(&lock(&inner.state));
-        let outcome = local_notify(inner.store_id, &*snapshot, &inner.local_subs);
+        // redactor 先克隆放锁（摘除路径锁外调用映射，G32-D13）；`None` = 默认
+        // 脱敏（静态类别）。
+        let redactor = lock(&inner.panic_cause_redactor).clone();
+        let outcome = local_notify(
+            inner.store_id,
+            &*snapshot,
+            &inner.local_subs,
+            redactor.as_ref(),
+        );
         // 跨线程 miss 留痕（读侧 local_missed_notifications）：闸>0 说明有线程
         // 持有本地订阅，本线程表却查无该 store——本拍 dispatch 到不了任何
         // 本地订阅（触发语义不变，只从「零触发零信号」变「miss 看得见」）。
@@ -4152,8 +4293,11 @@ fn notify_snapshot_consumers<
                 lock(&inner.subs).retain(|w| !Weak::ptr_eq(w, &dead));
                 inner.subs_version.fetch_add(1, Ordering::Release);
                 inner.subscriber_panics.fetch_add(1, Ordering::Release);
-                // 成因摘要留痕（回答「为什么」，计数只答「谁死了」）
-                *lock(&inner.subscriber_panic_cause) = Some(panic_cause_summary(&*payload));
+                // 成因摘要留痕（回答「为什么」，计数只答「谁死了」）；redactor
+                // 锁外调用：先克隆放锁，再映射、再取锁存（G32-D13）。
+                let redactor = lock(&inner.panic_cause_redactor).clone();
+                let cause = panic_cause_summary(&*payload, redactor.as_ref());
+                *lock(&inner.subscriber_panic_cause) = Some(cause);
             }
         }
     }
@@ -4167,18 +4311,41 @@ fn notify_snapshot_consumers<
 /// store 身份号：本地订阅 TLS 表的键。全局单调、进程内唯一。
 static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// panic payload 成因摘要：str/String 原文截断 200 字符；其余
-/// 载荷类型不可静态提取（`Box<dyn Any>` 无 Debug 面），存占位说明。
-fn panic_cause_summary(payload: &(dyn std::any::Any + Send)) -> String {
+/// 订阅回调 panic 成因的原文留存策略类型（G32-D13 opt-in 面）：字符串载荷经
+/// 宿主闭包映射后截断 200 字符留存；映射在摘除路径锁外调用、自带 panic 边界。
+pub type SubscriberPanicRedactor = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
+/// panic payload 成因摘要（**默认脱敏**，G32-D13）：payload 原文可能含
+/// token/路径/请求内容，截断 ≠ 脱敏 ⇒ 默认只存**静态类别**；原文仅当宿主
+/// 显式 opt-in redactor（`SyncStore::set_subscriber_panic_redactor`）时经
+/// 映射留存——映射在**锁外**调用（调用点先克隆 `Arc` 放锁），本函数自带
+/// panic 边界（映射 panic = 回落静态类别，不毒化摘除路径），输出再 200 字符
+/// 截断（opt-in 臂的上限恒生效）。
+fn panic_cause_summary(
+    payload: &(dyn std::any::Any + Send),
+    redactor: Option<&SubscriberPanicRedactor>,
+) -> String {
+    const REDACTED_STRING: &str = "string panic payload (redacted)";
     let raw = payload
         .downcast_ref::<&str>()
         .map(|s| (*s).to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "<non-string panic payload>".to_string());
-    if raw.chars().count() > 200 {
-        format!("{}…", raw.chars().take(200).collect::<String>())
-    } else {
-        raw
+        .or_else(|| payload.downcast_ref::<String>().cloned());
+    let Some(raw) = raw else {
+        // 非字符串载荷不可静态提取（`Box<dyn Any>` 无 Debug 面）。
+        return "<non-string panic payload>".to_string();
+    };
+    let Some(redactor) = redactor else {
+        return REDACTED_STRING.to_string();
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| redactor(&raw))) {
+        Ok(text) => {
+            if text.chars().count() > 200 {
+                format!("{}…", text.chars().take(200).collect::<String>())
+            } else {
+                text
+            }
+        }
+        Err(_) => format!("{REDACTED_STRING} (redactor panicked)"),
     }
 }
 
@@ -4205,7 +4372,7 @@ mod tests {
         fn initial(&self) -> u32 {
             0
         }
-        fn reduce(&self, s: &u32, _: Tick, _out: &mut EffectBuf<Tick, Infallible>) -> u32 {
+        fn reduce(&self, s: &u32, _: Tick, _out: &mut EffectWriter<Tick, Infallible>) -> u32 {
             s + 1
         }
     }
@@ -4490,7 +4657,7 @@ mod tests {
             &self,
             s: &PanicOnDrop,
             _: Tick,
-            _out: &mut EffectBuf<Tick, Infallible>,
+            _out: &mut EffectWriter<Tick, Infallible>,
         ) -> PanicOnDrop {
             PanicOnDrop {
                 armed: Arc::clone(&s.armed),
@@ -4583,7 +4750,7 @@ mod tests {
             &self,
             s: &CloneProbeState,
             _: Tick,
-            _out: &mut EffectBuf<Tick, Infallible>,
+            _out: &mut EffectWriter<Tick, Infallible>,
         ) -> CloneProbeState {
             // 显式构造（不经 `clone`）：本测试只观测落位路径。
             CloneProbeState {
@@ -4718,7 +4885,7 @@ mod tests {
             &self,
             s: &u32,
             _: DropAction,
-            out: &mut EffectBuf<DropAction, Infallible>,
+            out: &mut EffectWriter<DropAction, Infallible>,
         ) -> u32 {
             out.push(Effect::Emit(DropAction::Spin));
             *s
@@ -4928,7 +5095,7 @@ mod tests {
             0
         }
 
-        fn reduce(&self, s: &u32, a: PoolAct, out: &mut EffectBuf<PoolAct, Infallible>) -> u32 {
+        fn reduce(&self, s: &u32, a: PoolAct, out: &mut EffectWriter<PoolAct, Infallible>) -> u32 {
             match a {
                 PoolAct::Hold => {
                     self.hold.mark_entered();
@@ -5039,7 +5206,7 @@ mod tests {
                 &self,
                 s: &u32,
                 a: UnwindAct,
-                out: &mut EffectBuf<UnwindAct, UnwindOp>,
+                out: &mut EffectWriter<UnwindAct, UnwindOp>,
             ) -> u32 {
                 match a {
                     UnwindAct::Root => {
@@ -5101,7 +5268,7 @@ mod tests {
             0
         }
 
-        fn reduce(&self, s: &u32, a: CapAct, out: &mut EffectBuf<CapAct, Infallible>) -> u32 {
+        fn reduce(&self, s: &u32, a: CapAct, out: &mut EffectWriter<CapAct, Infallible>) -> u32 {
             match a {
                 CapAct::Hold => {
                     self.hold.mark_entered();
@@ -5434,7 +5601,7 @@ mod tests {
             0
         }
 
-        fn reduce(&self, s: &u64, a: FanAct, out: &mut EffectBuf<FanAct, ()>) -> u64 {
+        fn reduce(&self, s: &u64, a: FanAct, out: &mut EffectWriter<FanAct, ()>) -> u64 {
             self.log
                 .lock()
                 .unwrap()

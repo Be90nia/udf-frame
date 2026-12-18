@@ -44,6 +44,64 @@
 //!   目录项；macOS/Windows 无可靠目录 sync 面 ⇒ 显式弱保证（数据已落盘、目录项
 //!   耐久交卷层）；发布后句柄退场再删临时名（Windows 不留 `.tmp` 孤儿）。
 //!
+//! # 在线协议与资源模型（G37 裁决落地，issue #313）
+//!
+//! **读写生命周期（G37-D1，单写者）**：活动 writer 期间外部 reader
+//! （[`Journal::replay`]/[`Journal::restore_stream`] 每次调用新开只读句柄）只
+//! **best-effort** 观察已 flush 前缀——不保证 snapshot/action 对应的原子视图
+//! （flush 落盘与 reader 另一次 OS 读之间无同步点）。在线一致读必须走标准序：
+//! **停止准入 → 排空在途 → `flush` 成功 → drop writer → 再 open/replay/restore**。
+//! 干净 drop 会把写缓冲交给 OS（重开可见）；进程崩溃/`mem::forget` 才是丢缓冲的
+//! 分界。双进程写同一文件=交错损坏（上层编排）；另一进程 truncate/replace 同一
+//! 路径=协议外行为——需在线一致读或轮换的宿主须自建 generation/manifest 层，
+//! 本件不静默扩张（单写者、无锁是设计而非缺陷）。
+//!
+//! **宿主事务模板（G37-D3）**：append `Ok` 只是缓冲接受——**唯一 apply 闸门是
+//! flush `Ok`**：
+//!
+//! ```text
+//! append Ok  → flush Ok  → apply     // 唯一安全序
+//! append Err → 不得 apply（字节零落盘、writer 健康；可换对象形状原样重试）
+//! append Ok → flush Err → 不得 apply；writer 已 poisoned（实例不可复用），
+//!                          reopen 恢复后按业务幂等键判断是否补 apply/重试
+//! ```
+//!
+//! flush Err 属提交歧义：BufWriter flush 可能已把记录字节交给 OS（sync 才失败）
+//! ⇒ reopen 后 replay 可能见到该 action。去重责任在业务幂等键（Journal 不去重）。
+//! **Exactly-once 的外部副作用不由 Journal 提供**（此处是 at-least-once + 幂等键；
+//! 需 exactly-once 的宿主自建 outbox/事务层）。
+//!
+//! **平台耐久矩阵（G37-D2）**——「create 成功」的耐久语义分平台，弱保证不得
+//! 当作同等掉电耐久描述：
+//!
+//! | 面 | Unix（非 macOS） | macOS | Windows |
+//! |---|---|---|---|
+//! | 文件数据 sync | 发布前 `sync_all`（强） | 同左 | 同左 |
+//! | hard-link no-clobber | 原子（`EEXIST`） | 同左 | 同左（NTFS） |
+//! | 父目录项 sync | `sync_all(目录)` | 无（弱保证¹） | 无（弱保证¹） |
+//! | 权限模型 | 新建 0600 + open 拒 group/other | 同 Unix | 无 POSIX 位，隐私靠父目录 ACL 继承 |
+//! | 失败后残留 | 无目标、零临时（发布 sync 失败回收链接） | 同左（无目录 sync 注入面） | 同左（句柄退场后删临时名） |
+//!
+//! ¹ 弱保证=数据已 `sync_all`，目录项（名字→inode）耐久交卷层（文件系统
+//! journaling）——掉电后目录项可能回卷。硬链接依赖文件系统支持：FAT/exFAT 等
+//! 不支持的卷上 create 直接报底层 IO 错误。
+//!
+//! **schema 演化与压实（G37-D4，P2）**：跨版本升级走
+//! `open(path, expected_version)` 的 `VersionMismatch` 显式拒绝——迁移=离线工具
+//! （旧版本 reader 全量读 → 新版本账本重写），不做跨版本 serde default 隐式
+//! 猜测；同版本内 add-only 字段 + `#[serde(default)]` 双向兼容（旧 reader 忽略
+//! 未知字段，新 reader 补默认值）。快照 decode 失败 fail-closed（禁静默回退旧
+//! 快照）。压实（截断旧 action 前缀）**无内建 API**：前提=新快照已持久
+//! （`append_snapshot` 即写即刷含 sync）且 `restore_stream` 核验通过，旧段删除/
+//! 重写归宿主离线事务协议。
+//!
+//! **整账本资源模型（G37-D5）**：单行 16 MiB 硬上限之外**无总文件/总 action 数
+//! 上限**——账本可长期增长。读侧成本分界：[`Replay`] 懒读 O(单行上限)（逐行
+//! 有界缓冲，峰值不随总量增长）；端口 [`skeleton::JournalPort::restore`] 物化
+//! `Vec<A>`=O(快照后增量总量)。总量治理归调用方：定期持久快照 + 离线归档/压实。
+//! 未提供 replay action count/bytes 诊断读数——热路径读数引入须先过预注册配对
+//! 测量（归基准批次，不随文档本票静默加计数）。
+//!
 //! 零依赖纪律（同 text.rs 先例）：thiserror 不入 manifest，手写同形
 //! `Display`/`Error` impl（错误文案与 thiserror 派生形态逐字一致），引入
 //! thiserror 依赖时可换回派生。
@@ -2508,5 +2566,70 @@ mod tests {
             Some(ReplayError::Corrupt { line: 3, .. }) => {}
             other => panic!("expected Corrupt(line 3), got {other:?}"),
         }
+    }
+
+    /// G37-D3 宿主事务模板·flush Err 臂（#313；模块 rustdoc「宿主事务模板」节）：
+    /// append Ok → flush Err ⇒ 宿主不得 apply ⇒ poisoned 实例不可复用 ⇒ reopen
+    /// 恢复已 flush 前缀（提交歧义：flush 已把字节交给 OS）⇒ 业务幂等键判重后
+    /// 补 apply/重试闭环。集成测试无 IO 注入面，此臂在 lib 单测（fault）。
+    #[test]
+    fn g37_flush_err_blocks_apply_until_idempotent_retry() {
+        let dir = case_dir("g37-flush-err-template");
+        let path = dir.join("j.jsonl");
+        // 宿主状态机：applied=已 apply 的业务幂等键（模拟外部副作用已发生集）。
+        let mut applied: Vec<u64> = Vec::new();
+        let a1 = Act {
+            id: 1,
+            label: "a".into(),
+        };
+        let a2 = Act {
+            id: 2,
+            label: "b".into(),
+        };
+        {
+            let mut j = JsonlJournal::<Act, St>::create(&path).unwrap();
+            app(&mut j, &a1);
+            j.flush().unwrap();
+            applied.push(a1.id); // flush Ok → apply（模板唯一安全序）
+            app(&mut j, &a2);
+            fault::arm("flush-sync");
+            assert!(
+                matches!(j.flush(), Err(JournalError::Io { .. })),
+                "flush sync 失败必须 Err"
+            );
+            // flush Err ⇒ 不得 apply：applied 仍只有 a1（提交歧义窗口）。
+            // poisoned 实例不可复用：append/flush 一律拒绝。
+            assert!(matches!(
+                j.append_action(&a2),
+                Err(JournalError::Poisoned { .. })
+            ));
+            assert!(matches!(j.flush(), Err(JournalError::Poisoned { .. })));
+        }
+        // reopen：恢复已 flush 前缀。flush 已把 a2 字节交给 OS ⇒ 重放必见 a1、a2
+        //（提交歧义的两种结局之一；宿主按幂等键判重，不盲目重 append）。
+        let replayed: Vec<Act> = {
+            let j = JsonlJournal::<Act, St>::open(&path, 1).unwrap();
+            rep(&j).map(Result::unwrap).collect()
+        };
+        for a in &replayed {
+            if !applied.contains(&a.id) {
+                applied.push(a.id); // 歧义记录经幂等键判重后补 apply
+            }
+        }
+        assert_eq!(applied, vec![1, 2], "flush Err 的记录经 reopen+幂等键补齐");
+        // 重试闭环：新句柄续写后续 action，flush Ok 后才 apply。
+        let a3 = Act {
+            id: 3,
+            label: "c".into(),
+        };
+        {
+            let mut j = JsonlJournal::<Act, St>::open(&path, 1).unwrap();
+            app(&mut j, &a3);
+            j.flush().unwrap();
+        }
+        applied.push(a3.id);
+        let j = JsonlJournal::<Act, St>::open(&path, 1).unwrap();
+        let ledger: Vec<u64> = rep(&j).map(Result::unwrap).map(|a| a.id).collect();
+        assert_eq!(ledger, applied, "账本流与宿主 applied 终态一致");
     }
 }

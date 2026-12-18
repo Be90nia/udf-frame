@@ -37,7 +37,9 @@
 use std::cell::Cell;
 use std::mem::size_of;
 
-use skeleton::{Effect, EffectBuf, EffectId, EffectSink, Fragment, FragmentInto, Reducer};
+use skeleton::{
+    Effect, EffectBuf, EffectId, EffectSink, EffectWriter, Fragment, FragmentInto, Reducer,
+};
 use skeleton_infra::compose::{combine, combine_into};
 use skeleton_infra::compose_mut::{FragmentMut, combine_mut, transactional_reduce};
 
@@ -439,7 +441,7 @@ impl Reducer for LeafFx {
         Leaf::empty(0)
     }
 
-    fn reduce(&self, s: &Leaf, a: Act, out: &mut EffectBuf<Act, Op>) -> Leaf {
+    fn reduce(&self, s: &Leaf, a: Act, out: &mut EffectWriter<Act, Op>) -> Leaf {
         self.run(a.n, |effect| out.push(effect));
         Leaf { count: s.count + 1 }
     }
@@ -503,13 +505,18 @@ where
         initial_state::<C::State, P>(self.0.w)
     }
 
-    fn reduce(&self, s: &Self::State, a: Act, out: &mut EffectBuf<Act, Op>) -> Self::State {
+    fn reduce(&self, s: &Self::State, a: Act, out: &mut EffectWriter<Act, Op>) -> Self::State {
         for i in 0..self.0.w {
             if usize::from(a.path[self.0.k]) != i {
                 continue;
             }
             let mut child_out: EffectBuf<Act, Op> = EffectBuf::new();
-            let child_next = Reducer::reduce(&self.0.child, &s.children[i], a, &mut child_out);
+            let child_next = Reducer::reduce(
+                &self.0.child,
+                &s.children[i],
+                a,
+                &mut EffectWriter::from(&mut child_out),
+            );
             while let Some(effect) = child_out.pop_front() {
                 let (id, op) = run_parts(effect);
                 for _ in 0..self.0.f {
@@ -551,7 +558,7 @@ where
         initial_state::<C::State, P>(self.0.w)
     }
 
-    fn reduce(&self, s: &Self::State, a: Act, out: &mut EffectBuf<Act, Op>) -> Self::State {
+    fn reduce(&self, s: &Self::State, a: Act, out: &mut EffectWriter<Act, Op>) -> Self::State {
         let Level { k, w, f, child } = self.0;
         let i = usize::from(a.path[k]);
         assert!(
@@ -564,17 +571,20 @@ where
             std::convert::identity,
             |a: &Act| Some(*a),
             child,
-            move |effect: Effect<Act, Op>, out: &mut EffectBuf<Act, Op>| {
+            move |effect: Effect<Act, Op>, out: &mut EffectWriter<Act, Op>| {
                 let (id, op) = run_parts(effect);
                 for _ in 0..f {
                     out.push(Effect::Run { id, op });
                 }
             },
         );
-        // 命中即一层 `combine` 借出全部剩余额度（`reserve_all_remaining`）。
+        // 命中即一层 `combine` 借出额度（强世界租约协议；#279 案乙后协议锚在
+        // 适配器树世界根缓冲上，触发次数口径不变：每命中层一次）。
         #[cfg(feature = "testing")]
         staging::note_reserve();
-        frag.reduce(s, a, out)
+        // 案乙挂载：缓冲 combine 是强世界分片，经框架根适配器进窄视图世界；
+        // 最终转交由根 cap 兜底。
+        skeleton_infra::compose::TreeRoot::new(frag).reduce(s, a, out)
     }
 }
 
@@ -649,7 +659,7 @@ where
         initial_state::<C::State, P>(self.0.w)
     }
 
-    fn reduce(&self, s: &Self::State, a: Act, out: &mut EffectBuf<Act, Op>) -> Self::State {
+    fn reduce(&self, s: &Self::State, a: Act, out: &mut EffectWriter<Act, Op>) -> Self::State {
         FusedNode::<C, P>(self.0).reduce_into(s, a, out)
     }
 }
@@ -731,12 +741,13 @@ where
         initial_state::<C::State, P>(self.0.w)
     }
 
-    fn reduce(&self, s: &Self::State, a: Act, out: &mut EffectBuf<Act, Op>) -> Self::State {
+    fn reduce(&self, s: &Self::State, a: Act, out: &mut EffectWriter<Act, Op>) -> Self::State {
         transactional_reduce(&MutNode::<C, P>(self.0), s, a, out)
     }
 }
 
 /// 排空效果缓冲：逐条 `pop_front` 收集为 `(id, op)`（保持产出序）。
+/// 框架侧 helper：直接持有真实 [`EffectBuf`]（#279 权威面），不借 writer。
 pub fn drain(out: &mut EffectBuf<Act, Op>) -> Vec<(EffectId, Op)> {
     let mut drained = Vec::new();
     while let Some(effect) = out.pop_front() {
@@ -947,7 +958,9 @@ macro_rules! with_root_at_mut {
             1 => {
                 let $root = MutRoot::<_, $p>::new(
                     $cfg,
-                    ::skeleton_infra::compose_mut::BufferedMut::new(LeafFx::new($cfg.o)),
+                    ::skeleton_infra::compose::TreeRoot::new(
+                        ::skeleton_infra::compose_mut::BufferedMut::new(LeafFx::new($cfg.o)),
+                    ),
                 );
                 let $initial = ::skeleton::Reducer::initial(&$root);
                 $body
@@ -958,7 +971,9 @@ macro_rules! with_root_at_mut {
                     MutNode::<_, $p>::new(
                         $cfg,
                         1,
-                        ::skeleton_infra::compose_mut::BufferedMut::new(LeafFx::new($cfg.o)),
+                        ::skeleton_infra::compose::TreeRoot::new(
+                            ::skeleton_infra::compose_mut::BufferedMut::new(LeafFx::new($cfg.o)),
+                        ),
                     ),
                 );
                 let $initial = ::skeleton::Reducer::initial(&$root);
@@ -976,9 +991,11 @@ macro_rules! with_root_at_mut {
                             MutNode::<_, $p>::new(
                                 $cfg,
                                 3,
-                                ::skeleton_infra::compose_mut::BufferedMut::new(LeafFx::new(
-                                    $cfg.o,
-                                )),
+                                ::skeleton_infra::compose::TreeRoot::new(
+                                    ::skeleton_infra::compose_mut::BufferedMut::new(LeafFx::new(
+                                        $cfg.o,
+                                    )),
+                                ),
                             ),
                         ),
                     ),
@@ -1129,7 +1146,12 @@ pub mod staging {
         R: Reducer<Action = Act, Op = Op>,
     {
         let mut out: EffectBuf<Act, Op> = EffectBuf::new();
-        let _next = Reducer::reduce(root, &initial, Act::leaf(cfg, target), &mut out);
+        let _next = Reducer::reduce(
+            root,
+            &initial,
+            Act::leaf(cfg, target),
+            &mut EffectWriter::from(&mut out),
+        );
         out.len()
     }
 
@@ -1138,7 +1160,12 @@ pub mod staging {
         R: Reducer<Action = Act, Op = Op>,
     {
         let mut out: EffectBuf<Act, Op> = EffectBuf::new();
-        let _next = Reducer::reduce(root, &initial, Act::leaf(cfg, target), &mut out);
+        let _next = Reducer::reduce(
+            root,
+            &initial,
+            Act::leaf(cfg, target),
+            &mut EffectWriter::from(&mut out),
+        );
         note_live(out.len());
     }
 

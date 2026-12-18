@@ -37,6 +37,15 @@ use crate::audit::{AuditCallback, AuditEvent, AuditEventKind, AuditSink};
 /// 待投递 FIFO 上限（issue#65 主路线①）：回调在途窗口内的并发 emit 排队上限。
 /// 溢出丢**最旧**并计入**投递丢弃计数**（与环溢出分账：环溢出丢历史侧，
 /// 投递丢弃丢实时流）。
+///
+/// # 资源契约（G33-D3，固定常量、无运行时 setter）
+///
+/// 本上限与用户指定的 ring cap 是**两条独立容量轴**（ring cap 是历史窗容量，
+/// 本常量是实时回调在途窗口的队列容量），不能互相解释或替代。单事件静态下界
+/// = `size_of::<AuditEvent>() × AUDIT_PENDING_CAP`（`AuditEvent` 是 `Copy` 值，
+/// `VecDeque` 的分配/容量可能略高于该下界；峰值内存 ≈ 下界 + 在途回调正在
+/// 投递的一件）。修改本常量必须同步：测试镜像常量（`tests/audit_dispatch_delivery.rs`
+/// 的 `PENDING_CAP`）、溢出基准臂与 release notes——镜像断言会在不同步时变红。
 pub(super) const AUDIT_PENDING_CAP: usize = 1024;
 
 /// 审计实时回调派发状态（issue#65 主路线①）：在途标志 + 有界待投递 FIFO。
@@ -125,7 +134,9 @@ pub(super) fn audit_dispatch_reset<S, A, Op>(inner: &StoreInner<S, A, Op>, gen: 
 /// - 回调在途（他线程持有）⇒ 事件**入待投递 FIFO**（有界，溢出丢最旧并计入
 ///   投递丢弃计数），由在途者按 `seq` 序补投（并发 emit 不丢事件）；
 /// - 同 store 重入（回调内 dispatch 本 store）⇒ **只录环**（自指递归封死——
-///   与「并发投递抑制」是两种不同意图，见模块文档）。
+///   与「并发投递抑制」是两种不同意图，见模块文档；此类事件会实时 callback
+///   视图产生 seq gap，归因协议见 [`crate::audit::AuditEvent`]——禁把 callback
+///   的 gap 单独解释成 ring overflow）。
 ///
 /// 回调**锁外**调用（回调可重入本 store 的一切入口，持锁即死锁）；禁以阻塞锁
 /// 替代回调（同 store 重入会死锁）。take/归还窗口内订阅被替换则宁弃旧回调禁
@@ -175,9 +186,18 @@ fn audit_emit_prepared<S, A, Op>(
         let Some(sink) = guard.as_mut() else {
             return;
         };
+        // 代次回绕 fail-closed（G33-D4）：gen 自 1 起分配，0 只可能来自代次
+        // 计数器回绕——该世代永不激活（零录环/零投递），禁回绕身份复用。
+        // 可读信号 = `AuditStreamState::generation == 0`。
+        if sink.gen == 0 {
+            return;
+        }
         // `seq` 分配与入环同一临界区：并发 emitter 不会出现「先取得 seq、后
         // 入环」的反序；环序 = `seq` 序。原子仍取 Relaxed——序由锁临界区给。
-        let seq = inner.audit_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        // seq 空间耗尽 fail-closed（G33-D4）：见 `take_seq_or_fail_closed`。
+        let Some(seq) = take_seq_or_fail_closed(inner, sink) else {
+            return;
+        };
         let event = record_into(sink, seq, kind);
         // 派发状态（锁序：审计环锁 → 派发状态锁，全程一致 ⇒ 无死锁）。
         let mut disp = lock(&inner.audit_dispatch);
@@ -211,23 +231,55 @@ fn audit_emit_prepared<S, A, Op>(
 }
 
 /// 只录环（不投递）：同 store 重入路径——历史完整、实时流不递归。
+/// 代次回绕 fail-closed 与 seq 耗尽 fail-closed 与投递路径同闸（G33-D4）。
 fn record<S, A, Op>(inner: &StoreInner<S, A, Op>, kind: AuditEventKind) {
     let mut guard = lock(&inner.audit);
     let Some(sink) = guard.as_mut() else {
         return;
     };
-    let seq = inner.audit_seq.fetch_add(1, Ordering::Relaxed) + 1;
+    if sink.gen == 0 {
+        return;
+    }
+    let Some(seq) = take_seq_or_fail_closed(inner, sink) else {
+        return;
+    };
     record_into(sink, seq, kind);
 }
 
-/// 入环记账（`seq` 已在环临界区内分配 ⇒ 环序 = `seq` 序；溢出丢最旧）。
+/// 入环记账（`seq` 已在环临界区内分配 ⇒ 环序 = `seq` 序；溢出丢最旧，覆盖
+/// 次数计入 `AuditSink::ring_overwrites`——历史窗丢失的独立归因计数，G33-D6）。
 fn record_into(sink: &mut AuditSink, seq: u64, kind: AuditEventKind) -> AuditEvent {
     let event = AuditEvent { seq, kind };
     if sink.ring.len() >= sink.cap {
         sink.ring.pop_front();
+        sink.ring_overwrites += 1;
     }
     sink.ring.push_back(event);
     event
+}
+
+/// seq 分配点（G33-D4 fail-closed）：返回 `None` = seq 空间已耗尽，本事件不得
+/// 录环/投递。
+///
+/// 耗尽判定与分配**同在审计锁临界区内**（调用点两处都在 `inner.audit` 锁内），
+/// 故 `fetch_add` 串行执行：首个越过 `u64::MAX` 边界的调用拿到 `prev == MAX`
+/// （此时原子已回绕出 0）⇒ 当场把计数器**钉回 `MAX`**（锁内无竞窗，直接
+/// store）、置槽内 `seq_exhausted` 标志并落闸。此后：闸落 ⇒ 发射走 gate 快路径
+/// 静默；若宿主重订阅重开闸，分配点再次命中 `prev == MAX` 重新 fail-closed
+/// （自愈回停机态）——计数器**永不回绕复用**，无需每事件额外开销（一次比较，
+/// 与 fetch_add 同一原子）。
+fn take_seq_or_fail_closed<S, A, Op>(
+    inner: &StoreInner<S, A, Op>,
+    sink: &mut AuditSink,
+) -> Option<u64> {
+    let prev = inner.audit_seq.fetch_add(1, Ordering::Relaxed);
+    if prev == u64::MAX {
+        inner.audit_seq.store(u64::MAX, Ordering::Relaxed);
+        sink.seq_exhausted = true;
+        inner.audit_gate.store(false, Ordering::Release);
+        return None;
+    }
+    Some(prev + 1)
 }
 
 /// 在途派发者：持回调（独占）**锁外**逐件投递，并按 `seq` 序补投待投递 FIFO
@@ -252,7 +304,10 @@ fn dispatch<S, A, Op>(
             // 禁改变被观测者），成因留痕与订阅回调同一纪律（审计回调也是订阅
             // 回调：subscriber_panics / last_cause）。回调**不归还** = 摘除。
             inner.subscriber_panics.fetch_add(1, Ordering::Release);
-            *lock(&inner.subscriber_panic_cause) = Some(panic_cause_summary(&*payload));
+            // redactor 锁外调用：先克隆放锁，再映射、再取锁存（G32-D13）。
+            let redactor = lock(&inner.panic_cause_redactor).clone();
+            let cause = panic_cause_summary(&*payload, redactor.as_ref());
+            *lock(&inner.subscriber_panic_cause) = Some(cause);
             // 本代次 fail-close：回调**不归还**（= 摘除）+ 待投递队列作废
             // （禁泄漏进替换订阅）。代次已换 ⇒ 不动新代次状态。
             fail_close(inner, gen);
@@ -306,5 +361,153 @@ fn abandon(drops: &AtomicU64, pending: &mut VecDeque<AuditEvent>) {
     pending.clear();
     if n > 0 {
         drops.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// G33-D4 耗尽策略白盒回归：注入近 MAX 状态。`StoreInner` 的 `audit_seq`/
+/// `audit_gen` 计数器是 runtime 模块私有字段——只有本子模块白盒能写，集成
+/// 测试够不到（外部 crate 视角），故住本文件。
+#[cfg(test)]
+mod g33_exhaustion {
+    use super::*;
+    use crate::runtime::SyncStore;
+    use skeleton::{EffectWriter, Infallible, NoFx, Reducer, Store as _};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    /// 计数 reducer（零效果）：每 dispatch 恰产两事件（Enqueued + Reduced）。
+    struct Tick;
+
+    impl Reducer for Tick {
+        type State = u64;
+        type Action = u64;
+        type Op = Infallible;
+
+        fn initial(&self) -> u64 {
+            0
+        }
+
+        fn reduce(&self, s: &u64, a: u64, _out: &mut EffectWriter<u64, Infallible>) -> u64 {
+            s + a
+        }
+    }
+
+    /// seq 空间耗尽：越界事件 fail-closed（零录环/零投递、标志置位、落闸），
+    /// 计数器钉回 `MAX` 禁回绕复用；重订阅重开闸后再次 fail-closed（自愈回
+    /// 停机态，身份不复用）。
+    #[test]
+    fn seq_exhaustion_fails_closed_and_never_wraps() {
+        let store = SyncStore::new(Tick, NoFx);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let ticket = {
+            let hits = Arc::clone(&hits);
+            store.subscribe_events(16, move |_| {
+                hits.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+
+        // 注入近 MAX：本 dispatch 恰好用完整个 seq 空间（MAX-1 与 MAX 两件，
+        // 两件都在耗尽前合法入账/投递）。
+        store.dispatch(1u64);
+        // drain 前快照：历史窗停在耗尽点（两件 MAX-1、MAX 都在环内）。
+        let pre_state = ticket.stream_state().expect("订阅在");
+        assert_eq!(pre_state.last_seq, Some(u64::MAX), "seq = MAX 是合法终点");
+        let first = store.take_events();
+        assert_eq!(first.len(), 2, "两件都在耗尽前合法入账");
+        assert_eq!(
+            first.last().map(|e| e.seq),
+            Some(u64::MAX),
+            "drain 面与快照一致（环内最新 = MAX）"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "耗尽前的实时投递照常（fail-closed 不回溯吞件）"
+        );
+
+        // 越界：零录环/零投递 + 标志 + 落闸（读侧 = seq_exhausted）。
+        store.dispatch(2u64);
+        let state = ticket.stream_state().expect("槽未摘（落闸不摘槽）");
+        assert!(state.seq_exhausted, "fail-closed 可读");
+        assert_eq!(
+            state.last_seq, None,
+            "越界件不入环（环已被上一步 drain ⇒ 空；NONE = 零新增的直接证据）"
+        );
+        assert!(store.take_events().is_empty(), "越界事件不录环");
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "越界事件不投递");
+        assert_eq!(
+            store.inner.audit_seq.load(Ordering::Relaxed),
+            u64::MAX,
+            "计数器钉回 MAX——禁回绕出 0 复用身份"
+        );
+        assert!(!store.inner.audit_gate.load(Ordering::Acquire), "闸已落");
+
+        // 重订阅重开闸 ⇒ 分配点再次命中 ⇒ 自愈回 fail-closed（身份不复用）。
+        let again = store.subscribe_events(16, |_| {});
+        store.dispatch(3u64);
+        assert!(store.take_events().is_empty(), "重订阅后仍 fail-closed");
+        assert!(again.stream_state().expect("新订阅在").seq_exhausted);
+        drop(ticket);
+        drop(again);
+    }
+
+    /// 代次近 MAX 不提前失败：`gen == MAX` 仍是合法活跃代次（fail-closed 只在
+    /// 恰好耗尽后触发，与 seq 侧同一取舍）。
+    #[test]
+    fn generation_near_max_stays_active() {
+        let store = SyncStore::new(Tick, NoFx);
+        let stale_hits = Arc::new(AtomicUsize::new(0));
+        let stale = {
+            let hits = Arc::clone(&stale_hits);
+            store.subscribe_events(16, move |_| {
+                hits.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let current_hits = Arc::new(AtomicUsize::new(0));
+        let current = {
+            let hits = Arc::clone(&current_hits);
+            store.subscribe_events(16, move |_| {
+                hits.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        assert_eq!(
+            current.stream_state().expect("MAX 代次在").generation,
+            u64::MAX,
+            "近 MAX 代次合法激活（不提前 fail-closed）"
+        );
+        drop(stale); // 代次失配：不碰新流
+        store.dispatch(1u64);
+        assert!(
+            current_hits.load(Ordering::SeqCst) > 0,
+            "MAX 代次实时回调照常"
+        );
+        assert_eq!(stale_hits.load(Ordering::SeqCst), 0, "旧代次不再命中");
+    }
+
+    /// 代次回绕出的 `gen == 0` 世代 fail-closed：订阅装上即静默（零录环/零
+    /// 投递），`stream_state().generation == 0` 是宿主可读的耗尽信号；旧代次
+    /// 身份绝不复用（0 世代永不激活）。debug 构建下分配点的 `+1` 溢出 panic
+    /// 先于本路径（runtime.rs 的 fail-visible 形态），故本测试只在 release 面
+    /// 编译运行。
+    #[test]
+    #[cfg(not(debug_assertions))]
+    fn generation_wrap_is_fail_closed_and_never_reactivates() {
+        let store = SyncStore::new(Tick, NoFx);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let wrapped = {
+            let hits = Arc::clone(&hits);
+            store.subscribe_events(16, move |_| {
+                hits.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        assert_eq!(
+            wrapped.stream_state().expect("槽在").generation,
+            0,
+            "回绕出的 0 代次可见（fail-closed 可读信号）"
+        );
+        store.dispatch(1u64);
+        assert!(store.take_events().is_empty(), "0 世代零录环");
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "0 世代零投递");
+        drop(wrapped);
     }
 }

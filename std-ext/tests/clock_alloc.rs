@@ -1,8 +1,9 @@
 //! G19 时间格式化 Res④ alloc 锚（GH #267 批次 G）：格式化恒 1 次分配、解析零分配。
 //!
 //! 契约依据（模块 doc 实测口径）：
-//! - `clock.rs::format_duration`：「1 次/调用（返回 String 本体，存活承接口径
-//!   实测）」——含 `Duration::ZERO` 快径（`"0s".to_owned()` 同为 1 次）；
+//! - `clock.rs::format_duration`：短输出（≤8 B，String 首次定容档）恰 1 次、
+//!   长输出有界（增长阶梯上界 4；「恒 1」需 OLD↔NEW 配对证明，见模块 doc
+//!   实测口径）——`Duration::ZERO` 走短输出档（`"0s".to_owned()` 同为 1 次）；
 //! - `clock/rfc3339.rs::format_rfc3339` / `format_rfc3339_seconds`：返回 String
 //!   本体 = 定容一次分配（锚钉 1 次，膨胀即红）；
 //! - `parse_rfc3339` / `parse_rfc3339_weak`：返回 `SystemTime` 值面 + typed

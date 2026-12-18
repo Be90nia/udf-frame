@@ -10,7 +10,11 @@
 //!    （同 fx.rs 先例：引用核心类型的域才引核心依赖）。
 //! ② 测试构建（cfg(test)）私有留存 `Spawned` 句柄：「scope join=
 //!    Panicked(msg)」测试要求可 join 的任务句柄，而 `run()` 不外借句柄——
-//!    采用方构建不含此字段，struct 公开面不变。
+//!    采用方构建不含此字段，struct 公开面不变。**任务终局的公共能力是
+//!    `FxScope` 级**（G35-D2）：`shutdown()`/`shutdown_timeout()` 返回
+//!    `ShutdownReport`（completed/cancelled/panicked/failed/still_running
+//!    五桶归集）；单任务 join 非公共能力，外部测试以 scope 报告为统一终局
+//!    （集成证据 tests/g35_scripted_runtime_strict.rs）。
 //! ③ scope 关闸时 spawn 失败 → `expect` fail-fast（crate 纪律
 //!    「禁静默丢弃 future」，测试替身里 fail-fast 即最清晰的失败信号）。
 
@@ -36,6 +40,20 @@ pub enum Script<A, Op> {
     Run(Op),
 }
 
+/// 脚本耗尽策略（[`ScriptedRuntime::with_exhaustion`] 入参；G35-D1）。
+///
+/// 默认 [`ScriptExhaustion::Relaxed`]：空脚本=no-op——「未关注效果」测试便利，
+/// 但忘 feed 或 reducer 意外多发会被静默吞；严格档让空脚本 fail-fast。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScriptExhaustion {
+    /// 宽松（默认）：脚本耗尽 = no-op，不 spawn 不 panic；效果面断言
+    /// （receive/finish）在任何模式下都须显式写。
+    #[default]
+    Relaxed,
+    /// 严格：脚本耗尽 = fail-fast panic（报文含已消费步数诊断）。
+    Strict,
+}
+
 /// 脚本化效果运行时：`SyncStore` 的解释器替身（TestStore 走自带的
 /// `CollectRuntime` 回收面，见本文件下节）。
 ///
@@ -46,7 +64,7 @@ pub enum Script<A, Op> {
 /// ```
 /// use std::sync::Arc;
 ///
-/// use skeleton::{Effect, EffectBuf, EffectId, Reducer, Store as _};
+/// use skeleton::{Effect, EffectBuf, EffectWriter, EffectId, Reducer, Store as _};
 /// use skeleton_infra::fx::FxScope;
 /// use skeleton_infra::runtime::SyncStore;
 /// use skeleton_infra::testing::{Script, ScriptedRuntime};
@@ -65,7 +83,7 @@ pub enum Script<A, Op> {
 ///     fn initial(&self) -> i32 {
 ///         0
 ///     }
-///     fn reduce(&self, s: &i32, a: Act, out: &mut EffectBuf<Act, ()>) -> i32 {
+///     fn reduce(&self, s: &i32, a: Act, out: &mut EffectWriter<Act, ()>) -> i32 {
 ///         match a {
 ///             Act::Start => {
 ///                 out.push(Effect::Run { id: EffectId::new(0), op: () });
@@ -101,9 +119,22 @@ pub enum Script<A, Op> {
 /// （就地模板）：①取消后零副作用（效果体未产生任何可观测变更）；②显式
 /// `Cancelled`（join 归一 TaskError::Cancelled，非静默丢弃）；③journal 显式行
 /// （取消进审计/账本时间线，可事后归因）。
+///
+/// # 脚本耗尽策略与消费诊断（G35-D1）
+///
+/// 默认**宽松**（`ScriptExhaustion::Relaxed`）：空脚本=no-op——「未关注效果」
+/// 测试便利，但忘 feed 或 reducer 意外多发会被静默吞；效果面断言（receive/
+/// `finish`）在任何模式下都必须显式写。严格测试用
+/// `with_exhaustion(ScriptExhaustion::Strict)` opt-in fail-fast：空脚本 panic
+/// 并报已消费步数。只读诊断 `remaining_scripts()`/`consumed_scripts()`（feed
+/// 数量过多/不足经此可见），不外借队列可变引用。
 pub struct ScriptedRuntime<A, Op> {
     scope: Arc<FxScope>,
     scripts: VecDeque<Script<A, Op>>,
+    /// 脚本耗尽策略（默认宽松，见类型文档）。
+    exhaustion: ScriptExhaustion,
+    /// 已消费脚本步数（只读诊断面）。
+    consumed: usize,
     /// 测试观测面（仅 cfg(test) 构建，见头注②）：run() 产出句柄供单测 join/abort。
     #[cfg(test)]
     handles: Vec<Spawned<()>>,
@@ -115,6 +146,8 @@ impl<A, Op> ScriptedRuntime<A, Op> {
         Self {
             scope,
             scripts: VecDeque::new(),
+            exhaustion: ScriptExhaustion::Relaxed,
+            consumed: 0,
             #[cfg(test)]
             handles: Vec::new(),
         }
@@ -129,6 +162,23 @@ impl<A, Op> ScriptedRuntime<A, Op> {
     pub fn scope(&self) -> &Arc<FxScope> {
         &self.scope
     }
+
+    /// 设定脚本耗尽策略（builder 链式）：默认宽松，严格档见类型文档
+    /// 「脚本耗尽策略与消费诊断」。
+    pub fn with_exhaustion(mut self, policy: ScriptExhaustion) -> Self {
+        self.exhaustion = policy;
+        self
+    }
+
+    /// 尚未消费的脚本步数（只读诊断；feed 数量过多经此可见）。
+    pub fn remaining_scripts(&self) -> usize {
+        self.scripts.len()
+    }
+
+    /// 已消费的脚本步数（只读诊断；耗尽诊断与测试收尾对账用）。
+    pub fn consumed_scripts(&self) -> usize {
+        self.consumed
+    }
 }
 
 impl<A, Op> EffectRuntime<A, Op> for ScriptedRuntime<A, Op>
@@ -140,9 +190,17 @@ where
     /// `ActionSender::dispatch` 公开方法；Panic/Never 在任务内展开）。
     fn run(&mut self, _effect: Effect<A, Op>, back: &ActionSender<A>) {
         let Some(script) = self.scripts.pop_front() else {
-            // 脚本耗尽=no-op——TestStore.receive 超时即自然失败信号
-            return;
+            // 脚本耗尽：宽松档=no-op（默认，「未关注效果」测试便利，见类型文档）；
+            // 严格档 fail-fast（G35-D1：忘 feed/意外多发必须显式炸，禁静默吞）。
+            match self.exhaustion {
+                ScriptExhaustion::Relaxed => return,
+                ScriptExhaustion::Strict => panic!(
+                    "scripted runtime strict: script queue exhausted after {} consumed step(s); feed more scripts or use the relaxed policy",
+                    self.consumed
+                ),
+            }
         };
+        self.consumed += 1;
         let back = back.clone();
         let spawned = self
             .scope
@@ -178,6 +236,15 @@ where
 ///
 /// 验收纪律四条：逐动作断言 /
 /// 效果断言 / 非法迁移负例 / tests 先行。
+///
+/// # Oracle 边界（G35-D4）
+///
+/// 本件是**顺序**验收 oracle：只验证单测试线程的 dispatch→reduce→状态迁移与
+/// 效果形状。并发调度、订阅生命周期、真实停机、runtime panic 与资源边界
+/// **不在其验收范围**——必须用真实 `SyncStore`/`FxScope` 专项测试，禁以本件
+/// 宣称上述语义已验收。`state()` 返回最近一次同步 dispatch 后的快照借用，
+/// 不提供并发共享读保证；mismatch/finish 的 Debug 输出仅限本地测试诊断，
+/// 禁接入生产 telemetry。
 pub struct TestStore<S, A, Op = Infallible> {
     store: SyncStore<S, A, Op>,
     /// 脚本化解释器的效果回收队列（FIFO）：[`TestStore::receive`] 逐条弹出比对
@@ -260,8 +327,10 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Te
         self.last_dispatch_feedback = self.store.feedback_emitted_total() - feedback_before;
     }
 
-    /// 效果回填断言：弹出最早一条未消费效果与期望值比对。队列空或值不符 =
-    /// panic（测试失败即验收失败），fail-closed 禁静默吞。
+    /// 效果回填断言：**peek 比对、命中才 pop**（G35-D3）——mismatch 时效果
+    /// 保留在队首作失败证据（后续 `finish` 仍会报出），测试失败即验收失败，
+    /// fail-closed 禁静默吞。mismatch panic 后本 store 不得再当作通过的
+    /// oracle 使用；复跑场景请用新 `TestStore` 实例。
     /// `#[track_caller]`：panic 位置指采用方调用点而非库内 assert 站。
     #[track_caller]
     pub fn receive(&mut self, expected: ExpectedEffect<Op>)
@@ -269,19 +338,21 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Te
         A: std::fmt::Debug,
         Op: std::fmt::Debug + PartialEq,
     {
-        let actual = lock(&self.effects).pop_front();
-        let Some(actual) = actual else {
+        let mut queue = lock(&self.effects);
+        let Some(actual) = queue.front() else {
+            let feedback = self.last_dispatch_feedback;
+            drop(queue);
             // Emit 永不进 receive 队列——本轮
             // 产过回灌 Emit 时如实归因并指正解（回环语义 dispatch + state 断言）。
-            if self.last_dispatch_feedback > 0 {
+            if feedback > 0 {
                 panic!(
                     "receive: no effect for consumer ({} emitted action(s) were re-enqueued as feedback; Emit never enters the receive queue — assert the round-trip via dispatch + state())",
-                    self.last_dispatch_feedback
+                    feedback
                 );
             }
             panic!("receive: no effect produced (queue empty); expected {expected:?}");
         };
-        let matched = match (&expected, &actual) {
+        let matched = match (&expected, actual) {
             (
                 ExpectedEffect::Run { id, op },
                 Effect::Run {
@@ -294,10 +365,14 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Te
             }
             _ => false,
         };
-        assert!(
-            matched,
-            "receive: effect mismatch\n  expected: {expected:?}\n  actual: {actual:?}"
-        );
+        if !matched {
+            let actual_debug = format!("{actual:?}");
+            drop(queue);
+            panic!(
+                "receive: effect mismatch (effect retained at queue front as failure evidence; finish() still reports it — do not treat this store as a passing oracle)\n  expected: {expected:?}\n  actual: {actual_debug}"
+            );
+        }
+        queue.pop_front();
     }
 
     /// 未消费效果数（只读诊断面：队列锁内取长度，不暴露可变访问）。
@@ -347,7 +422,7 @@ impl<S: Clone + Send + Sync + 'static, A: Send + 'static, Op: Send + 'static> Te
 mod tests {
     use super::*;
     use crate::fx::TaskError;
-    use skeleton::{EffectBuf, EffectId, Reducer};
+    use skeleton::{EffectId, EffectWriter, Reducer};
     use std::convert::Infallible;
 
     use crate::runtime::SyncStore;
@@ -365,7 +440,7 @@ mod tests {
         fn initial(&self) -> i32 {
             0
         }
-        fn reduce(&self, s: &i32, _: Act, _out: &mut EffectBuf<Act, Infallible>) -> i32 {
+        fn reduce(&self, s: &i32, _: Act, _out: &mut EffectWriter<Act, Infallible>) -> i32 {
             s + 1
         }
     }
@@ -478,6 +553,103 @@ mod tests {
         scope.expect_body_idle();
     }
 
+    /// ④b 严格档：空脚本 fail-fast，报文点名严格档并含已消费步数（G35-D1；
+    /// mutation 锚：严格检查被移除→宽松照旧绿而本测红）。
+    #[tokio::test]
+    async fn strict_exhaustion_panics_with_consumed_count() {
+        let (scope, _store, back) = fixture();
+        let mut rt = ScriptedRuntime::<Act, ()>::new(Arc::clone(&scope))
+            .with_exhaustion(ScriptExhaustion::Strict);
+        rt.feed([Script::Run(())]);
+        rt.run(
+            Effect::Cancel {
+                id: EffectId::new(7),
+            },
+            &back,
+        );
+        assert_eq!(rt.consumed_scripts(), 1);
+        assert_eq!(rt.remaining_scripts(), 0);
+
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rt.run(
+                Effect::Cancel {
+                    id: EffectId::new(8),
+                },
+                &back,
+            );
+        }))
+        .expect_err("严格档空脚本必须 fail-fast");
+        let message = panic_text(payload.as_ref());
+        assert!(message.contains("strict"), "报文点名严格档：{message}");
+        assert!(
+            message.contains("1 consumed"),
+            "报文含已消费步数：{message}"
+        );
+        wait_idle(&scope).await;
+        scope.expect_body_idle();
+    }
+
+    /// ④c 只读诊断：consumed/remaining 与消费进度同步；feed 数量过多经
+    /// remaining 可见（G35-D1）。
+    #[tokio::test]
+    async fn script_diagnostics_track_consumption() {
+        let (scope, _store, back) = fixture();
+        let mut rt = ScriptedRuntime::<Act, ()>::new(Arc::clone(&scope));
+        rt.feed([Script::Run(()), Script::Run(()), Script::Run(())]);
+        assert_eq!(rt.remaining_scripts(), 3);
+        rt.run(
+            Effect::Cancel {
+                id: EffectId::new(9),
+            },
+            &back,
+        );
+        assert_eq!(rt.consumed_scripts(), 1);
+        assert_eq!(rt.remaining_scripts(), 2, "超量 feed 经诊断面可见");
+        rt.run(
+            Effect::Cancel {
+                id: EffectId::new(10),
+            },
+            &back,
+        );
+        rt.run(
+            Effect::Cancel {
+                id: EffectId::new(11),
+            },
+            &back,
+        );
+        assert_eq!(rt.consumed_scripts(), 3);
+        assert_eq!(rt.remaining_scripts(), 0);
+        wait_idle(&scope).await;
+        scope.expect_body_idle();
+    }
+
+    /// ⑥ Emit 被拒（sender 返回 false=store 已闭）必须显式 panic，禁吞 false
+    /// （G35 验收「Emit 被拒绝可见」；mutation 锚：断言被移除即红）。
+    #[tokio::test]
+    async fn emit_rejected_by_refusing_sender_panics() {
+        let (scope, _store, _back) = fixture();
+        let refused = ActionSender::new(|_: Act| false);
+        let mut rt = ScriptedRuntime::<Act, ()>::new(Arc::clone(&scope));
+        rt.feed([Script::Emit(Act::Bump)]);
+        rt.run(
+            Effect::Cancel {
+                id: EffectId::new(12),
+            },
+            &refused,
+        );
+        let handle = rt.handles.pop().expect("Emit 脚本必须产出任务");
+        let message = match handle.join().await {
+            Err(TaskError::Panicked(m)) => m,
+            other => panic!("Emit 被拒必须归一 Panicked，得 {other:?}"),
+        };
+        assert!(
+            message.contains("scripted Emit rejected"),
+            "拒绝语义必须显式报错：{message}"
+        );
+        wait_idle(&scope).await;
+        scope.expect_body_idle();
+    }
+
     /// ⑤ FIFO 消费序：句柄序=脚本序（Emit→Never→Panic 逐段核验，乱序即错位）。
     #[tokio::test]
     async fn scripts_consume_fifo() {
@@ -566,7 +738,7 @@ mod tests {
         type Action = Emit;
         type Op = u8;
         fn initial(&self) {}
-        fn reduce(&self, _: &(), action: Emit, out: &mut EffectBuf<Emit, u8>) {
+        fn reduce(&self, _: &(), action: Emit, out: &mut EffectWriter<Emit, u8>) {
             match action {
                 Emit::One => out.push(Effect::Run {
                     id: EffectId::new(0),

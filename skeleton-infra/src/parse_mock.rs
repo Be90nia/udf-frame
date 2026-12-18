@@ -4,8 +4,11 @@
 //!
 //! feature 门 `testing`（测试替身域 charter 原地扩容，脚本化模式沿
 //! `testing::ScriptedRuntime`/`Script` 先例；`testing` 连带 `runtime`/`tokio`
-//! 重量=已知取舍，拆轻量 feature 待真实采用方出现——拍板点
-//! parse 端口性能锚（本地留存，未入库）§五.4）。
+//! 重量=已知取舍，拍板点 parse 端口性能锚（本地留存，未入库）§五.4）。
+//! 轻量拆分候选 `parse-mock`（G36-D4）**冻结中**：须出现真实采用方 + feature
+//! isolation/依赖树/MSRV 证据才解冻；当前 `testing` 下零三方解析依赖为硬门槛
+//! （`cargo tree -e features -i tokio -p udf-skeleton-infra --features testing`
+//! 留档）。
 //!
 //! # 共享形状
 //!
@@ -20,6 +23,20 @@
 //! - **`MockParseError`**：三替身共享的罐装错误（零依赖纪律：手写
 //!   Display/Error，同 journal 先例）。
 //! - **记录面返回拥有 `Vec`**（锁内克隆）：测试断言面不做借出优化。
+//! - **记录资源治理（G36-D1）**：默认完整记录（兼容既有断言）。长
+//!   property/fuzz/并发循环用 `set_record_limit(Some(n))` opt-in 有界——每条
+//!   记录面至多 n 条，超限丢弃**新**条目并计入 `dropped_records`（丢弃必
+//!   留痕，禁静默截断）；`clear_records`/`take_records` 显式回收（归零丢弃
+//!   计数，开启新统计窗；只动记录面不动脚本队列）。记录的是**输入快照**
+//!   （`Json` 深克隆 / `String` 复制），不代表 parser 实现的解析成本。
+//! - **并发 FIFO 线性化（G36-D2）**：端口方法经 Mutex 串行，消费序 = 临界区
+//!   **获锁序**，不是线程 spawn/调用开始顺序——需指定顺序的测试用
+//!   barrier/channel 显式串行化调用；并发测试只断言无重复消费、计数守恒与
+//!   输入/输出配对集合（集成证据 tests/g36_parse_mock_records.rs）。
+//! - **毒锁报废（G36-D3）**：耗尽 panic 在持锁临界区内展开 ⇒ 实例整体毒化，
+//!   后续一切读写按 `runtime::lock` 纪律 fail-fast panic，**不可复用**；耗尽
+//!   该次的输入**已先记录**。`catch_unwind` 只用于断言失败面，禁 panic 后
+//!   复用同一实例。
 //!
 //! 本件零真实解析：替身只回罐装值（零实现纪律同样约束测试替身——真实行为
 //! 测试是实现侧的事）。
@@ -94,6 +111,18 @@ fn script_pop<T>(queue: &mut VecDeque<T>, what: &str) -> T {
     })
 }
 
+/// 调用记录有界写入（G36-D1）：配额满时丢弃**新**条目并计数（禁静默截断
+/// ——丢弃必经 `dropped_records` 留痕）。
+fn record_input<T>(list: &mut Vec<T>, limit: Option<usize>, dropped: &mut usize, item: T) {
+    if let Some(max) = limit {
+        if list.len() >= max {
+            *dropped += 1;
+            return;
+        }
+    }
+    list.push(item);
+}
+
 /// [`JsonPort`] 脚本化替身：decode/encode 双脚本队列 + 输入记录。
 ///
 /// ```
@@ -122,6 +151,10 @@ struct MockJsonState {
     encode_q: VecDeque<Result<String, MockParseError>>,
     decoded_inputs: Vec<String>,
     encoded_values: Vec<Json>,
+    /// 调用记录上限（None=不限，默认完整记录）。
+    record_limit: Option<usize>,
+    /// 超限丢弃的记录数（clear/take 归零，开启新统计窗）。
+    dropped_records: usize,
 }
 
 impl MockJson {
@@ -149,6 +182,37 @@ impl MockJson {
     pub fn encoded_values(&self) -> Vec<Json> {
         lock(&self.st).encoded_values.clone()
     }
+
+    /// 设定调用记录上限（opt-in 资源治理，G36-D1）：`Some(max)` = 每条记录面
+    /// 至多保留 `max` 条，超限丢弃**新**条目并计入 [`Self::dropped_records`]；
+    /// `None` = 不限（默认完整记录）。长 property/fuzz/并发循环测试必配。
+    pub fn set_record_limit(&mut self, limit: Option<usize>) {
+        lock(&self.st).record_limit = limit;
+    }
+
+    /// 被丢弃的调用记录累计数（上限开启后；clear/take 归零开启新统计窗）。
+    pub fn dropped_records(&self) -> usize {
+        lock(&self.st).dropped_records
+    }
+
+    /// 清空全部调用记录与丢弃计数（显式回收；只动记录面，不动脚本队列）。
+    pub fn clear_records(&mut self) {
+        let mut st = lock(&self.st);
+        st.decoded_inputs.clear();
+        st.encoded_values.clear();
+        st.dropped_records = 0;
+    }
+
+    /// 取走全部调用记录（返回并清空，开启新统计窗）：`(decoded_inputs,
+    /// encoded_values)` 按调用序。
+    pub fn take_records(&mut self) -> (Vec<String>, Vec<Json>) {
+        let mut st = lock(&self.st);
+        st.dropped_records = 0;
+        (
+            std::mem::take(&mut st.decoded_inputs),
+            std::mem::take(&mut st.encoded_values),
+        )
+    }
 }
 
 impl JsonPort for MockJson {
@@ -156,14 +220,28 @@ impl JsonPort for MockJson {
 
     fn encode(&self, value: &Json) -> Result<String, Self::Err> {
         let mut st = lock(&self.st);
-        st.encoded_values.push(value.clone());
-        script_pop(&mut st.encode_q, "encode")
+        // 显式 reborrow：MutexGuard 的 DerefMut 每次访问都会独借整个守卫，
+        // 多字段并发借用必须先摊平成单一 &mut 状态引用。
+        let state = &mut *st;
+        record_input(
+            &mut state.encoded_values,
+            state.record_limit,
+            &mut state.dropped_records,
+            value.clone(),
+        );
+        script_pop(&mut state.encode_q, "encode")
     }
 
     fn decode(&self, text: &str) -> Result<Json, Self::Err> {
         let mut st = lock(&self.st);
-        st.decoded_inputs.push(text.to_string());
-        script_pop(&mut st.decode_q, "decode")
+        let state = &mut *st;
+        record_input(
+            &mut state.decoded_inputs,
+            state.record_limit,
+            &mut state.dropped_records,
+            text.to_string(),
+        );
+        script_pop(&mut state.decode_q, "decode")
     }
 }
 
@@ -193,6 +271,10 @@ struct MockSqlState {
     ph_q: VecDeque<Result<String, MockParseError>>,
     idents: Vec<String>,
     nths: Vec<usize>,
+    /// 调用记录上限（None=不限，默认完整记录）。
+    record_limit: Option<usize>,
+    /// 超限丢弃的记录数（clear/take 归零，开启新统计窗）。
+    dropped_records: usize,
 }
 
 impl MockSqlDialect {
@@ -220,6 +302,34 @@ impl MockSqlDialect {
     pub fn placeholder_nths(&self) -> Vec<usize> {
         lock(&self.st).nths.clone()
     }
+
+    /// 设定调用记录上限（opt-in 资源治理，G36-D1）：`Some(max)` = 每条记录面
+    /// 至多保留 `max` 条，超限丢弃**新**条目并计入 [`Self::dropped_records`]；
+    /// `None` = 不限（默认完整记录）。长 property/fuzz/并发循环测试必配。
+    pub fn set_record_limit(&mut self, limit: Option<usize>) {
+        lock(&self.st).record_limit = limit;
+    }
+
+    /// 被丢弃的调用记录累计数（上限开启后；clear/take 归零开启新统计窗）。
+    pub fn dropped_records(&self) -> usize {
+        lock(&self.st).dropped_records
+    }
+
+    /// 清空全部调用记录与丢弃计数（显式回收；只动记录面，不动脚本队列）。
+    pub fn clear_records(&mut self) {
+        let mut st = lock(&self.st);
+        st.idents.clear();
+        st.nths.clear();
+        st.dropped_records = 0;
+    }
+
+    /// 取走全部调用记录（返回并清空，开启新统计窗）：`(quoted_idents,
+    /// placeholder_nths)` 按调用序。
+    pub fn take_records(&mut self) -> (Vec<String>, Vec<usize>) {
+        let mut st = lock(&self.st);
+        st.dropped_records = 0;
+        (std::mem::take(&mut st.idents), std::mem::take(&mut st.nths))
+    }
 }
 
 impl SqlDialectPort for MockSqlDialect {
@@ -227,14 +337,26 @@ impl SqlDialectPort for MockSqlDialect {
 
     fn quote_ident(&self, name: &str) -> Result<String, Self::Err> {
         let mut st = lock(&self.st);
-        st.idents.push(name.to_string());
-        script_pop(&mut st.ident_q, "quote_ident")
+        let state = &mut *st;
+        record_input(
+            &mut state.idents,
+            state.record_limit,
+            &mut state.dropped_records,
+            name.to_string(),
+        );
+        script_pop(&mut state.ident_q, "quote_ident")
     }
 
     fn placeholder(&self, nth: usize) -> Result<String, Self::Err> {
         let mut st = lock(&self.st);
-        st.nths.push(nth);
-        script_pop(&mut st.ph_q, "placeholder")
+        let state = &mut *st;
+        record_input(
+            &mut state.nths,
+            state.record_limit,
+            &mut state.dropped_records,
+            nth,
+        );
+        script_pop(&mut state.ph_q, "placeholder")
     }
 }
 
@@ -264,6 +386,10 @@ pub struct MockMarkdown {
 struct MockMdState {
     parse_q: VecDeque<Result<Vec<MdEvent>, MockParseError>>,
     sources: Vec<String>,
+    /// 调用记录上限（None=不限，默认完整记录）。
+    record_limit: Option<usize>,
+    /// 超限丢弃的记录数（clear/take 归零，开启新统计窗）。
+    dropped_records: usize,
 }
 
 impl MockMarkdown {
@@ -281,6 +407,32 @@ impl MockMarkdown {
     pub fn sources(&self) -> Vec<String> {
         lock(&self.st).sources.clone()
     }
+
+    /// 设定调用记录上限（opt-in 资源治理，G36-D1）：`Some(max)` = 记录面
+    /// 至多保留 `max` 条，超限丢弃**新**条目并计入 [`Self::dropped_records`]；
+    /// `None` = 不限（默认完整记录）。长 property/fuzz/并发循环测试必配。
+    pub fn set_record_limit(&mut self, limit: Option<usize>) {
+        lock(&self.st).record_limit = limit;
+    }
+
+    /// 被丢弃的调用记录累计数（上限开启后；clear/take 归零开启新统计窗）。
+    pub fn dropped_records(&self) -> usize {
+        lock(&self.st).dropped_records
+    }
+
+    /// 清空全部调用记录与丢弃计数（显式回收；只动记录面，不动脚本队列）。
+    pub fn clear_records(&mut self) {
+        let mut st = lock(&self.st);
+        st.sources.clear();
+        st.dropped_records = 0;
+    }
+
+    /// 取走全部调用记录（返回并清空，开启新统计窗）：`sources` 按调用序。
+    pub fn take_records(&mut self) -> Vec<String> {
+        let mut st = lock(&self.st);
+        st.dropped_records = 0;
+        std::mem::take(&mut st.sources)
+    }
 }
 
 impl MarkdownPort for MockMarkdown {
@@ -288,8 +440,14 @@ impl MarkdownPort for MockMarkdown {
 
     fn parse(&self, src: &str) -> Result<Vec<MdEvent>, Self::Err> {
         let mut st = lock(&self.st);
-        st.sources.push(src.to_string());
-        script_pop(&mut st.parse_q, "parse")
+        let state = &mut *st;
+        record_input(
+            &mut state.sources,
+            state.record_limit,
+            &mut state.dropped_records,
+            src.to_string(),
+        );
+        script_pop(&mut state.parse_q, "parse")
     }
 }
 
@@ -372,5 +530,51 @@ mod tests {
         let e = MockParseError::new("m");
         assert_eq!(e.to_string(), "mock parse error: m");
         let _: &dyn std::error::Error = &e;
+    }
+
+    // G36-D3：耗尽 panic 前该次输入已记录——毒锁后公共读侧 fail-fast，
+    // 故经私有状态恢复（Mutex::into_inner 穿透 PoisonError）取证；五种端口
+    // 方法逐一钉「先记录、后耗尽 panic」顺序。
+    #[test]
+    fn exhaustion_records_input_before_panicking_for_every_method() {
+        let probe = |run: &dyn Fn()| {
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err();
+            assert!(panicked, "耗尽必须 panic（fail-fast）");
+        };
+
+        let mock = MockJson::new();
+        probe(&|| {
+            let _ = mock.decode("pre-boom");
+        });
+        let st = mock.st.into_inner().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(st.decoded_inputs, ["pre-boom"], "decode 耗尽前输入已记录");
+
+        let mock = MockJson::new();
+        probe(&|| {
+            let _ = mock.encode(&Json::Null);
+        });
+        let st = mock.st.into_inner().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(st.encoded_values, [Json::Null], "encode 耗尽前值已记录");
+
+        let mock = MockSqlDialect::new();
+        probe(&|| {
+            let _ = mock.quote_ident("pre");
+        });
+        let st = mock.st.into_inner().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(st.idents, ["pre"], "quote_ident 耗尽前标识符已记录");
+
+        let mock = MockSqlDialect::new();
+        probe(&|| {
+            let _ = mock.placeholder(3);
+        });
+        let st = mock.st.into_inner().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(st.nths, [3], "placeholder 耗尽前序号已记录");
+
+        let mock = MockMarkdown::new();
+        probe(&|| {
+            let _ = mock.parse("pre");
+        });
+        let st = mock.st.into_inner().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(st.sources, ["pre"], "parse 耗尽前源文本已记录");
     }
 }

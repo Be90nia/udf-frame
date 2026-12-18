@@ -5,9 +5,19 @@
 //! [`crate::runtime::SyncStore::subscribe_events`] 开流、票据 Drop 关流。
 //!
 //! 最小 API 面：一订阅点（SyncStore 固有方法）+ 一事件枚举
-//! （[`AuditEvent`]/[`AuditEventKind`]）+ 一读侧（`SyncStore::take_events`）。
+//! （[`AuditEvent`]/[`AuditEventKind`]）+ 两读侧（`SyncStore::take_events`
+//! 取证排空 + [`AuditTicket::stream_state`] 归因快照）。
 //! 默认关闭零开销：未订阅路径 = 每 emit 点一次 gate load 即返，零分配零锁；
 //! 不搞 serde/异步/过滤 DSL。
+//!
+//! # 订阅语义（单槽 replace，G33-D7）
+//!
+//! 每个 store 只有**一个**当前审计订阅槽：`subscribe_events` 是 replace/preempt
+//! （旧票据代次失配即退役，`SyncStore::audit_preempted` 留痕），不是多订阅
+//! 列表。票据 Drop 与订阅替换都**不等待**已进入用户回调的在途派发者——它们只
+//! 阻止旧代次**后续**回调被启动；在途回调可以在 Drop/replace 返回之后完成，
+//! 旧代次排队事件作废（不泄漏进新代次）。同一 callback 实例（`FnMut`）串行，
+//! **不**保证跨代次全局串行；需要静止 unsubscribe 的宿主须自建 join/ack。
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -29,15 +39,34 @@ fn lock_audit<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// 链**，交错嵌进主链时间线（派生 `Enqueued(depth+1)` 在外层 `Reduced` 后
 /// 入账，外层 `Notified` 先于派生 `Reduced`），如带状态订阅者的实测形
 /// `Enqueued(0)→Reduced→Enqueued(1)→Notified→Reduced→Notified`（回归锚：
-/// `tests/journal_port.rs` snapshot_restore_seeds_* 交错链断言）。多订阅者
-/// 之间的逐字交错顺序不可预推（与订阅/转发时点耦合）；单订阅者内仅
+/// `tests/journal_port.rs` snapshot_restore_seeds_* 交错链断言）。主链与派生链
+/// 的逐字交错顺序不可预推（与订阅/转发时点耦合；审计流是**单槽 replace**，
+/// 见模块级「订阅语义」——订阅替换前后属不同代次时间线）；单订阅者内仅
 /// per-action `seq` 递增确定——时间线断言用语义不变量（深度链/节点计数），
 /// 勿钉逐字全局顺序。`Notified`
 /// 仅当拍确有**状态快照订阅者**收到快照时记录（事件订阅不开此闸）。病理终点
 /// 三类：`ReducerInterrupted`（reduce 中断，
 /// 后继无 Reduced）、`FeedbackBudgetExceeded`（回灌环预算止步）与
-/// `SegmentEffectOverflow`（暂存超界 ⇒ 整次转换被拒，后继无 Reduced）。`seq` 单调；
-/// 订阅窗内**连续**，空洞 = 有界环溢出丢最旧的显式证据（禁静默重写历史的对账键）。
+/// `SegmentEffectOverflow`（暂存超界 ⇒ 整次转换被拒，后继无 Reduced）。
+///
+/// # `seq` 的丢失归因协议（G33-D6：两视图 + 计数器，禁混账）
+///
+/// `seq` 全局单调（store 级计数器，跨订阅窗不重复），但 **seq gap 的归因取决于
+/// 消费视图**——同一处 gap 在两条通道上含义不同：
+///
+/// - **历史环视图**（`SyncStore::take_events`）：订阅窗内相邻事件 seq **连续**；
+///   gap/起始游标差异 = 有界环溢出丢最旧历史事件的显式证据，精确次数见
+///   [`AuditStreamState::ring_overwrites`]。
+/// - **实时 callback 视图**：seq gap **还可能**来自 ① 同 store 重入抑制（回调内
+///   重入 dispatch 的事件只录环、不进实时流，G33-D6）、② 待投递 FIFO 溢出
+///   （`SyncStore::audit_delivery_drops` 增量）、③ 代次作废（替换/panic 后旧
+///   队列作废，同计入 delivery_drops）。**callback 观察到 gap 时不得单独解释成
+///   ring overflow**——ring 满丢的是历史侧最旧事件，实时流照常收到它。
+///
+/// 两通道独立计数分账：`AuditStreamState::ring_overwrites` 只表达历史环覆盖，
+/// `SyncStore::audit_delivery_drops` 只表达实时 pending FIFO 丢弃/作废。实时
+/// callback 是 best-effort 流、**不是 durable stream**；权威历史走 `take_events`
+/// （快照读数见 [`AuditStreamState`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuditEvent {
     /// 进程内单调序号（store 级计数器，跨订阅窗不重复）。
@@ -160,16 +189,69 @@ pub(crate) type AuditCallback = Box<dyn FnMut(&AuditEvent) + Send>;
 /// `Option::replace` 整槽移入局部变量），且在审计 mutex **外**析构（票据 Drop 与
 /// 订阅替换两条路径同款）。只 take `notify` 而把其余字段留在锁内析构是同一缺陷
 /// 的变体；本槽新增字段时整槽退役的纪律照样覆盖。
+///
+/// **生命周期（G33-D8）**：环历史是 **subscription-lifetime volatile history**，
+/// 与本槽同生死——票据 Drop 移除整份槽 ⇒ 环与实时流一起消失，`take_events`
+/// 返回空。它**不是** store-lifetime durable history；退订后保留历史需要把环
+/// 拆到 store 级字段并另行定义容量/换代行为（本版不做）。
 pub(crate) struct AuditSink {
     pub(crate) ring: VecDeque<AuditEvent>,
     pub(crate) cap: usize,
+    /// 环溢出覆盖次数（订阅生命周期累计）：满环丢最旧历史事件即 +1。
+    /// 只表达**历史窗**覆盖（G33-D6 分账：实时投递丢弃走 store 级
+    /// `audit_delivery_drops`，两者不互斥也不互相推导）。
+    pub(crate) ring_overwrites: u64,
+    /// seq 空间耗尽 fail-closed 标志（G33-D4）：store 级 `audit_seq` 钉死在
+    /// `u64::MAX` 后置位——本代次不再录环/投递，事件静默（读侧
+    /// [`AuditStreamState::seq_exhausted`]）。禁回绕身份复用。
+    pub(crate) seq_exhausted: bool,
     /// 订阅代次：票据 Drop 凭 gen 对账，禁误杀后继订阅流。
+    ///
+    /// 代次自 1 起分配；**`gen == 0` 只可能来自代次空间回绕**（G33-D4）——该
+    /// 世代被 fail-closed（零事件），`AuditStreamState::generation == 0` 即
+    /// 「代次耗尽、订阅永不激活」的可读信号。
     pub(crate) gen: u64,
     pub(crate) notify: Option<AuditCallback>,
 }
 
+/// 审计流归因快照（G33-D6 读侧对账面）：[`AuditTicket::stream_state`] 一次取走
+/// 判断「历史窗完整吗 / 实时流丢了什么」所需的**槽内**读数（audit 锁内一致
+/// 快照）。store 级读数（实时投递丢弃、前订被覆盖、seq/generation 耗尽计数）
+/// 走 `SyncStore` 既有轮询方法，与本快照组合使用。
+///
+/// `None` = 本票据的订阅已退役（被替换 / 票据关闭 / 槽已随 store 析构）——历史
+/// 环与实时流都已随槽消失（G33-D8：订阅生命周期历史）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditStreamState {
+    /// 订阅代次（每 store 自 1 起单调分配）。`0` = 代次空间回绕的 fail-closed
+    /// 世代（G33-D4：该订阅永不录环/投递，禁身份复用）。
+    pub generation: u64,
+    /// 环容量（`subscribe_events` 的 `capacity`；0 在订阅点规范化为 1）。
+    pub ring_cap: usize,
+    /// 当前环内事件数（`<= ring_cap`）。
+    pub ring_len: usize,
+    /// 环内最旧事件的 `seq`（空环 = `None`）。
+    pub first_seq: Option<u64>,
+    /// 环内最新事件的 `seq`（空环 = `None`）。`first_seq..=last_seq` 与实际
+    /// 事件数的差 = 历史窗内被覆盖的件数下界（精确值见 [`Self::ring_overwrites`]）。
+    pub last_seq: Option<u64>,
+    /// 环溢出覆盖次数（订阅生命周期累计；历史窗丢失的精确计数）。
+    pub ring_overwrites: u64,
+    /// seq 空间耗尽 fail-closed（G33-D4）：`true` = 本 store 审计 seq 已在
+    /// `u64::MAX` 停机，事件不再入环/投递（禁回绕身份复用）。
+    pub seq_exhausted: bool,
+}
+
 /// 审计订阅票据：Drop = 关闭事件流（落闸 + 清槽，零开销恢复）。
 /// `#[must_use]` 拦截裸调用（丢弃即静默关闭，与状态订阅票据同一纪律）。
+///
+/// Drop 的两个语义边界（G33-D2/D7/D8）：
+/// - **不等在途**：Drop 阻止旧代次后续回调被启动，但**不等待**已进入用户回调
+///   的在途派发者——它可以在 Drop 返回之后完成（宿主要静止 unsubscribe 须自建
+///   join/ack）。
+/// - **历史随槽消失**：环历史是订阅生命周期的（G33-D8），Drop 后
+///   `take_events()` 返回空、本票据的 [`stream_state`](Self::stream_state) 返回
+///   `None`；store 级 `seq` 继续递增，重订阅从新环重新记录（seq 不重置）。
 #[must_use = "审计票据被丢弃即立即关闭事件流——`store.subscribe_events(..);` 裸调用 = 静默关闭；绑定持有才持续记录"]
 pub struct AuditTicket {
     pub(crate) gate: Arc<std::sync::atomic::AtomicBool>,
@@ -210,6 +292,24 @@ impl Drop for AuditTicket {
 }
 
 impl AuditTicket {
+    /// 归因快照（G33-D6）：`Some` = 本票据仍是**当前**订阅，返回槽内一致读数
+    /// （代次失配 = 已被替换 ⇒ `None`，与票据 Drop 同形）。零分配；不消费环。
+    pub fn stream_state(&self) -> Option<AuditStreamState> {
+        let guard = lock_audit(&self.audit);
+        guard
+            .as_ref()
+            .filter(|sink| sink.gen == self.gen)
+            .map(|sink| AuditStreamState {
+                generation: sink.gen,
+                ring_cap: sink.cap,
+                ring_len: sink.ring.len(),
+                first_seq: sink.ring.front().map(|e| e.seq),
+                last_seq: sink.ring.back().map(|e| e.seq),
+                ring_overwrites: sink.ring_overwrites,
+                seq_exhausted: sink.seq_exhausted,
+            })
+    }
+
     /// 落闸（issue#60 线性化点的机械锚）：**必须在订阅槽锁内调用**——槽摘除与
     /// `gate=false` 是一次状态变更。debug 构建用 `try_lock` 断言调用点确实持锁：
     /// 若有人把落闸挪出临界区（#60 的缺陷形状），测试立刻红，鉴别力不再依赖测试
@@ -282,7 +382,7 @@ pub(crate) mod drop_pause {
 mod tests {
     use super::*;
     use crate::runtime::SyncStore;
-    use skeleton::{EffectBuf, Infallible, NoFx, Reducer, Store as _};
+    use skeleton::{EffectWriter, Infallible, NoFx, Reducer, Store as _};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
     use std::thread;
@@ -300,7 +400,7 @@ mod tests {
             0
         }
 
-        fn reduce(&self, s: &u64, a: u64, _out: &mut EffectBuf<u64, Infallible>) -> u64 {
+        fn reduce(&self, s: &u64, a: u64, _out: &mut EffectWriter<u64, Infallible>) -> u64 {
             s + a
         }
     }

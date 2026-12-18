@@ -58,6 +58,12 @@
 //! run=逐组件开始 info + 终态（Stopped=info，TimedOut/Failed=warn）；
 //! report=整体报告 info（组件数/三态计数）。事件全在调用方线程发出
 //!（watchdog 线程上的组件闭包体零埋点），线程局部订阅器即可捕获。
+//! **同步订阅器边界**：埋点订阅器是同步用户回调，在 emit 调用线程就地执行——
+//! 组件超时只界组件闭包的等待，**不**界 telemetry 执行时间；report 事件虽在
+//! 报告提交 +`Done`+唤醒之后发出（#193），订阅器若无限阻塞仍会卡住首叫
+//! `shutdown()` 的返回（并发/后续叫者已可取到同一份报告；证明见
+//! `tests/g53_telemetry_blocking.rs`）。订阅器必须 fast/non-blocking；
+//! `panic=abort` 下订阅器 panic 不受 catch 边界保护（#225）。
 
 use std::any::Any;
 use std::fmt;

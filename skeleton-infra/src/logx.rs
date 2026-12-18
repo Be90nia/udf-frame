@@ -1693,6 +1693,14 @@ impl ChannelRegistry {
     ///
     /// 锁边界（#129）：`channel()`/`level()` 都是消费方代码，**在槽位写锁之前**
     /// 求值——重入 `register` 的 `level()` 实现不再死锁在写锁上。
+    ///
+    /// 并发配置语义（G41 裁决钉牢）：本方法与并发
+    /// [`ChannelRegistry::set_level`] 之间**最后写入者胜**——register 在槽位
+    /// 锁内以 `sink.level()` 覆盖槽位级，set_level 是独立原子写；emit 只在
+    /// sink 已发布后读级，读到的是完整初值或完整新值，无撕裂态。槽位 sink
+    /// 与槽位级两级状态**不是**一个原子配置事务；需要配置事务语义另设
+    /// API，不在此伪装。重复注册在触碰槽位级之前即返回 [`ChannelError`]
+    /// （原 sink 与原级别都不动）。
     pub fn register(&self, sink: std::sync::Arc<dyn ChannelSink>) -> Result<(), ChannelError> {
         let channel = sink.channel();
         let level = sink.level();
@@ -1716,6 +1724,11 @@ impl ChannelRegistry {
     /// 竞态（armor 红线见模块文档）。未注册通道可写，但 register 会以 sink
     /// 初值覆盖（改级置于 register 之后）。低频配置面：emit 热路径只做一次
     /// 原子 load 比较，禁把改级当热路径开关频繁翻转。
+    ///
+    /// 与并发 `register` 的覆盖关系（G41）：两边都是原子写，**最后执行者
+    /// 胜**——set_level 先落地而 register 后进锁 ⇒ 槽位级被 sink 初值覆盖
+    /// （装配序 = 先 register 后 set_level）；反向 ⇒ 配置级保留。单值原子
+    /// 写，读侧无撕裂。
     pub fn set_level(&self, channel: Channel, level: log::LevelFilter) {
         self.levels[channel as usize].store(
             level_filter_rank(level),
@@ -1728,6 +1741,10 @@ impl ChannelRegistry {
     ///
     /// #176：表在**此处**一次性剔空 + 长→短排序（`SecretMask`），emit 热路径
     /// 只克隆 `Arc`——不再每事件 clone/sort 规则表。
+    ///
+    /// 并发快照语义（G41）：替换持写锁整体换 `Arc`，emit 持读锁克隆后锁外
+    /// 掩码——并发 `set_secrets` 与 emit 允许单个事件使用**完整旧表或完整
+    /// 新表**（Arc 快照隔离，不混合表项），不要求逐事件全局线性一致。
     pub fn set_secrets(&self, secrets: Vec<String>) {
         *self
             .mask
@@ -1898,6 +1915,10 @@ impl ChannelSink for ChannelFileSink {
 /// 每通道路径解析：复用 [`LogPathResolver`] 契约作基根，通道名作子目录——
 /// `channel_root(ch) = <base.log_root()>/<ch.as_str()>`，各通道落点互不相交
 ///（独立文件锁竞争面 + 独立按日滚动序列）。
+///
+/// 基根在每次 `channel_root` 解析时现取——resolver 的实例内稳定性契约（同配置 →
+/// `OsStr` 原生表示相同，G12-D1）直接决定各通道根的跨拍一致性；换根 = 换
+/// resolver 实例，不靠同实例隐式漂移（见 `skeleton::logpath` trait 文档）。
 ///
 /// # Examples
 ///
@@ -2079,6 +2100,11 @@ impl tracing::field::Visit for LineFields<'_> {
 /// #218：注入的 `LogPathResolver` 是信任边界——返回的根必须是绝对路径，
 /// 否则 `Err(RelativeRoot { root })`，**在任何目录创建/全局状态触碰之前**返回
 /// （相对根会静默把日志锚到进程 cwd）。
+///
+/// 消费口径（G12-D1）：本函数对 `resolver` **恰好调用一次**
+/// [`LogPathResolver::log_root`]，返回值即唯一的信任边界输入；resolver 的行为
+/// 契约（快速无副作用、同实例 `OsStr` 原生表示稳定）见
+/// `skeleton::logpath::LogPathResolver` trait 文档。
 ///
 /// log→tracing 桥：`SubscriberInitExt::try_init` 在 tracing-subscriber 的
 /// `tracing-log` feature（默认开）下内建——先装订阅者再装桥（带全局 max

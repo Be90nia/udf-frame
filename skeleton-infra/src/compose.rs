@@ -8,7 +8,12 @@
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use skeleton::{Effect, EffectBuf, EffectSink, Fragment, FragmentInto, Infallible, SinkLease};
+use skeleton::{
+    BridgedInto, BridgedMut, Effect, EffectBuf, EffectSink, EffectWriter, Fragment, FragmentInto,
+    Infallible, SinkLease, StagingEffectSink,
+};
+
+use crate::compose_mut::FragmentMut;
 
 // 组合命名空间面（issue#163）：`combine!` 的 `namespaces:` 臂在**编译期**断言这里的
 // 校验函数；宏在采用方 crate 展开，故路径必须经 `$crate::compose::` 公开可达。
@@ -24,7 +29,7 @@ pub use skeleton::{EffectNamespace, validate_effect_namespaces};
 ///   只会收到 `Run`/`Cancel` 两形（词表上提与 action 上浮分工，参数零死位）
 /// - `lift_fx`：子效果词表到父词表的显式上提（同形出参：写父 `out`）。
 ///   参数**零省略**：确有子效果而写 `|_, _| {}` 即「显式丢弃」；零效果子件
-///   （`Op = Infallible`，可证明无 `Run`/`Cancel` 可丢）走 [`combine!`](crate::combine!) 省略
+///   （`Op = Infallible`，可证明无 `Run`/`Cancel` 可丢）走 `combine!` 省略
 ///   `lift` 的形态——那条路径的子件经 [`assert_effect_free`] 在编译期钉死为
 ///   `Infallible`
 ///
@@ -36,8 +41,8 @@ pub use skeleton::{EffectNamespace, validate_effect_namespaces};
 /// `tests/combine_teststore.rs`）：
 ///
 /// ```
-/// use skeleton::{EffectBuf, Fragment, Infallible, NoFx, Reducer, Store as _};
-/// use skeleton_infra::compose::combine;
+/// use skeleton::{BridgedInto, EffectWriter, Fragment, Infallible, NoFx, Reducer, Store as _};
+/// use skeleton_infra::compose::{combine, TreeRoot};
 /// use skeleton_infra::runtime::SyncStore;
 ///
 /// #[derive(Clone, Debug, PartialEq)]
@@ -56,13 +61,14 @@ pub use skeleton::{EffectNamespace, validate_effect_namespaces};
 ///     type Action = CAction;
 ///     type Op = Infallible;
 ///     fn initial(&self) -> u32 { 0 }
-///     fn reduce(&self, s: &u32, a: CAction, _out: &mut EffectBuf<CAction, Infallible>) -> u32 {
+///     fn reduce(&self, s: &u32, a: CAction, _out: &mut EffectWriter<CAction, Infallible>) -> u32 {
 ///         match a { CAction::Add(n) => s + n }
 ///     }
 /// }
 ///
 /// /// 子切片分片：get/set 镜头 + wrap/unwrap 路由 + lift_fx 效果上提（12 参具名）
-/// fn counter_fragment() -> impl Fragment<State = Parent, Action = PAction, Op = Infallible> {
+/// fn counter_fragment()
+/// -> impl BridgedInto<State = Parent, Action = PAction, Op = Infallible> {
 ///     combine(
 ///         |p: &Parent| &p.child,                 // get：子切片读镜头
 ///         |p: &mut Parent, c: u32| p.child = c,  // set：子切片写回
@@ -83,10 +89,10 @@ pub use skeleton::{EffectNamespace, validate_effect_namespaces};
 ///     type Action = PAction;
 ///     type Op = Infallible;
 ///     fn initial(&self) -> Parent { Parent { total: 100, child: 0 } }
-///     fn reduce(&self, s: &Parent, a: PAction, out: &mut EffectBuf<PAction, Infallible>) -> Parent {
+///     fn reduce(&self, s: &Parent, a: PAction, out: &mut EffectWriter<PAction, Infallible>) -> Parent {
 ///         match a {
-///             // 路由命中的子 action：整条委托分片（子迁移+子切片写回）
-///             PAction::Child(_) => counter_fragment().reduce(s, a, out),
+///             // 路由命中的子 action：整条委托分片（案乙：经框架根适配器挂载）
+///             PAction::Child(_) => TreeRoot::new(counter_fragment()).reduce(s, a, out),
 ///             PAction::Touch => Parent { total: s.total + 1, child: s.child },
 ///         }
 ///     }
@@ -124,7 +130,7 @@ pub use skeleton::{EffectNamespace, validate_effect_namespaces};
 ///     type Action = u32;
 ///     type Op = Infallible;
 ///     fn initial(&self) -> u32 { 0 }
-///     fn reduce(&self, s: &u32, a: u32, _o: &mut EffectBuf<u32>) -> u32 { s + a }
+///     fn reduce(&self, s: &u32, a: u32, _o: &mut EffectWriter<u32>) -> u32 { s + a }
 /// }
 ///
 /// let fragment = skeleton_infra::combine!(ChildCounter, Parent.child, PAction::Child);
@@ -146,7 +152,7 @@ where
     W: Fn(CA) -> PA + 'static,
     U: Fn(&PA) -> Option<CA> + 'static,
     C: Fragment<State = CS, Action = CA, Op = CO>,
-    L: Fn(Effect<CA, CO>, &mut EffectBuf<PA, PO>) + 'static,
+    L: Fn(Effect<CA, CO>, &mut EffectWriter<PA, PO>) + 'static,
 {
     Combine {
         get,
@@ -170,7 +176,7 @@ where
 /// `Run`/`Cancel` 被丢掉而状态迁移照常成功」——「子件加了个效果词表，父组合
 /// 悄悄停止转发」这类装配漂移被挡在编译期（issue#124/#199）。
 ///
-/// [`combine!`](crate::combine!) 省略 `lift` 的两种形态都经本函数包住子件；要丢弃非空子词表的
+/// `combine!` 省略 `lift` 的两种形态都经本函数包住子件；要丢弃非空子词表的
 /// 效果必须写 `discard_effects`（宏）或 `|_, _| {}`（[`combine`] 函数）。恒等
 /// 返回 + 纯泛型实例化：零 dyn、零装箱、零运行时分支。
 pub fn assert_effect_free<C>(child: C) -> C
@@ -181,6 +187,11 @@ where
 }
 
 /// 组合宏：从切片表达式生成六闭包，收口 [`combine`] 的 12 泛型参手写。
+///
+/// **unchecked/legacy 标注（#279 P0-B，方案 B）**：不写 `namespaces:` 臂 = 不校验 =
+/// 旧兼容面。可发 `Run`/`Cancel` 的独立子件接同一 store 时，**checked 入口
+/// `combine_checked!` 强制声明 disjoint namespace**——遗漏声明在 unchecked 面
+/// 不报错（#163 已知边界），checked 入口把它变成编译期缺臂错误。
 ///
 /// 两形态：
 ///
@@ -215,7 +226,7 @@ where
 ///     type State = u32;
 ///     type Action = u32;
 ///     type Op = ChildOp;
-///     fn reduce(&self, s: &u32, a: u32, _out: &mut EffectBuf<u32, ChildOp>) -> u32 { s + a }
+///     fn reduce(&self, s: &u32, a: u32, _out: &mut EffectWriter<u32, ChildOp>) -> u32 { s + a }
 /// }
 ///
 /// fn fragment() -> impl Fragment<State = Parent, Action = PAction, Op = ChildOp> {
@@ -237,7 +248,7 @@ where
 ///     type State = u32;
 ///     type Action = u32;
 ///     type Op = ChildOp;
-///     fn reduce(&self, s: &u32, a: u32, _out: &mut EffectBuf<u32, ChildOp>) -> u32 { s + a }
+///     fn reduce(&self, s: &u32, a: u32, _out: &mut EffectWriter<u32, ChildOp>) -> u32 { s + a }
 /// }
 ///
 /// fn fragment() -> impl Fragment<State = Parent, Action = PAction, Op = ChildOp> {
@@ -260,7 +271,8 @@ where
 /// 父子分片例与 `tests/combine_teststore.rs`）：
 ///
 /// ```
-/// use skeleton::{EffectBuf, Fragment, Infallible, NoFx, Reducer, Store as _};
+/// use skeleton::{BridgedInto, EffectWriter, Fragment, Infallible, NoFx, Reducer, Store as _};
+/// use skeleton_infra::compose::TreeRoot;
 /// use skeleton_infra::runtime::SyncStore;
 ///
 /// #[derive(Clone, Debug, PartialEq)]
@@ -276,12 +288,13 @@ where
 ///     type Action = u32;
 ///     type Op = Infallible;
 ///     fn initial(&self) -> u32 { 0 }
-///     fn reduce(&self, s: &u32, a: u32, _out: &mut EffectBuf<u32, Infallible>) -> u32 {
+///     fn reduce(&self, s: &u32, a: u32, _out: &mut EffectWriter<u32, Infallible>) -> u32 {
 ///         s + a
 ///     }
 /// }
 ///
-/// fn counter_fragment() -> impl Fragment<State = Parent, Action = PAction, Op = Infallible> {
+/// fn counter_fragment()
+/// -> impl BridgedInto<State = Parent, Action = PAction, Op = Infallible> {
 ///     skeleton_infra::combine!(ChildCounter, Parent.child, PAction::Child)
 /// }
 ///
@@ -292,9 +305,9 @@ where
 ///     type Action = PAction;
 ///     type Op = Infallible;
 ///     fn initial(&self) -> Parent { Parent { total: 100, child: 0 } }
-///     fn reduce(&self, s: &Parent, a: PAction, out: &mut EffectBuf<PAction, Infallible>) -> Parent {
+///     fn reduce(&self, s: &Parent, a: PAction, out: &mut EffectWriter<PAction, Infallible>) -> Parent {
 ///         match a {
-///             PAction::Child(_) => counter_fragment().reduce(s, a, out),
+///             PAction::Child(_) => TreeRoot::new(counter_fragment()).reduce(s, a, out),
 ///             PAction::Touch => Parent { total: s.total + 1, child: s.child },
 ///         }
 ///     }
@@ -320,7 +333,7 @@ where
 /// 显式形态；短变体的三条捷径臂不提供 `namespaces:`。
 ///
 /// ```
-/// use skeleton::{EffectBuf, Fragment, Infallible, Reducer};
+/// use skeleton::{BridgedInto, EffectWriter, Infallible, Reducer};
 ///
 /// #[derive(Clone, Debug, PartialEq)]
 /// struct Parent { timer: u32, http: u32 }
@@ -335,10 +348,10 @@ where
 ///     type Action = u32;
 ///     type Op = Infallible;
 ///     fn initial(&self) -> u32 { 0 }
-///     fn reduce(&self, s: &u32, a: u32, _out: &mut EffectBuf<u32, Infallible>) -> u32 { s + a }
+///     fn reduce(&self, s: &u32, a: u32, _out: &mut EffectWriter<u32, Infallible>) -> u32 { s + a }
 /// }
 ///
-/// fn timer_fragment() -> impl Fragment<State = Parent, Action = PAction, Op = Infallible> {
+/// fn timer_fragment() -> impl BridgedInto<State = Parent, Action = PAction, Op = Infallible> {
 ///     skeleton_infra::combine!(
 ///         Counter,
 ///         Parent.timer,
@@ -364,7 +377,7 @@ where
 /// #     type Action = u32;
 /// #     type Op = Infallible;
 /// #     fn initial(&self) -> u32 { 0 }
-/// #     fn reduce(&self, s: &u32, a: u32, _o: &mut EffectBuf<u32, Infallible>) -> u32 { s + a }
+/// #     fn reduce(&self, s: &u32, a: u32, _o: &mut EffectWriter<u32, Infallible>) -> u32 { s + a }
 /// # }
 /// # fn f() -> impl Fragment<State = Parent, Action = PAction, Op = Infallible> {
 /// skeleton_infra::combine!(
@@ -481,6 +494,111 @@ macro_rules! combine {
     };
 }
 
+/// **checked 组合入口（#279 P0-B，方案 B）**：`namespaces:` 强制——每个可能产
+/// `Run`/`Cancel` 的独立子件必须声明 disjoint id 区间（含两端），宏在编译期
+/// 断言互不相交且不倒置（与 `combine!` 的 `namespaces:` 臂同一 validator）。
+/// 不带 `namespaces:` 的装配**无匹配臂 = 编译错**（unchecked 缺声明的静默面在
+/// 此封死）；unchecked/legacy 路径保留为 `combine!`。
+///
+/// ```
+/// use skeleton::{EffectBuf, EffectWriter, Infallible, Reducer};
+///
+/// struct Counter;
+/// impl Reducer for Counter {
+///     type State = u32;
+///     type Action = u32;
+///     type Op = Infallible;
+///     fn initial(&self) -> u32 { 0 }
+///     fn reduce(&self, s: &u32, a: u32, _out: &mut EffectWriter<u32, Infallible>) -> u32 { s + a }
+/// }
+///
+/// # #[derive(Clone, Debug, PartialEq)] struct Parent { timer: u32, http: u32 }
+/// # #[derive(Clone, Debug, PartialEq)] enum PAction { Timer(u32), Http(u32) }
+/// let frag = skeleton_infra::combine_checked!(
+///     Counter,
+///     Parent.timer,
+///     wrap: PAction::Timer,
+///     unwrap: |p: &PAction| match p { PAction::Timer(c) => Some(*c), _ => None },
+///     lift: |_, _: &mut EffectWriter<PAction, Infallible>| {},
+///     // checked：区间声明必填（timer 0..=999，http 1000..=1999 互不相交）
+///     namespaces: [("timer", 0, 999), ("http", 1000, 1999)],
+/// );
+/// # let _ = frag;
+/// ```
+///
+/// 漏写 `namespaces:`（checked 缺声明）= 无匹配臂编译错：
+///
+/// ```compile_fail
+/// # use skeleton::{EffectWriter, Infallible, Reducer};
+/// # struct Counter;
+/// # impl Reducer for Counter {
+/// #     type State = u32; type Action = u32; type Op = Infallible;
+/// #     fn initial(&self) -> u32 { 0 }
+/// #     fn reduce(&self, s: &u32, a: u32, _o: &mut EffectWriter<u32, Infallible>) -> u32 { s + a }
+/// # }
+/// # #[derive(Clone)] struct Parent { timer: u32 }
+/// # #[derive(Clone)] enum PAction { Timer(u32) }
+/// # fn f() {
+/// skeleton_infra::combine_checked!(
+///     Counter,
+///     Parent.timer,
+///     wrap: PAction::Timer,
+///     unwrap: |p: &PAction| match p { PAction::Timer(c) => Some(*c), _ => None },
+///     lift: |_, _| {},
+///     // ERROR: checked 入口缺 namespaces 声明（无匹配臂）
+/// )
+/// # }
+/// ```
+#[macro_export]
+macro_rules! combine_checked {
+    // 变体短形态 + namespaces（checked 必填）
+    ($child:expr, $state:ident . $field:ident, $pa:ident :: $variant:ident,
+        namespaces: [$(($ns_name:literal, $ns_lo:expr, $ns_hi:expr)),* $(,)?] $(,)?) => {{
+        const _: () = assert!(
+            matches!(
+                $crate::compose::validate_effect_namespaces(&[
+                    $($crate::compose::EffectNamespace::new($ns_name, $ns_lo, $ns_hi)),*
+                ]),
+                Ok(())
+            ),
+            "combine_checked!: 子件声明的效果 ID 命名空间重叠或区间倒置 —— 独立子件不自动可组合；让各 namespaces: 区间互不相交"
+        );
+        $crate::combine!(
+            $child,
+            $state . $field,
+            wrap: $pa :: $variant,
+            unwrap: |p: &$pa| match p {
+                $pa :: $variant(c) => Some(c.clone()),
+                _ => None,
+            },
+            lift: |_, _| {},
+            namespaces: [$(($ns_name, $ns_lo, $ns_hi)),*],
+        )
+    }};
+    // 显式形态 + namespaces（checked 必填）
+    ($child:expr, $state:ident . $field:ident,
+        wrap: $wrap:expr, unwrap: $unwrap:expr, lift: $lift:expr,
+        namespaces: [$(($ns_name:literal, $ns_lo:expr, $ns_hi:expr)),* $(,)?] $(,)?) => {{
+        const _: () = assert!(
+            matches!(
+                $crate::compose::validate_effect_namespaces(&[
+                    $($crate::compose::EffectNamespace::new($ns_name, $ns_lo, $ns_hi)),*
+                ]),
+                Ok(())
+            ),
+            "combine_checked!: 子件声明的效果 ID 命名空间重叠或区间倒置 —— 独立子件不自动可组合"
+        );
+        $crate::combine!(
+            $child,
+            $state . $field,
+            wrap: $wrap,
+            unwrap: $unwrap,
+            lift: $lift,
+            namespaces: [$(($ns_name, $ns_lo, $ns_hi)),*],
+        )
+    }};
+}
+
 /// [`combine`] 产物（具名类型，字段私有、只经 [`combine`] 构造）：镜头/路由
 /// 闭包 + 子 reducer + 效果上提闭包，零 dyn 零装箱；六个状态/词表参数与六个
 /// 闭包参数经泛型记名——采用方可用 `Combine<_, _, …>` 注解或别名持有产物，
@@ -491,6 +609,67 @@ macro_rules! combine {
 /// 等义手装单 Feature 的 dispatch 全含差值五轮交错中位 ~0-2ns（带 ±5ns）；
 /// 裸 reduce 两臂同折叠至 ~1ns 不可分辨（闭包全 ZST 逐字内联、子
 /// `EffectBuf` 空态零分配）——「零 dyn 零装箱」零额外分配实证。
+///
+/// # 并发边界（G01/Store 契约对齐，#327 §6）
+///
+/// 组合器是同步委托机制，不拥有并发 dispatch 调度；`route_miss` 用 `AtomicU64`
+/// 只为读侧可见，**不**因此承诺任意 `Combine` 实例可跨线程共享——闭包/子件的
+/// `Send`/`Sync` auto-trait 由具体泛型成员决定。作为根 `Reducer` 装配进
+/// `SyncStore` 时须满足其 `Send + Sync` 根界；捕非 `Send` 数据（如 `Rc`）的
+/// 闭包让根 Reducer 失去该界，装配点编译拒绝（不提供不真实的多线程承诺）：
+///
+/// ```compile_fail
+/// use std::rc::Rc;
+/// use skeleton::{Effect, EffectBuf, Fragment, Infallible, NoFx, Reducer};
+/// use skeleton_infra::runtime::SyncStore;
+///
+/// #[derive(Clone, Debug, PartialEq)]
+/// struct Parent { child: u32 }
+///
+/// #[derive(Clone, Debug, PartialEq)]
+/// enum PAction { Child(u32) }
+///
+/// struct ChildCounter;
+///
+/// impl Reducer for ChildCounter {
+///     type State = u32;
+///     type Action = u32;
+///     type Op = Infallible;
+///     fn initial(&self) -> u32 { 0 }
+///     fn reduce(&self, s: &u32, a: u32, _o: &mut EffectWriter<u32, Infallible>) -> u32 { s + a }
+/// }
+///
+/// /// 根 Reducer 持有产物：unwrap 闭包捕 `Rc` ⇒ 产物非 `Send`。
+/// struct ParentFeature<F> {
+///     frag: F,
+/// }
+///
+/// impl<F> Reducer for ParentFeature<F>
+/// where
+///     F: Fragment<State = Parent, Action = PAction, Op = Infallible>,
+/// {
+///     type State = Parent;
+///     type Action = PAction;
+///     type Op = Infallible;
+///     fn initial(&self) -> Parent { Parent { child: 0 } }
+///     fn reduce(&self, s: &Parent, a: PAction, out: &mut EffectWriter<PAction, Infallible>) -> Parent {
+///         self.frag.reduce(s, a, out)
+///     }
+/// }
+///
+/// let probe = Rc::new(());
+/// let frag = skeleton_infra::combine!(
+///     ChildCounter,
+///     Parent.child,
+///     wrap: PAction::Child,
+///     unwrap: move |p: &PAction| {
+///         let _hold = &probe; // 非 Send 值进闭包
+///         match p { PAction::Child(c) => Some(*c), _ => None }
+///     },
+///     lift: |_, _| {},
+/// );
+/// let _store = SyncStore::new(ParentFeature { frag }, NoFx); // E0277：根界不满足
+/// ```
 pub struct Combine<PS, PA, PO, CS, CA, CO, G, Se, W, U, C, L> {
     get: G,
     set: Se,
@@ -509,12 +688,18 @@ pub struct Combine<PS, PA, PO, CS, CA, CO, G, Se, W, U, C, L> {
 }
 
 impl<PS, PA, PO, CS, CA, CO, G, Se, W, U, C, L> Combine<PS, PA, PO, CS, CA, CO, G, Se, W, U, C, L> {
-    /// 路由 miss 读侧：`unwrap` 闭包返回 `None` 的累计次数（`Relaxed` 单调
-    /// 计数）。非零读数 = 父层把本分片不认识的 action 送进了本分片——
-    /// 「父层自理」走父分支不会到达分片，读数持续增长即路由配置 bug 显形
-    /// （对照：路由 miss 与「本层不路由」共享同一 `None`，计数是唯一区分
-    /// 线索）。计数随 `Combine` 实例：宏产物按调用重建则计数随新实例清零，
-    /// 需要跨 dispatch 累计就把分片装配一次持有（闭包全 ZST，持有零成本）。
+    /// 路由 miss 读侧：本实例收到 action 后 `unwrap` 返回 `None` 的**累计尝试
+    /// 次数**（`Relaxed` 单调诊断计数）。读数是「未命中尝试数」，**不是确认的
+    /// 路由 bug 数**（#327 统一释义）：父层把同一 action 探测式送进 N 个子分片
+    /// 是正常路由流程，非目标分支的正常未命中同样计入——每拍至多 N−1 次正常
+    /// miss，非零或增长只作诊断信号，判读必须对照本装配的路由模型与预期 miss
+    /// 基线。计数口径：
+    /// - 只累计本实例 `unwrap=None` 调用；父层根本没把 action 送进本分片的
+    ///   action 不产生计数（「父层自理」走父分支不会到达分片）；
+    /// - 计数随实例：宏产物按调用重建则计数随新实例清零，需要跨 dispatch
+    ///   累计就把分片装配一次持有（闭包全 ZST，持有零成本）；
+    /// - `Relaxed` 读数是与状态/效果迁移**不构成同一原子快照**的诊断值；
+    /// - 命中路径零原子操作（miss 路径专属一次 `fetch_add`）。
     pub fn route_misses(&self) -> u64 {
         self.route_miss.load(Ordering::Relaxed)
     }
@@ -534,7 +719,136 @@ impl<PS, PA, PO, CS, CA, CO, G, Se, W, U, C, L> Combine<PS, PA, PO, CS, CA, CO, 
     }
 }
 
-impl<PS, PA, PO, CS, CA, CO, G, Se, W, U, C, L> Fragment
+/// 组合树框架根适配器（案乙，G02/#279 D-1）：缓冲组合树挂进**窄视图世界**
+/// （reducer/Fragment 的 [`EffectWriter`] 出参）的唯一入口。
+///
+/// #279 翻转后 [`Fragment::reduce`] 只借出只写视图，租借协议（[`SinkLease`]）
+/// 需要受控 sink——它们只能在持有真实 [`EffectBuf`] 的框架层运行。本适配器在
+/// 自己的 reduce 里开一棵**树世界根缓冲**（真实 EffectBuf），树内各层预算协议
+/// （[`Combine::with_branch_budget`] 等）原样锚在其上；reduce 返回后整段转交
+/// 窄视图，最终额度由 store 的根缓冲 cap 兜底。
+///
+/// **分支预算溢出显形（语义注记，#250「explicit fail」档）**：窄视图无任何把
+/// 溢出 latch 传回 store 根缓冲的通道（compile-fail 固定件钉死：writer 上无
+/// `mark_overflowed`/`overflowed`），树世界 latch 置位时本适配器在边界
+/// **fail-visible panic**——效果整段丢弃、状态不发布（走 store 的 reducer
+/// panic 路径收口：零转发、账目归零、store 不报废）。用户 Feature 直接转发
+/// 缓冲组合产物 = E0277 编译期拒绝（`Combine` 不再实现 [`Fragment`]）。
+#[derive(Clone, Copy)]
+pub struct TreeRoot<F> {
+    inner: F,
+}
+
+impl<F> TreeRoot<F> {
+    /// 包一层组合树（`Combine` 产物 / [`Buffered`](skeleton::Buffered) 适配器等强世界件）。
+    pub fn new(inner: F) -> Self {
+        Self { inner }
+    }
+
+    /// 取回被包装的组合树。
+    pub fn into_inner(self) -> F {
+        self.inner
+    }
+}
+
+impl<F: BridgedMut> FragmentMut for TreeRoot<F> {
+    type State = F::State;
+    type Action = F::Action;
+    type Op = F::Op;
+
+    fn reduce_mut<S>(&self, state: &mut Self::State, action: Self::Action, out: &mut S)
+    where
+        S: EffectSink<Effect<Self::Action, Self::Op>>,
+    {
+        // 树世界根缓冲（不限额度）：树内租约协议锚在其上；最终转交由根 cap 兜底。
+        // 溢出显形语义与静态域同（见类型 doc「分支预算溢出显形」）。
+        let mut tree_buf = EffectBuf::new();
+        BridgedMut::reduce_mut(&self.inner, state, action, &mut tree_buf);
+        if tree_buf.overflowed() {
+            panic!(
+                "compose tree branch budget overflow: 组合树溢出 latch 置位，窄视图无传回通道，适配器边界显形（效果整段丢弃、状态不发布）"
+            );
+        }
+        while let Some(effect) = tree_buf.pop_front() {
+            out.push(effect);
+        }
+    }
+}
+
+impl<F: BridgedInto> Fragment for TreeRoot<F> {
+    type State = F::State;
+    type Action = F::Action;
+    type Op = F::Op;
+
+    fn reduce(
+        &self,
+        state: &Self::State,
+        action: Self::Action,
+        out: &mut EffectWriter<Self::Action, Self::Op>,
+    ) -> Self::State {
+        // 树世界根缓冲（不限额度）：树内各层预算协议锚在其上；最终额度由
+        // store 根 cap 在整段转交时兜底。
+        let mut tree_buf = EffectBuf::new();
+        let next = BridgedInto::reduce_into(&self.inner, state, action, &mut tree_buf);
+        if tree_buf.overflowed() {
+            panic!(
+                "compose tree branch budget overflow: 组合树溢出 latch 置位，窄视图无传回通道，适配器边界显形（效果整段丢弃、状态不发布）"
+            );
+        }
+        while let Some(effect) = tree_buf.pop_front() {
+            out.push(effect);
+        }
+        next
+    }
+}
+
+/// 旧 [`Fragment`] → 融合树的**窄世界直通适配器**（#279 案乙拆分）。
+///
+/// 翻转后 [`Buffered`](skeleton::Buffered) 只活在强世界（租借协议 + 分支预算轴，
+/// `BridgedInto`）；融合树（`combine_into!`）要挂旧 fragment 走本适配器：子缓冲
+/// 不借父额度（窄视图无额度可读），整段转交由根 cap 兜底——转交超界 ⇒ 根 latch
+/// ⇒ store 整段拒绝，全有或全无语义不破。旧效果回调时点保留（先跑完子 reduce
+/// 再逐条转交）。
+pub struct BufferedInto<F> {
+    inner: F,
+}
+
+impl<F> BufferedInto<F> {
+    /// 包装一个旧 fragment / reducer。
+    pub fn new(inner: F) -> Self {
+        Self { inner }
+    }
+
+    /// 取回被包装的 fragment。
+    pub fn into_inner(self) -> F {
+        self.inner
+    }
+}
+
+impl<F: Fragment> FragmentInto for BufferedInto<F> {
+    type State = F::State;
+    type Action = F::Action;
+    type Op = F::Op;
+
+    fn reduce_into<S>(&self, state: &Self::State, action: Self::Action, out: &mut S) -> Self::State
+    where
+        S: EffectSink<Effect<Self::Action, Self::Op>>,
+    {
+        // 窄世界直通（无租借协议）：子缓冲不借父额度（窄视图无额度可读），
+        // 整段转交由根 cap 兜底（转交超界 ⇒ 根 latch ⇒ store 整段拒绝，不静默
+        // 截断）。分支预算轴（with_branch_budget）走强世界 [`Buffered`]。
+        let mut child: EffectBuf<Self::Action, Self::Op> = EffectBuf::new();
+        let next = self
+            .inner
+            .reduce(state, action, &mut EffectWriter::from(&mut child));
+        while let Some(effect) = child.pop_front() {
+            out.push(effect);
+        }
+        next
+    }
+}
+
+impl<PS, PA, PO, CS, CA, CO, G, Se, W, U, C, L> BridgedInto
     for Combine<PS, PA, PO, CS, CA, CO, G, Se, W, U, C, L>
 where
     G: Fn(&PS) -> &CS,
@@ -542,7 +856,7 @@ where
     W: Fn(CA) -> PA,
     U: Fn(&PA) -> Option<CA>,
     C: Fragment<State = CS, Action = CA, Op = CO>,
-    L: Fn(Effect<CA, CO>, &mut EffectBuf<PA, PO>),
+    L: Fn(Effect<CA, CO>, &mut EffectWriter<PA, PO>),
     PS: Clone + Send,
     PA: Send,
 {
@@ -550,55 +864,55 @@ where
     type Action = PA;
     type Op = PO;
 
-    fn reduce(&self, state: &PS, action: PA, out: &mut EffectBuf<PA, PO>) -> PS {
+    fn reduce_into<S>(&self, state: &PS, action: PA, out: &mut S) -> PS
+    where
+        S: StagingEffectSink<Effect<PA, PO>>,
+    {
         let Some(child_action) = (self.unwrap)(&action) else {
             // miss 留痕（读侧 route_misses）：语义不变——状态克隆原样返回、零效果
             self.route_miss.fetch_add(1, Ordering::Relaxed);
             return state.clone();
         };
-        // 组合链预算协作（ADR-0011 §2.2 / issue#235）：父缓冲把全部剩余额度借给
-        // 子缓冲（借出期间父缓冲不可写），子 reduce 返回后归还未用部分，此后每转交
-        // 一条再归还一个 credit ⇒ 「父条数 + 子存活条数」始终 ≤ 本段预算，嵌套
-        // 组合递归成立（全链 live staging ≤ 总预算）；子缓冲溢出的事实沿父链传回，
+        // 组合链预算协作（ADR-0011 §2.2 / issue#235；#279 强世界化后协议锚在
+        // 受控 sink 上）：从父 sink 借出额度（借出期间父不可写），子 reduce 返回
+        // 后归还未用部分，此后每转交一条再归还一个 credit ⇒ 「父条数 + 子存活
+        // 条数」始终 ≤ 本段预算，嵌套组合递归成立（全链 live staging ≤ 总预算）；
+        // 子缓冲溢出的事实沿父链传回（StagingEffectSink::mark_overflowed），
         // 框架仍按全有或全无整段拒绝，不静默截断。
         //
         // 子缓冲空态零分配：子 action 实际产效果时才分配一次（稳态零新增分配纪律
         // 约束的是 store 效果转发路径，见 EffectBuf 头注；reducer 禁写共享态——
         // 本地缓冲进出即弃，不违纯函数契约）。
         //
-        // 宽度预算（issue#250）分两臂：`None` = 现状（全额借出，字节级不变）；
+        // 宽度预算（issue#250）分两臂：`None` = 现状（全额借出）；
         // `Some(cap)` = 部分租借（`SinkLease::upto`），子缓冲上限 = 借出量。
-        let mut child_out = EffectBuf::new();
-        let child_next = match self.branch_cap {
-            None => {
-                let mut lease = out.reserve_all_remaining();
-                child_out.set_staging_cap(lease.capacity());
-                let next = self
-                    .child
-                    .reduce((self.get)(state), child_action, &mut child_out);
-                lease.release_unused(child_out.len());
-                lease.transfer_from(&mut child_out, |effect, out| match effect {
-                    // Emit 回灌是子 action 上浮（wrap 的职责），核心代 lifted；
-                    // Run/Cancel 交 lift_fx 显式上提词表（lift_fx 只会收到这两形）
-                    Effect::Emit(a) => out.push(Effect::Emit((self.wrap)(a))),
-                    effect => (self.lift_fx)(effect, out),
-                });
-                next
-            }
-            Some(cap) => {
-                let mut lease = SinkLease::upto(out, cap);
-                child_out.set_staging_cap(lease.capacity());
-                let next = self
-                    .child
-                    .reduce((self.get)(state), child_action, &mut child_out);
-                lease.release_unused(child_out.len());
-                lease.drain_map(&mut child_out, |effect, out| match effect {
-                    Effect::Emit(a) => out.push(Effect::Emit((self.wrap)(a))),
-                    effect => (self.lift_fx)(effect, out),
-                });
-                next
-            }
+        let mut lease = match self.branch_cap {
+            None => SinkLease::all(out),
+            Some(cap) => SinkLease::upto(out, cap),
         };
+        let mut child_out = EffectBuf::new();
+        child_out.set_staging_cap(lease.capacity());
+        let child_next = self.child.reduce(
+            (self.get)(state),
+            child_action,
+            &mut EffectWriter::from(&mut child_out),
+        );
+        lease.release_unused(child_out.len());
+        // lift_fx 只写视图（#279）：经本层复用缓冲完成上提再转交受控 sink——
+        // 转交序 = 子件产出序（逐条，不重排），额度逐条先行释放（release_one），
+        // 溢出事实由 drain_map 沿父链传回。复用缓冲容量跨拍保留（稳态零再分配）。
+        let mut lifted = EffectBuf::new();
+        lease.drain_map(&mut child_out, |effect, sink| match effect {
+            // Emit 回灌是子 action 上浮（wrap 的职责），核心代 lifted；
+            // Run/Cancel 交 lift_fx 显式上提词表（lift_fx 只会收到这两形）
+            Effect::Emit(a) => sink.push(Effect::Emit((self.wrap)(a))),
+            effect => {
+                (self.lift_fx)(effect, &mut EffectWriter::from(&mut lifted));
+                while let Some(lifted_effect) = lifted.pop_front() {
+                    sink.push(lifted_effect);
+                }
+            }
+        });
         let mut next = state.clone();
         (self.set)(&mut next, child_next);
         next
@@ -610,9 +924,10 @@ where
 /// 静态映射适配器：子层写 `Effect<CA, CO>`，这里映射成父层效果**直接写父 sink**
 /// ——不建中间缓冲、不装箱、不分配、不加锁（ADR-0011 §2.2 / #235 二段）。
 ///
-/// 预算协作面（`remaining` / `reserve_staging` / `release_staging` /
-/// `mark_overflowed`）逐层转发给父 sink ⇒ 祖先的 `SinkLease` 与本层看到的额度
-/// 始终一致，全链 live staging ≤ 预算。
+/// #279 收窄后本类型双面：[`EffectSink`]（只写面，窄世界默认）+
+/// [`StagingEffectSink`]（控制面，父 sink 为受控 sink 时的强世界嵌套形态）——
+/// 控制面逐层转发给父 sink ⇒ 祖先的 [`SinkLease`] 与本层看到的额度始终一致，
+/// 全链 live staging ≤ 预算。
 pub struct MapSink<'a, S, E, PE, M> {
     parent: &'a mut S,
     map: M,
@@ -642,7 +957,14 @@ where
     fn push(&mut self, effect: E) {
         (self.map)(effect, self.parent);
     }
+}
 
+/// 控制面半边（强世界嵌套形态）：父 sink 是受控 sink 时四方法逐层转发。
+impl<S, E, PE, M> StagingEffectSink<E> for MapSink<'_, S, E, PE, M>
+where
+    S: StagingEffectSink<PE>,
+    M: FnMut(E, &mut S),
+{
     fn remaining(&self) -> Option<usize> {
         self.parent.remaining()
     }
@@ -666,6 +988,18 @@ where
 /// [`MapSink`] 静态映射后**直接写根 sink**（无中间缓冲、无 pop/drain/re-push）。
 /// 同时实现旧 [`Fragment`]：被旧 `Reducer` 调用时，根缓冲本身就是 sink ⇒ 同样
 /// 走融合路径。
+///
+/// 与 [`Combine::with_branch_budget`] 的关系是**结构性差异，不是同名 API 缺口**
+/// （#327 §1）：融合路径没有中间子 EffectBuf（中间缓冲峰值为零），父 sink 的
+/// 根 staging budget 已直接限制最终暂存效果条数，再加同义的 branch count cap
+/// 不降低任何峰值。若采用方确有单分支公平份额需求，另行设计基于
+/// [`SinkLease::upto`] 的 branch quota sink（须论证不改变根级全有或全无语义），
+/// 不要混同内存 cap。
+///
+/// 「无框架中间缓冲」**≠**「用户 `lift` 闭包不分配」：`lift` 返回的
+/// `IntoIterator` 若在回传前自建 `Vec` 等临时对象，属 caller-owned 临时资源，
+/// 不受 sink 条数 cap 约束——示例优先用惰性 iterator/map。根 staging budget 是
+/// **条数界**，不是字节界。
 pub struct CombineInto<PS, PA, PO, CS, CA, CO, G, Se, W, U, C, L, I> {
     get: G,
     set: Se,
@@ -688,6 +1022,44 @@ impl<PS, PA, PO, CS, CA, CO, G, Se, W, U, C, L, I>
 }
 
 /// 构造 [`CombineInto`]（六闭包/子件具名形态；宏 `combine_into!` 是便利包装）。
+///
+/// 产物实现 [`FragmentInto`]（兼 [`Fragment`]）不实现 [`skeleton::Reducer`]：
+/// 分片作根 = **E0277 编译期拒绝**（根状态由父 Feature 的 `initial` 显式构造，
+/// 分片不造 initial；与 [`combine`] 同一边界）：
+///
+/// ```compile_fail
+/// use skeleton::{Effect, EffectBuf, EffectSink, FragmentInto, Infallible, NoFx};
+/// use skeleton_infra::runtime::SyncStore;
+///
+/// #[derive(Clone, Debug, PartialEq)]
+/// struct Parent { child: u32 }
+///
+/// #[derive(Clone, Debug, PartialEq)]
+/// enum PAction { Child(u32) }
+///
+/// struct Child;
+///
+/// impl FragmentInto for Child {
+///     type State = u32;
+///     type Action = u32;
+///     type Op = Infallible;
+///
+///     fn reduce_into<S>(&self, s: &u32, a: u32, _out: &mut S) -> u32
+///     where
+///         S: EffectSink<Effect<u32, Infallible>>,
+///     {
+///         s + a
+///     }
+/// }
+///
+/// let fragment = skeleton_infra::combine_into!(
+///     Child,
+///     Parent.child,
+///     PAction::Child,
+///     discard_effects,
+/// );
+/// let _store = SyncStore::new(fragment, NoFx); // E0277：CombineInto 只实现 FragmentInto/Fragment，不实现 Reducer
+/// ```
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn combine_into<PS, PA, PO, CS, CA, CO, G, Se, W, U, C, L, I>(
     get: G,
@@ -781,21 +1153,257 @@ where
     type Action = PA;
     type Op = PO;
 
-    fn reduce(&self, state: &PS, action: PA, out: &mut EffectBuf<PA, PO>) -> PS {
-        // 旧入口：`EffectBuf` 本身就是根 sink ⇒ 直接走融合路径（零中间缓冲）。
+    fn reduce(&self, state: &PS, action: PA, out: &mut EffectWriter<PA, PO>) -> PS {
+        // 旧入口：writer 本身就是根 sink 的只写视图（EffectWriter: EffectSink）
+        // ⇒ 直接走融合路径（零中间缓冲，根 cap 逐条兜底）。
         FragmentInto::reduce_into(self, state, action, out)
     }
 }
 
 /// 融合写入形态的 `combine!`（[`CombineInto`] 的宏包装）。
 ///
-/// 与 [`combine!`](crate::combine!) 的差别：
+/// **unchecked/legacy 标注（#279 P0-B）**：同 `combine!`——可发 `Run`/`Cancel`
+/// 的独立子件应走 checked 入口 `combine_into_checked!`（`namespaces:` 强制）。
+///
+/// 与 `combine!` 的差别：
 /// - 子件须实现 [`FragmentInto`]（旧 fragment 用 `Buffered::new(..)` 显式适配）；
 /// - `lift` 返回 `IntoIterator<Item = Effect<PA, PO>>`（0/1/多输出，无临时 Vec）；
 /// - **必须显式给出 `lift:` 或 `discard_effects`**——融合路径不做零效果闸的隐式
 ///   丢弃（静默丢效果的形态只在显式声明处出现）。
+///
+/// # 组合命名空间声明（issue#163，与 `combine!` 同构，#327 §2）
+///
+/// fused 路径同样可能把两个各自从 1 计数的子件接进同一 store——namespace
+/// collision 风险不因 [`MapSink`] 消失。`namespaces: [("子件名", lo, hi), …]`
+/// 在**编译期**断言各子件效果 ID 区间互不相交且不倒置（区间**含两端**；
+/// `Run`/`Cancel` 共用同一 id 空间 ⇒ 每个子件只声明一次）。**变体短形态 +
+/// `lift:` 与显式形态**都提供 `namespaces:`；`discard_effects` 臂不提供——
+/// 丢弃路径没有 `Run`/`Cancel` 出子件，声明无对象。**不写 `namespaces:` =
+/// 不校验 = 保持现状**（旧写法一字不动，零运行时开销）。已知边界（#163 继承）：
+/// 声明完备性不能自动验证——漏声明某个会产生 `Run`/`Cancel` 的子件不会报错，
+/// 组合者须对所有可能产生 Run/Cancel 的子件分配范围；不做自动重编号、不 hash、
+/// 不改 [`skeleton::EffectId`] 表示。
+///
+/// ```
+/// use skeleton::{Effect, EffectBuf, EffectSink, EffectId, FragmentInto};
+///
+/// struct Timer;
+///
+/// impl FragmentInto for Timer {
+///     type State = u32;
+///     type Action = u32;
+///     type Op = u64;
+///     fn reduce_into<S>(&self, s: &u32, a: u32, out: &mut S) -> u32
+///     where
+///         S: EffectSink<Effect<u32, u64>>,
+///     {
+///         out.push(Effect::Run { id: EffectId::new(u64::from(a) + 1), op: u64::from(a) });
+///         s + a
+///     }
+/// }
+///
+/// #[derive(Clone, Debug, PartialEq)]
+/// struct Parent { timer: u32, http: u32 }
+///
+/// #[derive(Clone, Debug, PartialEq)]
+/// enum PAction { Timer(u32), Http(u32) }
+///
+/// fn timer_fragment() -> impl FragmentInto<State = Parent, Action = PAction, Op = u64> {
+///     // lift 把子 Run/Cancel 重建为父效果（Run/Cancel 不携带 action，两层词表同形；
+///     // 测试外生产代码优先惰性 iterator——Vec 会引入 caller-owned 临时分配）。
+///     let passthrough = |e: Effect<u32, u64>| -> Vec<Effect<PAction, u64>> {
+///         match e {
+///             Effect::Run { id, op } => vec![Effect::Run { id, op }],
+///             Effect::Cancel { id } => vec![Effect::Cancel { id }],
+///             _ => Vec::new(), // Emit 到不了 lift；词表演进臂
+///         }
+///     };
+///     skeleton_infra::combine_into!(
+///         Timer,
+///         Parent.timer,
+///         PAction::Timer,
+///         lift: passthrough,
+///         // 本装配点全部子件自报区间（timer 0..=999，http 1000..=1999）
+///         namespaces: [("timer", 0, 999), ("http", 1000, 1999)],
+///     )
+/// }
+/// # let _ = timer_fragment;
+/// ```
+///
+/// 重叠在编译期即被拒（同一个 const validator）：
+///
+/// ```compile_fail
+/// # use skeleton::{Effect, EffectBuf, EffectSink, EffectId, FragmentInto};
+/// # struct Timer;
+/// # impl FragmentInto for Timer {
+/// #     type State = u32;
+/// #     type Action = u32;
+/// #     type Op = u64;
+/// #     fn reduce_into<S>(&self, s: &u32, a: u32, out: &mut S) -> u32
+/// #     where
+/// #         S: EffectSink<Effect<u32, u64>>,
+/// #     {
+/// #         s + a
+/// #     }
+/// # }
+/// # #[derive(Clone, Debug, PartialEq)] struct Parent { timer: u32 }
+/// # #[derive(Clone, Debug, PartialEq)] enum PAction { Timer(u32) }
+/// # fn f() -> impl FragmentInto<State = Parent, Action = PAction, Op = u64> {
+/// # let passthrough = |e: Effect<u32, u64>| -> Vec<Effect<PAction, u64>> {
+/// #     match e {
+/// #         Effect::Run { id, op } => vec![Effect::Run { id, op }],
+/// #         Effect::Cancel { id } => vec![Effect::Cancel { id }],
+/// #         _ => Vec::new(),
+/// #     }
+/// # };
+/// skeleton_infra::combine_into!(
+///     Timer,
+///     Parent.timer,
+///     PAction::Timer,
+///     lift: passthrough,
+///     namespaces: [("timer", 0, 999), ("http", 500, 1499)], // ERROR: 与 timer 相交
+/// )
+/// # }
+/// ```
+///
+/// 倒置区间同理被拒（空区间会让重叠校验对全部 id 静默失效，#163 判定语义）：
+///
+/// ```compile_fail
+/// # use skeleton::{Effect, EffectBuf, EffectSink, EffectId, FragmentInto};
+/// # struct Timer;
+/// # impl FragmentInto for Timer {
+/// #     type State = u32;
+/// #     type Action = u32;
+/// #     type Op = u64;
+/// #     fn reduce_into<S>(&self, s: &u32, a: u32, out: &mut S) -> u32
+/// #     where
+/// #         S: EffectSink<Effect<u32, u64>>,
+/// #     {
+/// #         s + a
+/// #     }
+/// # }
+/// # #[derive(Clone, Debug, PartialEq)] struct Parent { timer: u32 }
+/// # #[derive(Clone, Debug, PartialEq)] enum PAction { Timer(u32) }
+/// # fn f() -> impl FragmentInto<State = Parent, Action = PAction, Op = u64> {
+/// # let passthrough = |e: Effect<u32, u64>| -> Vec<Effect<PAction, u64>> {
+/// #     match e {
+/// #         Effect::Run { id, op } => vec![Effect::Run { id, op }],
+/// #         Effect::Cancel { id } => vec![Effect::Cancel { id }],
+/// #         _ => Vec::new(),
+/// #     }
+/// # };
+/// skeleton_infra::combine_into!(
+///     Timer,
+///     Parent.timer,
+///     PAction::Timer,
+///     lift: passthrough,
+///     namespaces: [("timer", 999, 0)], // ERROR: lo > hi（区间倒置）
+/// )
+/// # }
+/// ```
+/// **checked 组合入口（融合形态，#279 P0-B）**：`namespaces:` 强制，语义同
+/// `combine_checked!`；unchecked 路径保留为 `combine_into!`。
+///
+/// ```
+/// # use skeleton::{Effect, EffectWriter, EffectId, FragmentInto};
+/// # struct Timer;
+/// # impl FragmentInto for Timer {
+/// #     type State = u32; type Action = u32; type Op = u64;
+/// #     fn reduce_into<S>(&self, s: &u32, a: u32, out: &mut S) -> u32
+/// #     where S: skeleton::EffectSink<Effect<u32, u64>> {
+/// #         out.push(Effect::Run { id: EffectId::new(u64::from(a) + 1), op: u64::from(a) });
+/// #         s + a
+/// #     }
+/// # }
+/// # #[derive(Clone, Debug, PartialEq)] struct Parent { timer: u32 }
+/// # #[derive(Clone, Debug, PartialEq)] enum PAction { Timer(u32) }
+/// let frag = skeleton_infra::combine_into_checked!(
+///     Timer,
+///     Parent.timer,
+///     PAction::Timer,
+///     lift: |e: Effect<u32, u64>| {
+///         core::iter::once(match e {
+///             Effect::Run { id, op } => Effect::Run { id, op },
+///             Effect::Cancel { id } => Effect::Cancel { id },
+///             _ => unreachable!("Run/Cancel 出子件"),
+///         })
+///     },
+///     namespaces: [("timer", 0, 999)],
+/// );
+/// # let _ = frag;
+/// ```
+#[macro_export]
+macro_rules! combine_into_checked {
+    // 变体短形态 + lift + namespaces（checked 必填）
+    ($child:expr, $state:ident . $field:ident, $pa:ident :: $variant:ident,
+        lift: $lift:expr,
+        namespaces: [$(($ns_name:literal, $ns_lo:expr, $ns_hi:expr)),* $(,)?] $(,)?) => {{
+        const _: () = assert!(
+            matches!(
+                $crate::compose::validate_effect_namespaces(&[
+                    $($crate::compose::EffectNamespace::new($ns_name, $ns_lo, $ns_hi)),*
+                ]),
+                Ok(())
+            ),
+            "combine_into_checked!: 子件声明的效果 ID 命名空间重叠或区间倒置 —— 独立子件不自动可组合"
+        );
+        $crate::combine_into!(
+            $child,
+            $state . $field,
+            $pa :: $variant,
+            lift: $lift,
+            namespaces: [$(($ns_name, $ns_lo, $ns_hi)),*],
+        )
+    }};
+    // 显式形态 + lift + namespaces（checked 必填）
+    ($child:expr, $state:ident . $field:ident,
+        wrap: $wrap:expr, unwrap: $unwrap:expr, lift: $lift:expr,
+        namespaces: [$(($ns_name:literal, $ns_lo:expr, $ns_hi:expr)),* $(,)?] $(,)?) => {{
+        const _: () = assert!(
+            matches!(
+                $crate::compose::validate_effect_namespaces(&[
+                    $($crate::compose::EffectNamespace::new($ns_name, $ns_lo, $ns_hi)),*
+                ]),
+                Ok(())
+            ),
+            "combine_into_checked!: 子件声明的效果 ID 命名空间重叠或区间倒置 —— 独立子件不自动可组合"
+        );
+        $crate::combine_into!(
+            $child,
+            $state . $field,
+            wrap: $wrap,
+            unwrap: $unwrap,
+            lift: $lift,
+            namespaces: [$(($ns_name, $ns_lo, $ns_hi)),*],
+        )
+    }};
+}
+
 #[macro_export]
 macro_rules! combine_into {
+    // 变体短形态 + lift + 显式命名空间声明（issue#163，与 combine! 同构）：各子件
+    // 自报效果 ID 区间，装配期**编译期**校验（重叠/倒置 = 编译错误）。不写
+    // namespaces: 走下面那臂 ⇒ 未声明路径的展开一字不变。discard_effects 臂不
+    // 提供 namespaces:——丢弃路径没有 Run/Cancel 出子件，声明无对象。
+    ($child:expr, $state:ident . $field:ident, $pa:ident :: $variant:ident,
+        lift: $lift:expr,
+        namespaces: [$(($ns_name:literal, $ns_lo:expr, $ns_hi:expr)),* $(,)?] $(,)?) => {{
+        const _: () = assert!(
+            matches!(
+                $crate::compose::validate_effect_namespaces(&[
+                    $($crate::compose::EffectNamespace::new($ns_name, $ns_lo, $ns_hi)),*
+                ]),
+                Ok(())
+            ),
+            "combine_into!: 子件声明的效果 ID 命名空间重叠或区间倒置 —— 独立子件不自动可组合；让各 namespaces: 区间互不相交（Run/Cancel 共用同一 id 空间），或去掉 namespaces: 放弃校验（见 skeleton::EffectId 文档「组合纪律」）"
+        );
+        $crate::combine_into!(
+            $child,
+            $state . $field,
+            $pa :: $variant,
+            lift: $lift,
+        )
+    }};
     // 变体短形态 + 显式 lift
     ($child:expr, $state:ident . $field:ident, $pa:ident :: $variant:ident,
         lift: $lift:expr $(,)?) => {
@@ -826,6 +1434,27 @@ macro_rules! combine_into {
             |_discarded| ::core::iter::empty(),
         )
     };
+    // 显式形态 + lift + 显式命名空间声明（issue#163，与 combine! 同构）
+    ($child:expr, $state:ident . $field:ident,
+        wrap: $wrap:expr, unwrap: $unwrap:expr, lift: $lift:expr,
+        namespaces: [$(($ns_name:literal, $ns_lo:expr, $ns_hi:expr)),* $(,)?] $(,)?) => {{
+        const _: () = assert!(
+            matches!(
+                $crate::compose::validate_effect_namespaces(&[
+                    $($crate::compose::EffectNamespace::new($ns_name, $ns_lo, $ns_hi)),*
+                ]),
+                Ok(())
+            ),
+            "combine_into!: 子件声明的效果 ID 命名空间重叠或区间倒置 —— 独立子件不自动可组合；让各 namespaces: 区间互不相交（Run/Cancel 共用同一 id 空间），或去掉 namespaces: 放弃校验（见 skeleton::EffectId 文档「组合纪律」）"
+        );
+        $crate::combine_into!(
+            $child,
+            $state . $field,
+            wrap: $wrap,
+            unwrap: $unwrap,
+            lift: $lift,
+        )
+    }};
     // 显式形态 + lift
     ($child:expr, $state:ident . $field:ident,
         wrap: $wrap:expr, unwrap: $unwrap:expr, lift: $lift:expr $(,)?) => {

@@ -35,6 +35,52 @@
 //! 有界准入口 `try_spawn_tracked` 过载时 typed 拒绝（`AdmissionError`），
 //! 不阻塞不 panic；计数面见 `FxScope::counts`。
 //!
+//! ## 三资源轴权威状态表（G34-D1）
+//!
+//! 各轴的计数对象、reserve/release 时点与事件覆盖（行的「—」= 该轴不感知此事件）：
+//!
+//! | 事件 | 并发许可（`active`） | pending 准入（`waiting`） | tracked 生命周期集 |
+//! |---|---|---|---|
+//! | 准入成功·许可立即可取 | +1（持有档） | — | +1 |
+//! | 准入成功·许可暂不可取 | — | +1（等待档） | +1 |
+//! | 任务体取得许可（等待 → 运行） | +1 | -1 | — |
+//! | 任务体终局（完成/panic/取消） | -1（permit RAII） | — | 条目**滞留**集合 |
+//! | 终局记账（`report_terminal`） | — | — | `completed_unreaped` +1 |
+//! | `try_reap` / 停机排空 | — | — | -1（条目出集合） |
+//! | abort **请求**（`abort()`/abort_all） | — | — | —（等下一让渡点生效） |
+//! | abort 生效（future Drop） | -1 | -1（等待档） | 条目随 reap/排空收割为 cancelled |
+//! | `Spawned` 句柄 Drop | —（不 abort） | — | —（任务仍归集合托管） |
+//! | detached spawn | 不覆盖 | 不覆盖 | 不覆盖（不入集、不计 `in_flight`） |
+//! | scope close / Drop | 全组 abort → permit 随 future 回收 | 同左 | 集合被取走、记账归零 |
+//!
+//! - **占用期错位**：并发许可 = 准入（取到或等待档）至任务体终局（RAII 释放）；
+//!   tracked = 准入至条目出集合（reap/排空）。「已完成未收割」窗口内 permit 已
+//!   释放而 tracked 仍占用——两轴不同步，`FxCounts` 各字段**不是**同义反复。
+//! - N-1/N/N+1：pending/tracked 轴第 N+1 个准入触发本轴 typed 拒绝
+//!   （`PendingFull` / `TrackedFull`）；并发轴过载不拒绝而是落等待档
+//!   （许可总量恒严，等待不保证 FIFO，见 `with_max_pending`）。
+//! - max=0：三轴上界在构造期 fail-fast `assert!(max > 0)`，无零容量 scope。
+//! - 准入失败类型：`Closed`（闸关）/ `PendingFull` / `TrackedFull` / `NoRuntime`
+//!   （环境前置不成立，**不入容量账**）。
+//! - `FxCounts` 是 `caps` 锁内一次取出的**即时快照**（四字段内部一致）；跨调用
+//!   不保证原子一致，且 `active` 含已准入未开跑者、`completed_unreaped` 含
+//!   任务体已终局者——**不得**把任一字段读成「正在执行任务数」。
+//!
+//! ## 任务终局统一词汇表（G34-D2）
+//!
+//! | 状态 | 语义 | 观察面 |
+//! |---|---|---|
+//! | completed | 任务体正常返回 | `ShutdownReport::completed`；`join` = Ok |
+//! | panicked | 任务体 panic（payload 归一为文本） | `ShutdownReport::panicked`；`join` = Err(Panicked) |
+//! | cancelled（abort observed） | abort 已在任务下一让渡点生效（future 已析构） | `ShutdownReport::cancelled`；`join` = Err(Cancelled) |
+//! | timed_out（abort requested） | 截止已过且**已请求** abort——终止未观测 | `ShutdownReport::timed_out`；`TaskError::TimedOut` |
+//! | still tracked（终止未观测） | 条目仍在生命周期集，终止未确认 | `ShutdownReport::still_running`；`FxCounts::completed_unreaped` |
+//!
+//! 后两态**不是**「已终止」：abort 是协作取消请求，停在非让渡 poll 段的任务体
+//! 可能仍在执行（`d` 不是硬墙钟上限，见「截止不是硬墙钟上限」）。终止确认走
+//! `expect_body_idle`（任务体全终局）与 `expect_fully_reaped_idle`（集合全收割）
+//! 两级观察面。
+//!
 //! # 执行模型与阻塞边界（issue#94）
 //!
 //! 本域只托管**协作式** async：契约是被托管的 future 在有限时间内返回 poll，长工作段
@@ -469,6 +515,13 @@ where
 /// `drain_interrupted` 不是桶而是**报告来源**标记：排空 owner 的 future 被 drop
 /// 或 panic 展开时置 true——本报告是中断结果，不是整 scope 的 canonical 终局
 /// （issue#70）。
+///
+/// # 报告范围（G34-D3）
+///
+/// 本报告只覆盖 **tracked** 生命周期集（JoinSet 条目）。[`FxScope::spawn_detached`]
+/// 的脱管任务在报告**之外**：shutdown 不 abort、不等待、不计入任何桶——
+/// `still_running == 0` **不代表** executor 全局静止。脱管任务的生命周期与
+/// 清理由调用方负责（必须自行持有返回的 `JoinHandle` 并提供独立 teardown）。
 ///
 /// `#[non_exhaustive]`：字段按真实采用面渐进扩，加字段属非破坏演进——**跨 crate
 /// 禁用 struct literal**（含 `..Default::default()` 形态，rustc 一律 E0639），采用

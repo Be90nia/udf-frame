@@ -15,10 +15,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use skeleton::{
-    ActionSender, Effect, EffectBuf, EffectId, EffectRuntime, Fragment, Infallible, NoFx, Reducer,
-    Store as _,
+    ActionSender, Effect, EffectId, EffectRuntime, EffectWriter, Fragment, Infallible, NoFx,
+    Reducer, Store as _,
 };
-use skeleton_infra::compose::{Combine, combine};
+use skeleton_infra::compose::{Combine, TreeRoot, combine};
 use skeleton_infra::runtime::SyncStore as Store;
 
 // ── 共用根件：零效果计数器 ─────────────────────────────────────────────
@@ -32,7 +32,7 @@ impl Reducer for Counter {
     fn initial(&self) -> u32 {
         0
     }
-    fn reduce(&self, s: &u32, a: u32, _out: &mut EffectBuf<u32, Infallible>) -> u32 {
+    fn reduce(&self, s: &u32, a: u32, _out: &mut EffectWriter<u32, Infallible>) -> u32 {
         s + a
     }
 }
@@ -98,7 +98,7 @@ impl Reducer for ChildCounter {
         &self,
         s: &i32,
         a: ChildAction,
-        _out: &mut EffectBuf<ChildAction, Infallible>,
+        _out: &mut EffectWriter<ChildAction, Infallible>,
     ) -> i32 {
         match a {
             ChildAction::Add(n) => s + n,
@@ -132,7 +132,7 @@ where
         &self,
         s: &ParentState,
         a: ParentAction,
-        out: &mut EffectBuf<ParentAction, Infallible>,
+        out: &mut EffectWriter<ParentAction, Infallible>,
     ) -> ParentState {
         match a {
             ParentAction::Bump => {
@@ -159,9 +159,15 @@ fn combine_product_is_nameable_and_reducible() {
         },
         ChildCounter,
         |_fx: skeleton::Effect<ChildAction, Infallible>,
-         _out: &mut EffectBuf<ParentAction, Infallible>| {},
+         _out: &mut EffectWriter<ParentAction, Infallible>| {},
     );
-    let store = Store::new(Parent { shard }, NoFx);
+    // 案乙挂载：Combine 是强世界分片（BridgedInto），经框架根适配器进窄视图世界。
+    let store = Store::new(
+        Parent {
+            shard: TreeRoot::new(shard),
+        },
+        NoFx,
+    );
     store.dispatch(ParentAction::FromChild(ChildAction::Add(5)));
     store.dispatch(ParentAction::Bump);
     let state = store.snapshot();
@@ -281,7 +287,7 @@ fn cancel_unknown_id_counts_dangling_addressing() {
         fn initial(&self) -> u32 {
             0
         }
-        fn reduce(&self, s: &u32, a: Msg, out: &mut EffectBuf<Msg, ()>) -> u32 {
+        fn reduce(&self, s: &u32, a: Msg, out: &mut EffectWriter<Msg, ()>) -> u32 {
             match a {
                 Msg::Run1 => {
                     out.push(Effect::Run {
@@ -328,8 +334,8 @@ fn cancel_unknown_id_counts_dangling_addressing() {
 
 // ── 订阅回调 panic 的成因摘要留痕 ──────────────────────────────────────
 
-/// 摘除计数回答「谁死了」，成因摘要回答「为什么」——payload 为字符串时存
-/// 原文（截断），读侧可查；无 panic 时读侧恒 `None`。
+/// 摘除计数回答「谁死了」，成因摘要回答「为什么」——
+/// 默认脱敏（G32-D13）：字符串 payload 只存静态类别、原文不落存储面；读侧可查标记、不可读原文；无 panic 时读侧恒 `None`。
 #[test]
 fn subscriber_panic_cause_is_recorded_and_readable() {
     let store = Store::new(Counter, NoFx);
@@ -342,12 +348,16 @@ fn subscriber_panic_cause_is_recorded_and_readable() {
         .subscriber_panic_last_cause()
         .expect("panic 摘除必须留成因摘要");
     assert!(
-        cause.contains("watched value went negative"),
-        "摘要须含 payload 原文，实际: {cause}"
+        cause.contains("(redacted)"),
+        "摘要须含脱敏标记（G32-D13 默认面），实际: {cause}"
+    );
+    assert!(
+        !cause.contains("watched value went negative"),
+        "默认面不得留存 payload 原文，实际: {cause}"
     );
 }
 
-/// 本地订阅回调 panic 同样留成因（两条摘除路径同一纪律）。
+/// 本地订阅回调 panic 同样留成因（三条摘除路径同一纪律）：默认面同一脱敏契约。
 #[test]
 fn local_subscriber_panic_cause_is_recorded_too() {
     let store = Store::new(Counter, NoFx);
@@ -357,7 +367,8 @@ fn local_subscriber_panic_cause_is_recorded_too() {
     let cause = store
         .subscriber_panic_last_cause()
         .expect("本地路径同样留痕");
-    assert!(cause.contains("local watcher exploded"), "实际: {cause}");
+    assert!(cause.contains("(redacted)"), "实际: {cause}");
+    assert!(!cause.contains("local watcher exploded"), "实际: {cause}");
 }
 
 // ── 闭门后登记的订阅显形 ───────────────────────────────────────────────

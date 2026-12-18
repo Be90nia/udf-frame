@@ -88,6 +88,7 @@ pub fn region_scan_fixture(n: usize, dist: Dist) -> Vec<u8> {
 /// N 条目扫描夹具（kind 参数化变体，G39-D4 reader 资源臂）：同
 /// [`region_scan_fixture`]，段 kind 由 `kind_of(index)` 决定——声明词表规模 ×
 /// 已知率的可复现构造面（bench 与测试同源引一份，禁两份漂移的构造器）。
+pub fn region_scan_fixture_kinds(n: usize, dist: Dist, kind_of: impl Fn(usize) -> u16) -> Vec<u8> {
     const SEG_U64: usize = TLV_HEADER_LEN + 8; // 13B
     const PAD: usize = SEG_ALIGN - SEG_U64 % SEG_ALIGN; // 3B（补零到 16）
     let id_seq = ids(n, dist);

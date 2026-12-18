@@ -98,7 +98,9 @@ pub mod pool;
 pub mod sink;
 pub mod view;
 
-pub use sink::{Buffered, EffectSink, FragmentInto, SinkLease};
+pub use sink::{
+    BridgedInto, BridgedMut, Buffered, EffectSink, FragmentInto, SinkLease, StagingEffectSink,
+};
 
 use std::collections::VecDeque;
 pub use std::convert::Infallible;
@@ -235,6 +237,21 @@ impl<T: Reducer> Fragment for T {
 /// 加新子件可能静默作废既有子件的 id 命名空间，这条路只在组合方明确放弃校验时
 /// 才该走。
 ///
+/// # 身份分层（G02 P1，issue#279）
+///
+/// `EffectId` 只是 **logical handle**（Run/Cancel 的寻址句柄），不是效果的
+/// 完整身份——三层身份不得混用：
+///
+/// - **logical handle**：本类型。`Cancel` 按它寻址在途 `Run`；语义随种类
+///   变（见 [`EffectKind`] 的 ⚠️ 段）。
+/// - **occurrence identity**：`(origin_action_seq, effect_index)`——唯一
+///   定位「哪个 action 产出的第几条效果」；审计/恢复口径用它，**不用**
+///   `EffectId`（G33/G42 口径）。
+/// - **delivery identity**：未来 retry/durable delivery 的投递身份（去重键
+///   /重试键）。引入时必须**另设显式类型**，不复用 `EffectId`——本类型同样
+///   禁止被当作审计事件的唯一 ID。
+///
+/// 裸元组构造已封死（doctest 即外部 crate 视角编译验证）：
 /// 裸元组构造已封死（doctest 即外部 crate 视角编译验证）：
 ///
 /// ```compile_fail
@@ -557,6 +574,13 @@ impl EffectKind {
 /// 后成批追加，循环内不再逐条判断预算——收益只属于显式采用该 API 的写入方，
 /// 旧 [`Self::push`] 的即时硬界不变（单条 push 无法在没有可信批量信息时省掉
 /// 边界判断）。`size_hint` 只作预留提示，不是安全证明。
+///
+/// **资源语义（G02 P1，诚实边界）**：条数上限只约束效果**条数**与组合
+/// fan-out；`Effect<A, Op>` 的 payload 是泛型，单个效果可携带任意大小的
+/// 堆量（Vec/String/共享载荷）⇒ count cap **不构成** retained bytes 上限，
+/// 任何配置都不得宣称「效果内存字节有界」。字节/权重是独立预算轴（命名
+/// 分离，不与 count 混名）；0.1 不引入 weight estimator（若将来引入：估算
+/// 回调必须在锁外执行、估算失败/溢出 fail-closed，票面 #279 P1）。
 pub struct EffectBuf<A, Op = Infallible> {
     effects: VecDeque<Effect<A, Op>>,
     /// 本段生效上限：`None` = 不限、`Some(n)` = 至多 n 条。**`Some(0)` 是精确零
@@ -614,6 +638,12 @@ impl<A, Op> EffectBuf<A, Op> {
     }
 
     /// 归还 `n` 条额度（与 [`Self::reserve_staging`] 配对；不限额度时是空操作）。
+    ///
+    /// **checked 记账（G02，issue#279）**：归还走 saturating 加法——异常大的 `n`
+    /// 不会 wrap（release 溢出会把上限翻成错误小值，破坏预算账本，fail-closed）；
+    /// 「归还量不超过 outstanding、不可重复归还」由租约 owner 协议保证
+    /// （[`StagingLease`] / [`SinkLease`] 的 RAII 归还路径已 clamp 并在 debug
+    /// 断言越界），本方法不再依赖调用方自律。
     pub fn release_staging(&mut self, n: usize) {
         if let Some(cap) = self.cap {
             self.cap = Some(cap.saturating_add(n));
@@ -860,6 +890,82 @@ impl<A, Op> Drop for StagingLease<'_, A, Op> {
         // RAII：panic 展开也必须归还全部 credits 并恢复原上限。
         self.buf.cap = self.original;
         self.outstanding = None;
+    }
+}
+
+/// 效果写入视图（只写）：框架在 reducer 调用期间借出的**受限窗口**——用户
+/// reducer 侧唯一合法的效果出口（G02 REDESIGN，issue#279）。
+///
+/// **能力边界**：本类型公开面只有 [`Self::push`] / [`Self::push_batch`]。
+/// 预算控制（条数上限、溢出 latch、staging credit 借还）与排空/读侧全部留在
+/// [`EffectBuf`]（框架权威侧），reducer 视图**静态不可达**——「实现面专用」
+/// 从文档纪律升级为 API 结构保证：
+///
+/// ```compile_fail
+/// use skeleton::{EffectBuf, EffectWriter};
+/// let mut buf: EffectBuf<u8> = EffectBuf::new();
+/// let mut w = EffectWriter::from(&mut buf);
+/// w.clear(); // ERROR E0599：清空缓冲/复位溢出 latch 不在写入视图上
+/// w.set_effect_cap(0); // ERROR E0599：改预算上限不在写入视图上
+/// w.set_staging_cap(None); // ERROR E0599：解除 staging 上限不在写入视图上
+/// ```
+///
+/// ```compile_fail
+/// use skeleton::{EffectBuf, EffectWriter};
+/// let mut buf: EffectBuf<u8> = EffectBuf::new();
+/// let mut w = EffectWriter::from(&mut buf);
+/// w.mark_overflowed(); // ERROR E0599：伪造溢出不在写入视图上
+/// let _ = w.reserve_staging(1); // ERROR E0599：credit 借还不属于写入视图
+/// w.release_staging(1); // ERROR E0599：credit 归还不属于写入视图
+/// w.overflowed(); // ERROR E0599：溢出读侧不在写入视图上
+/// w.pop_front(); // ERROR E0599：排空不在写入视图上
+/// ```
+///
+/// 溢出 latch 语义（配合 [`EffectBuf`] 头注「有界暂存」）：写入视图只可能把
+/// latch 置位（超限 push 被拒），**不存在任何复位入口**；复位由框架在下一拍
+/// reduce 入口完成（[`EffectBuf::clear`]，权威侧专用）⇒ 「超限 ⇒ 整段拒绝」
+/// 的全有或全无裁决不再可能被用户代码抹掉。
+///
+/// 资源语义（G02 P1，诚实边界）：条数上限只约束效果**条数**与组合 fan-out；
+/// 泛型 payload 可携带任意堆量 ⇒ count 上限**不构成** retained bytes 上限，
+/// 不得宣称内存字节硬上限（字节/权重轴为独立预算轴，见票面 #279 P1）。
+///
+/// 写入示例（框架侧装配形态：[`From`] 构造，`&mut` 转发 newtype——零分配、
+/// 零装箱、零动态分派）：
+///
+/// ```
+/// use skeleton::{Effect, EffectBuf, EffectWriter};
+/// let mut buf: EffectBuf<u8> = EffectBuf::new();
+/// let mut w = EffectWriter::from(&mut buf);
+/// w.push(Effect::Emit(1));
+/// w.push_batch([Effect::Emit(2), Effect::Emit(3)]);
+/// drop(w);
+/// assert_eq!(buf.len(), 3);
+/// ```
+pub struct EffectWriter<'a, A, Op = Infallible> {
+    buf: &'a mut EffectBuf<A, Op>,
+}
+
+impl<'a, A, Op> From<&'a mut EffectBuf<A, Op>> for EffectWriter<'a, A, Op> {
+    fn from(buf: &'a mut EffectBuf<A, Op>) -> Self {
+        Self { buf }
+    }
+}
+
+impl<A, Op> EffectWriter<'_, A, Op> {
+    /// 写入一条效果（语义同 [`EffectBuf::push`]：写入序 = 转发序，到界即拒
+    /// 并置溢出 latch）。
+    pub fn push(&mut self, effect: Effect<A, Op>) {
+        self.buf.push(effect);
+    }
+
+    /// 批量写入（语义同 [`EffectBuf::push_batch`]：选路/预留/额度约束原样
+    /// 保留，`size_hint` 只作选路提示）。
+    pub fn push_batch<I>(&mut self, effects: I)
+    where
+        I: IntoIterator<Item = Effect<A, Op>>,
+    {
+        self.buf.push_batch(effects);
     }
 }
 

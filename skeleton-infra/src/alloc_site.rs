@@ -40,6 +40,17 @@
 //!    关、不计数）；本件是第三种口径——按站点的应用层资源计数，不做日志、
 //!    不出指标格式。
 //!
+//! 9. **开关 = 采样门，非跨站点事务（G46 裁决钉牢）**：每次 bump 按各自读
+//!    取时观察到的两级开关独立判定（per-call sampled semantics）；并发
+//!    `set_global_enabled(false)` / [`AllocSite::set_enabled`] 不排空已在途
+//!    bump，开关复位也不承诺此前计数完整——需要静止点的调用方先停并发生
+//!    产者/立外部 barrier。开关只作低成本采样门，禁用作权限或资源安全闸；
+//!    全局闸是进程级单 cache line，禁热频 toggle/逐事件采样（升级路径 =
+//!    分片/线程本地配置，性能证据先行）。
+//!
+//! 10. **计数 = 统计快照，可回绕**：`fetch_add(1)` 按 2^64 模回绕，count
+//!     不是无回绕事件序号，禁用于事件排序/唯一 ID/审计精确账本。
+//!
 //! # 收窄声明（明确不做，均属采用方策略层）
 //!
 //! 阈值判定 / 上报 / 告警 / 序列化 / 站点归属映射 / 自动发现——站点必须经
@@ -112,6 +123,7 @@ impl AllocSite {
 
     /// 计一次。全局闸开 && 站点开 ⇒ `fetch_add(1)`（Relaxed，armor 1）；
     /// 任一关 ⇒ 零写入（armor 2 检查序先全局后站点，armor 3 旁路语义）。
+    /// 每次调用独立采样判定（armor 9：非跨站点事务，逐 call 按读取时观察值决定）。
     pub fn bump(&self) {
         if global_enabled() && self.enabled.load(Ordering::Relaxed) {
             self.count.fetch_add(1, Ordering::Relaxed);
@@ -119,6 +131,9 @@ impl AllocSite {
     }
 
     /// 当前计数（Relaxed 读；关闸不清零，历史保留）。
+    ///
+    /// 统计快照口径（armor 10）：Relaxed 读无 happens-before；`u64` 按 2^64
+    /// 模回绕，禁作事件序号/唯一 ID/审计精确账本。
     pub fn count(&self) -> u64 {
         self.count.load(Ordering::Relaxed)
     }
@@ -144,6 +159,11 @@ static GLOBAL_ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// 设全局闸：关 ⇒ 所有站点 [`AllocSite::bump`] 一刀切零写入（armor 2/3）。
 /// 默认开。
+///
+/// 并发语义（armor 9）：Relaxed store 不构成屏障——并发关闭不排空已在途
+/// bump（每次 bump 按各自读取时观察值判定），置位返回亦非静止点；需要静
+/// 止点由调用方停生产者/立外部 barrier。开关禁用作权限/资源安全闸；翻转
+/// 成本为进程级，禁热频 toggle。
 pub fn set_global_enabled(on: bool) {
     GLOBAL_ENABLED.store(on, Ordering::Relaxed);
 }
@@ -192,6 +212,9 @@ pub fn find(table: &'static [&'static AllocSite], name: &str) -> Option<&'static
 /// 标识符原样透传（static 命名规范推荐大写蛇形；小写标识符触发标准
 /// `non_upper_case_globals` 警告，宏不代为改名）。表内重名不做编译期校验
 /// （armor 5，[`find`](crate::alloc_site::find) 返回第一个）。
+///
+/// 表内**至少一个站点**（宏语法 `$(...)+`，空表语法不支持）；空目录需求
+/// 用手工常量空表表达（同 armor 5 收窄：登记面不代拟空态）。
 ///
 /// # Examples
 ///

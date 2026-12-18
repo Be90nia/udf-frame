@@ -62,6 +62,11 @@ tracing = ["runtime", "dep:tracing", "dep:tracing-subscriber"]
 # 不开——埋点宏展开为空、tracing 依赖不进树（cargo tree 零 tracing 证明）；
 # tracingx/logx 桥不受本 feature 影响（观测栈仍由宿主自选）。
 log-embed = ["dep:tracing"]
+# log-embed-all：跨层 umbrella（G31-D3 裁决采纳项）：同时启用本 crate 与
+# udf-std-ext 的 log-embed。两 crate feature 默认独立隔离（只开本 crate 不
+# 自动开 std-ext 的 events，反向亦然——分层隔离语义不变）；需要完整跨层
+# 事件面时用本 umbrella，不改变 `log-embed` 原有语义。
+log-embed-all = ["log-embed", "udf-std-ext/log-embed"]
 # compose：父子分片组合器（combine!/combine；宏已落地）。**依赖 runtime**——
 # 组合器落在 runtime 域内（compose.rs 直接引用 runtime 契约），故单开 compose 即
 # 拉入 runtime；runtime 本身零三方依赖 ⇒ 拉入成本为零。此前 compose=[] 单开面
@@ -460,3 +465,15 @@ required-features = ["runtime", "pool"]
 [[test]]
 name = "view_bridge_test"
 required-features = ["runtime", "pool"]
+[[test]]
+name = "g38_view_bridge_refine"
+required-features = ["runtime", "view"]
+[[test]]
+name = "g39_region_reader_refine"
+required-features = ["view"]
+[[test]]
+name = "g43_leakguard_window_bounds"
+required-features = ["memgov"]
+[[test]]
+name = "g43_registry_resource_edges"
+required-features = ["memgov"]

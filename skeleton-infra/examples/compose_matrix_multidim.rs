@@ -42,7 +42,7 @@ use compose_matrix_fixture::*;
 use std::hint::black_box;
 use std::time::Instant;
 
-use skeleton::{ActionSender, Effect, EffectBuf, EffectRuntime, Reducer, Store as _};
+use skeleton::{ActionSender, Effect, EffectBuf, EffectRuntime, EffectWriter, Reducer, Store as _};
 use skeleton_infra::runtime::SyncStore;
 
 #[cfg(feature = "memgov")]
@@ -413,7 +413,7 @@ fn access_samples(
                         black_box(&root),
                         black_box(&state),
                         black_box(action),
-                        &mut out,
+                        &mut EffectWriter::from(&mut out),
                     );
                     out.clear();
                 }
@@ -426,7 +426,7 @@ fn access_samples(
                             black_box(&root),
                             black_box(&state),
                             black_box(action),
-                            &mut out,
+                            &mut EffectWriter::from(&mut out),
                         );
                         out.clear();
                     }
@@ -601,7 +601,7 @@ fn clones_per_beat(cfg: Config, path: Path, target: Target) -> f64 {
                 black_box(&root),
                 black_box(&state),
                 black_box(action),
-                &mut out,
+                &mut EffectWriter::from(&mut out),
             );
             out.clear();
         }
@@ -612,7 +612,7 @@ fn clones_per_beat(cfg: Config, path: Path, target: Target) -> f64 {
                 black_box(&root),
                 black_box(&state),
                 black_box(action),
-                &mut out,
+                &mut EffectWriter::from(&mut out),
             );
             out.clear();
         }
@@ -671,7 +671,7 @@ fn alloc_windows(cfg: Config, path: Path, target: Target, layer: Layer) -> (f64,
                         black_box(&root),
                         black_box(&state),
                         black_box(action),
-                        &mut out,
+                        &mut EffectWriter::from(&mut out),
                     );
                     out.clear();
                 }
@@ -687,7 +687,7 @@ fn alloc_windows(cfg: Config, path: Path, target: Target, layer: Layer) -> (f64,
                         black_box(&root),
                         black_box(&state),
                         black_box(action),
-                        &mut out,
+                        &mut EffectWriter::from(&mut out),
                     );
                     out.clear();
                     allocs.push(Alloc::total_allocs() - base_allocs);

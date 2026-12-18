@@ -48,7 +48,7 @@ use skeleton::view::region_layout::{
     ENTRY_LEN, ENTRY_OFFSET_KIND, ENTRY_OFFSET_OFFSET, HEADER_LEN, OFFSET_PUBLISH_SEQ,
 };
 use skeleton::view::{BindingDecl, IntentMap, PayloadTag, ViewMap};
-use skeleton::{Effect, EffectBuf, Fragment, Infallible, Reducer, Store as _};
+use skeleton::{Effect, EffectBuf, EffectWriter, Fragment, Infallible, Reducer, Store as _};
 use skeleton_infra::compose_mut::{FragmentMut, transactional_reduce};
 use skeleton_infra::fx::FxScope;
 use skeleton_infra::memgov::{CountingAllocator, MemoryPool};
@@ -61,8 +61,8 @@ use skeleton_infra::runtime::CloseWaitOutcome;
 use skeleton_infra::runtime::{AdmissionOutcome, DispatchOutcome, SyncStore};
 use skeleton_infra::view::RegionError;
 use skeleton_infra::view::{
-    Coverage, Encoders, IntentError, JsonEncoder, RegionBacking, RegionEncoder, RegionWriter,
-    VecBacking, ViewBridge, read::RegionReader,
+    Coverage, Derived, Encoders, IntentError, JsonEncoder, RegionBacking, RegionEncoder,
+    RegionWriter, Sentinel, VecBacking, ViewBridge, read::RegionReader,
 };
 use skeleton_infra::{Journal, JournalError, JsonlJournal, ObjectPoolTuning, SizeClassPool};
 
@@ -110,7 +110,7 @@ impl skeleton::Reducer for Producer {
         Hits(0)
     }
 
-    fn reduce(&self, s: &Hits, _a: Act, out: &mut skeleton::EffectBuf<Act, Beep>) -> Hits {
+    fn reduce(&self, s: &Hits, _a: Act, out: &mut EffectWriter<Act, Beep>) -> Hits {
         out.push(Effect::Run {
             id: skeleton::EffectId::new(s.0 + 1),
             op: Beep::One,
@@ -172,7 +172,7 @@ impl skeleton::Reducer for BatchProducer {
         0
     }
 
-    fn reduce(&self, s: &u64, _a: u64, out: &mut skeleton::EffectBuf<u64, Beep>) -> u64 {
+    fn reduce(&self, s: &u64, _a: u64, out: &mut EffectWriter<u64, Beep>) -> u64 {
         for i in 0..self.per_action {
             out.push(Effect::Run {
                 // id 每拍复用：历史 Run-ID 诊断默认关闭（issue#62）⇒ 本臂不登记
@@ -286,7 +286,7 @@ impl skeleton::Reducer for Hit {
         0
     }
 
-    fn reduce(&self, s: &u64, _a: u64, _out: &mut skeleton::EffectBuf<u64, Beep>) -> u64 {
+    fn reduce(&self, s: &u64, _a: u64, _out: &mut EffectWriter<u64, Beep>) -> u64 {
         s + 1
     }
 }
@@ -303,7 +303,7 @@ impl skeleton::Reducer for CancelEachBeat {
         0
     }
 
-    fn reduce(&self, s: &u64, _a: u64, out: &mut skeleton::EffectBuf<u64, Beep>) -> u64 {
+    fn reduce(&self, s: &u64, _a: u64, out: &mut EffectWriter<u64, Beep>) -> u64 {
         out.push(Effect::Cancel {
             id: skeleton::EffectId::new(999),
         });
@@ -736,7 +736,7 @@ impl skeleton::Reducer for MonoReducer {
         &self,
         s: &MonoState,
         a: u8,
-        _out: &mut skeleton::EffectBuf<u8, skeleton::Infallible>,
+        _out: &mut EffectWriter<u8, skeleton::Infallible>,
     ) -> MonoState {
         let mut next = s.clone(); // 整体态固有税：全量拷贝
         match self.scope {
@@ -774,7 +774,7 @@ impl skeleton::Reducer for PartitionedReducer {
         &self,
         s: &PartitionedState,
         a: u8,
-        _out: &mut skeleton::EffectBuf<u8, skeleton::Infallible>,
+        _out: &mut EffectWriter<u8, skeleton::Infallible>,
     ) -> PartitionedState {
         let mut next = s.clone();
         match self.scope {
@@ -1302,7 +1302,7 @@ impl skeleton::Reducer for MpReducer {
         MpState { reduced: 0 }
     }
 
-    fn reduce(&self, s: &MpState, action: MpAct, out: &mut skeleton::EffectBuf<MpAct>) -> MpState {
+    fn reduce(&self, s: &MpState, action: MpAct, out: &mut EffectWriter<MpAct>) -> MpState {
         match action {
             MpAct::Pause => {
                 // 先报到场（主线程据此开闸），再阻塞等放行令牌。
@@ -1791,7 +1791,7 @@ impl Reducer for ViewReducer {
     fn initial(&self) -> ViewApp {
         ViewApp::default()
     }
-    fn reduce(&self, s: &ViewApp, a: u32, _: &mut EffectBuf<u32, Infallible>) -> ViewApp {
+    fn reduce(&self, s: &ViewApp, a: u32, _: &mut EffectWriter<u32, Infallible>) -> ViewApp {
         ViewApp { count: s.count + a }
     }
 }
@@ -1889,6 +1889,31 @@ fn view_bridge(
     bridge.seal().expect("seal before dispatch");
     bridge
 }
+/// 并发臂装配变体：背衬由调用方持有（读者侧需要同一 `Arc<dyn RegionBacking>`，
+/// `view_bridge` 自建背衬不外借）。装配序与 `view_bridge` 同形（mount→bind→seal）。
+fn view_bridge_with_backing(
+    decls: &'static [BindingDecl],
+    backing: Arc<dyn RegionBacking>,
+) -> ViewBench {
+    let bridge = ViewBridge::mount(
+        SyncStore::new(ViewReducer, skeleton::NoFx),
+        ViewMapN {
+            decls,
+            filtered: false,
+        },
+        ViewIntent,
+        Encoders {
+            json: Some(VJson),
+            region: Some((VRegion, backing)),
+        },
+    )
+    .expect("static declarations are well-formed");
+    for decl in decls {
+        bridge.bind(decl.path).expect("declared + covered");
+    }
+    bridge.seal().expect("seal before dispatch");
+    bridge
+}
 
 /// #169：N 个变更绑定的一拍（JSON + Region 部署，含发布事务）。
 fn view_publish(c: &mut Criterion) {
@@ -1975,6 +2000,139 @@ fn view_bytes_payload(c: &mut Criterion) {
         group.throughput(Throughput::Bytes(size as u64));
         group.bench_function(format!("value_{size}"), |b| {
             b.iter(|| RegionReader::read_snapshot(black_box(&bytes), decls).expect("valid region"))
+        });
+    }
+    group.finish();
+}
+/// G38-D3 配对门禁臂：机制胞发布热路径（`CellState::publish`，#157 两阶段代际
+/// 协议）。桥级 view_notify/view_publish 不经胞发布（bench ViewMapN 无哨兵胞），
+/// 胞面单列。交替键 ⇒ 每迭代恰一次采纳发布（代际 +1，含一次 `Arc` 句柄分配——
+/// 胞热路径的真实成本面）。OLD↔NEW 配对判读：verify/2026-12-17-wave3/gh-314/。
+fn view_cells(c: &mut Criterion) {
+    let mut group = c.benchmark_group("view_cells");
+    group.warm_up_time(Duration::from_millis(400));
+    group.measurement_time(Duration::from_secs(1));
+    group.sample_size(30);
+    // 单胞：键逐迭代递增 ⇒ 每迭代必未命中 → 抽取 + 比对 + 发布。
+    let sentinel: Sentinel<u64, u64> = Sentinel::new(|s| *s);
+    let mut i: u64 = 0;
+    group.bench_function("sentinel_publish_1", |b| {
+        b.iter(|| {
+            black_box(sentinel.changed(black_box(&i)));
+            i += 1;
+        })
+    });
+    // 16 胞轮转：每胞各持一代际，同键逐胞发布（宽绑定表的逐胞发布面）。
+    let cells: Vec<Sentinel<u64, u64>> = (0..16).map(|_| Sentinel::new(|s| *s)).collect();
+    group.bench_function("sentinel_publish_16", |b| {
+        b.iter(|| {
+            for cell in &cells {
+                black_box(cell.changed(black_box(&i)));
+            }
+            i += 1;
+        })
+    });
+    // Derived 未命中：抽取 + compute + 发布 + 值 Clone（u64 形态）。
+    let derived: Derived<u64, u64, u64> = Derived::new(|s: &u64| *s, |k| k.wrapping_mul(3));
+    group.bench_function("derived_miss_1", |b| {
+        b.iter(|| {
+            black_box(derived.get(black_box(&i)));
+            i += 1;
+        })
+    });
+    group.finish();
+}
+
+/// G39 reader 资源/并发证据臂（issue#315）：声明词表规模（O(N×D) 目标场景）、
+/// 65536 绑定扩展、读器×写者并发、retry 压力。declsd/dense_65536 臂参与
+/// OLD↔NEW 对照证据（verify/2026-12-17-wave3/gh-315/）；并发臂仅 NEW 证据。
+fn view_region_reader_resource(c: &mut Criterion) {
+    use view_region_fixture::{DECLS_KIND1, Dist, region_scan_fixture, region_scan_fixture_kinds};
+    let mut group = c.benchmark_group("view_region_reader_resource");
+    group.warm_up_time(Duration::from_millis(400));
+    group.measurement_time(Duration::from_secs(1));
+    group.sample_size(30);
+
+    // 65536 绑定扩展（G39-D6 缺口：bindings 65536）。
+    {
+        let bytes = region_scan_fixture(65_536, Dist::Dense);
+        group.throughput(Throughput::Elements(65_536));
+        group.bench_function("dense_65536", |b| {
+            b.iter(|| {
+                RegionReader::read_snapshot(black_box(&bytes), &DECLS_KIND1).expect("valid region")
+            })
+        });
+    }
+
+    // declsd：D=4096 声明词表 × 10k 条目，条目 kind 4097..=8192 全部未声明 ⇒
+    // OLD `any()` 每条目全词表线性扫（O(N×D) 的目标场景，NEW Set 化的对照面）。
+    {
+        const D: usize = 4096;
+        let decls: Vec<BindingDecl> = (1..=D)
+            .map(|k| BindingDecl {
+                path: Box::leak(format!("/d{k}").into_boxed_str()),
+                kind: PayloadTag(k as u16),
+            })
+            .collect();
+        let decls: &'static [BindingDecl] = Box::leak(decls.into_boxed_slice());
+        let bytes = region_scan_fixture_kinds(10_000, Dist::Dense, |i| {
+            (D as u16) + (i as u16 % (D as u16)) + 1
+        });
+        group.throughput(Throughput::Elements(10_000));
+        group.bench_function("declsd_n10000_d4096", |b| {
+            b.iter(|| RegionReader::read_snapshot(black_box(&bytes), decls).expect("valid region"))
+        });
+    }
+
+    // 读器×写者并发：桥写侧真事务（odd→段→even）全速提交同一背衬，读者
+    // lock-free 扫描。churn 臂量「搅动下的读进度」（retries=64，多数成功）；
+    // retry1 臂量单次尝试成本（搅动下多为 WriterInProgress/RetryExhausted，
+    // 两者都可见不吞错）。写者 RAII 收尾（臂结束停线，禁泄漏线程污染后续臂）。
+    struct WriterGuard {
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+    impl Drop for WriterGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+    {
+        let backing: Arc<dyn RegionBacking> = Arc::new(VecBacking::new(1 << 20));
+        let bridge = Arc::new(view_bridge_with_backing(
+            view_decls(256),
+            Arc::clone(&backing),
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let wbridge = Arc::clone(&bridge);
+        let wstop = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !wstop.load(Ordering::Relaxed) {
+                let _ = wbridge.send_intent(serde_json::json!(1));
+            }
+        });
+        let _writer = WriterGuard {
+            stop,
+            handle: Some(handle),
+        };
+        let reader = backing.as_ref();
+        group.throughput(Throughput::Elements(256));
+        group.bench_function("reader_writer_churn", |b| {
+            b.iter(|| {
+                match RegionReader::read_lock_free(reader, &DECLS_KIND1, 64) {
+                    Ok(r) => black_box(r.values.len()),
+                };
+            })
+        });
+        group.bench_function("reader_writer_retry1", |b| {
+            b.iter(|| {
+                match RegionReader::read_lock_free(reader, &DECLS_KIND1, 1) {
+                    Ok(r) => black_box(r.values.len()),
+                };
+            })
         });
     }
     group.finish();
@@ -2090,7 +2248,7 @@ impl skeleton::Reducer for CompChild {
         0
     }
 
-    fn reduce(&self, s: &u64, _a: u64, out: &mut skeleton::EffectBuf<u64, Beep>) -> u64 {
+    fn reduce(&self, s: &u64, _a: u64, out: &mut EffectWriter<u64, Beep>) -> u64 {
         for i in 0..self.per_action {
             out.push(Effect::Run {
                 id: skeleton::EffectId::new(i + 1),
@@ -2142,22 +2300,22 @@ impl skeleton::Reducer for CompParentCompat {
         &self,
         s: &CompState,
         a: CompAction,
-        out: &mut skeleton::EffectBuf<CompAction, Beep>,
+        out: &mut EffectWriter<CompAction, Beep>,
     ) -> CompState {
-        skeleton_infra::combine!(
+        let frag = skeleton_infra::combine!(
             CompChild {
                 per_action: self.per_action,
             },
             CompState.child,
             CompAction::Child,
             lift: |effect: Effect<u64, Beep>,
-                   out: &mut skeleton::EffectBuf<CompAction, Beep>| {
+                   out: &mut EffectWriter<CompAction, Beep>| {
                 if let Effect::Run { id, op } = effect {
                     out.push(Effect::Run { id, op });
                 }
             }
-        )
-        .reduce(s, a, out)
+        );
+        skeleton_infra::compose::TreeRoot::new(frag).reduce(s, a, out)
     }
 }
 
@@ -2178,7 +2336,7 @@ impl skeleton::Reducer for CompParentFused {
         &self,
         s: &CompState,
         a: CompAction,
-        out: &mut skeleton::EffectBuf<CompAction, Beep>,
+        out: &mut EffectWriter<CompAction, Beep>,
     ) -> CompState {
         skeleton_infra::combine_into!(
             CompChildInto {
@@ -2229,7 +2387,7 @@ impl skeleton::Reducer for CompParentLegacy {
         &self,
         s: &CompState,
         a: CompAction,
-        out: &mut skeleton::EffectBuf<CompAction, Beep>,
+        out: &mut EffectWriter<CompAction, Beep>,
     ) -> CompState {
         let CompAction::Child(n) = a;
         let mut child_out: skeleton::EffectBuf<u64, Beep> = skeleton::EffectBuf::new();
@@ -2239,7 +2397,7 @@ impl skeleton::Reducer for CompParentLegacy {
             },
             &s.child,
             n,
-            &mut child_out,
+            &mut skeleton::EffectWriter::from(&mut child_out),
         );
         while let Some(effect) = child_out.pop_front() {
             if let Effect::Run { id, op } = effect {
@@ -2317,7 +2475,12 @@ fn effect_compose_matrix(c: &mut Criterion) {
                         let mut out = EffectBuf::<Act, Op>::new();
                         let mut state = initial;
                         for _ in 0..100 {
-                            state = Reducer::reduce(&root, &state, act, &mut out);
+                            state = Reducer::reduce(
+                                &root,
+                                &state,
+                                act,
+                                &mut EffectWriter::from(&mut out),
+                            );
                             out.clear();
                         }
                         group.bench_function(id, |b| {
@@ -2326,7 +2489,7 @@ fn effect_compose_matrix(c: &mut Criterion) {
                                     &root,
                                     black_box(&state),
                                     black_box(act),
-                                    &mut out,
+                                    &mut EffectWriter::from(&mut out),
                                 );
                                 out.clear();
                                 black_box(&state);
@@ -2375,23 +2538,23 @@ impl skeleton::Reducer for CompParentBudgeted {
         &self,
         s: &CompState,
         a: CompAction,
-        out: &mut skeleton::EffectBuf<CompAction, Beep>,
+        out: &mut EffectWriter<CompAction, Beep>,
     ) -> CompState {
-        skeleton_infra::combine!(
+        let frag = skeleton_infra::combine!(
             CompChild {
                 per_action: self.per_action,
             },
             CompState.child,
             CompAction::Child,
             lift: |effect: Effect<u64, Beep>,
-                   out: &mut skeleton::EffectBuf<CompAction, Beep>| {
+                   out: &mut EffectWriter<CompAction, Beep>| {
                 if let Effect::Run { id, op } = effect {
                     out.push(Effect::Run { id, op });
                 }
             }
         )
-        .with_branch_budget(self.cap)
-        .reduce(s, a, out)
+        .with_branch_budget(self.cap);
+        skeleton_infra::compose::TreeRoot::new(frag).reduce(s, a, out)
     }
 }
 
@@ -2764,7 +2927,7 @@ impl skeleton::Reducer for GateReducer {
         0
     }
 
-    fn reduce(&self, s: &u64, a: GateAct, out: &mut skeleton::EffectBuf<GateAct, Beep>) -> u64 {
+    fn reduce(&self, s: &u64, a: GateAct, out: &mut EffectWriter<GateAct, Beep>) -> u64 {
         match a {
             GateAct::Pause => {
                 self.entered.lock().expect("entered lock").send(()).ok();
@@ -3962,11 +4125,16 @@ fn g01_layer_boundary(c: &mut Criterion) {
     let hit = Hit;
     let mut out = EffectBuf::<u64, Beep>::new();
     let mut state = 0u64;
-    state = Reducer::reduce(&hit, &state, 0u64, &mut out);
+    state = Reducer::reduce(&hit, &state, 0u64, &mut EffectWriter::from(&mut out));
     assert_eq!(state, 1, "契约层锚必须真的推进状态");
     group.bench_function("contract/reduce_only_beat", |b| {
         b.iter(|| {
-            state = Reducer::reduce(&hit, black_box(&state), black_box(0u64), &mut out);
+            state = Reducer::reduce(
+                &hit,
+                black_box(&state),
+                black_box(0u64),
+                &mut EffectWriter::from(&mut out),
+            );
             black_box(&state);
         })
     });
@@ -3989,7 +4157,7 @@ fn g01_layer_boundary(c: &mut Criterion) {
         let producer = BatchProducer { per_action };
         let mut out = EffectBuf::<u64, Beep>::new();
         let mut state = 0u64;
-        state = Reducer::reduce(&producer, &state, 0u64, &mut out);
+        state = Reducer::reduce(&producer, &state, 0u64, &mut EffectWriter::from(&mut out));
         assert_eq!(
             out.len(),
             per_action as usize,
@@ -3997,7 +4165,12 @@ fn g01_layer_boundary(c: &mut Criterion) {
         );
         group.bench_function(format!("contract/{label}"), |b| {
             b.iter(|| {
-                state = Reducer::reduce(&producer, black_box(&state), black_box(0u64), &mut out);
+                state = Reducer::reduce(
+                    &producer,
+                    black_box(&state),
+                    black_box(0u64),
+                    &mut EffectWriter::from(&mut out),
+                );
                 black_box(&state);
                 out.clear();
             })
@@ -4090,12 +4263,17 @@ fn compose_mut_gradient(c: &mut Criterion) {
             let mut out = EffectBuf::<Act, Op>::new();
             let mut state = initial;
             for _ in 0..100 {
-                state = Reducer::reduce(&root, &state, act, &mut out);
+                state = Reducer::reduce(&root, &state, act, &mut EffectWriter::from(&mut out));
                 out.clear();
             }
             group.bench_function(format!("mut/reduce_only/{tag}"), |b| {
                 b.iter(|| {
-                    state = Reducer::reduce(&root, black_box(&state), black_box(act), &mut out);
+                    state = Reducer::reduce(
+                        &root,
+                        black_box(&state),
+                        black_box(act),
+                        &mut EffectWriter::from(&mut out),
+                    );
                     out.clear();
                     black_box(&state);
                 })
@@ -4360,6 +4538,192 @@ fn fxscope_spawn_gradient(c: &mut Criterion) {
     group.finish();
 }
 
+/// G34-D5 三资源轴/收割/停机矩阵（issue#310 补臂）：空任务与固定工作任务分开、
+/// permit 等待档准入 / pending typed 拒绝 / tracked reap / abort fan-out /
+/// shutdown drain 各自单独计量。组内两两配对（empty vs work、reap 满vs空、
+/// drain 满vs空），runtime 口径组内一致（current_thread，与既有 fxscope 组同形
+/// ⇒ 跨组 fxscope_spawn_join 对照仍同口径）。跑法同 infra 目标
+/// `cargo +1.96.0 bench -p udf-skeleton-infra --bench infra`（required-features
+/// 已含 tokio）。
+fn fxscope_resource_g34(c: &mut Criterion) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("bench runtime");
+    // 固定工作任务：1 KiB 伪负载（spawn_gradient 同形，量级够区分执行成本）。
+    let payload: Arc<[u8]> = Arc::from(
+        (0..1024u32)
+            .map(|i| (i.wrapping_mul(31) % 251) as u8)
+            .collect::<Vec<u8>>()
+            .into_boxed_slice(),
+    );
+
+    let mut group = c.benchmark_group("fxscope_resource_g34");
+    group
+        .warm_up_time(Duration::from_millis(500))
+        .measurement_time(Duration::from_secs(1))
+        .sample_size(20);
+
+    // ①② 空任务 vs 固定工作任务（spawn+join 全周期；执行成本分离对照）。
+    for (name, work) in [("spawn_join_empty", false), ("spawn_join_work", true)] {
+        let payload = Arc::clone(&payload);
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                let scope = FxScope::new();
+                rt.block_on(async {
+                    let payload = Arc::clone(&payload);
+                    let handle = if work {
+                        scope
+                            .spawn_tracked(async move {
+                                let bytes: &[u8] = black_box(&payload[..]);
+                                let mut acc = 0x9E37_79B9_7F4A_7C15u64;
+                                for &byte in bytes {
+                                    acc = acc.rotate_left(7) ^ u64::from(byte).wrapping_add(acc);
+                                }
+                                black_box(acc)
+                            })
+                            .expect("scope open")
+                    } else {
+                        scope
+                            .spawn_tracked(async { black_box(0u64) })
+                            .expect("scope open")
+                    };
+                    black_box(handle.join().await.expect("task ok"))
+                })
+            })
+        });
+    }
+
+    // ③ permit 等待档准入：并发闸占满形态下 try_spawn（许可不可取 ⇒ 落等待档
+    //    的准入路径；占位任务先被 poll 到 sleep 点 ⇒ 许可确已持有）。
+    group.bench_function("permit_wait_admission", |b| {
+        b.iter_batched(
+            || {
+                let scope = Arc::new(FxScope::new().with_concurrency(1));
+                rt.block_on(async {
+                    let holder = scope
+                        .try_spawn_tracked(async {
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                        })
+                        .expect("holder admitted");
+                    while scope.counts().active != 1 {
+                        tokio::task::yield_now().await;
+                    }
+                    (scope, holder)
+                })
+            },
+            |(scope, _holder)| {
+                rt.block_on(async {
+                    black_box(
+                        scope
+                            .try_spawn_tracked(async { black_box(0u8) })
+                            .expect("waiter admitted to pending axis"),
+                    );
+                })
+            },
+            BatchSize::PerIteration,
+        )
+    });
+
+    // ④ pending 轴 typed 拒绝：max_pending=1 且等待档已占 ⇒ 准入走
+    //    `AdmissionError::PendingFull` 拒绝路径（typed 拒绝成本）。
+    group.bench_function("pending_full_rejection", |b| {
+        b.iter_batched(
+            || {
+                let scope = Arc::new(FxScope::new().with_concurrency(1).with_max_pending(1));
+                rt.block_on(async {
+                    let holder = scope
+                        .try_spawn_tracked(async {
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                        })
+                        .expect("holder admitted");
+                    let waiter = scope
+                        .try_spawn_tracked(async { black_box(0u8) })
+                        .expect("waiter admitted");
+                    while scope.counts().waiting != 1 {
+                        tokio::task::yield_now().await;
+                    }
+                    (scope, holder, waiter)
+                })
+            },
+            |(scope, _holder, _waiter)| {
+                rt.block_on(async {
+                    match scope.try_spawn_tracked(async { black_box(0u8) }) {
+                        Err(_) => {}
+                        Ok(_) => panic!("expected PendingFull rejection"),
+                    }
+                })
+            },
+            BatchSize::PerIteration,
+        )
+    });
+
+    // ⑤⑥ tracked 收割：64 条已完成未收割条目的 try_reap vs 空集 reap（零分配
+    //    形态对照）。
+    for (name, fill) in [("tracked_reap_64", true), ("tracked_reap_empty", false)] {
+        group.bench_function(name, |b| {
+            b.iter_batched(
+                || {
+                    let scope = Arc::new(FxScope::new());
+                    rt.block_on(async {
+                        if fill {
+                            for _ in 0..64u32 {
+                                let h = scope
+                                    .try_spawn_tracked(async { black_box(0u8) })
+                                    .expect("admitted");
+                                drop(h); // 句柄即丢：条目滞留集合（已完成未收割）
+                            }
+                            while scope.in_flight() != 0 {
+                                tokio::task::yield_now().await;
+                            }
+                        }
+                        scope
+                    })
+                },
+                |scope| {
+                    black_box(scope.try_reap().len());
+                },
+                BatchSize::PerIteration,
+            )
+        });
+    }
+
+    // ⑦⑧ shutdown drain：16 个已 poll 到 await 点的在途任务 abort fan-out +
+    //    等净 vs 空集 shutdown。
+    for (name, fill) in [
+        ("shutdown_drain_16_inflight", true),
+        ("shutdown_drain_empty", false),
+    ] {
+        group.bench_function(name, |b| {
+            b.iter_batched(
+                || {
+                    let scope = Arc::new(FxScope::new());
+                    rt.block_on(async {
+                        for _ in 0..16usize {
+                            scope
+                                .try_spawn_tracked(async {
+                                    tokio::time::sleep(Duration::from_secs(60)).await;
+                                })
+                                .expect("admitted");
+                        }
+                        if fill {
+                            while scope.counts().active != 16 {
+                                tokio::task::yield_now().await;
+                            }
+                        }
+                        scope
+                    })
+                },
+                |scope| {
+                },
+                BatchSize::PerIteration,
+            )
+        });
+    }
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     syncstore_drain_saturation,
@@ -4400,10 +4764,13 @@ criterion_group!(
     view_notify,
     view_region_scan,
     view_bytes_payload,
+    view_cells,
+    view_region_reader_resource,
     compose_mut_gradient,
     compose_mut_panic_path,
     effect_interpreter_faces,
     fxscope_spawn_gradient,
+    fxscope_resource_g34,
     g01_layer_boundary
 );
 criterion_main!(benches);

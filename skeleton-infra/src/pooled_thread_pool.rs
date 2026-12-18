@@ -28,15 +28,48 @@
 //! 由此落地：alive 轴 = idle + 正常借出受 `max`；字节轴 = 仅 idle 常驻；降级轴 =
 //! 宇宙满时直构、两轴皆不计。
 //!
-//! # 提交侧拒绝档：默认 Abort / 可选 CallerRuns
+//! # 提交侧策略透传（G49 #325）：`submit Ok` 不等于用户函数必然执行
 //!
 //! 缓冲侧永不拒绝后，**唯一还会丢工作的地方是提交侧**（队列满且 worker 到
-//! `max`）：默认 `Abort` 把任务退还调用方（[`PooledThreadPool::submit`] 的
-//! `Err`），[`PooledThreadPool::with_caller_runs`] 档在**提交线程内联执行**
-//! （不丢、当代跑）。策略机制复用 [`ThreadPool`] 的 `RejectPolicy` /
-//! [`CallerRunsPolicy`]，本件不造第二套；内联任务的缓冲照常从同一池借（宇宙满
-//! 则降级直构）。**两个计数不得混账**：`threads().metrics().rejected`（提交侧策略
-//! 触发）与 `buffer_pool().metrics().degraded`（缓冲侧降级）是两条独立路径的留痕。
+//! `max`，或 shutdown 后提交）。[`PooledThreadPool::new`] 接受任意已配置的
+//! [`ThreadPool`]——四内建策略与自定义
+//! [`RejectPolicy`](crate::pool::RejectPolicy) 均可传入，组合层只
+//! 透传底层结果，不造第二套策略。结果矩阵（跟随 G47 #323 唯一表；饱和与
+//! shutdown 两档触发缘由行为一致）：
+//!
+//! | 策略 | `submit` 返回 | 用户函数 | 缓冲侧 |
+//! |---|---|---|---|
+//! | Abort | `Err(RejectedTask)` | 不执行 | **零触达**（未 acquire，borrowed/degraded/constructed 不动） |
+//! | CallerRuns | `Ok(())` | **提交线程**同步执行（panic 在提交线程传播；submit 时延含任务时延） | 提交栈内借还，宇宙满降级 |
+//! | Discard | `Ok(())` | 不执行 | 零触达 |
+//! | DiscardOldest | 未停机 `Ok(())` / 停机 `Err` | 新闭包入队待执行；被弃旧闭包未 acquire | 新闭包由 worker 认领后才借 |
+//! | 自定义 | 透传 | 由底层策略决定，不保证运行 | 同底层 |
+//!
+//! **三本账禁互相换算**：`threads().metrics().rejected`（策略触发）、
+//! `buffer_pool().metrics().degraded`（降级直构）与「用户函数实际执行数」
+//! （测试 oracle 自记）是三条独立路径的留痕；worker 侧 `completed`/
+//! `task_panics` 只统计 worker 执行，CallerRuns 内联执行**不进入**这两个数。
+//! shutdown 语义完全跟随 [`ThreadPool`]（G47 #323 裁决：停机后新提交仍走策略
+//! 分派，已接收任务照常排空）——本件不另造关停策略。
+//!
+//! # 资源边界：`ObjectPool::max` 不是组合件总并发硬上限
+//!
+//! `ObjectPool::max` 只约束**正常宇宙**（idle + 正常借出）；宇宙满时每次
+//! acquire 走降级直构（归还即销毁）。`ThreadPool::max` 只限 worker 数——多
+//! 提交线程并发 CallerRuns 时，内联执行数由外部提交并发度决定。故同时在用 T
+//! 的峰值**可以超过 `max`**：这是降级轴的设计行为，不是账本错误。降级是可观测
+//! 降级不是限流，CallerRuns 是调用线程背压不是系统级准入；硬性总并发/内存上限
+//! 属于采用方入站准入或另立预算设计，本件默认不加中央 permit。
+//!
+//! # 双池管理面：独立、非原子
+//!
+//! [`PooledThreadPool::buffer_pool`] 与 [`PooledThreadPool::threads`] 是两个
+//! 独立状态机：两池 resize 无共享锁/共同 epoch/回滚——一侧成功另一侧失败时
+//! 组合处于中间态，**不存在原子跨池调参事务**；两池 `metrics()` 亦是各自独立
+//! 快照，不同时点读数禁拼成同一瞬时状态做审计结论。wrapper `Drop` 只发
+//! shutdown 不 join——确定性终态由调用方 `threads().shutdown();
+//! threads().join()` 收尾；已接收闭包各持一份池 `Arc`，wrapper 亡后在途任务
+//! 照常借还，最后一份引用释放池才析构。
 //!
 //! # 与 `MemoryPool` 组合件的差异（0.1.0 未发布，直迁）
 //!
@@ -54,7 +87,9 @@
 use std::sync::Arc;
 
 use crate::objpool::ObjectPool;
-use crate::pool::{CallerRunsPolicy, RejectedTask, ThreadPool, ThreadPoolTuning};
+use crate::pool::{
+    AllowAllSpawns, CallerRunsPolicy, RejectedTask, SpawnGate, ThreadPool, ThreadPoolTuning,
+};
 
 /// 对象池 × 线程池组合：提交 `FnOnce(&mut T)` 任务，缓冲从 [`ObjectPool`] 借、
 /// 任务结束（含 panic）自动还。
@@ -75,44 +110,39 @@ use crate::pool::{CallerRunsPolicy, RejectedTask, ThreadPool, ThreadPoolTuning};
 /// ptp.threads().join();
 /// assert_eq!(ptp.buffer_pool().metrics().core.idle, 1);
 /// ```
-pub struct PooledThreadPool<T> {
+///
+/// 泛型参数 `G` 是底层线程池的创建闸（[`SpawnGate`]）：默认 [`AllowAllSpawns`]
+/// 保持既有 `PooledThreadPool<T>` 使用形态不变；传 `ThreadPool<CustomGate>`
+/// 时组合件原样持有（G49 #325：组合层不再把 SpawnGate 扩展点隐藏在默认类型
+/// 后面——确定性创建失败注入/特殊线程创建环境走同一公共面）。
+pub struct PooledThreadPool<T, G: SpawnGate = AllowAllSpawns> {
     buffers: Arc<ObjectPool<T>>,
-    threads: ThreadPool,
+    threads: ThreadPool<G>,
 }
 
-impl<T> PooledThreadPool<T>
+impl<T, G: SpawnGate> PooledThreadPool<T, G>
 where
     T: Send + 'static,
 {
     /// 组装。`buffers` 以 `Arc` 接入（宇宙/降级计数归池自身，组合件不重记）；
     /// `threads` 取所有权（Drop 时随件优雅关闭——确定性收尾用
-    /// [`Self::threads`] 的 `shutdown()+join()`）。提交侧拒绝策略由传入的
-    /// [`ThreadPool`] 决定（CallerRuns 档见 [`Self::with_caller_runs`]）。
-    pub fn new(buffers: Arc<ObjectPool<T>>, threads: ThreadPool) -> Self {
+    /// [`Self::threads`] 的 `shutdown()+join()`）。提交侧拒绝策略与创建闸由
+    /// 传入的 [`ThreadPool`]（含其 `G`）原样决定——四内建策略、自定义
+    /// [`RejectPolicy`](crate::pool::RejectPolicy)、自定义 [`SpawnGate`] 均可
+    /// 传入（CallerRuns 便捷档见
+    /// [`Self::with_caller_runs`]；结果矩阵见模块文档）。
+    pub fn new(buffers: Arc<ObjectPool<T>>, threads: ThreadPool<G>) -> Self {
         Self { buffers, threads }
-    }
-
-    /// CallerRuns 档（显式可选拒绝策略）：池饱和（队列满且 worker 到 `max`）时
-    /// **提交线程代跑**被拒任务，不丢工作。策略复用
-    /// [`ThreadPool::with_policy`] + [`CallerRunsPolicy`]（不新造第二套机制）；
-    /// 内联任务在提交线程借缓冲，宇宙满则降级直构。
-    ///
-    /// # Panics
-    ///
-    /// 同 [`ThreadPool::with_policy`]（非法调参 / worker 创建失败 fail-fast）。
-    pub fn with_caller_runs(buffers: Arc<ObjectPool<T>>, tuning: ThreadPoolTuning) -> Self {
-        Self::new(
-            buffers,
-            ThreadPool::with_policy(tuning, Arc::new(CallerRunsPolicy)),
-        )
     }
 
     /// 提交任务：worker 认领后从缓冲池借 `T` → 跑 `f(&mut buf)` → 句柄 Drop
     /// 自动还池（panic unwind 同覆盖，见模块文档）。
     ///
     /// 返回值只反映**提交侧**拒绝（队列满/shutdown，透传 [`ThreadPool`] 的拒绝
-    /// 策略）；执行期借空**不再丢任务**——[`ObjectPool::acquire`] 永不失败（宇宙
-    /// 满降级直构），降级面经 [`Self::buffer_pool`] 的 `metrics().degraded` 可见。
+    /// 策略）；`Ok` **不保证用户函数执行**（Discard 消费不执行、CallerRuns 内联
+    /// 执行、Abort 退还——矩阵见模块文档）；执行期借空**不再丢任务**——
+    /// [`ObjectPool::acquire`] 永不失败（宇宙满降级直构），降级面经
+    /// [`Self::buffer_pool`] 的 `metrics().degraded` 可见。
     pub fn submit(&self, f: impl FnOnce(&mut T) + Send + 'static) -> Result<(), RejectedTask> {
         let buffers = Arc::clone(&self.buffers);
         self.threads.execute(move || {
@@ -126,8 +156,31 @@ where
         &self.buffers
     }
 
-    /// 线程池管理面入口（resize / metrics / shutdown+join / 审计订阅）。
-    pub fn threads(&self) -> &ThreadPool {
+    /// 线程池管理面入口（resize / metrics / shutdown+join / 审计订阅；保留
+    /// 创建闸类型参数 `G` 的完整面）。
+    pub fn threads(&self) -> &ThreadPool<G> {
         &self.threads
+    }
+}
+
+impl<T> PooledThreadPool<T>
+where
+    T: Send + 'static,
+{
+    /// CallerRuns 档（默认 gate 便捷构造，G49 #325）：池饱和（队列满且 worker
+    /// 到 `max`）时**提交线程代跑**被拒任务，不丢工作。策略复用
+    /// [`ThreadPool::with_policy`] + [`CallerRunsPolicy`]（不新造第二套机制）；
+    /// 内联任务在提交线程借缓冲，宇宙满则降级直构（内联执行不进入 worker 侧
+    /// `completed`/`task_panics`——三本账口径见模块文档）。需要自定义创建闸
+    /// （`ThreadPool<CustomGate>`）或其余策略档时改用 [`Self::new`] 直组。
+    ///
+    /// # Panics
+    ///
+    /// 同 [`ThreadPool::with_policy`]（非法调参 / worker 创建失败 fail-fast）。
+    pub fn with_caller_runs(buffers: Arc<ObjectPool<T>>, tuning: ThreadPoolTuning) -> Self {
+        Self::new(
+            buffers,
+            ThreadPool::with_policy(tuning, Arc::new(CallerRunsPolicy)),
+        )
     }
 }

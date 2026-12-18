@@ -7,14 +7,15 @@
 //! 而非跳过，故桥**不再有「并发窗内未进回调」的缺口**；仍存的丢弃面只有
 //! 有界待投递 FIFO 溢出（计入 [`SyncStore::audit_delivery_drops`]，与环溢出
 //! 分账）与环溢出（历史侧，证据=`seq` 空洞）——权威历史见
-//! `SyncStore::take_events`。核心
+//! `SyncStore::take_events`（**订阅者成功写出 ≠ 上游无丢失**——桥不替代
+//! 取证口径）。核心
 //! crate 保持零依赖：桥在本层持 tracing 依赖（feature 门控，tokio/log 先例形态）；
 //! 审计值面在本 crate `audit` 域，实现走 `runtime::SyncStore`。
 //!
 //! # Examples
 //!
 //! ```
-//! use skeleton::{EffectBuf, Infallible, NoFx, Reducer, Store as _};
+//! use skeleton::{EffectBuf, EffectWriter, Infallible, NoFx, Reducer, Store as _};
 //! use skeleton_infra::runtime::SyncStore;
 //! use skeleton_infra::tracingx;
 //!
@@ -24,7 +25,7 @@
 //!     type Action = u32;
 //!     type Op = Infallible;
 //!     fn initial(&self) -> u32 { 0 }
-//!     fn reduce(&self, s: &u32, _a: u32, _o: &mut EffectBuf<u32>) -> u32 { s + 1 }
+//!     fn reduce(&self, s: &u32, _a: u32, _o: &mut EffectWriter<u32>) -> u32 { s + 1 }
 //! }
 //!
 //! let store = SyncStore::new(Step, NoFx);
@@ -63,7 +64,16 @@ pub fn bridge_events_to_tracing<
     store.subscribe_events(capacity, emit)
 }
 
-/// 单事件转译：九节点九分支，`kind` 字段值即节点名（过滤/聚合的稳定键）。
+/// `effect_kind` 字段的 canonical spelling 包装：Debug 直书字面量（fmt 对
+/// `?值` 原样打印，无引号——与旧 `?EffectKind` 输出逐字节一致），拼写不随
+/// 上游 `Debug` derive 漂移（G42 字段协议稳定性）。
+struct CanonicalKind(&'static str);
+
+impl std::fmt::Debug for CanonicalKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
 fn emit(event: &AuditEvent) {
     let seq = event.seq;
     match event.kind {
@@ -93,10 +103,17 @@ fn emit(event: &AuditEvent) {
         } => {
             let kind = "effect_interrupted";
             // 效果身份四字段与 `AuditEvent` 同源同值（issue#48）：消费方据此
-            // 定位「哪一个效果 + 来自哪个 action」。`effect_kind` 用 Debug 形态
-            // （`Run`/`Cancel`）——不引入第二套 kind 映射（单一映射点在
-            // `EffectKind::of`）；`effect_id` 取 `EffectId::get()` 的数值形态
-            // （`None` 时为 `None`，可判读）。
+            // 定位「哪一个效果 + 来自哪个 action」。`effect_kind` 的 canonical
+            // spelling 用显式字面量钉死（G42：不随 Rust Debug 重命名漂移；新增
+            // 种类 = schema/golden 同步点，`unknown` 是响亮的失约标记），渲染走
+            // Debug 直书包装（fmt 对 ?值 原样打印，与旧 `?EffectKind` 输出逐字节
+            // 一致）；`effect_id` 取 `EffectId::get()` 的数值形态（`None` 时为
+            // `None`，可判读）。
+            let effect_kind = CanonicalKind(match effect_kind {
+                skeleton::EffectKind::Run => "Run",
+                skeleton::EffectKind::Cancel => "Cancel",
+                _ => "unknown",
+            });
             let effect_id = effect_id.map(|id| id.get());
             tracing::event!(
                 target: "skeleton::audit",
@@ -134,7 +151,7 @@ mod tests {
     use super::*;
     use crate::runtime::SyncStore as Store;
     use skeleton::{
-        ActionSender, Effect, EffectBuf, EffectRuntime, Infallible, NoFx, Reducer, Store as _,
+        ActionSender, Effect, EffectRuntime, EffectWriter, Infallible, NoFx, Reducer, Store as _,
     };
     use std::sync::{Arc, Mutex};
 
@@ -151,7 +168,7 @@ mod tests {
         fn initial(&self) -> u64 {
             0
         }
-        fn reduce(&self, s: &u64, _: Tick, _o: &mut EffectBuf<Tick>) -> u64 {
+        fn reduce(&self, s: &u64, _: Tick, _o: &mut EffectWriter<Tick>) -> u64 {
             s + 1
         }
     }
@@ -219,7 +236,7 @@ mod tests {
         fn initial(&self) -> u32 {
             0
         }
-        fn reduce(&self, s: &u32, _: Tick, out: &mut EffectBuf<Tick, DrillOp>) -> u32 {
+        fn reduce(&self, s: &u32, _: Tick, out: &mut EffectWriter<Tick, DrillOp>) -> u32 {
             out.push(Effect::Run {
                 id: skeleton::EffectId::new(1),
                 op: DrillOp::Run,
@@ -259,5 +276,131 @@ mod tests {
             out.contains("kind=\"effect_interrupted\""),
             "中断节点必须入桥：{out}"
         );
+    }
+
+    /// 空词表：Cancel 效果不携带 op（`Effect::Cancel { id }`），Op 仅作类型
+    /// 参数存在。
+    enum CancelOp {}
+
+    struct CancelFeature;
+
+    impl Reducer for CancelFeature {
+        type State = u32;
+        type Action = Tick;
+        type Op = CancelOp;
+        fn initial(&self) -> u32 {
+            0
+        }
+            out.push(Effect::Cancel {
+                id: skeleton::EffectId::new(7),
+            });
+            s + 1
+        }
+    }
+
+    /// Cancel 效果的 panic 解释器（`BoomFx` 是 `DrillOp` 特化，不可复用）。
+    struct BoomCancelFx;
+
+    impl EffectRuntime<Tick, CancelOp> for BoomCancelFx {
+        fn run(&mut self, _: Effect<Tick, CancelOp>, _: &ActionSender<Tick>) {
+            panic!("interpreter drill");
+        }
+    }
+
+    /// G42 golden（直打 `emit`，`AuditEvent` 为 crate 内值面）：`effect_kind`
+    /// 与 `effect_id` 的 canonical 拼写逐字节钉死——Debug derive 改名/字段漂移
+    /// 在此变红。`effect_id=None` 形态当前无公共触发面（现词表 Run/Cancel 恒带
+    /// 句柄），由本测试先行钉住序列化词表。
+    #[test]
+    fn golden_effect_kind_and_effect_id_spellings() {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(Capture(Arc::clone(&buf)))
+            .finish();
+        let event = |effect_id: Option<u64>, run: bool| AuditEvent {
+            seq: 1,
+            kind: AuditEventKind::EffectInterrupted {
+                dispatch_action_seq: 1,
+                origin_action_seq: 1,
+                effect_index: 0,
+                effect_kind: if run {
+                    skeleton::EffectKind::Run
+                } else {
+                    skeleton::EffectKind::Cancel
+                },
+            },
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            emit(&event(None, true));
+            emit(&event(Some(5), false));
+        });
+        let out = String::from_utf8(buf.lock().expect("capture buffer lock").clone())
+            .expect("fmt 输出恒 UTF-8");
+        assert!(out.contains("effect_kind=Run"), "Run 拼写：{out}");
+        assert!(out.contains("effect_kind=Cancel"), "Cancel 拼写：{out}");
+        assert!(out.contains("effect_id=None"), "None 拼写：{out}");
+        assert!(out.contains("effect_id=Some(5)"), "Some 拼写：{out}");
+    }
+
+    /// G42 golden（真实 dispatch，Run 形态）：身份四字段 + seq 完整取值表。
+    /// 数值由单 store 单 action 确定性推出（Enqueued=1/Reduced=2/中断=3，
+    /// `effect_index` 0 起）；运行时序变化须有意识地同步本表（schema 纪律）。
+    #[test]
+    fn golden_effect_interrupted_run_fields_via_dispatch() {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(Capture(Arc::clone(&buf)))
+            .finish();
+        let store = Store::new(DrillFeature, BoomFx);
+        let _ticket = bridge_events_to_tracing(&store, 64);
+        let panicked = tracing::subscriber::with_default(subscriber, || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.dispatch(Tick::Tick)))
+        })
+        .is_err();
+        assert!(panicked, "解释器 panic 必须照常传播（桥零吞）");
+        let out = String::from_utf8(buf.lock().expect("capture buffer lock").clone())
+            .expect("fmt 输出恒 UTF-8");
+        for field in [
+            "seq=3",
+            "kind=\"effect_interrupted\"",
+            "dispatch_action_seq=0",
+            "origin_action_seq=0",
+            "effect_index=0",
+            "effect_kind=Run",
+            "effect_id=Some(1)",
+        ] {
+        }
+    }
+
+    /// G42 golden（真实 dispatch，Cancel 形态）：`Effect::Cancel` 同经解释器
+    /// 中断路径，`effect_kind=Cancel` + 句柄数值入字段。
+    #[test]
+    fn golden_effect_interrupted_cancel_fields_via_dispatch() {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(Capture(Arc::clone(&buf)))
+            .finish();
+        let store = Store::new(CancelFeature, BoomCancelFx);
+        let _ticket = bridge_events_to_tracing(&store, 64);
+        let panicked = tracing::subscriber::with_default(subscriber, || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.dispatch(Tick::Tick)))
+        })
+        .is_err();
+        assert!(panicked, "解释器 panic 必须照常传播（桥零吞）");
+        let out = String::from_utf8(buf.lock().expect("capture buffer lock").clone())
+            .expect("fmt 输出恒 UTF-8");
+        for field in [
+            "seq=3",
+            "kind=\"effect_interrupted\"",
+            "dispatch_action_seq=0",
+            "origin_action_seq=0",
+            "effect_index=0",
+            "effect_kind=Cancel",
+            "effect_id=Some(7)",
+        ] {
+        }
     }
 }
