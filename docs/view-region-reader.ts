@@ -9,6 +9,10 @@
 //   原子观测分两种可见结局：仍 odd ⇒ `writerInProgress`，even 间持续变化 ⇒
 //   `retryExhausted`——写者忙不得把读者拖成死循环。
 //
+// 资源复杂度（G39-D4）：单次扫描 = O(N) 条目走查（期望）+ O(N) 重复 ID `Set` +
+// O(N) kind 判定集 `Set` + 解码产物 `values`；区域总长/条目数/单段 TLV 数的宿主
+// 预算由调用方 wrapper 设置（超限 typed reject + resync），wire v1 不静默截断。
+//
 // 判定权分工：序列（even = 已提交水位）是唯一一致性标记；条目 `gen` 只是逻辑修订号，
 // **不参与**一致性判定（规格 §1/§4）。lock-free 形态仍对每个条目做 gen 前后复核，但那
 // 只当**撕裂探测器**（gen 变化必落在 odd 窗口内，本就被序列拒收），不是第二套协议。
@@ -110,6 +114,11 @@ export interface RegionRead {
  * lock-free 入口的最小背衬契约（规格 §8）：`loadSequence` 必须是与 Header 字节
  * `8..16` **同一共享内存位置**的 8 字节对齐原子读（`Atomics.load`）；字节拷贝
  * 不等价于原子读，不得用作降级实现。
+ *
+ * G39-D2：自定义实现属 **trusted adapter**——本读器不做运行时能力探测，实现未
+ * 通过 `view-region-reader.test.ts` 的 backing conformance（同址/对齐/Atomics/
+ * `withBytes` 同一数据源）不得用于并发 lock-free。方法抛出的非 `RegionError`
+ * 异常按 **adapter fault** 原样外传（不伪装 malformed；G39-D3）。
  */
 export interface RegionBacking {
   withBytes<T>(read: (bytes: Uint8Array) => T): T;
@@ -132,11 +141,23 @@ export function sabBacking(sab: SharedArrayBuffer): RegionBacking {
 /**
  * 不可变字节快照入口：普通 load、单次扫描。序列 odd ⇒ `writerInProgress`（宿主重取
  * 快照或改用 lock-free 入口）。结构损坏 ⇒ typed `RegionError`。
+ *
+ * G39-D1（P0）：**拒绝 SharedArrayBuffer-backed 视图**。TS 的 `Uint8Array` 可直接
+ * 视图到 SAB，而本入口只读一次序列、不做 acquire→重试——并发写者交错时可能接受
+ * 撕裂快照（Rust `&[u8]` 的借用规则不允许同等并发写，这是跨语言不对称面）。SAB
+ * 并发读只走 [`readRegionLockFree`]；宿主必须传入独立副本（稳定拷贝）或改用
+ * lock-free 入口。API 误用按宿主缺陷抛 `TypeError`（不是协议数据错误，不伪装
+ * `RegionError`）。
  */
 export function readRegionSnapshot(
   bytes: Uint8Array,
   declaredKinds: readonly number[],
 ): RegionRead {
+  if (bytes.buffer instanceof SharedArrayBuffer) {
+    throw new TypeError(
+      "readRegionSnapshot requires an immutable byte copy; use readRegionLockFree(sabBacking(...)) for SharedArrayBuffer-backed regions",
+    );
+  }
   return scan(bytes, declaredKinds);
 }
 
@@ -258,6 +279,9 @@ function scan(
   // 不可变字节即真相。
   const recheckGen = stableSequence !== undefined;
   const seen = new Set<number>();
+  // kind 判定集一次成集（G39-D4）：`declaredKinds.includes` 每条目 O(D)，整次扫描
+  // O(N×D)；先建 Set 让判定 O(1) 期望。语义不变（未知 kind 仍跳过+计数+resync）。
+  const declared = new Set(declaredKinds);
   for (let i = 0; i < count; i++) {
     const at = INDEX_OFFSET_V1 + ENTRY_LEN * i;
     // gen 前读：与段解码之后的复核配成撕裂探测，窗口覆盖本条目全部字段与载荷字节。
@@ -270,7 +294,7 @@ function scan(
     const len = view.getUint32(at + ENTRY_OFFSET_LEN, true);
     if (len === 0) continue; // 未发布过：缺席而非错误（空输出**不是**删除标记）
     // kind 校验：kind 判定集 = 采用方声明词表；`0` = 未声明（自描述语义）。
-    if (kind !== 0 && !declaredKinds.includes(kind)) {
+    if (kind !== 0 && !declared.has(kind)) {
       out.unknownTagsSkipped += 1;
       out.needsResync = true;
       continue;
