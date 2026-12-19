@@ -472,6 +472,9 @@ required-features = ["runtime", "view"]
 name = "g39_region_reader_refine"
 required-features = ["view"]
 [[test]]
+name = "g3839_view_canonical"
+required-features = ["view"]
+[[test]]
 name = "g43_leakguard_window_bounds"
 required-features = ["memgov"]
 [[test]]
