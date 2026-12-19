@@ -134,6 +134,8 @@ fn delivery_fifo_overflow_is_counted_and_ring_tail_stays_complete() {
 #[test]
 #[cfg(feature = "tracing")]
 fn subscriber_filtering_is_not_upstream_loss_and_leaves_accounting_clean() {
+    use std::sync::Mutex;
+
     use skeleton_infra::tracingx;
 
     #[derive(Clone)]
