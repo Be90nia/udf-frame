@@ -644,9 +644,13 @@ fn observability_audit_g33(c: &mut Criterion) {
         warm(&store);
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let window_open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let window_open_cb = std::sync::Arc::clone(&window_open);
         let _ticket = store.subscribe_events(1024, move |_| {
             entered_tx.send(()).expect("entered channel");
-            release_rx.recv().expect("window released");
+            if window_open_cb.swap(false, Ordering::SeqCst) {
+                release_rx.recv().expect("window released");
+            }
         });
         let window_store = std::sync::Arc::clone(&store);
         let window = std::thread::spawn(move || window_store.dispatch(0u64));
@@ -742,6 +746,124 @@ fn observability_audit_g33(c: &mut Criterion) {
     });
     drop(_ticket5);
     par.close();
+
+    group.finish();
+}
+/// G42 各臂复用的 sink fmt 层（宏内联展开保具体类型——`impl Trait` 返回会丢
+/// 失泛型 `Layer<S>` impl，二次 `.with` 堆叠炸 E0277）：io::sink 丢弃写（隔离
+/// 格式化成本与真实 IO，同 observability_tracing ② 口径）、ANSI 关、显式级别
+/// 滤波（INFO=全收 / WARN=全滤；LevelFilter 自身实现 Filter，走 Layer trait 的
+/// with_filter——fmt::Layer 无 with_max_level，那在 SubscriberBuilder 上）。
+macro_rules! g42_sink_fmt_layer {
+    ($max:expr) => {
+        tracing_subscriber::fmt::layer()
+            .with_writer(std::io::sink)
+            .with_ansi(false)
+            .with_filter($max)
+    };
+}
+
+/// G42 subscriber 成本隔离补臂（issue#318）：bridge 事件经 tracing 订阅者侧的
+/// 成本梯度。桥事件恒 target `skeleton::audit` / INFO 级（tracingx::emit），
+/// 层级「部分滤」对该均匀事件流不可表达 ⇒ 部分滤臂用宿主侧 filter_fn 半采样
+/// （#318 验收「filter/sampling 属宿主责任」）；全滤臂用 WARN 级闸（INFO 全拒，
+/// 拒绝点在订阅者滤波边界）。组内配对 ≥10 组：与 observability_tracing 既有
+/// 两臂及 observability_audit 四臂合并计数——①bridge_no_subscriber↔
+/// g42_filter_all_rejected（滤波短路 vs 兴趣缓存早退）②g42_filter_all_rejected↔
+/// g42_fmt_subscribers_1（格式化启用全成本）③sub_1↔sub_2 ④sub_2↔sub_4（订阅者
+/// 倍增线性度）⑤sub_1↔bridge_sink_subscriber（with_default 线程局部 vs 全局装订
+/// 同构交叉验证）⑥sub_1↔audit_on_one_subscriber（tracing 订阅者 vs 原生回调
+/// 订阅者）⑦sub_4↔g42_filter_sample_half（全收 vs 半收）⑧g42_filter_sample_half↔
+/// sub_1 ⑨g42_filter_all_rejected↔audit_off_dispatch ⑩bridge_no_subscriber↔
+/// bridge_sink_subscriber（既有两臂首尾对）。
+/// 装订口径：每臂 with_default 线程局部装订——subscriber 栈在 bench_function
+/// 闭包内构建（b.iter 计时区段外），闭包体 FnMut 兼容（栈按值进 with_default，
+/// 不跨调用捕获）；全局装订已被 observability_tracing ② 占用（set_global_default
+/// 每进程一次）；采样半滤计数器跨迭代累计属采样语义本身（有状态采样）。
+fn observability_tracing_g42(c: &mut Criterion) {
+    use tracing_subscriber::prelude::*;
+
+    let mut group = c.benchmark_group("observability_tracing_g42");
+    group.sample_size(20);
+    group.warm_up_time(Duration::from_millis(300));
+    group.measurement_time(Duration::from_secs(1));
+    group.throughput(Throughput::Elements(1));
+
+    let info = tracing_subscriber::filter::LevelFilter::INFO;
+
+    // ① 1 fmt 订阅者（全收 INFO）：格式化 + sink 写出各一次。
+    let s1 = SyncStore::new(Hit, NullFx);
+    warm(&s1);
+    let _b1 = tracingx::bridge_events_to_tracing(&s1, 1024);
+    group.bench_function("g42_fmt_subscribers_1", |b| {
+        let stack = tracing_subscriber::Registry::default().with(g42_sink_fmt_layer!(info));
+        tracing::subscriber::with_default(stack, || b.iter(|| s1.dispatch(black_box(0))))
+    });
+    drop(_b1);
+    s1.close();
+
+    // ② 2 fmt 订阅者：同一事件格式化两次（订阅者倍增成本）。
+    let s2 = SyncStore::new(Hit, NullFx);
+    warm(&s2);
+    let _b2 = tracingx::bridge_events_to_tracing(&s2, 1024);
+    group.bench_function("g42_fmt_subscribers_2", |b| {
+        let stack = tracing_subscriber::Registry::default()
+            .with(g42_sink_fmt_layer!(info))
+            .with(g42_sink_fmt_layer!(info));
+        tracing::subscriber::with_default(stack, || b.iter(|| s2.dispatch(black_box(0))))
+    });
+    drop(_b2);
+    s2.close();
+
+    // ③ 4 fmt 订阅者：格式化四次（梯度第三档）。
+    let s4 = SyncStore::new(Hit, NullFx);
+    warm(&s4);
+    let _b4 = tracingx::bridge_events_to_tracing(&s4, 1024);
+    group.bench_function("g42_fmt_subscribers_4", |b| {
+        let stack = tracing_subscriber::Registry::default()
+            .with(g42_sink_fmt_layer!(info))
+            .with(g42_sink_fmt_layer!(info))
+            .with(g42_sink_fmt_layer!(info))
+            .with(g42_sink_fmt_layer!(info));
+        tracing::subscriber::with_default(stack, || b.iter(|| s4.dispatch(black_box(0))))
+    });
+    drop(_b4);
+    s4.close();
+
+    // ④ 全滤：fmt 层级别上限 WARN（桥事件恒 INFO ⇒ 100% 在格式化前被宿主滤波
+    //    拒绝）。与 ① 对照 = 格式化启用全成本；与 bridge_no_subscriber 对照 =
+    //    滤波短路 vs 兴趣缓存早退。
+    let sf = SyncStore::new(Hit, NullFx);
+    warm(&sf);
+    let _bf = tracingx::bridge_events_to_tracing(&sf, 1024);
+    group.bench_function("g42_filter_all_rejected", |b| {
+        let stack = tracing_subscriber::Registry::default().with(g42_sink_fmt_layer!(
+            tracing_subscriber::filter::LevelFilter::WARN
+        ));
+        tracing::subscriber::with_default(stack, || b.iter(|| sf.dispatch(black_box(0))))
+    });
+    drop(_bf);
+    sf.close();
+
+    // ⑤ 部分滤（半采样）：宿主 filter_fn 每 enabled() 计数、偶数放行——每
+    //    dispatch 2 事件（Enqueued+Reduced）恰 1 事件格式化。与 ① 对照 =
+    //    格式化只付被放行事件（滤波先于格式化的部分收口径）。计数器在闭包内
+    //    构建（每臂从零计数）。
+    let sp = SyncStore::new(Hit, NullFx);
+    warm(&sp);
+    let _bp = tracingx::bridge_events_to_tracing(&sp, 1024);
+    group.bench_function("g42_filter_sample_half", |b| {
+        let half = Arc::new(AtomicU64::new(0));
+        let half_state = Arc::clone(&half);
+        let sample = tracing_subscriber::filter::filter_fn(move |_meta| {
+            half_state.fetch_add(1, Ordering::Relaxed).is_multiple_of(2)
+        });
+        let stack = tracing_subscriber::Registry::default()
+            .with(g42_sink_fmt_layer!(info).with_filter(sample));
+        tracing::subscriber::with_default(stack, || b.iter(|| sp.dispatch(black_box(0))))
+    });
+    drop(_bp);
+    sp.close();
 
     group.finish();
 }

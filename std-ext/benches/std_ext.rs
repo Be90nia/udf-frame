@@ -1,5 +1,6 @@
 //! std-ext bench：cache get/insert / retry_async 首试 / RandomId v4 / scheduler 调度器 /
-//! fsx 路径归一·原子写·metadata·symlink（G21 首轮基线）。
+//! fsx 路径归一·原子写·metadata·symlink（G21 首轮基线）/
+//! hash 吞吐梯度 stable64·xxh64·stable64_io（G22-D6 首轮基线）。
 //!
 //! 跑法：`cargo bench -p udf-std-ext --bench std_ext`（RandomId 组需 `--features
 //! random`，默认关闭时本组空转不报错）。
@@ -841,6 +842,192 @@ fn fsx_paths(c: &mut Criterion) {
     }
 
     group.finish();
+}
+// ---- hash：stable64(FNV-1a)/xxh64 吞吐梯度（G22-D6 首轮基线）----
+//
+// 口径（G22 DAR D6）：criterion 尺寸梯度 + ns/byte；规模档 16B/1KiB/64KiB/1MiB/
+// 64MiB 五档（DAR 清单 1B/16B/…/64MiB 的 1B 档受派单 3-5 档上限裁并，16B 保留为
+// 既有性能锚标定档）。stable64_io 的 Cursor 与固定短读 Reader 分开成臂（DAR
+// 「分开」要求），1KiB/1MiB 两档。输入 = SplitMix64 固定种子伪随机填充（禁零
+// 填充偏置）；black_box 包输入输出防常量折叠；io 臂 Result expect 显式失败
+// （禁吞 Result）。分配面由 tests/hash_property.rs 零分配锚钉住，bench 只测
+// 时间（同 cache/retry/random 组口径）。64MiB 档预期触 DRAM 带宽界（xxh64 既有
+// 锚 ~11-12 GiB/s），绝对值随机器漂移。ns/byte 汇总报告见 print_hash_report
+// （自测中位，独立于 criterion 计时区段——scheduler 组 print_ops_report 同款）。
+// D6 的 ≥10 组 OLD↔NEW 配对待未来 NEW 侧改动按 #276 模板补采，本批为首轮基线
+// （臂结构 + 基线数据落 verify/2026-12-19-bench/g22-hash-throughput/）。
+
+/// SplitMix64 固定种子（跨平台同值的确定性输入；G22 固定种子要求）。
+const HASH_SEED: u64 = 0x243F_6A88_85A3_08D3;
+
+/// SplitMix64 混合函数（最终化）。
+#[inline]
+fn splitmix64_mix(z: u64) -> u64 {
+    let mut x = z;
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// SplitMix64 伪随机填充（每 8 字节步进一步黄金比例增量；尾字节独立混合）。
+fn fill_pseudorandom(buf: &mut [u8], seed: u64) {
+    let mut z = seed;
+    let mut chunks = buf.chunks_exact_mut(8);
+    for chunk in &mut chunks {
+        z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        chunk.copy_from_slice(&splitmix64_mix(z).to_le_bytes());
+    }
+    let rest = chunks.into_remainder();
+    if !rest.is_empty() {
+        z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let bytes = splitmix64_mix(z).to_le_bytes();
+        rest.copy_from_slice(&bytes[..rest.len()]);
+    }
+}
+
+/// 固定短读 Reader：每次 read 最多 `pos % 7 + 1` 字节（1..=7 循环，确定性）——
+/// stable64_io 的缓冲边界/短读路径由此恒定压测（DAR 短读臂；不注入 Interrupted，
+/// 重试语义归集成测试钉死，bench 只测读循环吞吐）。
+struct ShortRead<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl Read for ShortRead<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.buf.len() {
+            return Ok(0);
+        }
+        let n = (self.buf.len() - self.pos)
+            .min(out.len())
+            .min(self.pos % 7 + 1);
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+fn hash_throughput(c: &mut Criterion) {
+    let mut group = c.benchmark_group("hash_throughput");
+    group.sample_size(20);
+    group.warm_up_time(Duration::from_millis(300));
+    group.measurement_time(Duration::from_secs(3));
+
+    // 固定种子数据（每档一份，计时区段外构造；64MiB 档 ~64MiB 驻留）。
+    let sizes: [(&str, usize); 5] = [
+        ("16b", 16),
+        ("1kib", 1024),
+        ("64kib", 64 * 1024),
+        ("1mib", 1024 * 1024),
+        ("64mib", 64 * 1024 * 1024),
+    ];
+    let bufs: Vec<(&str, usize, Vec<u8>)> = sizes
+        .iter()
+        .map(|&(label, len)| {
+            let mut buf = vec![0u8; len];
+            fill_pseudorandom(&mut buf, HASH_SEED);
+            (label, len, buf)
+        })
+        .collect();
+
+    // 装置闸（计时区段外一次性）：纯函数确定性 + stable64↔stable64_io 流式
+    // 等价 + 字节数 == 输入长度（含短读臂）。
+    for (_, _, buf) in &bufs {
+        assert_eq!(stable64(buf), stable64(buf), "stable64 确定性");
+        assert_eq!(xxh64(buf), xxh64(buf), "xxh64 确定性");
+        let expect = (stable64(buf), buf.len() as u64);
+        assert_eq!(
+            stable64_io(std::io::Cursor::new(buf)).expect("预检 cursor 读"),
+            expect,
+            "stable64_io(Cursor) 流式等价/长度"
+        );
+        let mut short = ShortRead { buf, pos: 0 };
+        assert_eq!(
+            stable64_io(&mut short).expect("预检短读读"),
+            expect,
+            "stable64_io(ShortRead) 流式等价/长度"
+        );
+    }
+
+    // 纯函数吞吐臂：输入输出均 black_box（防常量折叠/死码消除）。
+    for (label, len, buf) in &bufs {
+        group.throughput(Throughput::Bytes(*len as u64));
+        group.bench_function(format!("hash_stable64/{label}"), |b| {
+            b.iter(|| black_box(stable64(black_box(buf))))
+        });
+        group.bench_function(format!("hash_xxh64/{label}"), |b| {
+            b.iter(|| black_box(xxh64(black_box(buf))))
+        });
+    }
+
+    // io 臂（Cursor / 固定短读分开，DAR 要求）：Result expect 在计时区段内
+    // 显式失败（禁吞——吞 Err 会把错误路径测成最快，#238 实证教训）。
+    for (label, len, buf) in &bufs {
+        if *len != 1024 && *len != 1024 * 1024 {
+            continue;
+        }
+        group.throughput(Throughput::Bytes(*len as u64));
+        group.bench_function(format!("hash_stable64_io_cursor/{label}"), |b| {
+            b.iter(|| {
+                let (h, n) = stable64_io(std::io::Cursor::new(black_box(buf))).expect("cursor 读");
+                black_box((h, n))
+            })
+        });
+        group.bench_function(format!("hash_stable64_io_short/{label}"), |b| {
+            b.iter(|| {
+                let mut short = ShortRead { buf, pos: 0 };
+                let (h, n) = stable64_io(&mut short).expect("短读读");
+                black_box((h, n))
+            })
+        });
+    }
+
+    group.finish();
+    print_hash_report(&bufs);
+}
+
+/// ns/byte 汇总（自测 3 次取中位；独立于 criterion 计时区段——scheduler 组
+/// print_ops_report 同款口径）。迭代数按档缩放（每 repeat ≥ ~1ms 量级），
+/// 累加值 black_box 防跨迭代常量折叠。io 臂不进本报告（读循环主导，吞吐
+/// 口径以 criterion 的 Throughput::Bytes 为准）。
+fn print_hash_report(bufs: &[(&str, usize, Vec<u8>)]) {
+    println!("hash_report (ns/byte = median ns/op / bytes):");
+    for (label, len, buf) in bufs {
+        let iters = if *len <= 1024 {
+            200_000
+        } else if *len <= 64 * 1024 {
+            4_000
+        } else if *len <= 1024 * 1024 {
+            200
+        } else {
+            2
+        };
+        let s = hash_report_arm(iters, || stable64(buf));
+        let x = hash_report_arm(iters, || xxh64(buf));
+        println!(
+            "hash_report {label:>5}: stable64 {s:8.2} ns/op = {:7.4} ns/byte | xxh64 {x:8.2} ns/op = {:7.4} ns/byte",
+            s / *len as f64,
+            x / *len as f64,
+        );
+    }
+}
+
+/// 单臂自测：3 次重复，每次 iters 次调用成批计时（禁 per-op Instant），返回
+/// 每操作纳秒中位数。
+fn hash_report_arm<F: FnMut() -> u64>(iters: usize, mut f: F) -> f64 {
+    const REPEATS: usize = 3;
+    let mut samples = Vec::with_capacity(REPEATS);
+    for _ in 0..REPEATS {
+        let t0 = Instant::now();
+        let mut acc = 0u64;
+        for _ in 0..iters {
+            acc = acc.wrapping_add(f());
+        }
+        let el = t0.elapsed();
+        black_box(acc);
+        samples.push(el);
+    }
+    median_ns(samples) / iters as f64
 }
 
 criterion_group!(
