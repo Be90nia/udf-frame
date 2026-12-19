@@ -133,7 +133,15 @@ fn walk_unreadable_subdir_surfaces_io_error_then_continues() {
     assert!(fs::read_dir(&locked).is_err(), "环境失真：0o000 目录仍可读");
     let items: Vec<Result<String, WalkError>> = walk(g.path())
         .sort(Sort::ByName)
-        .map(|r| r.map(|e| e.file_name().to_string_lossy().into_owned()))
+        .map(|r| {
+            r.map(|e| {
+                e.path()
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+        })
         .collect();
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
     let err_pos = items
@@ -153,7 +161,10 @@ fn walk_unreadable_subdir_surfaces_io_error_then_continues() {
         1,
         "错误后恰再产出 z_last 且无二次错误: {rest:?}"
     );
-    assert_eq!(rest[0].as_ref().map(String::as_str), Ok("z_last"));
+    let last = rest[0]
+        .as_ref()
+        .expect("错误后仅剩 z_last 且必为 Ok（无二次错误已由 rest.len 断言）");
+    assert_eq!(last.as_str(), "z_last");
 }
 
 /// copy 同族判别：权限撤销子目录使 copy_tree 返回 Partial（带已处理前缀
