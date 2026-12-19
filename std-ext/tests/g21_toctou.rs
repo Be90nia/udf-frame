@@ -8,9 +8,9 @@
 //! 树被并发改写的行为边界）。fsx 的路径检查是纵深防御而非 OS 沙箱，本
 //! 文件任何断言都不扩展这一承诺。
 //!
-//! unix 专属臂（权限撤销 / 大小写敏感反臂）在本机 Windows 跑出 0 tests
-//! ——真验证面=CI；Windows symlink 需开发者模式特权，探测失败即跳过并
-//! 打印 skip 证据（计数随测试 stderr 申报）。
+//! unix 专属臂（权限撤销 / 大小写平台自适应反臂）在本机 Windows 跑出
+//! 0 tests——真验证面=CI；Windows symlink 需开发者模式特权，探测失败即
+//! 跳过并打印 skip 证据（计数随测试 stderr 申报）。
 
 use std::collections::HashSet;
 use std::fs;
@@ -224,20 +224,40 @@ fn copy_dst_inside_src_case_folded_variant_is_rejected() {
     assert!(!dst.exists(), "拒绝面不得创建目标");
 }
 
-/// Unix 反臂：大小写敏感文件系统上 `SRC` 与 `src` 是不同目录，同一构造
-/// 必须成功——钉住两端行为差异是平台语义而非偶然（与 Windows 臂成对，
-/// 缺任一臂都无法证明「折叠被显式处理」）。
+/// Unix 反臂（平台自适应）：大小写敏感 fs（典型 Linux ext4）上 `SRC` 与
+/// `src` 是不同目录 → 落点合法，内容拷到 `SRC/inside`；大小写不敏感 fs
+/// （典型 macOS APFS）上 canonicalize 把 `SRC` 归一回 `src` → 落点检查
+/// 正确拒绝且零落盘。两个分支都是合法平台语义，按实测结果分叉断言；
+/// 与 cfg(windows) 折叠拒绝臂成对（Windows 恒走拒绝分支）。
 #[cfg(unix)]
 #[test]
-fn copy_dst_case_variant_outside_src_succeeds_on_case_sensitive_fs() {
+fn copy_dst_case_variant_platform_adaptive_on_unix() {
     let g = guard("casefold");
     let src = g.path().join("src");
     fs::create_dir(&src).unwrap();
     write_file(src.join("f.txt"), b"x");
-    let dst = g.path().join("SRC").join("inside");
-    copy_tree(&src, &dst, SymlinkPolicy::Preserve)
-        .expect("大小写敏感文件系统上 SRC 与 src 是不同目录，落点合法");
-    assert_eq!(fs::read(dst.join("f.txt")).unwrap(), b"x");
+    let variant = g.path().join("SRC");
+    let dst = variant.join("inside");
+    // 父目录必须预建（copy_tree 不隐式 mkdir 父，Linux NotFound 面）；
+    // 用 create_dir_all：不敏感 fs 上 `SRC` 归一即已存在的 `src`，
+    // create_dir 会 AlreadyExists，create_dir_all 对已存在目录返回 Ok。
+    fs::create_dir_all(&variant).expect("预建大小写变体父目录");
+    match copy_tree(&src, &dst, SymlinkPolicy::Preserve) {
+        Ok(report) => {
+            assert_eq!(report.files, 1, "敏感 fs 分支恰拷一份");
+            assert_eq!(fs::read(dst.join("f.txt")).unwrap(), b"x");
+        }
+        Err(CopyError::Prepare { path, err }) => {
+            assert_eq!(path, dst);
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(
+                err.to_string().contains("inside source tree"),
+                "拒绝原因须为落点包含: {err}"
+            );
+            assert!(!dst.exists(), "拒绝面不得创建目标");
+        }
+        other => panic!("unexpected copy result: {other:?}"),
+    }
 }
 
 // ── 场景 D：替换竞态的真实并发不变式（遍历期间树被改写）──
