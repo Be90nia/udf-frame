@@ -25,8 +25,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use skeleton::{
-    ActionSender, Effect, EffectId, EffectRuntime, EffectWriter, Fragment, Reducer, Store as _,
+    ActionSender, BridgedInto, Effect, EffectId, EffectRuntime, EffectWriter, Fragment, Reducer,
+    Store as _,
 };
+use skeleton_infra::compose::TreeRoot;
 use skeleton_infra::runtime::{AdmissionOutcome, CloseReportOutcome, CloseWaitOutcome, SyncStore};
 
 /// 有界准入并发用例的握手 job：解释器在它的 `Run` 上停住，钉住排空租约。
@@ -117,7 +119,7 @@ impl Reducer for QueueSlice {
 ///
 /// 子 `Run`/`Cancel` 必须逐条重建到父词表（`Effect<A, Op>` 的 `A` 变了）；
 /// 漏掉 lift = 子效果静默丢弃，故这里不省略、也不留空转。
-fn queue_fragment() -> impl Fragment<State = HostState, Action = HostAction, Op = JobOp> {
+fn queue_fragment() -> impl BridgedInto<State = HostState, Action = HostAction, Op = JobOp> {
     skeleton_infra::combine!(
         QueueSlice,
         HostState.queue,
@@ -161,7 +163,9 @@ impl Reducer for HostFeature {
                 queue: state.queue.clone(),
                 heartbeats: state.heartbeats.saturating_add(1),
             },
-            routed @ HostAction::Job(_) => queue_fragment().reduce(state, routed, out),
+            routed @ HostAction::Job(_) => {
+                TreeRoot::new(queue_fragment()).reduce(state, routed, out)
+            }
         }
     }
 }
