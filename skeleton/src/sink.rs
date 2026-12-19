@@ -3,13 +3,13 @@
 //! **双世界划分（#279 P0-A.4 能力隔离）**：
 //!
 //! - **窄世界（用户面）**：[`EffectSink`] 只留 `push`/`push_batch`；reducer/fragment
-//!   经 [`EffectWriter`](crate::EffectWriter)（只写视图）或本 trait 拿到效果出口。
+//!   经 [`EffectWriter`]（只写视图）或本 trait 拿到效果出口。
 //!   [`FragmentInto`] 与 mut 路径的 `FragmentMut`（infra `compose_mut` 域）的 sink
 //!   bound 是窄世界 ⇒ 用户 mapper 静态只可达只写面。
 //! - **强世界（框架 adapter 域）**：预算控制面（额度读数、溢出置位、credit 借还）
 //!   收口在 [`StagingEffectSink`]；租借协议（[`SinkLease`]）与缓冲组合器
 //!   （[`Buffered`]、`compose` 域的缓冲 combine）只在持有真实
-//!   [`EffectBuf`](crate::EffectBuf) 的框架层运行，经 [`BridgedInto`]/[`BridgedMut`]
+//!   [`EffectBuf`] 的框架层运行，经 [`BridgedInto`]/[`BridgedMut`]
 //!   桥接 trait 挂载。
 //!
 //! 融合写入：根 sink 直接落到 runtime 的 staged 缓冲，嵌套层只叠加静态映射适配器
@@ -67,7 +67,7 @@ impl<A, Op> EffectSink<Effect<A, Op>> for EffectBuf<A, Op> {
 }
 
 /// 只写视图的 sink 面：融合路径（[`FragmentInto`] / `combine_into!`）得以流经
-/// [`EffectWriter`](crate::EffectWriter)——reducer 拿到 writer 时，融合组合产物
+/// [`EffectWriter`]——reducer 拿到 writer 时，融合组合产物
 /// 直接把效果写进视图（零成本转发到权威缓冲）。
 impl<A, Op> EffectSink<Effect<A, Op>> for EffectWriter<'_, A, Op> {
     fn push(&mut self, effect: Effect<A, Op>) {
@@ -246,7 +246,7 @@ impl<S: StagingEffectSink<E>, E> Drop for SinkLease<'_, S, E> {
 /// 与旧 [`Fragment`] 的差别只有效果出参的类型：旧形态钉死 `&mut EffectBuf`，
 /// 新形态接受任意 [`EffectSink`]——于是嵌套层可以只叠加静态映射、不建中间缓冲。
 /// 翻转后（#279）本 trait 是只写视图 trait：新形态接受任意只写 sink（含
-/// [`EffectWriter`](crate::EffectWriter) 视图）；预算控制面见 [`StagingEffectSink`]，
+/// [`EffectWriter`] 视图）；预算控制面见 [`StagingEffectSink`]，
 /// 强世界桥接见 [`BridgedInto`]。
 pub trait FragmentInto {
     /// 同 [`Fragment::State`]
