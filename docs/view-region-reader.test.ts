@@ -626,3 +626,174 @@ test("共享 golden 夹具：TS 参考读器与期望快照一致（含错误 ki
     }
   }
 });
+
+// ── ⑤ G38/G39 A.3 canonical 收口（issue#335；与 skeleton-infra/tests/g3839_view_canonical.rs 同行同字节）──
+//
+// - G39-D1：快照入口拒绝 SAB-backed 视图——撕裂数据不可经 snapshot 入口流入；
+//   拒绝按视图背衬判定（发生在扫描之前），内容合法与否无关。Rust `&[u8]` 由
+//   借用规则结构性排除同等误用（跨语言不对称面，规格 §4）。
+// - G39-D3：adapter fault 原样外传（宿主缺陷不伪装 malformed/RegionError）。
+//   `sequenceUnavailable`/`backingPanicked` 是 Rust 侧专属码：TS `RegionBacking`
+//   的 `loadSequence` 无失败通道 ⇒ 宿主故障走异常外传，不映射协议码。
+// - G39-D2：backing conformance harness——同址/同 buffer/字节新鲜度 + 判别力
+//   （作弊 backing 必须被拒）。跨线程 Acquire 证据归 Rust 侧
+//   g38_view_bridge_refine::backing_sequence_release_acquire_across_threads
+//   （同一 Atomics.store/load 机制）。
+// - D5：len==0 条目 = 未发布而非删除；needsResync=true 时身份字段仍可依赖。
+//   夹具与 Rust 侧逐行同构，字节等价性由 GOLDEN_REGION_HEX 钉。
+
+test("快照入口拒绝 SAB-backed 视图（内容合法也拒，API 误用不是数据问题）", () => {
+  const region = regionAuto(INITIAL_SEQ, [[0, KIND, tlv(TAG_U64, u64(1n))]]);
+  const sab = new SharedArrayBuffer(region.length);
+  new Uint8Array(sab).set(region);
+
+  // 完整、结构合法的 SAB 区域同样拒绝——按视图背衬判定，非数据判定。
+  let caught: unknown;
+  try {
+    readRegionSnapshot(new Uint8Array(sab), DECLS);
+  } catch (error) {
+    caught = error;
+  }
+  assert.ok(caught instanceof TypeError, "宿主缺陷走 TypeError，不伪装 RegionError");
+  assert.match(
+    (caught as TypeError).message,
+    /readRegionLockFree/,
+    "提示并发读的唯一合法入口",
+  );
+
+  // 非 0 byteOffset 的子视图同样按背衬判：同一 SAB 的任何视图都拒绝。
+  const host = new SharedArrayBuffer(region.length + 8);
+  new Uint8Array(host).set(region, 8);
+  let caughtOffset: unknown;
+  try {
+    readRegionSnapshot(new Uint8Array(host, 8, region.length), DECLS);
+  } catch (error) {
+    caughtOffset = error;
+  }
+  assert.ok(caughtOffset instanceof TypeError);
+});
+
+test("adapter fault 原样外传：宿主缺陷不伪装 malformed/RegionError", () => {
+  const region = regionAuto(INITIAL_SEQ, [[0, KIND, tlv(TAG_U64, u64(1n))]]);
+
+  // loadSequence 抛 ⇒ 同一异常对象穿出（该调用不在重试保护面内）。
+  const seqFault = new TypeError("adapter down");
+  const throwingSeq: RegionBacking = {
+    withBytes: (read) => read(region),
+    loadSequence: () => {
+      throw seqFault;
+    },
+  };
+  let caughtSeq: unknown;
+  try {
+    readWith(throwingSeq, 2);
+  } catch (error) {
+    caughtSeq = error;
+  }
+  assert.equal(caughtSeq, seqFault, "同一异常对象原样外传");
+
+  // withBytes 回调内抛非 RegionError ⇒ 同样原样外传（对照：结构错误才走 kind 分类）。
+  const bytesFault = new RangeError("adapter bytes fault");
+  const throwingBytes: RegionBacking = {
+    withBytes: () => {
+      throw bytesFault;
+    },
+    loadSequence: () => 2n,
+  };
+  let caughtBytes: unknown;
+  try {
+    readWith(throwingBytes, 2);
+  } catch (error) {
+    caughtBytes = error;
+  }
+  assert.equal(caughtBytes, bytesFault);
+});
+
+/**
+ * G39-D2 backing conformance：任何打算用于并发 lock-free 的 backing 必须全过
+ * （规格 §8；未通过者属不合格 trusted adapter）。
+ * - 同址：`loadSequence` 与 header 字节 8..16 是同一共享位置——原子写经字节
+ *   视图可见，字节拷贝的假序列字过不了这关。
+ * - 同 buffer：`withBytes` 视图背衬就是调用方的 SAB（禁复制/延长成第二数据源）。
+ * - 新鲜度：`withBytes` 之外的就地写立即可见（读侧不是过期副本）。
+ */
+function assertBackingConformance(backing: RegionBacking, sab: SharedArrayBuffer): void {
+  const seq = new BigUint64Array(sab, OFFSET_PUBLISH_SEQ, 1);
+  Atomics.store(seq, 0, 0x123456789abcdefn);
+  assert.equal(
+    backing.loadSequence(),
+    0x123456789abcdefn,
+    "loadSequence 必须是 header 8..16 的原子读",
+  );
+  backing.withBytes((bytes) => {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    assert.equal(view.getBigUint64(OFFSET_PUBLISH_SEQ, true), 0x123456789abcdefn);
+    assert.equal(bytes.buffer, sab, "withBytes 与该 SAB 同一 buffer");
+  });
+  new Uint8Array(sab)[HEADER_LEN + ENTRY_LEN] = 0xab;
+  backing.withBytes((bytes) => assert.equal(bytes[HEADER_LEN + ENTRY_LEN], 0xab));
+  Atomics.store(seq, 0, BigInt(INITIAL_SEQ));
+}
+
+test("backing conformance：sabBacking 通过；序列字与字节脱钩的作弊 backing 被拒", () => {
+  const region = regionAuto(INITIAL_SEQ, [[0, KIND, tlv(TAG_U64, u64(1n))]]);
+  const sab = new SharedArrayBuffer(region.length);
+  new Uint8Array(sab).set(region);
+  assertBackingConformance(sabBacking(sab), sab);
+
+  // 判别力（变异对照）：loadSequence 返回与 header 字节无关的值 ⇒ 同址检查必须炸。
+  const lying: RegionBacking = {
+    withBytes: (read) => read(new Uint8Array(sab)),
+    loadSequence: () => 999n,
+  };
+  let caught: unknown;
+  try {
+    assertBackingConformance(lying, sab);
+  } catch (error) {
+    caught = error;
+  }
+  assert.ok(caught instanceof assert.AssertionError, "作弊 backing 必须被 harness 拒绝");
+  assert.match((caught as Error).message, /loadSequence/);
+});
+
+test("len==0 条目 = 未发布而非删除：零长先于 kind 判定，不计数不置 resync", () => {
+  // 与 Rust 侧 V-LEN0 同一字节（index_end=104；零长条目的 offset 永不被解释）。
+  const seg = tlv(TAG_U64, u64(1n));
+  const bytes = regionRaw(
+    2,
+    7,
+    [
+      [1, KIND, HEADER_LEN + 3 * ENTRY_LEN, seg.length],
+      [2, 9, HEADER_LEN + 3 * ENTRY_LEN + 16, 0], // 零长 + 未知 kind（字节与 Rust 侧一致）
+      [3, KIND, HEADER_LEN + 3 * ENTRY_LEN + 32, seg.length],
+    ],
+    concat([seg, new Uint8Array(19), seg]),
+  );
+  const read = readRegionSnapshot(bytes, DECLS);
+  assert.deepEqual([...read.values], [[1, 1n], [3, 1n]], "零长条目缺席，其余照常");
+  assert.equal(read.unknownTagsSkipped, 0, "零长先于 kind 判定：不计数");
+  assert.equal(read.needsResync, false, "未发布不是降级（空输出不是删除标记）");
+  assert.equal(read.regionId, 7);
+});
+
+test("needsResync=true 时身份字段仍可依赖：部分 values + 计数 + regionId/sequence 同版", () => {
+  // 与 Rust 侧 g39_region_reader_refine::needs_resync_marks_values_partial_for_consumer
+  // 同构的混合向量：部分结果 + 计数 + 身份（resync 判据）一体上报。
+  const seg = tlv(TAG_U64, u64(1n));
+  const bytes = regionRaw(
+    42,
+    7,
+    [
+      [1, KIND, HEADER_LEN + 3 * ENTRY_LEN, seg.length],
+      [2, 0x7777, HEADER_LEN + 3 * ENTRY_LEN + 16, 8], // 未知 kind：缺席（字节不解释）
+      [3, KIND, HEADER_LEN + 3 * ENTRY_LEN + 32, seg.length],
+    ],
+    concat([seg, new Uint8Array(19), seg]),
+  );
+  const read = readRegionSnapshot(bytes, DECLS);
+  assert.deepEqual([...read.values], [[1, 1n], [3, 1n]], "部分结果");
+  assert.equal(read.unknownTagsSkipped, 1);
+  assert.equal(read.needsResync, true, "true ⇒ 禁当完整状态替换 UI（resync 判据）");
+  assert.equal(read.regionId, 7, "区域身份仍在");
+  assert.equal(read.sequence, 42n, "同版水位：消费者据 (regionId, sequence) 决定拉取哪个快照");
+});
