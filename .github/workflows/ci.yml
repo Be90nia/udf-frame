@@ -519,5 +519,9 @@ jobs:
 
       - name: Test hash byte-order faces under qemu
         env:
+          # rustc 交叉编译默认宿主 cc 当 linker——s390x rlib 喂 x86_64 ld 即
+          # "incompatible with elf64-x86-64" 全屏炸（二跑实证）；必须显式指
+          # 交叉 gcc（gcc-s390x-linux-gnu 包提供）。
+          CARGO_TARGET_S390X_UNKNOWN_LINUX_GNU_LINKER: s390x-linux-gnu-gcc
           CARGO_TARGET_S390X_UNKNOWN_LINUX_GNU_RUNNER: qemu-s390x -L /usr/s390x-linux-gnu
         run: cargo test --locked --target s390x-unknown-linux-gnu -p udf-std-ext --all-features --test g22_hash_golden --test hash_property

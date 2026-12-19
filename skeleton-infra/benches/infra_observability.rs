@@ -751,6 +751,7 @@ criterion_group!(
     observability_audit,
     observability_audit_g33,
     observability_tracing,
+    observability_tracing_g42,
     observability_log,
     observability_log_g40_g41,
 );

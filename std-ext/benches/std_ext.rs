@@ -48,6 +48,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs;
 use std::future::{Future, ready};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -59,6 +60,7 @@ use criterion::{BatchSize, Criterion, Throughput, black_box, criterion_group, cr
 use skeleton::clock::MockClock;
 use std_ext::cache::{SyncLruCache, SyncTtlCache};
 use std_ext::fsx::{atomic_write, temp_dir_in};
+use std_ext::hash::{stable64, stable64_io, xxh64};
 use std_ext::paths::normalize_lexical;
 use std_ext::retry::{AsyncSleeper, RetryPolicy, retry_async};
 use std_ext::scheduler::{Scheduler, TaskHandle};
@@ -847,6 +849,7 @@ criterion_group!(
     retry_first_attempt,
     random_id,
     scheduler,
-    fsx_paths
+    fsx_paths,
+    hash_throughput
 );
 criterion_main!(benches);
