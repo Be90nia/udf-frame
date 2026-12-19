@@ -16,6 +16,10 @@
 //!   4-sink 已裁 N/A）/ t4 锁竞争 emit / 递归失败屏障稳态 / 换日保留清理。
 //!   N/A 如实报：flush/sync 轴（logx 无 sync 维，PM 裁决，同形已由 G06 journal
 //!   承载）；结构化脱敏嵌套字段/错误链（mask_secrets 仅平线 API，无结构化层）。
+//! - issue#335 A.4 P2 补形臂（同组）：行大小梯度 512B/1KiB/8KiB 档（G40-3
+//!   台账缺口）、fan-out 1/2 档与 t16 锁竞争档（G41-4/G41-6 梯度补全）。仅补
+//!   测量形态零新语义；OLD↔NEW 配对口径见
+//!   verify/2026-12-19-gaps/g40g41-bench/pairing-prereg.md。
 //!
 //! 口径：系统全局分配器（纯计时；与 infra 目标的含计量口径分离）。
 //! FileSink 臂刻意小窗（warm 100ms / measure 300ms，128B 行）——机械盘纪律：
@@ -344,22 +348,24 @@ impl SoftFailureReporter for CountingReporter {
     }
 }
 
-/// 持久 t4 发射池（infra.rs cache_contention_persistent 的 pool_run_4_tasks
-/// 同构，裸线程——logx 面不依赖 ThreadPool）：4 常驻 worker × start/done 双
+/// 持久 worker 发射池（infra.rs cache_contention_persistent 的 pool_run_4_tasks
+/// 同构，裸线程——logx 面不依赖 ThreadPool）：N 常驻 worker × start/done 双
 /// barrier 逐轮同步，spawn 成本在计时区段外；Drop 放行收尾 join（不悬线程）。
-struct T4Rounds {
+/// t4 臂传 4（G40③ 落盘面 / G41② t4 档）、t16 臂传 16（G41② t16 档，本单
+/// 补形）；t1 对照 = emit_noop_sink 单线程臂。
+struct WorkerRounds {
     start: Arc<Barrier>,
     done: Arc<Barrier>,
     stop: Arc<AtomicBool>,
     handles: Vec<std::thread::JoinHandle<()>>,
 }
 
-impl T4Rounds {
-    fn new(body: Arc<dyn Fn(usize) + Send + Sync>) -> Self {
-        let start = Arc::new(Barrier::new(5));
-        let done = Arc::new(Barrier::new(5));
+impl WorkerRounds {
+    fn new(workers: usize, body: Arc<dyn Fn(usize) + Send + Sync>) -> Self {
+        let start = Arc::new(Barrier::new(workers + 1));
+        let done = Arc::new(Barrier::new(workers + 1));
         let stop = Arc::new(AtomicBool::new(false));
-        let handles = (0..4)
+        let handles = (0..workers)
             .map(|t| {
                 let (start, done, stop, body) = (
                     Arc::clone(&start),
@@ -388,14 +394,14 @@ impl T4Rounds {
         }
     }
 
-    /// 一轮：4 worker 各执行一次 body（主线程同撞双 barrier 对齐轮边界）。
+    /// 一轮：每个 worker 各执行一次 body（主线程同撞双 barrier 对齐轮边界）。
     fn round(&self) {
         self.start.wait();
         self.done.wait();
     }
 }
 
-impl Drop for T4Rounds {
+impl Drop for WorkerRounds {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.start.wait();
@@ -478,18 +484,21 @@ fn observability_log_g40_g41(c: &mut Criterion) {
     //    FileSinkWriter 事件壳并行提交（产品并发路径：同一 sink 内部锁串行；
     //    逐行 write_all + flush 是文档合法用法）。
     let sink_t4 = Arc::new(FileSink::new(T4_DIR).expect("filesink t4 root"));
-    let rounds_file = T4Rounds::new(Arc::new({
-        let sink = Arc::clone(&sink_t4);
-        let line = line128.clone();
-        move |_t| {
-            for _ in 0..64 {
-                let mut writer = FileSinkWriter::new(Arc::clone(&sink));
-                std::io::Write::write_all(&mut writer, black_box(line.as_bytes()))
-                    .expect("filesink writer write ok");
-                std::io::Write::flush(&mut writer).expect("filesink writer flush ok");
+    let rounds_file = WorkerRounds::new(
+        4,
+        Arc::new({
+            let sink = Arc::clone(&sink_t4);
+            let line = line128.clone();
+            move |_t| {
+                for _ in 0..64 {
+                    let mut writer = FileSinkWriter::new(Arc::clone(&sink));
+                    std::io::Write::write_all(&mut writer, black_box(line.as_bytes()))
+                        .expect("filesink writer write ok");
+                    std::io::Write::flush(&mut writer).expect("filesink writer flush ok");
+                }
             }
-        }
-    }));
+        }),
+    );
     group.throughput(Throughput::Elements(256));
     group.bench_function("filesink_write_line_128b_t4", |b| {
         b.iter(|| rounds_file.round())
@@ -525,20 +534,23 @@ fn observability_log_g40_g41(c: &mut Criterion) {
     registry_t4
         .register(Arc::new(NoopSink(Channel::General)))
         .expect("首注恒 Ok");
-    let rounds_emit = T4Rounds::new(Arc::new({
-        let registry = Arc::clone(&registry_t4);
-        let line = line128.clone();
-        move |_t| {
-            for _ in 0..64 {
-                registry.emit(
-                    Channel::General,
-                    log::Level::Info,
-                    "bench",
-                    black_box(line.as_str()),
-                );
+    let rounds_emit = WorkerRounds::new(
+        4,
+        Arc::new({
+            let registry = Arc::clone(&registry_t4);
+            let line = line128.clone();
+            move |_t| {
+                for _ in 0..64 {
+                    registry.emit(
+                        Channel::General,
+                        log::Level::Info,
+                        "bench",
+                        black_box(line.as_str()),
+                    );
+                }
             }
-        }
-    }));
+        }),
+    );
     group.throughput(Throughput::Elements(256));
     group.bench_function("emit_noop_sink_t4", |b| b.iter(|| rounds_emit.round()));
     drop(rounds_emit);
@@ -572,16 +584,24 @@ fn observability_log_g40_g41(c: &mut Criterion) {
         FileSink::with_reporter(SOFT_DIR, Arc::new(CountingReporter(Arc::clone(&reports))))
             .expect("filesink softfail root");
     group.throughput(Throughput::Elements(1));
+    // 过滤运行跳过体时不核对告警计数（同 G33 装置闸纪律）。
+    let soft_body_ran = std::sync::atomic::AtomicBool::new(false);
     group.bench_function("filesink_soft_fail_steady_128b", |b| {
+        soft_body_ran.store(true, std::sync::atomic::Ordering::SeqCst);
         b.iter(|| {
             std::io::Write::write_all(&mut failing, black_box(line128.as_bytes()))
                 .expect("软失败面恒 Ok");
         })
     });
     drop(failing);
+    let soft_expected = if soft_body_ran.load(std::sync::atomic::Ordering::SeqCst) {
+        1
+    } else {
+        0
+    };
     assert_eq!(
         reports.load(Ordering::Relaxed),
-        1,
+        soft_expected,
         "软失败告警闸应恰好触发一次（#252 递归屏障）"
     );
     let _ = std::fs::remove_dir_all(SOFT_DIR);
@@ -615,6 +635,96 @@ fn observability_log_g40_g41(c: &mut Criterion) {
         })
     });
     let _ = std::fs::remove_dir_all(ROT_DIR);
+
+    // ⑧ 行大小梯度补档（G40-3 台账缺口：512B/1KiB 中间档 + 8KiB 端档）：与
+    //    filesink_write_line_128b/4kib 同体，仅行大小不同——Bytes 口径直接给
+    //    B/s 换算。OLD↔NEW 配对口径见
+    //    verify/2026-12-19-gaps/g40g41-bench/pairing-prereg.md（#335 A.4 P2）。
+    for (name, row_bytes) in [
+        ("filesink_write_line_512b", 512usize),
+        ("filesink_write_line_1kib", 1024),
+        ("filesink_write_line_8kib", 8192),
+    ] {
+        let line = "x".repeat(row_bytes);
+        let _ = std::fs::remove_dir_all(DIR);
+        let mut sink = FileSink::new(DIR).expect("filesink root");
+        group.throughput(Throughput::Bytes(line.len() as u64));
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                std::io::Write::write_all(&mut sink, black_box(line.as_bytes()))
+                    .expect("filesink write ok");
+            })
+        });
+        drop(sink);
+        let _ = std::fs::remove_dir_all(DIR);
+    }
+
+    // ⑨ fan-out 梯度 1/2 档（G41① 扇出梯度 1/2/3 的 1/2 档；3 档 = ④）：
+    //    槽位填充数 = 每轮 emit 通道数，同形逐通道 emit——Elements 口径 =
+    //    每轮 emit 数。
+    let fanout_1 = ChannelRegistry::new();
+    fanout_1
+        .register(Arc::new(NoopSink(Channel::General)))
+        .expect("首注恒 Ok");
+    group.throughput(Throughput::Elements(1));
+    group.bench_function("emit_fanout_1sink", |b| {
+        b.iter(|| {
+            fanout_1.emit(
+                Channel::General,
+                log::Level::Info,
+                "bench",
+                black_box(line128.as_str()),
+            );
+        })
+    });
+    let fanout_2 = ChannelRegistry::new();
+    for channel in [Channel::General, Channel::Access] {
+        fanout_2
+            .register(Arc::new(NoopSink(channel)))
+            .expect("首注恒 Ok");
+    }
+    group.throughput(Throughput::Elements(2));
+    group.bench_function("emit_fanout_2sink", |b| {
+        b.iter(|| {
+            for channel in [Channel::General, Channel::Access] {
+                fanout_2.emit(
+                    channel,
+                    log::Level::Info,
+                    "bench",
+                    black_box(line128.as_str()),
+                );
+            }
+        })
+    });
+
+    // ⑩ t16 锁竞争 emit（G41② 线程梯度 t1/t4/t16 的 16 档；t1 对照 =
+    //    emit_noop_sink、t4 = ⑤）：16 常驻线程 × 每轮 64 事件 = Elements(1024)。
+    //    本机 8C16T——16 worker 即全逻辑核饱和竞争形态（over-subscription 属
+    //    竞争臂语义本身）。
+    let registry_t16 = Arc::new(ChannelRegistry::new());
+    registry_t16
+        .register(Arc::new(NoopSink(Channel::General)))
+        .expect("首注恒 Ok");
+    let rounds_emit16 = WorkerRounds::new(
+        16,
+        Arc::new({
+            let registry = Arc::clone(&registry_t16);
+            let line = line128.clone();
+            move |_t| {
+                for _ in 0..64 {
+                    registry.emit(
+                        Channel::General,
+                        log::Level::Info,
+                        "bench",
+                        black_box(line.as_str()),
+                    );
+                }
+            }
+        }),
+    );
+    group.throughput(Throughput::Elements(1024));
+    group.bench_function("emit_noop_sink_t16", |b| b.iter(|| rounds_emit16.round()));
+    drop(rounds_emit16);
 
     group.finish();
 }
@@ -659,7 +769,10 @@ fn observability_audit_g33(c: &mut Criterion) {
             .expect("callback entered (window open)");
         let sender = store.sender();
         let drops_before = store.audit_delivery_drops();
+        // 过滤运行（cargo bench -- <filter>）会跳过 bench 体，闸只在体真跑过时核对 n。
+        let g33_body_ran = std::sync::atomic::AtomicBool::new(false);
         group.bench_function(name, |b| {
+            g33_body_ran.store(true, std::sync::atomic::Ordering::SeqCst);
             b.iter(|| {
                 for _ in 0..n {
                     assert!(sender.dispatch(black_box(0)), "windowed admission ok");
@@ -671,8 +784,13 @@ fn observability_audit_g33(c: &mut Criterion) {
         let drained =
             (store.take_events().len() as u64) + store.audit_delivery_drops() - drops_before;
         drop(_ticket);
+        let expected = if g33_body_ran.load(std::sync::atomic::Ordering::SeqCst) {
+            n as u64
+        } else {
+            0
+        };
         assert!(
-            drained >= n as u64,
+            drained >= expected,
             "装置闸：{n} 件要么补投要么计丢弃（实测 {drained}）"
         );
         store.close();
