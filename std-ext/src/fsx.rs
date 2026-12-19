@@ -985,16 +985,37 @@ fn validate_prefix(prefix: &str) -> Result<(), TempDirError> {
     }
 }
 
+/// Drop 兜底清理的诊断策略（#331）：实例级 opt-out，默认保持 fail-visible。
+/// 只作用于 [`TempDir`] 的 Drop 兜底路径；显式清理通道（[`TempDir::close`]/
+/// [`TempDir::close_detailed`]）永远严格——无论策略为何，显式清理失败一律
+/// 经 `Result` 返回（策略不管显式路径）。
+#[derive(Debug, PartialEq, Eq)]
+pub enum DropCleanupDiagnostics {
+    /// 默认：非 NotFound 的 Drop 清理失败写 stderr（#183 围栏内：写失败忽略、
+    /// 上报器 panic 收容；不经 libtest capture——测试要断言清理结果请用
+    /// [`TempDir::close_detailed`]，别依赖析构日志）。NotFound 仍幂等静默
+    /// （gh-332）。
+    Stderr,
+    /// 静默：抑制**本实例**的 Drop 失败诊断——清理动作照跑、失败不转成功、
+    /// 不影响其它实例。选择 Silent 即放弃该实例的 Drop 失败可见性：需要恢复
+    /// 残留、分类错误或补救，必须显式调用 [`TempDir::close_detailed`]。
+    Silent,
+}
+
 /// RAII 临时目录：Drop 即删树；真失败 fail-visible 记录到 stderr 而非 panic
 /// （与 memgov LeakGuard 风格对齐），根目录已被采用方先行删除（或 Windows
 /// AV 竞态删空）时兜底按「已清理」幂等收场（NotFound 不报）；需要清理结果
-/// 用 [`TempDir::close`]（严格通道：NotFound 照报）。
+/// 用 [`TempDir::close`]（严格通道：NotFound 照报）。已确认无害的个别场景
+/// 可用 [`TempDir::with_drop_diagnostics`] 对**单个实例**静音（#331）——
+/// 不提供 env/进程级开关（零依赖库不吃进程级粘性配置，也不允许一个测试
+/// 模块静音同进程其它实例的真实故障）。
 ///
 /// 落点由调用方给定（对齐产物红线：禁系统 TEMP，工作区 target/ 下自选根）。
 #[derive(Debug)]
 pub struct TempDir {
     path: PathBuf,
     armed: bool,
+    drop_diagnostics: DropCleanupDiagnostics,
 }
 
 impl TempDir {
@@ -1023,6 +1044,19 @@ impl TempDir {
         // No mem::forget: ownership and the PathBuf allocation are released normally.
         self.armed = false;
         rm_all(&self.path)
+    }
+
+    /// 设置**本实例** Drop 兜底的诊断策略（builder 形，消费并返回 `self`）。
+    /// 缺省 [`DropCleanupDiagnostics::Stderr`]，仅在确认某实例的清理失败无害
+    /// 时显式 opting-out。
+    ///
+    /// 语义边界（#331）：只抑制本实例 Drop 路径的诊断输出——清理动作照跑、
+    /// 失败不转成功、对其它 `TempDir` 实例零影响；[`TempDir::close`]/
+    /// [`TempDir::close_detailed`] 的严格语义不受策略影响（失败照经 `Result`
+    /// 返回）。
+    pub fn with_drop_diagnostics(mut self, policy: DropCleanupDiagnostics) -> Self {
+        self.drop_diagnostics = policy;
+        self
     }
 }
 
@@ -1060,7 +1094,11 @@ pub fn temp_dir_in(root: impl AsRef<Path>, prefix: &str) -> Result<TempDir, Temp
     }
     #[cfg(not(unix))]
     fs::create_dir(&path)?;
-    Ok(TempDir { path, armed: true })
+    Ok(TempDir {
+        path,
+        armed: true,
+        drop_diagnostics: DropCleanupDiagnostics::Stderr,
+    })
 }
 
 fn report_tempdir_cleanup_failure_to(writer: &mut impl Write, path: &Path, err: &io::Error) {
@@ -1096,6 +1134,11 @@ impl Drop for TempDir {
             // already-cleaned: the fallback goes silent on NotFound only, so
             // real failures keep reporting. close() stays strict (gh-332).
             if failure.err.kind() == io::ErrorKind::NotFound {
+                return;
+            }
+            // #331: instance-level opt-out mutes only the diagnostic; the
+            // cleanup already ran and explicit close channels stay strict.
+            if self.drop_diagnostics == DropCleanupDiagnostics::Silent {
                 return;
             }
             // Drop is strictly best-effort: no host tracing subscriber, no
