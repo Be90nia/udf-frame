@@ -28,7 +28,8 @@ use skeleton::lint::{
 use skeleton::notify::{Notify, NotifySink};
 use skeleton::pool::{PoolManaged, PoolMetrics};
 use skeleton::{
-    ActionSender, Effect, EffectBuf, EffectId, Fragment, Infallible, NoFx, Reducer, Restore, Store,
+    ActionSender, Effect, EffectId, EffectWriter, Fragment, Infallible, NoFx, Reducer, Restore,
+    Store,
 };
 use skeleton_infra::compose::combine;
 use skeleton_infra::fx::{AdmissionError, FxScope};
@@ -78,9 +79,9 @@ fn describe_restore(restore: &Restore<u64, u64>) -> &'static str {
     }
 }
 
-// ── 3. 状态分片：跨 crate 持有 `impl Fragment<…>` ─────────────────────────
-// ADR 0009 后 combine 产物只实现 `Fragment`（reduce-only 分片），返回类型注解
-// 随之从 `impl Reducer<…>` 迁到 `impl Fragment<…>`。
+// ── 3. 状态分片：跨 crate 持有 `impl BridgedInto<…>` ─────────────────────
+// ADR 0009 后 combine 产物是 reduce-only 分片；#279 案乙后缓冲产物挂强世界
+// 桥接 `BridgedInto`，返回类型注解随之迁移。
 #[derive(Clone, Debug, PartialEq)]
 struct ParentState {
     total: u64,
@@ -104,13 +105,16 @@ impl Reducer for ChildCounter {
         0
     }
 
-    fn reduce(&self, state: &u64, action: u64, _out: &mut EffectBuf<u64, Infallible>) -> u64 {
+    fn reduce(&self, state: &u64, action: u64, _out: &mut EffectWriter<u64, Infallible>) -> u64 {
         state + action
     }
 }
 
-/// 分片工厂：返回类型即迁移面本体（`impl Fragment<…>`，非 `impl Reducer<…>`）。
-fn child_fragment() -> impl Fragment<State = ParentState, Action = ParentAction, Op = Infallible> {
+/// 分片工厂：返回类型即迁移面本体（#279 案乙：缓冲组合产物挂强世界桥接
+/// `BridgedInto`，经 `TreeRoot` 框架根适配器进窄视图；`impl Fragment<…>` 仍是
+/// 采用方表达「只 reduce」的形态位）。
+fn child_fragment()
+-> impl skeleton::BridgedInto<State = ParentState, Action = ParentAction, Op = Infallible> {
     combine(
         |p: &ParentState| &p.child,
         |p: &mut ParentState, c: u64| p.child = c,
@@ -144,10 +148,12 @@ impl Reducer for ParentFeature {
         &self,
         state: &ParentState,
         action: ParentAction,
-        out: &mut EffectBuf<ParentAction, Infallible>,
+        out: &mut EffectWriter<ParentAction, Infallible>,
     ) -> ParentState {
         match action {
-            ParentAction::Child(_) => child_fragment().reduce(state, action, out),
+            ParentAction::Child(_) => {
+                skeleton_infra::compose::TreeRoot::new(child_fragment()).reduce(state, action, out)
+            }
             ParentAction::Touch => ParentState {
                 total: state.total + 1,
                 child: state.child,

@@ -14,7 +14,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use skeleton::{ActionSender, Effect, EffectBuf, EffectId, EffectRuntime, Reducer, Store as _};
+use skeleton::{ActionSender, Effect, EffectId, EffectRuntime, EffectWriter, Reducer, Store as _};
 use skeleton_infra::runtime::{AdmissionOutcome, SyncStore};
 
 // ── 宿主词表：workflow 动作 / 副作用 / 状态 ──────────────────────────────
@@ -52,7 +52,7 @@ impl Reducer for Workflow {
         &self,
         state: &WorkflowState,
         action: WorkflowAction,
-        out: &mut EffectBuf<WorkflowAction, JobOp>,
+        out: &mut EffectWriter<WorkflowAction, JobOp>,
     ) -> WorkflowState {
         let mut next = state.clone();
         match action {

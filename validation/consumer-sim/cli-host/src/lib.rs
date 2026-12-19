@@ -25,7 +25,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use skeleton::{
-    ActionSender, Effect, EffectBuf, EffectId, EffectRuntime, Fragment, Reducer, Store as _,
+    ActionSender, Effect, EffectId, EffectRuntime, EffectWriter, Fragment, Reducer, Store as _,
 };
 use skeleton_infra::runtime::{AdmissionOutcome, CloseReportOutcome, CloseWaitOutcome, SyncStore};
 
@@ -89,7 +89,7 @@ impl Reducer for QueueSlice {
         &self,
         state: &QueueState,
         action: JobAction,
-        out: &mut EffectBuf<JobAction, JobOp>,
+        out: &mut EffectWriter<JobAction, JobOp>,
     ) -> QueueState {
         let mut next = state.clone();
         match action {
@@ -154,7 +154,7 @@ impl Reducer for HostFeature {
         &self,
         state: &HostState,
         action: HostAction,
-        out: &mut EffectBuf<HostAction, JobOp>,
+        out: &mut EffectWriter<HostAction, JobOp>,
     ) -> HostState {
         match action {
             HostAction::Heartbeat => HostState {

@@ -148,7 +148,7 @@ impl Reducer for ParentFeature {
     type Action = ParentAction;
     type Op = Infallible;
     fn initial(&self) -> ParentState { /* 根状态唯一合法来源，含子切片初值 */ }
-    fn reduce(&self, s: &ParentState, a: ParentAction, out: &mut EffectBuf<_, _>) -> ParentState {
+    fn reduce(&self, s: &ParentState, a: ParentAction, out: &mut EffectWriter<_, _>) -> ParentState {
         match a {
             ParentAction::Child(_) => child_fragment().reduce(s, a, out), // 委托分片
             /* … */
