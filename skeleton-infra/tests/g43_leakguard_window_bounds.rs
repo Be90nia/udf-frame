@@ -10,6 +10,11 @@
 //! 确定性纪律：
 //! - 外线程的分配/释放由 go/free/shutdown 三门零分配协议压进窗内（先于 arm
 //!   的分配会被基线吞掉，钉不到边界）；
+//! - 门创建后先**预热**（`warm`）再进窗：std `Mutex`/`Condvar` 在 Darwin
+//!   （pthread 后端）把 pal 状态装在 `OnceBox`、首次 lock/notify/wait 才
+//!   Box 分配（每枚 ~56B）；futex/SRWLock 后端（linux/windows）const-init
+//!   零惰性分配。逐门 lock+notify 各一次把惰性 Box 折旧进基线——否则
+//!   macOS 上门首用的分配落在窗内打爆精确计数断言（实证 +4 allocs/+224B）。
 //! - 外线程是**常驻 worker**：测量窗内停在 shutdown 门上保持存活——线程自身
 //!   退出时的 bookkeeping 释放在 join（窗外）落地，不污染 delta；
 //! - 全局计数器与 libtest 并发用文件内串行闸 + settle 静止检测兜底（口径同
@@ -79,6 +84,14 @@ fn wait_gate(g: &Gate, timeout: Duration) -> bool {
         b = nb;
     }
     true
+}
+
+/// 预热门：强制物化 pal 状态的 `OnceBox` 惰性分配（机制见模块文档「确定性
+/// 纪律」的预热条）——不置位门旗标，只 lock+notify。
+fn warm(g: &Gate) {
+    let b = g.0.lock().expect("test gate");
+    g.1.notify_all();
+    drop(b);
 }
 
 /// 常驻外线程 A（零分配四门协议）：等 go → 恰一次 64B 分配 → 报 held → 等
@@ -157,6 +170,9 @@ fn enabled_observer_two_state_discipline() {
 fn foreign_thread_alloc_inside_window_counts_as_delta_false_positive() {
     let _serial = serial();
     let (go, held, free, freed, shutdown) = (gate(), gate(), gate(), gate(), gate());
+    for g in [&go, &held, &free, &freed, &shutdown] {
+        warm(g);
+    }
     let worker = spawn_alloc_worker(
         Arc::clone(&go),
         Arc::clone(&held),
@@ -201,6 +217,9 @@ fn foreign_thread_alloc_inside_window_counts_as_delta_false_positive() {
 fn foreign_dealloc_inside_window_can_mask_real_leak() {
     let _serial = serial();
     let (go0, held0, go1, freed1, shutdown) = (gate(), gate(), gate(), gate(), gate());
+    for g in [&go0, &held0, &go1, &freed1, &shutdown] {
+        warm(g);
+    }
     let worker = spawn_hold_worker(
         Arc::clone(&go0),
         Arc::clone(&held0),
