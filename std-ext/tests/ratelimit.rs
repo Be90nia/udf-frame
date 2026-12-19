@@ -770,9 +770,12 @@ impl GatedSleeper {
         })
     }
 
-    /// `budget` 内等到至少 `min` 个 waiter 停在闸上，并在**同一锁区间**内
-    /// 快照条目返回（等待与快照合并，消除「观察有闸⇒快照已空」的调度窗口；
-    /// 醒后直接成功的 waiter 不再入闸，超时返回 None，调用方先收割结果再重试）。
+    /// `budget` 内等到至少 `min` 个**未放行**的 waiter 停在闸上，并在**同一
+    /// 锁区间**内快照这些条目返回（等待与快照合并，消除「观察有闸⇒快照已空」
+    /// 的调度窗口；醒后直接成功的 waiter 不再入闸，超时返回 None，调用方先
+    /// 收割结果再重试）。已放行未醒的条目不算闸上请求：CI 下 waiter 醒来前
+    /// 条目残留闸内，若照常快照会令驱动线程对同一批条目空转 double-advance，
+    /// 把轮数帽烧穿成假 liveness 断裂。
     fn wait_for_entries_snapshot(
         &self,
         budget: Duration,
@@ -780,7 +783,8 @@ impl GatedSleeper {
     ) -> Option<Vec<(u64, Duration)>> {
         let deadline = Instant::now() + budget;
         let mut g = self.inner.lock().expect("闸表锁");
-        while g.entries.len() < min {
+        let fresh_count = |g: &GatedInner| g.entries.iter().filter(|e| !e.released).count();
+        while fresh_count(&g) < min {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return None;
@@ -788,7 +792,13 @@ impl GatedSleeper {
             let (next, _) = self.signal.wait_timeout(g, left).expect("闸表锁");
             g = next;
         }
-        Some(g.entries.iter().map(|e| (e.id, e.requested)).collect())
+        Some(
+            g.entries
+                .iter()
+                .filter(|e| !e.released)
+                .map(|e| (e.id, e.requested))
+                .collect(),
+        )
     }
 
     fn advance_clock(&self, d: Duration) {
@@ -849,24 +859,33 @@ fn run_gated_liveness(permits: &[u32]) {
     // CI 负载下 waiter 线程慢启动会烧墙钟：停滞界给足余量，轮询窗取短
     // （见下 wait_for_entries_snapshot），确定性推进逻辑不受影响。
     let stall_deadline = Instant::now() + Duration::from_secs(120);
-    let mut cycles = 0u32;
+    // 轮数帽只锚定「无收割进度的连续轮数」：快照只取未放行条目后，每轮放行
+    // 批次的推进覆盖其最大缺口 ⇒ 首个醒来者必足额消费，进度应逐轮到账；
+    // waiter 醒来前的闸空窗由墙钟界兜底，不计入本帽——否则 CI 调度延迟会
+    // 把放行机会误判成 liveness 断裂（run 50429050959：4001 轮烧穿实证）。
+    let mut stalled_rounds = 0u32;
+    let mut last_progress = 0usize;
     while succeeded.len() < n {
         assert!(
             Instant::now() < stall_deadline,
-            "活性停滞：{cycles} 轮后仍有 {} 个 waiter 未成功",
+            "活性停滞：连续 {stalled_rounds} 轮无收割进度，仍有 {} 个 waiter 未成功",
             n - succeeded.len()
         );
         harvest(&rx, &mut succeeded);
         if succeeded.len() >= n {
             break;
         }
-        cycles += 1;
+        if succeeded.len() > last_progress {
+            last_progress = succeeded.len();
+            stalled_rounds = 0;
+        }
+        stalled_rounds += 1;
         assert!(
-            cycles <= 4000,
-            "活性循环数超界：{cycles} 轮（liveness 断裂）"
+            stalled_rounds <= 4000,
+            "活性循环数超界：连续 {stalled_rounds} 轮无收割进度（liveness 断裂）"
         );
         let Some(pending) = sleeper.wait_for_entries_snapshot(Duration::from_millis(50), 1) else {
-            // waiter 正在醒/判定的窗口（闸暂空）：回顶重试收割。
+            // waiter 正在醒/判定的窗口（闸空或仅剩已放行未醒条目）：回顶重试收割。
             continue;
         };
         harvest(&rx, &mut succeeded);
