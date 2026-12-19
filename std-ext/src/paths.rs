@@ -515,7 +515,9 @@ pub fn home_dir() -> Option<PathBuf> {
 ///
 /// 语义（XDG Base Directory Spec v0.8 原文锚定）：
 /// - `home` 缺失**或非绝对** ⇒ `None`（链断传播——G26-D1 拍板 home_required：
-///   比 spec 更保守的 fail-closed，绝对 XDG env 值也因 HOME 缺失/相对被拒；
+///   比 spec 更保守的 fail-closed，绝对 XDG env 值也因家锚不可解析/相对被拒；
+///   注意「缺失」指解析链整体不可用：Unix `$HOME` 缺失时 getpwuid_r 回退
+///   （见上方平台解析 doc）仍可解析则家锚有效，env 绝对值照常生效；
 ///   这是有意偏离 spec，勿宣传为 spec-compliant。绝对性由本核独立校验，
 ///   #179：即使平台解析器漏网，默认分支也不会拼出 cwd 相对路径）；
 /// - env 值**空 = 未设**（"either not set or empty"）；
@@ -570,8 +572,9 @@ fn xdg_base_dir(_var: &str, _default_suffix: &str) -> Option<PathBuf> {
 ///
 /// # home_required（G26-D1 拍板：stricter-than-spec）
 ///
-/// 即使 `$XDG_CONFIG_HOME` 是合法**绝对**值，HOME 缺失/相对仍返回 `None`
-///——家锚不可用即链断。XDG spec 本身允许绝对 env 值脱离 HOME 生效；本域
+/// 即使 `$XDG_CONFIG_HOME` 是合法**绝对**值，家锚不可解析（缺失且平台回退
+/// 不可用，或家锚相对）仍返回 `None`——家锚不可用即链断。XDG spec 本身允许
+/// 绝对 env 值脱离 HOME 生效；本域
 /// 是有意偏离 spec 的 fail-closed 政策，**勿宣传为 spec-compliant**。
 ///
 /// # resolution-only（G26-D6，安全契约）

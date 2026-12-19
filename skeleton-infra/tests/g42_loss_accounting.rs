@@ -14,8 +14,8 @@
 //!
 //! ①②只用默认面 runtime API（无需 tracing feature）；③需要桥，按 feature 门控。
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use skeleton::{EffectWriter, Infallible, NoFx, Reducer, Store as _};
 use skeleton_infra::runtime::SyncStore;

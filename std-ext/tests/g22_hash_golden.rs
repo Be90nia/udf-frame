@@ -42,7 +42,10 @@ fn fixture_path() -> PathBuf {
 
 /// 独立 fixture hex 解码（与被测实现零耦合；失败即 panic 带行号）。
 fn decode_fixture_hex(s: &str, line_no: usize) -> Vec<u8> {
-    assert!(s.len().is_multiple_of(2), "第 {line_no} 行 input_hex 长度为奇数");
+    assert!(
+        s.len().is_multiple_of(2),
+        "第 {line_no} 行 input_hex 长度为奇数"
+    );
     (0..s.len())
         .step_by(2)
         .map(|i| {
