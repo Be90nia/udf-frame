@@ -1347,8 +1347,8 @@ pub fn cache_dir() -> Option<PathBuf>;   // $XDG_CACHE_HOME（绝对）→ $HOME
 pub fn data_dir() -> Option<PathBuf>;    // $XDG_DATA_HOME（绝对）→ $HOME/.local/share
 ```
 
-- XDG 语义（spec v0.8 锚定）：home 缺失 ⇒ `None`（链断传播，比 spec 更保守的 fail-closed）；env 值**空=未设**；**相对值=invalid 忽略**回退默认；结果过 `normalize_lexical`。**Windows 面恒 `None`**（XDG 是 Unix 约定，调用方按 None 分支处置，勿静默回退）。macOS 走本 XDG 面。
-- **`home_required` 拍板（stricter-than-spec，非 spec-compliant，G26-D1）**：HOME 缺失/**相对**时即使 `$XDG_*` 是合法绝对值也返回 None（家锚不可用即链断）。XDG spec 本身允许绝对 env 值脱离 HOME 生效；本域是有意偏离 spec 的 fail-closed 政策，勿宣传为 spec 兼容。env 面测试锁定：`std-ext/tests/g26_paths_xdg_strict.rs`（HOME absent × XDG absolute ⇒ None）；纯核矩阵在 `src/paths.rs` 单测（既有）。
+- XDG 语义（spec v0.8 锚定）：家锚不可解析（HOME 缺失/**相对**）⇒ `None`（链断传播，比 spec 更保守的 fail-closed）；env 值**空=未设**；**相对值=invalid 忽略**回退默认；结果过 `normalize_lexical`。**Windows 面恒 `None`**（XDG 是 Unix 约定，调用方按 None 分支处置，勿静默回退）。macOS 走本 XDG 面。
+- **`home_required` 拍板（stricter-than-spec，非 spec-compliant，G26-D1）**：家锚不可解析（HOME 缺失/**相对**）时即使 `$XDG_*` 是合法绝对值也返回 None（家锚不可用即链断）。XDG spec 本身允许绝对 env 值脱离 HOME 生效；本域是有意偏离 spec 的 fail-closed 政策，勿宣传为 spec 兼容。env 面测试锁定：`std-ext/tests/g26_paths_xdg_strict.rs`（HOME absent × XDG absolute ⇒ None）；纯核矩阵在 `src/paths.rs` 单测（既有）。
 - None 处置指引：**禁静默回退 cwd**——`logx::DefaultPathResolver` 在构造期显式 `Err` 即先例。
 - **home lookup 措辞边界（G26-D5）**：家目录/XDG 解析面**不创建、不 canonicalize、不验证目录**（存在性/权限/owner 归调用方）；「零系统调用」不成立——Unix `$HOME` 缺失时回退 `getpwuid_r` 查询 passwd/NSS，Windows 回退 `GetUserProfileDirectory`。home lookup 与纯 XDG env 解析分开计量（本节标题「零 IO」指不创建/不改目录，非零系统调用）。
 - armor 路径：relative→invalid→ignore（相对 env 值忽略回退默认）。
@@ -3366,6 +3366,7 @@ impl Reducer for Root {
 ## view — 语言无关视图桥
 
 **feature**：`view`（绑 serde_json + `udf-std-ext/json`；ADR 0007 §4.2-5 跨 crate 开门）。**依赖面**：契约词汇住 `skeleton::view`（零依赖）；机器与读侧参考实现住 `skeleton_infra::view`。规范唯一权威 = `docs/view-region-spec.md` v1；命名工件 = `docs/view-bridge-constants/`（manifest 真源 + TS/Py/C 生成物 + CI `--check` 断言）。
+> TS 侧运行时契约以 `docs/view-region-reader.ts` 为准（测试 `docs/view-region-reader.test.ts`、bench `docs/view-region-reader.bench.ts`）；本节 TS 相关描述为镜像摘要，如有出入以上述文件为准。
 
 ```rust
 pub struct ViewBridge<S, A, M, I, J, R> { /* 订阅票据 + 单锁折叠态 + eager 区域通道 */ }

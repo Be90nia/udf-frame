@@ -485,3 +485,35 @@ jobs:
           baseline-rev: origin/main
           feature-group: all-features
           rust-toolchain: 1.96.0
+
+  # 大端架构门（G22/#298 兑付申报落地）：字节序敏感面（hash golden 官方锚
+  # fixture + property 对照）在 s390x BE 上编译+真执行。qemu-user-static 提供
+  # 用户态模拟（udf-std-ext 纯 std，测试二进制可直接被 qemu 执行）；
+  # gcc-s390x-linux-gnu/libc6-dev-s390x-cross 供交叉链接。编译门跑全 feature
+  # 面（抓 cfg(target_endian) 门控反演）；执行面只取两目标——qemu 模拟慢
+  # （~10x），跑全量会把常态 CI 拖进分钟级。runner 产物不缓存（低频平台，
+  # 每次冷装 <60s，不值得缓存键维护成本）。
+  big-endian:
+    name: big-endian (s390x, qemu-user)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.96.0 (pinned)
+        uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          targets: s390x-unknown-linux-gnu
+
+      - name: Install qemu + s390x cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user-static gcc-s390x-linux-gnu libc6-dev-s390x-cross
+
+      - name: Check (all features, s390x target)
+        run: cargo check --locked --target s390x-unknown-linux-gnu -p udf-std-ext --all-features
+
+      - name: Test hash byte-order faces under qemu
+        env:
+          CARGO_TARGET_S390X_UNKNOWN_LINUX_GNU_RUNNER: qemu-s390x-static
+        run: cargo test --locked --target s390x-unknown-linux-gnu -p udf-std-ext --all-features --test g22_hash_golden --test hash_property
