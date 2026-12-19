@@ -505,15 +505,19 @@ jobs:
         with:
           targets: s390x-unknown-linux-gnu
 
+      # Ubuntu 26.04（resolute）撤了 qemu-user-static 包名（改由 qemu-user-binfmt
+      # 提供 binfmt 注册、qemu-user 提供 /usr/bin/qemu-s390x 非 static 运行器）；
+      # -L 指向交叉 sysroot 供目标动态链接器查找——static 二进制忽略该参数，
+      # 同一写法两种运行器形态通吃。
       - name: Install qemu + s390x cross toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-user-static gcc-s390x-linux-gnu libc6-dev-s390x-cross
+          sudo apt-get install -y --no-install-recommends qemu-user qemu-user-binfmt gcc-s390x-linux-gnu libc6-dev-s390x-cross
 
       - name: Check (all features, s390x target)
         run: cargo check --locked --target s390x-unknown-linux-gnu -p udf-std-ext --all-features
 
       - name: Test hash byte-order faces under qemu
         env:
-          CARGO_TARGET_S390X_UNKNOWN_LINUX_GNU_RUNNER: qemu-s390x-static
+          CARGO_TARGET_S390X_UNKNOWN_LINUX_GNU_RUNNER: qemu-s390x -L /usr/s390x-linux-gnu
         run: cargo test --locked --target s390x-unknown-linux-gnu -p udf-std-ext --all-features --test g22_hash_golden --test hash_property
