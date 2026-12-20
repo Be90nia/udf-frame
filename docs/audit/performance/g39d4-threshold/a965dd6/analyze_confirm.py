@@ -18,6 +18,15 @@ sample_confirm.py（仅采样）。从 confirm/rounds/（attempt3 判读集）�
 - 漂移哨兵同 judge.py（单轮单臂偏离臂间中位 >DRIFT ⇒ 整轮无效）。
 - pairs.csv 的 phase 标签 confirm3 = 历史运行序号（attempt3），保留以逐字节
   复现归档件。
+- 历史区间（judgment.json ci95）为混合口径：bootstrap percentile 上界 +
+  事后反推的分布无关中位数精确次序端点（下界），非 prereg §10.1 所写的
+  完整双侧 bootstrap 95% CI；历史下界属事后重建，非 prereg 细节。本脚本
+  是归档后补建的分析重建，不是原始预注册分析脚本的恢复。
+- 新增（2026-12-20 第四轮，回应 #334）：完整双侧 bootstrap percentile CI
+  与精确中位数秩区间——均为从已记录逐轮比值事后计算的 prereg §10.1
+  忠实方法（敏感性复核），非采样前冻结执行的记录；judge.py 历史上只抽
+  上界单侧流，双侧两端出自同一流是新约定，如实披露。输出追加
+  bootstrap-sensitivity.md；pairs.csv 与 judgment.json 逐字节不变。
 """
 import json
 import math
@@ -56,6 +65,67 @@ def boot_ci_upper(ratios: list[float]) -> float:
     meds = sorted(statistics.median([rng.choice(ratios) for _ in ratios])
                   for _ in range(BOOT_N))
     return meds[int(0.975 * (BOOT_N - 1))]
+
+
+def boot_ci_two_sided(ratios: list[float]) -> tuple[float, float]:
+    """完整双侧 bootstrap percentile CI（事后敏感性复核，非 prereg 冻结记录）。
+
+    单一重采样流：每 pivot fresh random.Random(SEED)，BOOT_N 次逐轮配对
+    ratio 重采样（与 boot_ci_upper 同单位同 seed 同次数），两端出自同一
+    流，nearest-rank 序统计量无插值。judge.py 历史上只抽上界单侧流；双
+    侧两端出自同一流为本脚本新约定，如实披露。
+    """
+    rng = random.Random(SEED)
+    meds = sorted(statistics.median([rng.choice(ratios) for _ in ratios])
+                  for _ in range(BOOT_N))
+    return meds[int(0.025 * (BOOT_N - 1))], meds[int(0.975 * (BOOT_N - 1))]
+
+
+def median_ci_exact(ratios: list[float]) -> tuple[float, float]:
+    """分布无关精确中位数区间（Clopper–Pearson 型秩端点 [X_(r), X_(n-r+1)]，
+    复用 median_ci_rank）。"""
+    r = median_ci_rank(len(ratios))
+    s = sorted(ratios)
+    return s[r - 1], s[len(s) - r]
+
+
+def crosses(lo: float, hi: float) -> str:
+    return "跨" if lo <= 1.0 <= hi else "不跨"
+
+
+DISCLOSURE = (
+    "**诚实标注**：历史归档区间为混合口径——bootstrap percentile 上界 + "
+    "事后反推的分布无关中位数精确次序端点（下界）；下界属事后重建，非 "
+    "prereg 细节。本脚本是归档后补建的分析重建，**不是**原始预注册分析"
+    "脚本的恢复，历史区间亦**不得**称为「预注册 bootstrap 95% CI」。完整"
+    "双侧 bootstrap CI 与精确中位数秩区间均为从已记录逐轮比值**事后计算**"
+    "的 prereg §10.1 忠实方法（敏感性复核），非采样前冻结执行的记录；"
+    "judge.py 历史上只抽上界单侧流，双侧两端出自同一流是新约定，如实披露。"
+    )
+
+
+def sensitivity_lines(rat_by: dict, hist: dict) -> list[str]:
+    # 四枢轴 × 三区间并列表 + 逐枢轴跨 1.0 判定；历史列原样引用归档 judgment.json。
+    lines = ["", "## 三区间并列（敏感性复核，2026-12-20 第四轮）", "",
+             "> " + DISCLOSURE, "",
+             "| 枢轴 | 历史归档区间 [lo, hi] | 跨1.0 | 双侧 bootstrap [lo, hi]"
+             " | 跨1.0 | 精确中位数秩 [lo, hi] | 跨1.0 |",
+             "|---|---|---|---|---|---|---|"]
+    all_clear = True
+    for c in PIVOTAL:
+        hlo, hhi = hist["pivots"][c]["ci95"]
+        blo, bhi = boot_ci_two_sided(rat_by[c])
+        elo, ehi = median_ci_exact(rat_by[c])
+        marks = [crosses(hlo, hhi), crosses(blo, bhi), crosses(elo, ehi)]
+        all_clear = all_clear and all(m == "不跨" for m in marks)
+        lines.append(f"| {c} | [{hlo!r}, {hhi!r}] | {marks[0]} "
+                     f"| [{blo!r}, {bhi!r}] | {marks[1]} "
+                     f"| [{elo!r}, {ehi!r}] | {marks[2]} |")
+    lines += ["", ("四枢轴 × 三方法均不跨 1.0 ⇒ 统计敏感性复核后维持 "
+                   "NO_STABLE_THRESHOLD/线性裁决不变（prereg §6.3/§10.1）"
+                   if all_clear else
+                   "存在跨 1.0 判定 ⇒ 工程裁决需审计方重裁（见上表逐格标注）")]
+    return lines
 
 
 def load_valid_rounds() -> tuple[dict, list]:
@@ -101,10 +171,12 @@ def main() -> int:
             rows.append(f"{PHASE},{r},{c},{lin},{st},{st / lin:.6f}")
 
     pivots = {}
+    rat_by = {}
     for c in PIVOTAL:
         lin = [valid[r][f"{c}_dense_linear"]["median_ns"] for r in sorted(valid)]
         st = [valid[r][f"{c}_dense_set"]["median_ns"] for r in sorted(valid)]
         rat = [s / l for l, s in zip(lin, st)]
+        rat_by[c] = rat
         lo = sorted(rat)[median_ci_rank(len(rat)) - 1]
         up = boot_ci_upper(rat)
         pivots[c] = {"median_ratio": statistics.median(rat), "ci95": [lo, up],
@@ -145,8 +217,17 @@ def main() -> int:
               f"bootstrap: random.Random({SEED}), {BOOT_N} 次逐元素重采样"
               f"（重采样单位=逐轮配对比值），上界=meds[int(0.975*(N-1))]；"
               f"下界=中位数精确次序统计秩（alpha/2={ALPHA_HALF}）"]
+    hist = json.loads((RUN / "confirm" / "judgment.json").read_text(
+        encoding="utf-8"))
+    sens = sensitivity_lines(rat_by, hist)
+    lines += sens
     (out / "report.md").write_text("\n".join(lines) + "\n",
                                    encoding="utf-8", newline="\n")
+    (out / "bootstrap-sensitivity.md").write_text(
+        "# G39D4 阈值确认 — 三区间敏感性复核\n\n"
+        "由 analyze_confirm.py 生成（2026-12-20 第四轮补充，回应 #334）。\n"
+        + "\n".join(sens) + "\n",
+        encoding="utf-8", newline="\n")
     print("\n".join(lines), flush=True)
     print(f"outputs: {out}", flush=True)
     return 0
