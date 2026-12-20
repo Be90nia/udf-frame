@@ -8,17 +8,18 @@
 |---|---|---|
 | 冻结 | `freeze.py` | `freeze.json`（30 组比值 → T*=200001 机械规则） |
 | 训练 | `sample_train.py`（criterion 逐组合跑 linear/set 两臂） | `training/*.json`（摘要行）+ `training/*.log`；criterion 原件落 `bench/target/criterion/gh334/<组合>/new/` |
-| 确认 | `sample_confirm.py`（14 轮 × 4 枢轴 × 双臂） | `confirm/rounds_attempt*/roundNN.json`（快照）+ `confirm/rounds_attempt*/rNN/*.log` |
-| 判定 | `judge.py` | `confirm/judgment*.json`、`pairs.csv` |
+| 确认 | `sample_confirm.py`（14 轮 × 4 枢轴 × 双臂；仅采样不判定） | `confirm/rounds_attempt*/roundNN.json`（快照）+ 各轮覆写的 `<bench_id>.log`（与快照同目录） |
+| 确认判定 | `analyze_confirm.py`（配对 + bootstrap CI + 判定） | `confirm/judgment.json`、`pairs.csv`（树根，phase=confirm3）、报告摘要——判读集 = `confirm/rounds/`（attempt3，14/14 有效轮） |
+| 门禁判定 | `judge.py`（读 `gates/rounds` + `probes.json`） | 根 `judgment.json`、`gates/pairs.csv`——本归档门禁未运行（prereg §6.3/§10.2），无该产物 |
 | 门禁复核 | `sample_gates.py`、`doc_probe.py`/`probe_runner.py` | `probes_doc.json`（语义三臂全等） |
 
 ## criterion 原始数据的形态（重要）
 
 criterion 对同一 bench id 使用**固定目录、每次运行覆写**（`new/` 子目录）。因此：
 
-- **训练原件** = `criterion_raw/gh334/<组合>/new/{benchmark,estimates,sample,tukey}.json`（60 组 × 4 文件，本包新增）——训练阶段结束后的最终态，与 `training/*.json` 摘要行的 `est_path` 逐条对应。
+- **训练原件** = `criterion_raw/gh334/<组合>/new/{benchmark,estimates,sample,tukey}.json`（60 组 × 4 文件，本包新增）——训练阶段结束后的最终态，与 `training/*.json` 摘要行的 `est_path` 逐条对应。全量口径（new/ 240 + base/ 240 + change/ 9 = 489 文件）见 METADATA-SUPPLEMENT 第三轮补充。
 - **确认阶段** = 共享目标目录逐轮覆写 + **逐轮快照**：`sample_confirm.py` 在每轮 criterion 运行后立即读取 `estimates.json`（含 mtime 陈旧闸，见脚本 :42-47），把读取到的点估计嵌入 `roundNN.json` 的 `results` 记录后原子落盘。因此逐轮的"读取时点证据"= `roundNN.json` 内嵌记录；不存在逐轮独立 criterion 目录（criterion 本身不支持）。最终态原件同样收录在 `criterion_raw/`（= 最后一轮写下的字节）。
-- attempt1（8/14 轮被漂移哨兵作废）的快照与日志全量保留于 `rounds_attempt1/`，未做任何剔除。
+- attempt1（8/14 轮被漂移哨兵作废）保留于 `rounds_attempt1/`，attempt2（11/14）保留于 `rounds_attempt2/`，均未做任何剔除；attempt3（14/14，判读采用）= `confirm/rounds/`，为 `analyze_confirm.py` 的输入。
 
 ## 复现
 
@@ -29,7 +30,9 @@ python sample_train.py            # 写 bench/ 工程并跑 criterion
 python freeze.py
 # 确认（14 轮，AB/BA 交替序由脚本内置奇偶规则决定）
 python sample_confirm.py
-# 判定
+# 确认判定（配对 + bootstrap CI + 判定；输出不落归档树）
+python analyze_confirm.py [输出目录]
+# 门禁判定（本归档门禁未运行；仅当 gates/rounds + probes.json 存在时可用）
 python judge.py
 ```
 
