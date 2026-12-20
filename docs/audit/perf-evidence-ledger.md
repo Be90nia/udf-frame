@@ -166,4 +166,4 @@ artifact 分层（本账引用格式）：
 - A 层产物：commit `6ca6fcf051af038877e7d4d357f20be39a6d1cb2`（wave2 运行时 HEAD）、env `verify/2026-12-13-wave2/env.json`、--list 对账 `reconciliation.json`（42/42）。
 - 本账编制时工作树 HEAD：`b2f76ce`（#256 后续 docs 波次）。
 - 本机纪律：机械盘（ST2000LM015）低 IO——所有本地 artifact 只读测绘，未重跑任何基准。
-- 本账为只读测绘产物，不改 manifest/代码/scorecard；改分与派单归 #266 Phase B/C（PM 主导）。例外（2026-12-14）：#276 尾节裁决授权的口径冲突修正（§3 G14 小节题及本脚注）直接落账，scorecard 同步改分记录于其文末「N/A 裁决改分」节与 na-adjudication.md；其余仍只读。
+- 本账为只读测绘产物，不改 manifest/代码；改分与派单归 #266 Phase B/C（PM 主导）。例外（2026-12-14）：#276 尾节裁决授权的口径冲突修正直接落账。例外（2026-12-20）：审计方依据 #319–#330 已进入 main 的源码/测试更新，同步 G43/G44/G46/G48/G50 证据描述，并将 G45 的 Performance workload 范围明确为 N/A；不改 benchmark manifest、不宣称新性能结果。scorecard 的 N/A 改分另记于其文末与 na-adjudication.md。
