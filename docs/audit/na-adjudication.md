@@ -31,7 +31,7 @@
 | :52 G14 | 「整组 N/A：skeleton/src/parse.rs 只有契约类型，仓内无 Rust 参考解析器；任何基准测的都是宿主解析器或替身（G36），不能冒充端口语义」 | 全 7 维 | **N/A-架构·子型①端口零实现** | 全仓无实现载体，任何测的是宿主或替身 | 引入仓内参考解析器（届时按 #266 P0 清单补梯度，区分 Rust 参考面/宿主实现面） |
 | :73 G35 | 「整组 N/A：替身是测试注入面，自身无性能语义（scorecard 明文「替身自身无基准需求」）；其承载的组合路径已由 effect_compose_forms/matrix（compat 臂）覆盖」 | 全 7 维 | **N/A-架构·子型②替身面** | 测试注入面；被消费路径已在 G51/G52 compat 臂计量 | 无（仅角色重定义可解） |
 | :74 G36 | 「整组 N/A：同 G35；解析端口语义零实现见 G14，替身测速只会误导」 | 全 7 维 | **N/A-架构·子型②替身面（并依赖子型①）** | 同 G35；且 G14 解冻后替身仍非端口语义，G36 独立于 G14 保持 N/A | 无 |
-| :83 G45 | 「整组 N/A：testing-only gate，无生产热路径」 | 全 7 维 | **N/A-架构·子型②测试专用面** | ReturnGate 仅在 memgov+pool+testing 下编译，无生产热路径；2026-12-20 已将 scorecard Perf=4 翻正为 N/A，见追加裁决 | 无 |
+| :83 G45 | 「整组 N/A：testing-only gate，无生产热路径」 | Perf workload 全维 | **N/A-架构·子型②测试专用面** | ReturnGate 仅在 memgov+pool+testing 下编译，无生产热路径；2026-12-20 已将 scorecard Perf=4 翻正为 N/A，见追加裁决。此处 N/A 仅指性能测量面，不表示八维整组 N/A | 无 |
 | :44 G06 | 「并发/竞争 N/A：JournalPort 契约为单写者顺序语义（append=缓冲接受、replay 顺序重放），并发面归宿主/实现」；:110 条目 5「端口层本体 N/A（零实现）——不补基准」 | 并+竞两维 | **N/A-架构·子型③维度级契约排除** | 单写者契约无并发位点；组整体 Perf=3 合法（仓内有 JsonlJournal 承载） | 实现层若引入并发写，在新实现行补 |
 | :75 G37 | 「并发 N/A：单写者顺序契约（同 G06）」 | 并+竞两维 | **N/A-架构·子型③** | 同 G06 | 同上 |
 | :47 G09 | 「并发/竞争 N/A：ConfigFile 一次性 builder 契约无共享句柄（manifest 显式 skip，非静默缺）」 | 并+竞两维 | **N/A-架构·子型③** | 一次性 builder 无共享句柄；manifest 显式 skip | 契约改共享句柄形态时重裁 |
@@ -76,12 +76,12 @@
 |---|---|
 | 改前现值总分（432 格全数值） | **3042**（Perf 维 232/54） |
 | 移出数值池 | −15 = G08 4 + G14 3 + G35 4 + G36 4 |
-| 裁决后数值和 | **3026**（Perf 维 213/49 + 5 N/A；Corr 423 / Conc 409 / Res 389 / API 421 / Obs 350 / Test 415 / Doc 406） |
-| A 案报告 | 3026 / 适用位点 427（满分 4270）= 0.7082 |
-| B 案报告 | 数值和 3026 + N/A=5（形状 432 不变）；任何比值标 3026/4270·5 N/A；**禁 3026/4320**（N/A 不得当 0，违禁） |
+| 裁决后数值和 | **3023**（Perf 维 213/49 + 5 N/A；Corr 423 / Conc 408 / Res 389 / API 421 / Obs 350 / Test 413 / Doc 406） |
+| A 案报告 | 3023 / 适用位点 427（满分 4270）= 0.7079 |
+| B 案报告 | 数值和 3023 + N/A=5（形状 432 不变）；任何比值标 3023/4270·5 N/A；**禁 3023/4320**（N/A 不得当 0，违禁） |
 | 历史参考 | 改前 3042/4320 = 0.7042（留存 §6） |
 
-两案数值和同为 3026——差异纯在分母记账方式（A 重推位点、B 固定形状+注记）。算术复核口径：基线表 + 文内「终审改分」「批次 A 改分」逐维顺序叠加（G18 两节叠改：Res 5→6→7），改分旧值 78 个维度更新已逐一对账基线表通过；初稿曾误用字典合并口径得 3037/3022，已修正并留此备注。
+两案数值和同为 3023——差异纯在分母记账方式（A 重推位点、B 固定形状+注记）。算术复核口径：基线表 + 文内「终审改分」「批次 A 改分」逐维顺序叠加（G18 两节叠改：Res 5→6→7），改分旧值 78 个维度更新已逐一对账基线表通过；初稿曾误用字典合并口径得 3037/3022，已修正并留此备注。
 
 ## 5. 统一后四组目标状态表（scorecard 八维）
 
@@ -129,13 +129,15 @@
 
 ## 8. Wave6 追加裁决（2026-12-15，#276 P0-A 测绘触发，采集前落定）
 
-## 9. Wave7 评分对象裁决（2026-12-20，G45/G53）
-
-1. **G45**：Perf=N/A-架构；testing-only ReturnGate 不进入生产构建，测试 fixture 没有独立生产性能对象。其它七维仍按 fixture 质量评分，Test=7。
-2. **G53**：拒绝 Perf=N/A 动议。ShutdownCoordinator 是生产运行时能力，停机延迟、watchdog 真实存活数与许可占用具有独立性能/资源语义；低频只说明不应硬造稳态 Criterion，不等于无性能语义。Perf=4 保持。
-3. **G53 Conc/Test**：新测试与 CI 已支持 Conc=8、Test=9；scorecard 与 phase2 final-review 统一。
 
 1. **G40 flush/sync 维度 → N/A-架构**：logx 架构无 sync 轴——持久化等级 #164 为诊断级（logx.rs:101-102,669），FileSink 恒每行 flush 无策略可配，sync_all 归 journal/config 承载；同形 flush/noflush 配对已由 G06 journal 实验（本目录 journal/41b02ce4a1d1_ef0125fb7725/）完成，不重复计分。已贴 #276 评论。
 2. **G41 4-sink 扇出 → N/A-架构（3-sink 满扇出为可测近似）**：ChannelRegistry.slots=[3]（logx.rs:1654）每通道单 sink、全 registry 仅 3 通道——「4 sink」在架构上不可表达；3-sink 满扇出臂已入 G41 补臂单。
 3. **G41 格式化维度 → 归属 tracingx 桥**（G44 面）：logx emit 路径无独立格式化层（write 直传 sink，logx.rs:1198 邻域）；fmt 订阅者在 tracingx bridge（obs.rs:180 bridge_sink_subscriber）。G41 Perf 维的「过滤/格式化」按此归属拆分：过滤留 G41，格式化归 G44。
 4. **UNCERTAIN 两项处置**：ledger §3-G41.3「disabled 臂缺」按 allocs 维理解成立（计时臂 obs.rs:235 已有，allocs 臂入 G41 补臂单）；ledger 行号 ±2 漂移属基线后漂移，下次改分波次统一校准。
+
+
+## 9. Wave7 评分对象裁决（2026-12-20，G45/G53）
+
+1. **G45**：Perf=N/A-架构；testing-only ReturnGate 不进入生产构建，测试 fixture 没有独立生产性能对象。其它七维仍按 fixture 质量评分，Test=7。
+2. **G53**：拒绝 Perf=N/A 动议。ShutdownCoordinator 是生产运行时能力，停机延迟、watchdog 真实存活数与许可占用具有独立性能/资源语义；低频只说明不应硬造稳态 Criterion，不等于无性能语义。Perf=4 保持。
+3. **G53 Conc/Test**：新测试与 CI 已支持 Conc=8、Test=9；scorecard 与 phase2 final-review 统一。
