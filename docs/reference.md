@@ -1847,7 +1847,10 @@ impl TempDir {
     pub fn path(&self) -> &Path;
     pub fn close(self) -> io::Result<()>;            // 显式清理：清理错误返回调用方（不吞）
     pub fn close_detailed(self) -> Result<(), RmError>; // 详细版：失败带 path + 原始 io::Error
+    pub fn with_drop_diagnostics(self, policy: DropCleanupDiagnostics) -> Self; // builder 形：只设本实例 Drop 诊断策略（#331）
 }
+/// Drop 兜底清理诊断策略（#331）：实例级 opt-out，默认 Stderr；显式 close 通道不受策略影响
+pub enum DropCleanupDiagnostics { Stderr, Silent }
 impl Drop for TempDir { /* rm_all；失败走可失败 stderr 写并忽略写错、上报器 panic 亦收容；不发事件（#221 §6 / #183） */ }
 
 pub fn atomic_write(path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()>;  // fsx::atomic = Inherit
@@ -1861,6 +1864,7 @@ pub fn atomic_write_with(path: impl AsRef<Path>, bytes: &[u8], policy: AtomicWri
 - `temp_dir_in`：命名=前缀+pid+进程内原子序号+挂钟纳秒；创建走 `create_dir` 独占语义；**Unix 新建 0700**（umask 只能收窄），Windows 权限继承父目录 ACL（不宣称私有）。落点由调用方给定（禁系统 TEMP）。`prefix` 必须是**单个普通路径组件**：空串合法，含 `/`、`\`、`.`、`..`、绝对、盘符/UNC/verbatim 前缀 ⇒ `TempDirError::InvalidPrefix`（拒绝后零残留，#182）。**盘符/UNC/verbatim 拒绝是平台无关的**：裸 `C:`/`C:relative` 在 Unix 是合法文件名、在 Windows 是 prefix 组件，host `Path` 语义分叉不再影响判定——显式 ASCII 盘符前缀检查（`^[A-Za-z]:`）+ 分隔符拒绝，同一矩阵（`C:`、`C:relative`、`C:\`、`\\server\share`、`\\?\C:\x`）在 Unix/Windows 两端同表 `InvalidPrefix`，不静默改写（测试 `tests/fsx_prefix_matrix.rs`，无 cfg 门两平台同跑）。
 - **Drop 严格 no-panic**（#183）：清理失败只做 best-effort stderr 报告——写入失败忽略、**上报器自身 panic 由 `catch_unwind` 收容**，故在既有 unwind 中 drop `TempDir` 不会二次 panic / abort；代价是诊断可能整体丢弃。要拿到清理错误请用 `TempDir::close(self) -> io::Result<()>`（错误原样返回）。两条声明上限：`panic = abort` 档收容不生效；stderr 锁被其它线程长时间持有时析构会等待该锁（未做非阻塞通道）。
 - **close 失败语义**：`close`/`close_detailed` 均**消费句柄**——失败后不会由 Drop 自动二次清理，残留树归调用方恢复。`close_detailed` 失败返回完整 `RmError`（`path`=临时目录根 + 原始 `io::Error` source），可直接定位残留、修复原因后对 `err.path` 重跑 `rm_all`；旧 `close` 保持兼容（`io::Result`，**不携带 path**）——调用方需**预先保存** `path()` 才能定位残留。Drop 兜底语义不变（no-panic best-effort，NotFound 幂等，#332）。
+- **Drop 诊断 opt-out（#331）**：`with_drop_diagnostics`（builder 形，消费返回 `self`）设**本实例**策略 `DropCleanupDiagnostics::{Stderr, Silent}`，**默认 `Stderr`**（现行为不变：非 NotFound 失败写 stderr；NotFound 仍幂等静默，#332）。`Silent` **只抑制该实例的 Drop 失败诊断**——清理动作照跑、失败不转成功、对其它 `TempDir` 实例零影响（**无 env/进程级开关**）；选 `Silent` 即**放弃该实例 Drop 失败的可见性**——需要错误分类/残留恢复/补救必须显式 `close_detailed()`。**显式通道不受策略影响**：`close()`/`close_detailed()` 失败仍严格经 `Result` 返回。已知取舍：Drop 诊断直写 stderr、**绕过 libtest capture**——需要断言清理结果的测试请用显式 `close` API，别依赖析构日志（行为钉面：`tests/g331_tempdir_diagnostics.rs`）。
 - `atomic_write` / `atomic_write_with`：同目录临时件（write+`sync_all`）→ rename 原子替换——读者恒见旧内容或新内容，恒无半写中间态。`atomic_write` = `Inherit`（umask 新建语义，**既有行为零改动**）；`atomic_write_with` 显式策略（#215）：`Private`（Unix 临时件建时即 0600、写首字节前生效；Windows 仅父目录 ACL 继承——**best-effort 继承、非隐私保证**，父目录 ACL 非本用户独占时不构成私有）、`PreserveExisting`（Unix 以目标现有 mode 建临时件，`symlink_metadata` 不穿链接；目标缺失回落 `Inherit`；目标非普通文件 ⇒ `InvalidInput`；读 mode 与 rename 之间的并发 chmod TOCTOU 声明项；Windows ⇒ `Unsupported` 显式失败，不静默降级到 Inherit）。同名策略跨平台**不宣称等价**：Windows `Private` 不等于 Unix `Private` 的私有强度，差异如实披露。**临时件所有权**（#216）：只在 `create_new` 成功后承认所有权，失败/撞名**不删**预置路径；错误路径只清本调用创建的那一条，清理失败不掩盖原错误。其余 armor 不变：**不先删旧**（删旧引入目标缺失窗口毁掉原子性）；`to` 为已存在目录恒败；同目录临时件从根上排除跨分区 rename；父目录必须已存在（不隐式 mkdir）；并发写同目标=最后赢（rename 原子线性化）。崩溃在 rename 前留 `atomic-{pid}-{seq}{nanos}` 临时件（可识别，手扫/启动扫）。**保证分层**：成功返回承诺两级——A) **并发读者原子可见**（读者恒见旧内容或新内容，恒无半写中间态）；B) **临时件内容已 `sync_all`**（数据+元数据先于 rename）。**不承诺 C) 目录项掉电持久性**：rename 后 Unix 父目录 sync 是尽力面（Linux 有效、macOS 可能 EINVAL、Windows 无目录 fd 不做），失败不回滚已成功的 rename、也不改返回值；突然断电后目录项是否持久由平台/文件系统决定——不得把 A+B 推断成 C，需要强掉电持久性请另做 opt-in 平台方案。
 
 ```rust
