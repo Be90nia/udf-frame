@@ -252,6 +252,16 @@ impl RetryPolicy {
 
     /// 注入抖动源（默认 [`full_jitter`]，无「关闭」开关——注入恒等源
     /// `|d| d` 即确定性回放，供 MockClock 测试口径使用）。
+    ///
+    /// # 自定义输出的边界
+    ///
+    /// 管线次序固定：退避值先经 [`backoff_delay`] 按 `max_delay` 饱和截平，
+    /// **再**进抖动源——`max_delay` 截断发生在 jitter **之前**而非之后
+    /// （issue#335 G28 重裁问句的现状契约）。jitter 输出**不二次截平**：原样
+    /// 成为预算投影与实际睡眠的入参，自定义源可返回超过 `max_delay` 的
+    /// 膨胀值（行为锚：`b2_g28_retry_usercode` 现状测试）。膨胀值仍受预算闸
+    /// 约束——投影越线即睡前停（[`RetryError::OutOfBudget`]）；未配预算则
+    /// 按输出全额睡眠。
     #[must_use]
     pub fn with_jitter(mut self, jitter: JitterFn) -> Self {
         self.jitter = jitter;
