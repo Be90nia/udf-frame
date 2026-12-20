@@ -1,0 +1,7 @@
+soff_t16_shared         time:   [0.0000 ps 0.0000 ps 0.0000 ps]
+                        change: [-94.357% -88.744% -78.345%] (p = 0.00 < 0.05)
+                        Performance has improved.
+Found 7 outliers among 50 measurements (14.00%)
+  2 (4.00%) high mild
+  5 (10.00%) high severe
+

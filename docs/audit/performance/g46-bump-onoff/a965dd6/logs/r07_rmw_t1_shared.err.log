@@ -1,0 +1,5 @@
+Gnuplot not found, using plotters backend
+Benchmarking rmw_t1_shared
+Benchmarking rmw_t1_shared: Warming up for 50.000 ms
+Benchmarking rmw_t1_shared: Collecting 50 samples in estimated 1.1225 s (150 iterations)
+Benchmarking rmw_t1_shared: Analyzing

@@ -1,0 +1,16 @@
+confirm jobs/round: 8
+ROUND 01 ok=True dur=11.5s
+ROUND 02 ok=True dur=12.2s
+ROUND 03 ok=True dur=12.1s
+ROUND 04 ok=True dur=10.8s
+ROUND 05 ok=True dur=10.6s
+ROUND 06 ok=True dur=10.6s
+ROUND 07 ok=True dur=11.3s
+ROUND 08 ok=True dur=11.1s
+ROUND 09 ok=True dur=11.0s
+ROUND 10 ok=True dur=10.9s
+ROUND 11 ok=True dur=10.9s
+ROUND 12 ok=True dur=11.3s
+ROUND 13 ok=True dur=11.1s
+ROUND 14 ok=True dur=10.5s
+CONFIRM SAMPLING DONE

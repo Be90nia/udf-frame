@@ -1,0 +1,9 @@
+{
+ "id": "n50k_d4096_dense_set",
+ "rc": 0,
+ "ok": true,
+ "median_ns": 613684.3872549019,
+ "est_path": "n50k_d4096_dense_set\\new\\estimates.json",
+ "t0": 1797666439.3674402,
+ "dur_s": 1.5
+}

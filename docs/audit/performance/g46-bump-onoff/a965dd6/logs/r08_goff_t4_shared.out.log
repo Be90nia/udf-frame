@@ -1,0 +1,7 @@
+goff_t4_shared          time:   [0.0000 ps 0.0000 ps 0.0000 ps]
+                        change: [+357.21% +777.94% +1579.4%] (p = 0.00 < 0.05)
+                        Performance has regressed.
+Found 5 outliers among 50 measurements (10.00%)
+  1 (2.00%) high mild
+  4 (8.00%) high severe
+

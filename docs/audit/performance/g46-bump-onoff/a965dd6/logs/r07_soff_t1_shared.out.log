@@ -1,0 +1,7 @@
+soff_t1_shared          time:   [95.286 µs 104.31 µs 117.47 µs]
+                        change: [+8.0138% +102.37% +297.88%] (p = 0.06 > 0.05)
+                        No change in performance detected.
+Found 6 outliers among 50 measurements (12.00%)
+  2 (4.00%) high mild
+  4 (8.00%) high severe
+

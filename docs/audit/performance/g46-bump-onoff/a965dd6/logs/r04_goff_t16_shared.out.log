@@ -1,0 +1,7 @@
+goff_t16_shared         time:   [0.0000 ps 0.0000 ps 0.0000 ps]
+                        change: [-44.881% +6.9321% +112.74%] (p = 0.85 > 0.05)
+                        No change in performance detected.
+Found 6 outliers among 50 measurements (12.00%)
+  3 (6.00%) high mild
+  3 (6.00%) high severe
+

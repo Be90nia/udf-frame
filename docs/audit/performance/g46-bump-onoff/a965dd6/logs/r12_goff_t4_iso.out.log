@@ -1,0 +1,7 @@
+goff_t4_iso             time:   [0.0000 ps 0.0000 ps 0.0000 ps]
+                        change: [+1602.7% +3132.4% +5818.5%] (p = 0.00 < 0.05)
+                        Performance has regressed.
+Found 7 outliers among 50 measurements (14.00%)
+  1 (2.00%) high mild
+  6 (12.00%) high severe
+

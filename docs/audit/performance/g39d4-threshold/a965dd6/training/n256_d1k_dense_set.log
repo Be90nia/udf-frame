@@ -1,0 +1,8 @@
+gh334/n256_d1k_dense_set
+                        time:   [14.930 µs 15.005 µs 15.092 µs]
+
+Gnuplot not found, using plotters backend
+Benchmarking gh334/n256_d1k_dense_set
+Benchmarking gh334/n256_d1k_dense_set: Warming up for 300.00 ms
+Benchmarking gh334/n256_d1k_dense_set: Collecting 20 samples in estimated 1.0035 s (58k iterations)
+Benchmarking gh334/n256_d1k_dense_set: Analyzing

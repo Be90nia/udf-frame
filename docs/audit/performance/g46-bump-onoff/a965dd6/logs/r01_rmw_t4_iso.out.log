@@ -1,0 +1,5 @@
+rmw_t4_iso              time:   [2.0296 ns 2.2914 ns 2.6455 ns]
+Found 5 outliers among 50 measurements (10.00%)
+  2 (4.00%) high mild
+  3 (6.00%) high severe
+

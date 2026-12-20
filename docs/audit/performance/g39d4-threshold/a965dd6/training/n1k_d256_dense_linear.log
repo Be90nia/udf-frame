@@ -1,0 +1,8 @@
+gh334/n1k_d256_dense_linear
+                        time:   [58.664 µs 60.466 µs 64.046 µs]
+
+Gnuplot not found, using plotters backend
+Benchmarking gh334/n1k_d256_dense_linear
+Benchmarking gh334/n1k_d256_dense_linear: Warming up for 300.00 ms
+Benchmarking gh334/n1k_d256_dense_linear: Collecting 20 samples in estimated 1.0077 s (17k iterations)
+Benchmarking gh334/n1k_d256_dense_linear: Analyzing

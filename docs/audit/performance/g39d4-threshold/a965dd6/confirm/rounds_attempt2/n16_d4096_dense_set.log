@@ -1,0 +1,12 @@
+gh334/n16_d4096_dense_set
+                        time:   [50.298 µs 51.266 µs 52.829 µs]
+                        change: [-28.145% -19.851% -11.082%] (p = 0.00 < 0.05)
+                        Performance has improved.
+Found 1 outliers among 15 measurements (6.67%)
+  1 (6.67%) high severe
+
+Gnuplot not found, using plotters backend
+Benchmarking gh334/n16_d4096_dense_set
+Benchmarking gh334/n16_d4096_dense_set: Warming up for 300.00 ms
+Benchmarking gh334/n16_d4096_dense_set: Collecting 15 samples in estimated 801.85 ms (15k iterations)
+Benchmarking gh334/n16_d4096_dense_set: Analyzing

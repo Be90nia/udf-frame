@@ -1,0 +1,5 @@
+Gnuplot not found, using plotters backend
+Benchmarking soff_t1_iso
+Benchmarking soff_t1_iso: Warming up for 50.000 ms
+Benchmarking soff_t1_iso: Collecting 50 samples in estimated 1.0132 s (40k iterations)
+Benchmarking soff_t1_iso: Analyzing

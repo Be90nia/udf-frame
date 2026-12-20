@@ -1,0 +1,51 @@
+n10k_d4096_dense       lin= 11421.70us set=   182.80us ratio=  0.0160 set_build=   56.90us set_alloc=1 peak=24592
+n10k_d4096_first       lin=    12.40us set=   181.80us ratio= 14.6613 set_build=   57.00us set_alloc=1 peak=24592
+n10k_d4096_tail        lin= 21972.40us set=   182.00us ratio=  0.0083 set_build=   57.20us set_alloc=1 peak=24592
+n10k_d4096_miss        lin= 22783.50us set=   181.30us ratio=  0.0080 set_build=   54.90us set_alloc=1 peak=24592
+n10k_d4096_sparse      lin= 22805.50us set=   201.70us ratio=  0.0088 set_build=   56.00us set_alloc=1 peak=24592
+n10k_d4096_hostile     lin= 22261.10us set=   234.30us ratio=  0.0105 set_build=   54.20us set_alloc=1 peak=24592
+n10k_d4096_dup1        lin=    12.00us set=   170.10us ratio= 14.1750 set_build=   48.10us set_alloc=1 peak=24592
+n50k_d4_dense          lin=   337.50us set=   610.80us ratio=  1.8098 set_build=    0.30us set_alloc=1 peak=40
+n50k_d4_first          lin=    61.70us set=   596.40us ratio=  9.6661 set_build=    0.20us set_alloc=1 peak=40
+n50k_d4_tail           lin=   125.40us set=   611.50us ratio=  4.8764 set_build=    0.20us set_alloc=1 peak=40
+n50k_d4_miss           lin=   171.20us set=   608.10us ratio=  3.5520 set_build=    0.20us set_alloc=1 peak=40
+n50k_d4_sparse         lin=   191.20us set=   677.30us ratio=  3.5424 set_build=    0.20us set_alloc=1 peak=40
+n50k_d4_hostile        lin=   280.10us set=   885.40us ratio=  3.1610 set_build=    0.30us set_alloc=1 peak=40
+n50k_d4_dup1           lin=    58.40us set=  1054.60us ratio= 18.0582 set_build=    0.50us set_alloc=1 peak=40
+n256_d256_dense        lin=    16.50us set=     6.60us ratio=  0.4000 set_build=    3.50us set_alloc=1 peak=1552
+n256_d256_first        lin=     0.30us set=     6.80us ratio= 22.6667 set_build=    3.60us set_alloc=1 peak=1552
+n256_d256_tail         lin=    32.10us set=     6.70us ratio=  0.2087 set_build=    3.50us set_alloc=1 peak=1552
+n256_d256_miss         lin=    32.80us set=     6.60us ratio=  0.2012 set_build=    3.40us set_alloc=1 peak=1552
+n256_d256_sparse       lin=    31.40us set=     7.10us ratio=  0.2261 set_build=    3.50us set_alloc=1 peak=1552
+n256_d256_hostile      lin=    32.80us set=     7.70us ratio=  0.2348 set_build=    3.50us set_alloc=1 peak=1552
+n256_d256_dup1         lin=     0.30us set=     6.40us ratio= 21.3333 set_build=    3.20us set_alloc=1 peak=1552
+n16_d4096_dense        lin=    16.00us set=    54.90us ratio=  3.4312 set_build=   54.50us set_alloc=1 peak=24592
+n16_d4096_first        lin=     0.10us set=    55.40us ratio=554.0000 set_build=   55.00us set_alloc=1 peak=24592
+n16_d4096_tail         lin=    33.50us set=    56.00us ratio=  1.6716 set_build=   55.60us set_alloc=1 peak=24592
+n16_d4096_miss         lin=    34.00us set=    55.90us ratio=  1.6441 set_build=   55.60us set_alloc=1 peak=24592
+n16_d4096_sparse       lin=    33.50us set=    57.20us ratio=  1.7075 set_build=   56.80us set_alloc=1 peak=24592
+n16_d4096_hostile      lin=    34.70us set=    57.40us ratio=  1.6542 set_build=   57.00us set_alloc=1 peak=24592
+n16_d4096_dup1         lin=     0.10us set=    51.00us ratio=510.0000 set_build=   50.60us set_alloc=1 peak=24592
+n1k_d32_dense          lin=    14.50us set=    13.70us ratio=  0.9448 set_build=    0.70us set_alloc=1 peak=208
+n1k_d32_first          lin=     1.10us set=    13.30us ratio= 12.0909 set_build=    0.60us set_alloc=1 peak=208
+n1k_d32_tail           lin=    16.60us set=    13.10us ratio=  0.7892 set_build=    0.70us set_alloc=1 peak=208
+n1k_d32_miss           lin=    17.60us set=    14.10us ratio=  0.8011 set_build=    0.70us set_alloc=1 peak=208
+n1k_d32_sparse         lin=    17.90us set=    15.80us ratio=  0.8827 set_build=    0.70us set_alloc=1 peak=208
+n1k_d32_hostile        lin=    19.80us set=    24.70us ratio=  1.2475 set_build=    0.90us set_alloc=1 peak=208
+n1k_d32_dup1           lin=     2.10us set=    13.60us ratio=  6.4762 set_build=    0.60us set_alloc=1 peak=208
+n50k_d4096_dense       lin= 71080.30us set=  1230.30us ratio=  0.0173 set_build=  102.00us set_alloc=1 peak=24592
+n50k_d4096_first       lin=    74.10us set=  1384.10us ratio= 18.6788 set_build=  118.70us set_alloc=1 peak=24592
+n50k_d4096_tail        lin=204689.50us set=   744.70us ratio=  0.0036 set_build=   63.30us set_alloc=1 peak=24592
+n50k_d4096_miss        lin=172325.60us set=   599.30us ratio=  0.0035 set_build=   48.20us set_alloc=1 peak=24592
+n50k_d4096_sparse      lin= 89596.10us set=   671.60us ratio=  0.0075 set_build=   48.40us set_alloc=1 peak=24592
+n50k_d4096_hostile     lin=100500.40us set=   914.90us ratio=  0.0091 set_build=   51.90us set_alloc=1 peak=24592
+n50k_d4096_dup1        lin=    57.70us set=  1087.30us ratio= 18.8440 set_build=   79.70us set_alloc=1 peak=24592
+n10k_d1_dense          lin=    11.30us set=   111.20us ratio=  9.8407 set_build=    0.20us set_alloc=1 peak=40
+n10k_d1_first          lin=    11.40us set=   113.90us ratio=  9.9912 set_build=    0.20us set_alloc=1 peak=40
+n10k_d1_tail           lin=    11.60us set=   119.50us ratio= 10.3017 set_build=    0.20us set_alloc=1 peak=40
+n10k_d1_miss           lin=    13.00us set=   116.30us ratio=  8.9462 set_build=    0.10us set_alloc=1 peak=40
+n10k_d1_sparse         lin=    18.50us set=   124.50us ratio=  6.7297 set_build=    0.10us set_alloc=1 peak=40
+n10k_d1_hostile        lin=    39.10us set=   175.40us ratio=  4.4859 set_build=    0.10us set_alloc=1 peak=40
+n10k_d1_dup1           lin=    18.70us set=   114.80us ratio=  6.1390 set_build=    0.10us set_alloc=1 peak=40
+
+semantic mismatches: NONE (all arms identical)

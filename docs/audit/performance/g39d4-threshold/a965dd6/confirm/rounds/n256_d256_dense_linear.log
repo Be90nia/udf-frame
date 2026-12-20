@@ -1,0 +1,12 @@
+gh334/n256_d256_dense_linear
+                        time:   [13.430 µs 13.489 µs 13.553 µs]
+                        change: [-18.563% -12.952% -5.6669%] (p = 0.00 < 0.05)
+                        Performance has improved.
+Found 1 outliers among 15 measurements (6.67%)
+  1 (6.67%) high severe
+
+Gnuplot not found, using plotters backend
+Benchmarking gh334/n256_d256_dense_linear
+Benchmarking gh334/n256_d256_dense_linear: Warming up for 300.00 ms
+Benchmarking gh334/n256_d256_dense_linear: Collecting 15 samples in estimated 801.12 ms (56k iterations)
+Benchmarking gh334/n256_d256_dense_linear: Analyzing

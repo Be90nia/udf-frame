@@ -1,0 +1,7 @@
+soff_t16_iso            time:   [0.0056 ps 0.0061 ps 0.0068 ps]
+                        change: [+13881% +28409% +57423%] (p = 0.00 < 0.05)
+                        Performance has regressed.
+Found 5 outliers among 50 measurements (10.00%)
+  1 (2.00%) high mild
+  4 (8.00%) high severe
+

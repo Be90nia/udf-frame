@@ -1,0 +1,10 @@
+gh334/n256_d32_dense_set
+                        time:   [3.2520 µs 3.2636 µs 3.2745 µs]
+Found 2 outliers among 20 measurements (10.00%)
+  2 (10.00%) low mild
+
+Gnuplot not found, using plotters backend
+Benchmarking gh334/n256_d32_dense_set
+Benchmarking gh334/n256_d32_dense_set: Warming up for 300.00 ms
+Benchmarking gh334/n256_d32_dense_set: Collecting 20 samples in estimated 1.0007 s (272k iterations)
+Benchmarking gh334/n256_d32_dense_set: Analyzing

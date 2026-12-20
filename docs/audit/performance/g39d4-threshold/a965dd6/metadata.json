@@ -1,0 +1,39 @@
+{
+  "task": "#334 G39-D4 declared-kind hybrid 阈值实验（审计方重裁设计）",
+  "date": "2026-12-19",
+  "nature": "纯测量任务，零产品码；三臂 bench 本地实现（verify/2026-12-19-gaps/gh-334/bench 独立 cargo 工程，自带空 [workspace]）",
+  "baseline_head": "a965dd62b46ba88b780476bc8ce8bfd250ca73b4",
+  "anchor": {
+    "file": "skeleton-infra/src/view/read.rs",
+    "line": 473,
+    "expression": "if kind != 0 && !decls.iter().any(|d| d.kind.0 == kind)",
+    "clean_at_head": true,
+    "note": "锚文件与 bench 依赖 crate（skeleton）在基线 HEAD 字节干净；工作树仅 std-ext/src/fsx.rs（并行代理在途，不在测量面）与未跟踪 skeleton-infra/tests/g37_p0_acceptance.rs（并行代理）"
+  },
+  "environment": {
+    "os": "Windows-11-10.0.26200-SP0",
+    "cpu": "Intel64 Family 6 Model 158 Stepping 12 (i9-9900K)",
+    "ram": "32GB",
+    "python": "3.14.3",
+    "rustc": "1.96.0 (ac68faa20 2026-05-25), pinned +1.96.0（本机 stable 通道 ICE 前科）",
+    "criterion": "0.5.1（与 workspace Cargo.lock 同版同 checksum）",
+    "profile": "release + lto=thin + codegen-units=1"
+  },
+  "known_noise": "同机存在并行代理会话（std-ext/fsx.rs 在途改动、g37 测试文件）；确认段 attempt1 因本单自身并行测量（doc_probe 与 confirm 抢 CPU）污染 8/14 轮被漂移哨兵作废，attempt2 无并发重跑——两次尝试全部留档",
+  "frozen": {
+    "prereg": "prereg.md（采样前定稿；§10.1 确认协议为冻结裁决后、确认采样前补记）",
+    "D_caliber": "原始声明数 decls.len()（重复 kind 计入）；N = binding_count",
+    "policy_family": "P(N,D): N×D >= T（乘积形式 + 形状一致性检查）",
+    "T_star": 200001,
+    "shape_ok": false,
+    "verdict_freeze": "NO_STABLE_THRESHOLD => 维持线性（prereg §6.3，门禁不跑）"
+  },
+  "phases": {
+    "training": {"jobs": 60, "ok": 60, "log": "training_run.log", "dir": "training/"},
+    "freeze": {"script": "freeze.py", "out": "freeze.json"},
+    "confirm_attempt1": {"dir": "confirm/rounds_attempt1", "valid": "6/14（本单自身并行测量污染，作废留档）", "judgment": "confirm/judgment_attempt1.json"},
+    "confirm_attempt2": {"dir": "confirm/rounds", "log": "confirm_run2.log", "judgment": "confirm/judgment.json"},
+    "doc_probes": {"script": "doc_probe.py", "out": "probes_doc.json", "log": "doc_probe.log", "coverage": "7 组合 × 7 workload × 3 臂，语义输出三臂全等"}
+  },
+  "product_code_untouched": "git status: src/ 三 crate 零改动（本单）；verify/ 与 benches/ 未触既有目标"
+}

@@ -1,0 +1,10 @@
+gh334/n50k_d32_dense_linear
+                        time:   [633.27 µs 635.60 µs 638.35 µs]
+Found 1 outliers among 20 measurements (5.00%)
+  1 (5.00%) high mild
+
+Gnuplot not found, using plotters backend
+Benchmarking gh334/n50k_d32_dense_linear
+Benchmarking gh334/n50k_d32_dense_linear: Warming up for 300.00 ms
+Benchmarking gh334/n50k_d32_dense_linear: Collecting 20 samples in estimated 1.1053 s (1680 iterations)
+Benchmarking gh334/n50k_d32_dense_linear: Analyzing

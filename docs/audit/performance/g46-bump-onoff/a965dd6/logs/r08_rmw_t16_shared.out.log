@@ -1,0 +1,7 @@
+rmw_t16_shared          time:   [104.64 µs 114.71 µs 129.16 µs]
+                        change: [-84.423% -67.251% -25.106%] (p = 0.03 < 0.05)
+                        Performance has improved.
+Found 6 outliers among 50 measurements (12.00%)
+  2 (4.00%) high mild
+  4 (8.00%) high severe
+

@@ -1,0 +1,11 @@
+gh334/n1k_d32_dense_set time:   [11.340 µs 11.428 µs 11.559 µs]
+                        change: [-21.392% -11.060% -1.0098%] (p = 0.06 > 0.05)
+                        No change in performance detected.
+Found 1 outliers among 15 measurements (6.67%)
+  1 (6.67%) high severe
+
+Gnuplot not found, using plotters backend
+Benchmarking gh334/n1k_d32_dense_set
+Benchmarking gh334/n1k_d32_dense_set: Warming up for 300.00 ms
+Benchmarking gh334/n1k_d32_dense_set: Collecting 15 samples in estimated 800.59 ms (70k iterations)
+Benchmarking gh334/n1k_d32_dense_set: Analyzing

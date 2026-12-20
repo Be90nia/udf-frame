@@ -1,0 +1,7 @@
+on_t4_iso               time:   [19.221 ns 20.858 ns 23.118 ns]
+                        change: [+3.7470% +95.964% +275.42%] (p = 0.06 > 0.05)
+                        No change in performance detected.
+Found 6 outliers among 50 measurements (12.00%)
+  2 (4.00%) high mild
+  4 (8.00%) high severe
+

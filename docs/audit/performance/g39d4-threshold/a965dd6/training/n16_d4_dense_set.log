@@ -1,0 +1,9 @@
+gh334/n16_d4_dense_set  time:   [289.18 ns 293.03 ns 298.26 ns]
+Found 1 outliers among 20 measurements (5.00%)
+  1 (5.00%) high severe
+
+Gnuplot not found, using plotters backend
+Benchmarking gh334/n16_d4_dense_set
+Benchmarking gh334/n16_d4_dense_set: Warming up for 300.00 ms
+Benchmarking gh334/n16_d4_dense_set: Collecting 20 samples in estimated 1.0000 s (3.5M iterations)
+Benchmarking gh334/n16_d4_dense_set: Analyzing

@@ -1,0 +1,7 @@
+soff_t16_iso            time:   [0.0000 ps 0.0000 ps 0.0000 ps]
+                        change: [+0.3764% +94.558% +278.68%] (p = 0.09 > 0.05)
+                        No change in performance detected.
+Found 7 outliers among 50 measurements (14.00%)
+  3 (6.00%) high mild
+  4 (8.00%) high severe
+

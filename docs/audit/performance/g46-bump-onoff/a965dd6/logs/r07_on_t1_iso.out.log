@@ -1,0 +1,7 @@
+on_t1_iso               time:   [7.3051 ms 7.3379 ms 7.3776 ms]
+                        change: [-2.0525% -1.2210% -0.4305%] (p = 0.00 < 0.05)
+                        Change within noise threshold.
+Found 4 outliers among 50 measurements (8.00%)
+  3 (6.00%) high mild
+  1 (2.00%) high severe
+

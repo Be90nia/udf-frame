@@ -1,0 +1,5 @@
+Gnuplot not found, using plotters backend
+Benchmarking soff_t1_shared
+Benchmarking soff_t1_shared: Warming up for 50.000 ms
+Benchmarking soff_t1_shared: Collecting 50 samples in estimated 1.1261 s (5100 iterations)
+Benchmarking soff_t1_shared: Analyzing

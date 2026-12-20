@@ -1,0 +1,8 @@
+alloc_check arm=on bumps=200000 allocs=0 deallocs=2
+alloc_check arm=soff bumps=200000 allocs=0 deallocs=2
+alloc_check arm=goff bumps=200000 allocs=0 deallocs=2
+alloc_check arm=rmw bumps=200000 allocs=0 deallocs=2
+alloc_check PASS: 4 臂环内 allocs=0（deallocs=线程收尾，非环内）
+exit=0
+命令：GH333_ALLOC_CHECK=1 ./target/release/g46bench.exe（consumer-bench 内，实测二进制）
+日期：2026-12-19

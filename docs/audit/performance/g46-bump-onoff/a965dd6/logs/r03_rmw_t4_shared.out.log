@@ -1,0 +1,9 @@
+rmw_t4_shared           time:   [6.0221 ms 6.1065 ms 6.1829 ms]
+                        change: [-0.9634% +1.3005% +4.0636%] (p = 0.34 > 0.05)
+                        No change in performance detected.
+Found 20 outliers among 50 measurements (40.00%)
+  10 (20.00%) low severe
+  1 (2.00%) low mild
+  4 (8.00%) high mild
+  5 (10.00%) high severe
+

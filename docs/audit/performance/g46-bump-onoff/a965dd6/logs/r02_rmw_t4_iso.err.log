@@ -1,0 +1,5 @@
+Gnuplot not found, using plotters backend
+Benchmarking rmw_t4_iso
+Benchmarking rmw_t4_iso: Warming up for 50.000 ms
+Benchmarking rmw_t4_iso: Collecting 50 samples in estimated 1.0001 s (5.0M iterations)
+Benchmarking rmw_t4_iso: Analyzing

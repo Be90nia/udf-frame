@@ -1,0 +1,7 @@
+goff_t16_iso            time:   [0.1801 ps 0.1987 ps 0.2250 ps]
+                        change: [+62701% +143161% +347055%] (p = 0.00 < 0.05)
+                        Performance has regressed.
+Found 6 outliers among 50 measurements (12.00%)
+  3 (6.00%) high mild
+  3 (6.00%) high severe
+

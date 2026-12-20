@@ -1,0 +1,9 @@
+{
+ "id": "n10k_d32_dense_set",
+ "rc": 0,
+ "ok": true,
+ "median_ns": 107889.77777777778,
+ "est_path": "n10k_d32_dense_set\\new\\estimates.json",
+ "t0": 1797666407.0759406,
+ "dur_s": 1.6
+}

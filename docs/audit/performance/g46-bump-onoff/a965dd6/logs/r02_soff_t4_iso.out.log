@@ -1,0 +1,7 @@
+soff_t4_iso             time:   [0.0000 ps 0.0000 ps 0.0000 ps]
+                        change: [-42.232% +8.1107% +93.268%] (p = 0.82 > 0.05)
+                        No change in performance detected.
+Found 7 outliers among 50 measurements (14.00%)
+  3 (6.00%) high mild
+  4 (8.00%) high severe
+

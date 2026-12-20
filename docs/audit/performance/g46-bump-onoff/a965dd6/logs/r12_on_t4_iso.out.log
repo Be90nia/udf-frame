@@ -1,0 +1,7 @@
+on_t4_iso               time:   [317.87 µs 320.89 µs 324.28 µs]
+                        change: [+370716% +574338% +956031%] (p = 0.00 < 0.05)
+                        Performance has regressed.
+Found 8 outliers among 50 measurements (16.00%)
+  5 (10.00%) high mild
+  3 (6.00%) high severe
+

@@ -1,0 +1,5 @@
+rmw_t1_shared           time:   [3.1904 ms 3.3893 ms 3.7567 ms]
+Found 3 outliers among 50 measurements (6.00%)
+  1 (2.00%) high mild
+  2 (4.00%) high severe
+

@@ -1,0 +1,7 @@
+goff_t16_shared         time:   [0.0002 ps 0.0002 ps 0.0002 ps]
+                        change: [+1600.2% +3312.5% +6431.3%] (p = 0.00 < 0.05)
+                        Performance has regressed.
+Found 6 outliers among 50 measurements (12.00%)
+  2 (4.00%) high mild
+  4 (8.00%) high severe
+

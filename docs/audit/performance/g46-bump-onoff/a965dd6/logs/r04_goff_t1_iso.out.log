@@ -1,0 +1,7 @@
+goff_t1_iso             time:   [4.0108 µs 4.5014 µs 5.2592 µs]
+                        change: [+10.592% +119.91% +331.19%] (p = 0.03 < 0.05)
+                        Performance has regressed.
+Found 5 outliers among 50 measurements (10.00%)
+  1 (2.00%) high mild
+  4 (8.00%) high severe
+

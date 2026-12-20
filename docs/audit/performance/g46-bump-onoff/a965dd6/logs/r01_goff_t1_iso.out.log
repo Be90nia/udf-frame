@@ -1,0 +1,5 @@
+goff_t1_iso             time:   [3.8014 µs 4.1730 µs 4.7223 µs]
+Found 7 outliers among 50 measurements (14.00%)
+  2 (4.00%) high mild
+  5 (10.00%) high severe
+

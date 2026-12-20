@@ -1,0 +1,6 @@
+rmw_t1_iso              time:   [3.1763 ms 3.2025 ms 3.2336 ms]
+                        change: [-2.0724% -1.0901% -0.0238%] (p = 0.05 < 0.05)
+                        Change within noise threshold.
+Found 3 outliers among 50 measurements (6.00%)
+  3 (6.00%) high severe
+

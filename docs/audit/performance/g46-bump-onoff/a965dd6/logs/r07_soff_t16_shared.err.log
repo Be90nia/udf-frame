@@ -1,0 +1,7 @@
+Gnuplot not found, using plotters backend
+Benchmarking soff_t16_shared
+Benchmarking soff_t16_shared: Warming up for 50.000 ms
+
+Warning: Unable to complete 50 samples in 1.0s. You may wish to increase target time to 3.1s, or reduce sample count to 10.
+Benchmarking soff_t16_shared: Collecting 50 samples in estimated 3.0982 s (50 iterations)
+Benchmarking soff_t16_shared: Analyzing

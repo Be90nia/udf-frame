@@ -1,0 +1,11 @@
+gh334/n1k_d4_dense_linear
+                        time:   [1.5317 µs 1.6501 µs 1.7892 µs]
+Found 3 outliers among 20 measurements (15.00%)
+  1 (5.00%) high mild
+  2 (10.00%) high severe
+
+Gnuplot not found, using plotters backend
+Benchmarking gh334/n1k_d4_dense_linear
+Benchmarking gh334/n1k_d4_dense_linear: Warming up for 300.00 ms
+Benchmarking gh334/n1k_d4_dense_linear: Collecting 20 samples in estimated 1.0000 s (444k iterations)
+Benchmarking gh334/n1k_d4_dense_linear: Analyzing

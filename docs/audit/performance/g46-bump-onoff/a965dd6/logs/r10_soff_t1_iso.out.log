@@ -1,0 +1,7 @@
+soff_t1_iso             time:   [4.2992 µs 5.2004 µs 6.6544 µs]
+                        change: [-61.363% -31.432% +18.833%] (p = 0.19 > 0.05)
+                        No change in performance detected.
+Found 5 outliers among 50 measurements (10.00%)
+  2 (4.00%) high mild
+  3 (6.00%) high severe
+

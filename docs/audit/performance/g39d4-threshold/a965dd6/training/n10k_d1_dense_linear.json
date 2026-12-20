@@ -1,0 +1,9 @@
+{
+ "id": "n10k_d1_dense_linear",
+ "rc": 0,
+ "ok": true,
+ "median_ns": 11494.602072310405,
+ "est_path": "n10k_d1_dense_linear\\new\\estimates.json",
+ "t0": 1797666399.5332377,
+ "dur_s": 1.5
+}

@@ -1,0 +1,12 @@
+gh334/n50k_d4_dense_linear
+                        time:   [269.97 µs 281.98 µs 304.97 µs]
+                        change: [-17.360% -11.414% -4.7028%] (p = 0.00 < 0.05)
+                        Performance has improved.
+Found 1 outliers among 15 measurements (6.67%)
+  1 (6.67%) high severe
+
+Gnuplot not found, using plotters backend
+Benchmarking gh334/n50k_d4_dense_linear
+Benchmarking gh334/n50k_d4_dense_linear: Warming up for 300.00 ms
+Benchmarking gh334/n50k_d4_dense_linear: Collecting 15 samples in estimated 823.73 ms (3000 iterations)
+Benchmarking gh334/n50k_d4_dense_linear: Analyzing

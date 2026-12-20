@@ -1,0 +1,7 @@
+goff_t1_shared          time:   [46.334 µs 50.627 µs 56.928 µs]
+                        change: [-86.801% -74.293% -49.224%] (p = 0.00 < 0.05)
+                        Performance has improved.
+Found 7 outliers among 50 measurements (14.00%)
+  3 (6.00%) high mild
+  4 (8.00%) high severe
+

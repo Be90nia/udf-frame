@@ -1,0 +1,8 @@
+gh334/n50k_d4096_dense_linear
+                        time:   [51.289 ms 58.000 ms 65.086 ms]
+
+Gnuplot not found, using plotters backend
+Benchmarking gh334/n50k_d4096_dense_linear
+Benchmarking gh334/n50k_d4096_dense_linear: Warming up for 300.00 ms
+Benchmarking gh334/n50k_d4096_dense_linear: Collecting 20 samples in estimated 1.8156 s (40 iterations)
+Benchmarking gh334/n50k_d4096_dense_linear: Analyzing

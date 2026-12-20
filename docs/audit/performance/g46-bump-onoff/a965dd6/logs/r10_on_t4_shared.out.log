@@ -1,0 +1,8 @@
+on_t4_shared            time:   [5.8224 ms 5.8449 ms 5.8666 ms]
+                        change: [-62.185% -58.508% -54.912%] (p = 0.00 < 0.05)
+                        Performance has improved.
+Found 5 outliers among 50 measurements (10.00%)
+  1 (2.00%) low severe
+  1 (2.00%) low mild
+  3 (6.00%) high mild
+

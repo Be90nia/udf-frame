@@ -1,0 +1,16 @@
+[package]
+name = "g46bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# 独立 consumer bench crate：空 workspace 根，不并入 udf-frame workspace。
+# path 依赖保持跨 crate 真实调用边界（bump 无 #[inline] 非泛型，无 LTO ⇒ 不透明 call）。
+[workspace]
+
+[dependencies]
+skeleton-infra = { package = "udf-skeleton-infra", path = "../../../../skeleton-infra", default-features = false, features = ["memgov"] }
+criterion = "0.5"
+
+# 默认 release（opt-level 3，无 LTO）= 本仓部署面（workspace 根无 [profile] 段，已核实）。
+# 刻意不覆写任何 profile 键。

@@ -1,0 +1,5 @@
+goff_t1_shared          time:   [46.315 µs 51.783 µs 60.165 µs]
+Found 5 outliers among 50 measurements (10.00%)
+  2 (4.00%) high mild
+  3 (6.00%) high severe
+

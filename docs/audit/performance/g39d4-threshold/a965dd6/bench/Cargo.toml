@@ -1,0 +1,20 @@
+[package]
+name = "gh334_bench"
+version = "0.1.0"
+edition = "2021"
+description = "#334 G39-D4 declared-kind hybrid threshold experiment (measurement only, zero product code)"
+
+[workspace]
+
+[dependencies]
+skeleton = { path = "../../../../skeleton", package = "udf-skeleton" }
+criterion = "0.5.1"
+serde_json = "1"
+
+[[bin]]
+name = "gh334_bench"
+path = "src/main.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

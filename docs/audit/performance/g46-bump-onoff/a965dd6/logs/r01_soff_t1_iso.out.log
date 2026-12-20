@@ -1,0 +1,5 @@
+soff_t1_iso             time:   [4.2325 µs 4.6433 µs 5.2461 µs]
+Found 9 outliers among 50 measurements (18.00%)
+  5 (10.00%) high mild
+  4 (8.00%) high severe
+

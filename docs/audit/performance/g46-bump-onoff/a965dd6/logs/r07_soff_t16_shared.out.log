@@ -1,0 +1,7 @@
+soff_t16_shared         time:   [588.75 µs 622.23 µs 669.93 µs]
+                        change: [+323810784878393% +487662615677067% +796960261749961%] (p = 0.00 < 0.05)
+                        Performance has regressed.
+Found 5 outliers among 50 measurements (10.00%)
+  3 (6.00%) high mild
+  2 (4.00%) high severe
+

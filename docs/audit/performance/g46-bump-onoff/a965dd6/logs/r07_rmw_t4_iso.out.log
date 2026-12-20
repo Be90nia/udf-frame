@@ -1,0 +1,7 @@
+rmw_t4_iso              time:   [1.8735 ns 2.0482 ns 2.3014 ns]
+                        change: [-98.363% -96.080% -89.520%] (p = 0.01 < 0.05)
+                        Performance has improved.
+Found 8 outliers among 50 measurements (16.00%)
+  4 (8.00%) high mild
+  4 (8.00%) high severe
+

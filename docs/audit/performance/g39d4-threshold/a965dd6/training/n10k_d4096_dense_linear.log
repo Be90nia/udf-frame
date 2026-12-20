@@ -1,0 +1,10 @@
+gh334/n10k_d4096_dense_linear
+                        time:   [11.457 ms 12.678 ms 13.496 ms]
+
+Gnuplot not found, using plotters backend
+Benchmarking gh334/n10k_d4096_dense_linear
+Benchmarking gh334/n10k_d4096_dense_linear: Warming up for 300.00 ms
+
+Warning: Unable to complete 20 samples in 1.0s. You may wish to increase target time to 1.9s, enable flat sampling, or reduce sample count to 10.
+Benchmarking gh334/n10k_d4096_dense_linear: Collecting 20 samples in estimated 1.9261 s (210 iterations)
+Benchmarking gh334/n10k_d4096_dense_linear: Analyzing
