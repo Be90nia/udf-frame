@@ -20,3 +20,9 @@
 - criterion 原始 240 文件（60 组 × benchmark/estimates/sample/tukey）已入库于 criterion_raw/gh334/；训练摘要行 est_path 与其逐条对应。
 - GENERATION.md：三阶段生成方法 + 确认阶段共享目标覆写+逐轮快照模型说明 + 复现命令 + attempt1 全量留档声明。
 - SHA256SUMS.staged 全树重算（含新增件），为唯一权威清单。
+
+## 2026-12-20 第二轮补充（回应审计复算意见）
+
+- criterion 原始 240 文件（60 组 × benchmark/estimates/sample/tukey）已入库于 criterion_raw/gh334/；训练摘要行 est_path 与其逐条对应。
+- GENERATION.md：三阶段生成方法 + 确认阶段共享目标覆写+逐轮快照模型说明 + 复现命令 + attempt1 全量留档声明。
+- SHA256SUMS.staged 全树重算（含新增件），为唯一权威清单。
