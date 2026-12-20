@@ -32,7 +32,7 @@ def load_runs():
         if int(row["rc"]) != 0:
             skipped.append((r, t, mode, arm, row["rc"]))
             continue
-        raw = Path(row["rawdir"])
+        raw = GH / Path(row["rawdir"])
         sj = raw / "sample.json"
         if not sj.exists():
             skipped.append((r, t, mode, arm, "no-sample.json"))
@@ -43,10 +43,13 @@ def load_runs():
             skipped.append((r, t, mode, arm, f"samples={len(times)}"))
             continue
         # 陈旧校验：文件 mtime 必须贴近 manifest 记录的运行时刻（纪律：estimates 顶替防范）
-        mtime = os.path.getmtime(sj)
-        if abs(mtime - parse_ts(row["run_ts"])) > STALENESS_S:
-            skipped.append((r, t, mode, arm, "stale-mtime"))
-            continue
+        # 归档模式（ANALYZE_ARCHIVE=1）：本目录为 git 归档树，mtime 是拷贝时间而非采样时间，
+        # 该闸失去鉴别对象；完整性由 SHA256SUMS.staged 逐文件见证替代。
+        if not os.environ.get("ANALYZE_ARCHIVE"):
+            mtime = os.path.getmtime(sj)
+            if abs(mtime - parse_ts(row["run_ts"])) > STALENESS_S:
+                skipped.append((r, t, mode, arm, "stale-mtime"))
+                continue
         ns = [x / FIXED_N[t] for x in times]
         runs[(r, t, mode, arm)] = {
             "median": st.median(ns),

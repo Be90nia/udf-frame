@@ -14,3 +14,9 @@
 - profile（release + lto=thin + codegen-units=1）/工具链/主机/known_noise：`metadata.json` environment 节
 - 阈值冻结记录（T*=200001、shape_ok=false、NO_STABLE_THRESHOLD）：`metadata.json` frozen 节 + `prereg.md` §10.1
 - 三臂成本/alloc/op/bytes/op/语义输出全等：`analysis.md` + `probes_doc.json`（若在源包则已随 staging）
+
+## 2026-12-20 第二轮补充（回应审计复算意见）
+
+- criterion 原始 240 文件（60 组 × benchmark/estimates/sample/tukey）已入库于 criterion_raw/gh334/；训练摘要行 est_path 与其逐条对应。
+- GENERATION.md：三阶段生成方法 + 确认阶段共享目标覆写+逐轮快照模型说明 + 复现命令 + attempt1 全量留档声明。
+- SHA256SUMS.staged 全树重算（含新增件），为唯一权威清单。

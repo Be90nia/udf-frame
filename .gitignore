@@ -13,6 +13,9 @@ validation/**/out.log
 
 # 配对实验原始 criterion 树不入库（SHA256SUMS 全量见证于 artifact 目录内）
 docs/audit/performance/**/raw/
+# 例外：#333/#334 审计验收要求原始 criterion 证据入库可独立复算（2026-12-20 审计意见）
+!docs/audit/performance/g46-bump-onoff/a965dd6/raw/
+!docs/audit/performance/g39d4-threshold/a965dd6/raw/
 
 # Beads / Dolt files (added by bd init)
 .dolt/
