@@ -1,0 +1,476 @@
+{
+ "M-skel-sub-02": {
+  "verdict": "killed",
+  "runs": [
+   {
+    "killer": "subscription_teardown::explicit_unsubscribe_returns_original_panic_payload",
+    "filter": "explicit_unsubscribe_returns_original_panic_payload",
+    "phase": "red",
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "secs": 1,
+    "log": "manual/M-skel-sub-02/red-explicit_unsubscribe_returns_original_panic_payload.log"
+   }
+  ],
+  "anchor": "canonical"
+ },
+ "M-skel-sink-01": {
+  "verdict": "killed",
+  "runs": [
+   {
+    "killer": "sink_lease_upto::upto_clamps_to_parent_remaining_and_returns_on_drop",
+    "filter": "upto_clamps_to_parent_remaining_and_returns_on_drop",
+    "phase": "red",
+    "rc": 0,
+    "nrun": 1,
+    "hit": 1,
+    "status": "ok",
+    "secs": 1,
+    "log": "manual/M-skel-sink-01/red-upto_clamps_to_parent_remaining_and_returns_on_drop.log"
+   },
+   {
+    "killer": "sink_lease_upto::upto_takes_less_than_remaining_and_keeps_parent_headroom",
+    "filter": "upto_takes_less_than_remaining_and_keeps_parent_headroom",
+    "phase": "red",
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "secs": 0,
+    "log": "manual/M-skel-sink-01/red-upto_takes_less_than_remaining_and_keeps_parent_headroom.log"
+   }
+  ],
+  "anchor": "canonical"
+ },
+ "M-skel-clock-02": {
+  "verdict": "killed",
+  "runs": [
+   {
+    "killer": "clock::tests::mock_advance_moves_system_face_from_epoch",
+    "filter": "mock_advance_moves_system_face_from_epoch",
+    "phase": "red",
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "secs": 1,
+    "log": "manual/M-skel-clock-02/red-mock_advance_moves_system_face_from_epoch.log"
+   }
+  ],
+  "anchor": "canonical"
+ },
+ "M-skel-config-02": {
+  "verdict": "killed",
+  "runs": [
+   {
+    "killer": "config::tests::mock_env_is_byte_exact_case_sensitive",
+    "filter": "mock_env_is_byte_exact_case_sensitive",
+    "phase": "red",
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "secs": 1,
+    "log": "manual/M-skel-config-02/red-mock_env_is_byte_exact_case_sensitive.log"
+   }
+  ],
+  "anchor": "canonical"
+ },
+ "M-skel-lint-02": {
+  "verdict": "killed",
+  "runs": [
+   {
+    "killer": "lint::first_error_short_circuits_and_keeps_prior_mutations",
+    "filter": "first_error_short_circuits_and_keeps_prior_mutations",
+    "phase": "red",
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "secs": 2,
+    "log": "manual/M-skel-lint-02/red-first_error_short_circuits_and_keeps_prior_mutations.log"
+   }
+  ],
+  "anchor": "evolved"
+ },
+ "M-skel-lint-03": {
+  "verdict": "killed",
+  "runs": [
+   {
+    "killer": "lint::nested_error_keeps_its_own_stage_attribution",
+    "filter": "nested_error_keeps_its_own_stage_attribution",
+    "phase": "red",
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "secs": 1,
+    "log": "manual/M-skel-lint-03/red-nested_error_keeps_its_own_stage_attribution.log"
+   }
+  ],
+  "anchor": "canonical"
+ },
+ "M-timefmt-02": {
+  "verdict": "killed",
+  "runs": [
+   {
+    "killer": "clock::tests::format_compound_omits_zero_components",
+    "filter": "format_compound_omits_zero_components",
+    "phase": "red",
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "secs": 15,
+    "log": "manual/M-timefmt-02/red-format_compound_omits_zero_components.log"
+   },
+   {
+    "killer": "clock::tests::format_subsecond_units",
+    "filter": "format_subsecond_units",
+    "phase": "red",
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "secs": 0,
+    "log": "manual/M-timefmt-02/red-format_subsecond_units.log"
+   }
+  ],
+  "anchor": "canonical"
+ },
+ "M-encode-01": {
+  "verdict": "killed",
+  "runs": [
+   {
+    "killer": "encode::tests::hex_encode_rfc4648_base16_vectors",
+    "filter": "hex_encode_rfc4648_base16_vectors",
+    "phase": "red",
+    "rc": 0,
+    "nrun": 1,
+    "hit": 1,
+    "status": "ok",
+    "secs": 1,
+    "log": "manual/M-encode-01/red-hex_encode_rfc4648_base16_vectors.log"
+   },
+   {
+    "killer": "encode::tests::hex_roundtrip",
+    "filter": "hex_roundtrip",
+    "phase": "red",
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "secs": 0,
+    "log": "manual/M-encode-01/red-hex_roundtrip.log"
+   }
+  ],
+  "anchor": "canonical"
+ },
+ "M-encode-02": {
+  "verdict": "killed",
+  "runs": [
+   {
+    "killer": "encode::tests::base64_decode_rejects_non_canonical_tail",
+    "filter": "base64_decode_rejects_non_canonical_tail",
+    "phase": "red",
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "secs": 1,
+    "log": "manual/M-encode-02/red-base64_decode_rejects_non_canonical_tail.log"
+   }
+  ],
+  "anchor": "canonical"
+ },
+ "M-fsx-02": {
+  "verdict": "killed",
+  "anchor": "evolved(block)",
+  "runs": [
+   {
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "log": "manual/PHASE2/red-temp_dir_drop_removes_tree.log"
+   },
+   {
+    "rc": 0,
+    "nrun": 1,
+    "hit": 1,
+    "status": "ok",
+    "log": "manual/PHASE2/green-temp_dir_drop_removes_tree.log"
+   }
+  ]
+ },
+ "M-hash-02": {
+  "verdict": "killed",
+  "runs": [
+   {
+    "killer": "hash::tests::xxh64_published_anchors",
+    "filter": "xxh64_published_anchors",
+    "phase": "red",
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "secs": 1,
+    "log": "manual/M-hash-02/red-xxh64_published_anchors.log"
+   },
+   {
+    "killer": "hash::tests::xxh64_differential_ladder_covers_all_branch_paths",
+    "filter": "xxh64_differential_ladder_covers_all_branch_paths",
+    "phase": "red",
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "secs": 0,
+    "log": "manual/M-hash-02/red-xxh64_differential_ladder_covers_all_branch_paths.log"
+   }
+  ],
+  "anchor": "canonical"
+ },
+ "M-id-03": {
+  "verdict": "killed",
+  "runs": [
+   {
+    "killer": "id::layout_matches_rfc9562",
+    "filter": "layout_matches_rfc9562",
+    "phase": "red",
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "secs": 2,
+    "log": "manual/M-id-03/red-layout_matches_rfc9562.log"
+   },
+   {
+    "killer": "id::string_form_is_rfc_hyphenated",
+    "filter": "string_form_is_rfc_hyphenated",
+    "phase": "red",
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "secs": 0,
+    "log": "manual/M-id-03/red-string_form_is_rfc_hyphenated.log"
+   }
+  ],
+  "anchor": "canonical"
+ },
+ "M-iter-02": {
+  "verdict": "killed",
+  "runs": [
+   {
+    "killer": "iter::tests::minmax_regular_and_unsorted",
+    "filter": "minmax_regular_and_unsorted",
+    "phase": "red",
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "secs": 1,
+    "log": "manual/M-iter-02/red-minmax_regular_and_unsorted.log"
+   },
+   {
+    "killer": "iter::tests::minmax_matches_std_two_pass",
+    "filter": "minmax_matches_std_two_pass",
+    "phase": "red",
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "secs": 0,
+    "log": "manual/M-iter-02/red-minmax_matches_std_two_pass.log"
+   }
+  ],
+  "anchor": "canonical"
+ },
+ "M-json-01": {
+  "verdict": "survived-candidate",
+  "runs": [
+   {
+    "killer": "json::input_over_limit_is_error_not_truncation",
+    "filter": "input_over_limit_is_error_not_truncation",
+    "phase": "red",
+    "rc": 0,
+    "nrun": 1,
+    "hit": 1,
+    "status": "ok",
+    "secs": 2,
+    "log": "manual/M-json-01/red-input_over_limit_is_error_not_truncation.log"
+   }
+  ],
+  "anchor": "canonical"
+ },
+ "M-paths-02": {
+  "verdict": "killed",
+  "runs": [
+   {
+    "killer": "paths::tests::equal_paths_yield_dot",
+    "filter": "equal_paths_yield_dot",
+    "phase": "red",
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "secs": 1,
+    "log": "manual/M-paths-02/red-equal_paths_yield_dot.log"
+   }
+  ],
+  "anchor": "canonical"
+ },
+ "M-retry-02": {
+  "verdict": "killed",
+  "runs": [
+   {
+    "killer": "retry::non_retryable_error_stops_immediately",
+    "filter": "non_retryable_error_stops_immediately",
+    "phase": "red",
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "secs": 1,
+    "log": "manual/M-retry-02/red-non_retryable_error_stops_immediately.log"
+   }
+  ],
+  "anchor": "canonical"
+ },
+ "M-text-02": {
+  "verdict": "killed",
+  "runs": [
+   {
+    "killer": "text::tests::edit_distance_classic_vectors",
+    "filter": "edit_distance_classic_vectors",
+    "phase": "red",
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "secs": 1,
+    "log": "manual/M-text-02/red-edit_distance_classic_vectors.log"
+   },
+   {
+    "killer": "text::tests::edit_distance_is_byte_level",
+    "filter": "edit_distance_is_byte_level",
+    "phase": "red",
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "secs": 0,
+    "log": "manual/M-text-02/red-edit_distance_is_byte_level.log"
+   }
+  ],
+  "anchor": "canonical"
+ },
+ "M-skel-ns-02": {
+  "verdict": "killed",
+  "runs": [
+   {
+    "killer": "effect_namespace::inverted_range_rejected",
+    "filter": "inverted_range_rejected",
+    "phase": "red",
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "secs": 8,
+    "log": "manual/M-skel-ns-02/red-inverted_range_rejected.log"
+   }
+  ],
+  "anchor": "canonical"
+ },
+ "M-simrt-02": {
+  "verdict": "killed",
+  "runs": [
+   {
+    "killer": "testing::tests::emit_script_feeds_action_back",
+    "filter": "emit_script_feeds_action_back",
+    "phase": "red",
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "secs": 8,
+    "log": "manual/M-simrt-02/red-emit_script_feeds_action_back.log"
+   }
+  ],
+  "anchor": "canonical"
+ },
+ "M-pmock-02": {
+  "verdict": "killed",
+  "runs": [
+   {
+    "killer": "parse_mock_contracts::doubles_inject_through_generic_consumers",
+    "filter": "doubles_inject_through_generic_consumers",
+    "phase": "red",
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "secs": 2,
+    "log": "manual/M-pmock-02/red-doubles_inject_through_generic_consumers.log"
+   }
+  ],
+  "anchor": "canonical"
+ },
+ "M-viewb-02": {
+  "verdict": "killed",
+  "anchor": "canonical",
+  "runs": [
+   {
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "log": "manual/PHASE2/red-narrow_input_leaks_stale_and_is_detectable.log"
+   },
+   {
+    "rc": 0,
+    "nrun": 1,
+    "hit": 1,
+    "status": "ok",
+    "log": "manual/PHASE2/green-narrow_input_leaks_stale_and_is_detectable.log"
+   }
+  ]
+ },
+ "M-rread-02": {
+  "verdict": "survived-candidate",
+  "runs": [
+   {
+    "killer": "view_region_wire::lock_free_reader_reports_writer_in_progress_from_odd_atomic",
+    "filter": "lock_free_reader_reports_writer_in_progress_from_odd_atomic",
+    "phase": "red",
+    "rc": 0,
+    "nrun": 1,
+    "hit": 1,
+    "status": "ok",
+    "secs": 1,
+    "log": "manual/M-rread-02/red-lock_free_reader_reports_writer_in_progress_from_odd_atomic.log"
+   }
+  ],
+  "anchor": "canonical"
+ },
+ "M-logfac-02": {
+  "verdict": "killed",
+  "runs": [
+   {
+    "killer": "logx_channels::secrets_masked_at_single_choke_point_for_every_channel",
+    "filter": "secrets_masked_at_single_choke_point_for_every_channel",
+    "phase": "red",
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "secs": 11,
+    "log": "manual/M-logfac-02/red-secrets_masked_at_single_choke_point_for_every_channel.log"
+   }
+  ],
+  "anchor": "canonical"
+ }
+}

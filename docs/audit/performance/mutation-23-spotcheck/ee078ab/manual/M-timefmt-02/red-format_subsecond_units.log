@@ -1,0 +1,23 @@
+
+running 1 test
+test clock::tests::format_subsecond_units ... FAILED
+
+failures:
+
+---- clock::tests::format_subsecond_units stdout ----
+
+thread 'clock::tests::format_subsecond_units' (21360) panicked at std-ext\src\clock.rs:108:9:
+assertion `left == right` failed
+  left: "0day 0h 0m 0s 32ms 0us 0ns"
+ right: "32ms"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    clock::tests::format_subsecond_units
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 212 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.11s
+     Running unittests src\lib.rs (target\debug\deps\std_ext-1f1a3ccde969d4ee.exe)
+error: test failed, to rerun pass `-p udf-std-ext --lib`

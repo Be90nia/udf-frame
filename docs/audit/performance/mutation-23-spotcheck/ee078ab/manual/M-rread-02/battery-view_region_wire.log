@@ -1,0 +1,28 @@
+
+running 20 tests
+test decode_batch_rejects_missing_negative_float_and_aliased_kind ... ok
+test decode_batch_enforces_version_and_kind_vocabulary ... ok
+test lock_free_reader_reports_retry_exhaustion_under_churn ... ok
+test reader_rejects_structural_corruption_without_panicking ... ok
+test lock_free_reader_reports_writer_in_progress_from_odd_atomic ... ok
+test header_layout_is_frozen_and_artifacts_agree ... ok
+test lock_free_reader_takes_sequence_from_atomic_not_header_bytes ... ok
+test reader_skips_unknown_kind_and_malformed_segments ... ok
+test backing_too_small_for_header_and_index_fails_visibly ... ok
+test backing_without_atomic_sequence_rejects_lock_free_mode ... ok
+test dual_channel_snapshot_seeds_every_covered_region_entry ... ok
+test arena_exhaustion_rolls_over_region_id_and_keeps_watermark ... ok
+test capacity_exhaustion_keeps_last_known_good_region ... ok
+test backing_panic_marks_unavailable_until_explicit_reseed ... ok
+test encoder_panic_is_contained_and_subscription_survives ... ok
+test region_only_seal_publishes_every_registered_binding ... ok
+test encoder_faults_are_typed_and_recoverable ... ok
+test snapshot_reader_rejects_odd_and_flags ... ok
+test unsupported_major_is_rejected_before_v1_offsets ... ok
+test seqlock_interleavings_never_accept_mixed_snapshots ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Compiling udf-skeleton-infra v0.1.0 (E:\Projcet\udf-frame\verify\2026-12-20-final\mutation-23\work\skeleton-infra)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.60s
+     Running tests\view_region_wire.rs (target\debug\deps\view_region_wire-1a287d654c299e4e.exe)

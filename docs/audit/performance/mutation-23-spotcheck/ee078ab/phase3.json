@@ -1,0 +1,69 @@
+{
+ "M-rread-02": {
+  "view_region_wire": {
+   "rc": 0,
+   "result": [
+    "ok",
+    "20",
+    "0"
+   ],
+   "ran": 20
+  },
+  "view_bridge_test": {
+   "rc": 0,
+   "result": [
+    "ok",
+    "21",
+    "0"
+   ],
+   "ran": 21
+  }
+ },
+ "M-json-01": {
+  "json": {
+   "rc": 0,
+   "result": [
+    "ok",
+    "12",
+    "0"
+   ],
+   "ran": 12
+  },
+  "g25_json_priority": {
+   "rc": 0,
+   "result": [
+    "ok",
+    "6",
+    "0"
+   ],
+   "ran": 6
+  }
+ },
+ "M-skel-lint-02": {
+  "e2e": {
+   "anchor": "evolved",
+   "rc": 101,
+   "ran": 1,
+   "hit": 1,
+   "verdict": "REPRODUCED-killed"
+  }
+ },
+ "M-fsx-02": {
+  "e2e": {
+   "anchor": "evolved-block",
+   "rc": 101,
+   "ran": 1,
+   "hit": 1,
+   "verdict": "REPRODUCED-killed"
+  }
+ },
+ "M-logfac-02": {
+  "e2e": {
+   "anchor": "canonical",
+   "rc": 101,
+   "ran": 1,
+   "hit": 1,
+   "verdict": "REPRODUCED-killed"
+  }
+ }
+}

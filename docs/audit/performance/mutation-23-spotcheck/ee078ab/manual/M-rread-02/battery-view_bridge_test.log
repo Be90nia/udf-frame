@@ -1,0 +1,30 @@
+
+running 22 tests
+test declarations_panic_is_a_typed_mount_error ... ok
+test mount_rejects_invalid_and_colliding_pointer_tables ... ok
+test coverage_panic_is_a_typed_mount_error_per_channel ... ok
+test bind_sealed_after_seal ... ok
+test closed_store_yields_ok_false ... ok
+test compiled_pointers_decode_escapes_into_document_keys ... ok
+test drop_releases_cleanly ... ok
+test binding_identity_follows_registration_order_only ... ok
+test declarations_are_captured_once_at_mount_time ... ok
+test region_mount_publishes_and_round_trips ... ok
+test poison_resync_cycle ... ok
+test sentinel_panic_is_contained_and_keeps_the_subscription ... ok
+test view_hot_path_latency_profile ... ignored, measurement harness: run with --ignored --nocapture
+test region_publish_order_and_padding_are_unchanged ... ok
+test scratch_recycle_runs_user_drop_outside_bridge_locks ... ok
+test narrow_input_leaks_stale_and_is_detectable ... ok
+test cross_thread_pull ... ok
+test uncovered_binding_fails_visibly_and_consumes_no_id ... ok
+test snapshot_never_shifts_values_after_a_projection_panic ... ok
+test region_publish_has_no_per_binding_allocation ... ok
+test notify_scratch_reuse_keeps_per_action_cost_flat ... ok
+test region_publish_survives_scratch_contention ... ok
+
+test result: ok. 21 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+   Compiling udf-skeleton-infra v0.1.0 (E:\Projcet\udf-frame\verify\2026-12-20-final\mutation-23\work\skeleton-infra)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.80s
+     Running tests\view_bridge_test.rs (target\debug\deps\view_bridge_test-3587d30344437d73.exe)

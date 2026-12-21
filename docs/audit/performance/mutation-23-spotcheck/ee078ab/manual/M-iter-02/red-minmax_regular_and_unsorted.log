@@ -1,0 +1,24 @@
+
+running 1 test
+test iter::tests::minmax_regular_and_unsorted ... FAILED
+
+failures:
+
+---- iter::tests::minmax_regular_and_unsorted stdout ----
+
+thread 'iter::tests::minmax_regular_and_unsorted' (19012) panicked at std-ext\src\iter.rs:925:9:
+assertion `left == right` failed
+  left: MinMax(2, 1)
+ right: MinMax(1, 3)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    iter::tests::minmax_regular_and_unsorted
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 212 filtered out; finished in 0.00s
+
+   Compiling udf-std-ext v0.1.0 (E:\Projcet\udf-frame\verify\2026-12-20-final\mutation-23\work\std-ext)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.18s
+     Running unittests src\lib.rs (target\debug\deps\std_ext-1f1a3ccde969d4ee.exe)
+error: test failed, to rerun pass `-p udf-std-ext --lib`

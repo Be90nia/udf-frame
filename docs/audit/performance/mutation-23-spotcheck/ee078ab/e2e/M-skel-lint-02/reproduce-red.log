@@ -1,0 +1,22 @@
+
+running 1 test
+test first_error_short_circuits_and_keeps_prior_mutations ... FAILED
+
+failures:
+
+---- first_error_short_circuits_and_keeps_prior_mutations stdout ----
+
+thread 'first_error_short_circuits_and_keeps_prior_mutations' (14944) panicked at skeleton\tests\lint.rs:136:38:
+called `Result::unwrap_err()` on an `Ok` value: ()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    first_error_short_circuits_and_keeps_prior_mutations
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 18 filtered out; finished in 0.00s
+
+   Compiling udf-skeleton v0.1.0 (E:\Projcet\udf-frame\verify\2026-12-20-final\mutation-23\e2e\M-skel-lint-02\skeleton)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.58s
+     Running tests\lint.rs (target\debug\deps\lint-731aae87d49c3cba.exe)
+error: test failed, to rerun pass `-p udf-skeleton --test lint`

@@ -1,0 +1,21 @@
+
+running 1 test
+test string_form_is_rfc_hyphenated ... FAILED
+
+failures:
+
+---- string_form_is_rfc_hyphenated stdout ----
+
+thread 'string_form_is_rfc_hyphenated' (8524) panicked at std-ext\tests\id.rs:412:5:
+variant nibble 位置：00000000-007b-7080-c000-00000010000b
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    string_form_is_rfc_hyphenated
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.11s
+     Running tests\id.rs (target\debug\deps\id-aed4ad62b9b511bd.exe)
+error: test failed, to rerun pass `-p udf-std-ext --test id`

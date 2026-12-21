@@ -1,0 +1,20 @@
+
+running 12 tests
+test json::block_comment_newlines_are_preserved_for_positions ... ok
+test json::block_comment_cannot_merge_adjacent_tokens ... ok
+test json::strict_mode_rejects_comments ... ok
+test json::string_literals_keep_comment_markers ... ok
+test json::invalid_utf8_slice_reports_positionless_error ... ok
+test json::slice_and_reader_paths_agree ... ok
+test json::string_contents_and_multibyte_bytes_survive_verbatim ... ok
+test json::error_carries_line_and_column ... ok
+test json::unterminated_block_comment_is_error_with_opening_position ... ok
+test json::escaped_quote_inside_string_keeps_markers ... ok
+test json::tolerant_mode_accepts_line_and_block_comments ... ok
+test json::input_over_limit_is_error_not_truncation ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+   Compiling udf-std-ext v0.1.0 (E:\Projcet\udf-frame\verify\2026-12-20-final\mutation-23\work\std-ext)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.07s
+     Running tests\json.rs (target\debug\deps\json-526204076066411c.exe)

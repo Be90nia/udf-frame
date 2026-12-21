@@ -1,0 +1,24 @@
+
+running 1 test
+test doubles_inject_through_generic_consumers ... FAILED
+
+failures:
+
+---- doubles_inject_through_generic_consumers stdout ----
+
+thread 'doubles_inject_through_generic_consumers' (1492) panicked at skeleton-infra\tests\parse_mock_contracts.rs:81:5:
+assertion `left == right` failed
+  left: "mock parse error: <payload elided>"
+ right: "mock parse error: bad json"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    doubles_inject_through_generic_consumers
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+
+   Compiling udf-skeleton-infra v0.1.0 (E:\Projcet\udf-frame\verify\2026-12-20-final\mutation-23\work\skeleton-infra)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.24s
+     Running tests\parse_mock_contracts.rs (target\debug\deps\parse_mock_contracts-edd8229e17c4dc00.exe)
+error: test failed, to rerun pass `-p udf-skeleton-infra --test parse_mock_contracts`

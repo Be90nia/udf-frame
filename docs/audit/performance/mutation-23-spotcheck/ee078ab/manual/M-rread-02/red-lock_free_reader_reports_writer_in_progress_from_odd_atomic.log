@@ -1,0 +1,9 @@
+
+running 1 test
+test lock_free_reader_reports_writer_in_progress_from_odd_atomic ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out; finished in 0.00s
+
+   Compiling udf-skeleton-infra v0.1.0 (E:\Projcet\udf-frame\verify\2026-12-20-final\mutation-23\work\skeleton-infra)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.39s
+     Running tests\view_region_wire.rs (target\debug\deps\view_region_wire-1a287d654c299e4e.exe)

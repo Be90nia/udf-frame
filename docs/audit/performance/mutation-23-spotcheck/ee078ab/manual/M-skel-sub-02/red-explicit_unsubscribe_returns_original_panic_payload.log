@@ -1,0 +1,31 @@
+
+running 1 test
+test explicit_unsubscribe_returns_original_panic_payload ... FAILED
+
+failures:
+
+---- explicit_unsubscribe_returns_original_panic_payload stdout ----
+
+thread 'explicit_unsubscribe_returns_original_panic_payload' (15248) panicked at skeleton\tests\subscription_teardown.rs:74:26:
+显式注销必须把 panic 交给调用方: ()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    explicit_unsubscribe_returns_original_panic_payload
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+   Compiling udf-skeleton v0.1.0 (E:\Projcet\udf-frame\verify\2026-12-20-final\mutation-23\work\skeleton)
+warning: unused variable: `unsubscribe`
+    --> skeleton\src\lib.rs:1272:18
+     |
+1272 |         let Some(unsubscribe) = self.unsubscribe.take() else {
+     |                  ^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_unsubscribe`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: `udf-skeleton` (lib) generated 1 warning (run `cargo fix --lib -p udf-skeleton` to apply 1 suggestion)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.35s
+     Running tests\subscription_teardown.rs (target\debug\deps\subscription_teardown-683d4c2a9e74912f.exe)
+error: test failed, to rerun pass `-p udf-skeleton --test subscription_teardown`

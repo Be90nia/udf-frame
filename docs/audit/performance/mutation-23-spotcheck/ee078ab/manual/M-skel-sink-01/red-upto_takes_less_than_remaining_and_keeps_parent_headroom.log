@@ -1,0 +1,23 @@
+
+running 1 test
+test upto_takes_less_than_remaining_and_keeps_parent_headroom ... FAILED
+
+failures:
+
+---- upto_takes_less_than_remaining_and_keeps_parent_headroom stdout ----
+
+thread 'upto_takes_less_than_remaining_and_keeps_parent_headroom' (9708) panicked at skeleton\tests\sink_lease_upto.rs:51:5:
+assertion `left == right` failed: cap=1 < 剩余 2 ⇒ 恰借 1
+  left: Some(2)
+ right: Some(1)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    upto_takes_less_than_remaining_and_keeps_parent_headroom
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running tests\sink_lease_upto.rs (target\debug\deps\sink_lease_upto-fc5244e26e66f5ba.exe)
+error: test failed, to rerun pass `-p udf-skeleton --test sink_lease_upto`

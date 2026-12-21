@@ -1,0 +1,24 @@
+
+running 1 test
+test encode::tests::base64_decode_rejects_non_canonical_tail ... FAILED
+
+failures:
+
+---- encode::tests::base64_decode_rejects_non_canonical_tail stdout ----
+
+thread 'encode::tests::base64_decode_rejects_non_canonical_tail' (20268) panicked at std-ext\src\encode.rs:935:9:
+assertion `left == right` failed
+  left: Ok([65])
+ right: Err(NonCanonicalTail)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    encode::tests::base64_decode_rejects_non_canonical_tail
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 212 filtered out; finished in 0.00s
+
+   Compiling udf-std-ext v0.1.0 (E:\Projcet\udf-frame\verify\2026-12-20-final\mutation-23\work\std-ext)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.12s
+     Running unittests src\lib.rs (target\debug\deps\std_ext-1f1a3ccde969d4ee.exe)
+error: test failed, to rerun pass `-p udf-std-ext --lib`

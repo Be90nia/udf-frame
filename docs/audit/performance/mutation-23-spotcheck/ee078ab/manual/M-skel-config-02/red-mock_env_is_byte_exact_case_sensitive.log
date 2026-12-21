@@ -1,0 +1,24 @@
+
+running 1 test
+test config::tests::mock_env_is_byte_exact_case_sensitive ... FAILED
+
+failures:
+
+---- config::tests::mock_env_is_byte_exact_case_sensitive stdout ----
+
+thread 'config::tests::mock_env_is_byte_exact_case_sensitive' (12224) panicked at skeleton\src\config.rs:553:9:
+assertion `left == right` failed
+  left: Err(Missing)
+ right: Ok("8080")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    config::tests::mock_env_is_byte_exact_case_sensitive
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 44 filtered out; finished in 0.00s
+
+   Compiling udf-skeleton v0.1.0 (E:\Projcet\udf-frame\verify\2026-12-20-final\mutation-23\work\skeleton)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.77s
+     Running unittests src\lib.rs (target\debug\deps\skeleton-f2e01670f8f2c7d7.exe)
+error: test failed, to rerun pass `-p udf-skeleton --lib`

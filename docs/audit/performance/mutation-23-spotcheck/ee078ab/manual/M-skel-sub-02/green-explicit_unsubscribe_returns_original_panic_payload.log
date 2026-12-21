@@ -1,0 +1,9 @@
+
+running 1 test
+test explicit_unsubscribe_returns_original_panic_payload ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+   Compiling udf-skeleton v0.1.0 (E:\Projcet\udf-frame\verify\2026-12-20-final\mutation-23\work\skeleton)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.80s
+     Running tests\subscription_teardown.rs (target\debug\deps\subscription_teardown-683d4c2a9e74912f.exe)

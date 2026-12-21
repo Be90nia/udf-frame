@@ -1,0 +1,24 @@
+
+running 1 test
+test clock::tests::mock_advance_moves_system_face_from_epoch ... FAILED
+
+failures:
+
+---- clock::tests::mock_advance_moves_system_face_from_epoch stdout ----
+
+thread 'clock::tests::mock_advance_moves_system_face_from_epoch' (12068) panicked at skeleton\src\clock.rs:262:9:
+assertion `left == right` failed
+  left: SystemTime { intervals: 116444736000000000 }
+ right: SystemTime { intervals: 116444736900000000 }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    clock::tests::mock_advance_moves_system_face_from_epoch
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 44 filtered out; finished in 0.00s
+
+   Compiling udf-skeleton v0.1.0 (E:\Projcet\udf-frame\verify\2026-12-20-final\mutation-23\work\skeleton)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.00s
+     Running unittests src\lib.rs (target\debug\deps\skeleton-f2e01670f8f2c7d7.exe)
+error: test failed, to rerun pass `-p udf-skeleton --lib`

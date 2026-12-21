@@ -1,0 +1,14 @@
+   Compiling udf-std-ext v0.1.0 (E:\Projcet\udf-frame\verify\2026-12-20-final\mutation-23\work\std-ext)
+error: unexpected closing delimiter: `}`
+    --> std-ext\src\fsx.rs:1138:1
+     |
+1128 |     fn drop(&mut self) {
+     |                        - this delimiter might not be properly closed...
+...
+1136 |         }
+     |         - ...as it matches this but it has different indentation
+1137 |     }
+1138 | }
+     | ^ unexpected closing delimiter
+
+error: could not compile `udf-std-ext` (lib) due to 1 previous error

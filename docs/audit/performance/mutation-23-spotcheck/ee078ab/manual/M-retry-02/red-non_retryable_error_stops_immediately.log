@@ -1,0 +1,41 @@
+
+running 1 test
+test non_retryable_error_stops_immediately ... FAILED
+
+failures:
+
+---- non_retryable_error_stops_immediately stdout ----
+
+thread 'non_retryable_error_stops_immediately' (4028) panicked at std-ext\tests\retry.rs:42:27:
+脚本耗尽：retry 越权多调 op
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    non_retryable_error_stops_immediately
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.00s
+
+   Compiling udf-std-ext v0.1.0 (E:\Projcet\udf-frame\verify\2026-12-20-final\mutation-23\work\std-ext)
+warning: variable does not need to be mutable
+   --> std-ext\src\retry.rs:387:5
+    |
+387 |     mut retryable: P,
+    |     ----^^^^^^^^^
+    |     |
+    |     help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `retryable`
+   --> std-ext\src\retry.rs:387:5
+    |
+387 |     mut retryable: P,
+    |     ^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_retryable`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: `udf-std-ext` (lib) generated 2 warnings (run `cargo fix --lib -p udf-std-ext` to apply 2 suggestions)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.22s
+     Running tests\retry.rs (target\debug\deps\retry-5ad965927d055667.exe)
+error: test failed, to rerun pass `-p udf-std-ext --test retry`

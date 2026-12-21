@@ -1,0 +1,38 @@
+
+running 1 test
+test text::tests::edit_distance_is_byte_level ... FAILED
+
+failures:
+
+---- text::tests::edit_distance_is_byte_level stdout ----
+
+thread 'text::tests::edit_distance_is_byte_level' (1980) panicked at std-ext\src\text.rs:716:9:
+assertion `left == right` failed
+  left: 0
+ right: 3
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    text::tests::edit_distance_is_byte_level
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 212 filtered out; finished in 0.00s
+
+warning: unused variable: `sc`
+   --> std-ext\src\text.rs:392:14
+    |
+392 |     for (i, &sc) in s.iter().enumerate() {
+    |              ^^ help: if this is intentional, prefix it with an underscore: `_sc`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `tc`
+   --> std-ext\src\text.rs:395:18
+    |
+395 |         for (j, &tc) in t.iter().enumerate() {
+    |                  ^^ help: if this is intentional, prefix it with an underscore: `_tc`
+
+warning: `udf-std-ext` (lib test) generated 2 warnings (run `cargo fix --lib -p udf-std-ext --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.11s
+     Running unittests src\lib.rs (target\debug\deps\std_ext-1f1a3ccde969d4ee.exe)
+error: test failed, to rerun pass `-p udf-std-ext --lib`

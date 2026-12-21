@@ -1,0 +1,966 @@
+{
+ "groups": {
+  "journal": {
+   "package": "udf-skeleton-infra",
+   "features": "journal",
+   "args": [
+    "--lib",
+    "--test",
+    "journal_recovery",
+    "--test",
+    "journal_hardening"
+   ]
+  },
+  "fx": {
+   "package": "udf-skeleton-infra",
+   "features": "tokio",
+   "args": [
+    "--test",
+    "fx_close_order",
+    "--test",
+    "fx_cancel_and_shutdown_owner",
+    "--test",
+    "fx_lifecycle",
+    "--test",
+    "fx_self_shutdown",
+    "--test",
+    "fx_resource_axes"
+   ]
+  },
+  "cache": {
+   "package": "udf-std-ext",
+   "features": "",
+   "args": [
+    "--lib",
+    "--test",
+    "cache_hash_reentrant",
+    "--test",
+    "cache",
+    "--test",
+    "cache_clone_outside_lock",
+    "--test",
+    "cache_drop_outside_lock"
+   ]
+  },
+  "scheduler": {
+   "package": "udf-std-ext",
+   "features": "",
+   "args": [
+    "--lib",
+    "--test",
+    "scheduler_tombstone_bound",
+    "--test",
+    "scheduler"
+   ]
+  },
+  "runtime": {
+   "package": "udf-skeleton-infra",
+   "features": "runtime",
+   "args": [
+    "--test",
+    "causal_budget",
+    "--test",
+    "dispatch_outcome",
+    "--test",
+    "drain_handoff"
+   ]
+  },
+  "pool": {
+   "package": "udf-skeleton-infra",
+   "features": "pool",
+   "args": [
+    "--test",
+    "thread_pool",
+    "--test",
+    "pool_reject_shutdown"
+   ]
+  },
+  "objpool": {
+   "package": "udf-skeleton-infra",
+   "features": "pool",
+   "args": [
+    "--test",
+    "object_pool"
+   ]
+  },
+  "shutdown": {
+   "package": "udf-skeleton-infra",
+   "features": "",
+   "args": [
+    "--lib",
+    "--test",
+    "shutdown",
+    "--test",
+    "shutdown_watchdog_bound"
+   ]
+  },
+  "skel-ns": {
+   "args": [
+    "-p",
+    "udf-skeleton-infra",
+    "--features",
+    "compose",
+    "--test",
+    "effect_namespace",
+    "overlapping_ranges_rejected"
+   ],
+   "package": "udf-skeleton-infra",
+   "features": ""
+  },
+  "skel-sub": {
+   "args": [
+    "-p",
+    "udf-skeleton",
+    "--test",
+    "subscription_teardown",
+    "drop_contains_callback_panic_and_records_it_once"
+   ],
+   "package": "udf-skeleton",
+   "features": ""
+  },
+  "skel-sink": {
+   "args": [
+    "-p",
+    "udf-skeleton",
+    "--test",
+    "sink_lease_upto",
+    "upto_clamps_to_parent_remaining_and_returns_on_drop"
+   ],
+   "package": "udf-skeleton",
+   "features": ""
+  },
+  "skel-clock": {
+   "args": [
+    "-p",
+    "udf-skeleton",
+    "--lib",
+    "mock_unix_offset_tracks_cumulative_advances"
+   ],
+   "package": "udf-skeleton",
+   "features": ""
+  },
+  "skel-config": {
+   "args": [
+    "-p",
+    "udf-skeleton",
+    "--lib",
+    "stdenv_non_unicode_is_not_missing"
+   ],
+   "package": "udf-skeleton",
+   "features": ""
+  },
+  "skel-fields": {
+   "args": [
+    "-p",
+    "udf-skeleton",
+    "--test",
+    "fields",
+    "same_name_overwrites_value_in_place"
+   ],
+   "package": "udf-skeleton",
+   "features": ""
+  },
+  "skel-lint": {
+   "args": [
+    "-p",
+    "udf-skeleton",
+    "--test",
+    "lint",
+    "stages_run_in_registration_order"
+   ],
+   "package": "udf-skeleton",
+   "features": ""
+  },
+  "skel-pticket": {
+   "args": [
+    "-p",
+    "udf-skeleton",
+    "--lib",
+    "drop_contains_callback_panic_and_records_it_once"
+   ],
+   "package": "udf-skeleton",
+   "features": ""
+  },
+  "backoff": {
+   "args": [
+    "-p",
+    "udf-std-ext",
+    "--lib",
+    "delay_saturates_at_max"
+   ],
+   "package": "udf-std-ext",
+   "features": ""
+  },
+  "timefmt": {
+   "args": [
+    "-p",
+    "udf-std-ext",
+    "--lib",
+    "format_zero_is_zero_s"
+   ],
+   "package": "udf-std-ext",
+   "features": ""
+  },
+  "encode": {
+   "args": [
+    "-p",
+    "udf-std-ext",
+    "--lib",
+    "hex_encode_rfc4648_base16_vectors"
+   ],
+   "package": "udf-std-ext",
+   "features": ""
+  },
+  "fsx": {
+   "args": [
+    "-p",
+    "udf-std-ext",
+    "--test",
+    "fsx",
+    "atomic_write_creates_then_reads_back"
+   ],
+   "package": "udf-std-ext",
+   "features": ""
+  },
+  "hash": {
+   "args": [
+    "-p",
+    "udf-std-ext",
+    "--lib",
+    "stable64_is_fnv1a_not_fnv1_variant"
+   ],
+   "package": "udf-std-ext",
+   "features": ""
+  },
+  "id": {
+   "args": [
+    "-p",
+    "udf-std-ext",
+    "--test",
+    "id",
+    "same_ms_strictly_increasing_with_counter_step"
+   ],
+   "package": "udf-std-ext",
+   "features": ""
+  },
+  "iter": {
+   "args": [
+    "-p",
+    "udf-std-ext",
+    "--lib",
+    "interleave_longer_tail_appends"
+   ],
+   "package": "udf-std-ext",
+   "features": ""
+  },
+  "json": {
+   "args": [
+    "-p",
+    "udf-std-ext",
+    "--features",
+    "json",
+    "--test",
+    "json",
+    "input_over_limit_is_error_not_truncation"
+   ],
+   "package": "udf-std-ext",
+   "features": ""
+  },
+  "paths": {
+   "args": [
+    "-p",
+    "udf-std-ext",
+    "--lib",
+    "absolute_root_absorbs_parent"
+   ],
+   "package": "udf-std-ext",
+   "features": ""
+  },
+  "ratelimit": {
+   "args": [
+    "-p",
+    "udf-std-ext",
+    "--test",
+    "ratelimit",
+    "huge_advance_saturates_at_capacity"
+   ],
+   "package": "udf-std-ext",
+   "features": ""
+  },
+  "retry": {
+   "args": [
+    "-p",
+    "udf-std-ext",
+    "--test",
+    "retry",
+    "exhaustion_reports_attempts_and_last_without_trailing_sleep"
+   ],
+   "package": "udf-std-ext",
+   "features": ""
+  },
+  "text": {
+   "args": [
+    "-p",
+    "udf-std-ext",
+    "--lib",
+    "truncate_respects_char_boundaries"
+   ],
+   "package": "udf-std-ext",
+   "features": ""
+  },
+  "embed": {
+   "args": [
+    "-p",
+    "udf-std-ext",
+    "--features",
+    "log-embed",
+    "--lib",
+    "embedded_event_contains_subscriber_panic_and_counts_it"
+   ],
+   "package": "udf-std-ext",
+   "features": ""
+  },
+  "audit": {
+   "args": [
+    "-p",
+    "udf-skeleton-infra",
+    "--features",
+    "runtime",
+    "--test",
+    "audit_dispatch_delivery",
+    "pending_overflow_counts_delivery_drops_separately_from_ring_overflow"
+   ],
+   "package": "udf-skeleton-infra",
+   "features": ""
+  },
+  "simrt": {
+   "args": [
+    "-p",
+    "udf-skeleton-infra",
+    "--features",
+    "testing",
+    "--lib",
+    "panic_script_yields_panicked"
+   ],
+   "package": "udf-skeleton-infra",
+   "features": ""
+  },
+  "pmock": {
+   "args": [
+    "-p",
+    "udf-skeleton-infra",
+    "--features",
+    "testing",
+    "--test",
+    "parse_mock_contracts",
+    "doubles_inject_through_dyn_port_objects"
+   ],
+   "package": "udf-skeleton-infra",
+   "features": ""
+  },
+  "viewb": {
+   "args": [
+    "-p",
+    "udf-skeleton-infra",
+    "--features",
+    "view,runtime",
+    "--test",
+    "view_region_wire",
+    "seqlock_interleavings_never_accept_mixed_snapshots"
+   ],
+   "package": "udf-skeleton-infra",
+   "features": ""
+  },
+  "rread": {
+   "args": [
+    "-p",
+    "udf-skeleton-infra",
+    "--features",
+    "view,runtime",
+    "--test",
+    "view_region_wire",
+    "snapshot_reader_rejects_odd_and_flags"
+   ],
+   "package": "udf-skeleton-infra",
+   "features": ""
+  },
+  "logfs": {
+   "args": [
+    "-p",
+    "udf-skeleton-infra",
+    "--features",
+    "log",
+    "--test",
+    "log_event_framing",
+    "oversize_event_is_dropped_once_without_partial_output"
+   ],
+   "package": "udf-skeleton-infra",
+   "features": ""
+  },
+  "logfac": {
+   "args": [
+    "-p",
+    "udf-skeleton-infra",
+    "--features",
+    "log",
+    "--test",
+    "logx_channels",
+    "per_channel_level_filters_independently_without_counting_drops"
+   ],
+   "package": "udf-skeleton-infra",
+   "features": ""
+  },
+  "tbridge": {
+   "args": [
+    "-p",
+    "udf-skeleton-infra",
+    "--features",
+    "tracing",
+    "--lib",
+    "bridge_emits_lifecycle_events_to_tracing"
+   ],
+   "package": "udf-skeleton-infra",
+   "features": ""
+  },
+  "memgov": {
+   "args": [
+    "-p",
+    "udf-skeleton-infra",
+    "--features",
+    "memgov",
+    "--lib",
+    "reject_at_capacity_leaves_registry_untouched"
+   ],
+   "package": "udf-skeleton-infra",
+   "features": ""
+  },
+  "mempool": {
+   "args": [
+    "-p",
+    "udf-skeleton-infra",
+    "--features",
+    "pool",
+    "--test",
+    "memory_pool",
+    "max_capacity_is_hard_bound_under_contention"
+   ],
+   "package": "udf-skeleton-infra",
+   "features": ""
+  },
+  "rgate": {
+   "args": [
+    "-p",
+    "udf-skeleton-infra",
+    "--features",
+    "pool,testing",
+    "--test",
+    "return_gate",
+    "rearm_clears_previous_entered_bit"
+   ],
+   "package": "udf-skeleton-infra",
+   "features": ""
+  },
+  "asite": {
+   "args": [
+    "-p",
+    "udf-skeleton-infra",
+    "--features",
+    "runtime,pool",
+    "--test",
+    "alloc_site",
+    "global_off_stops_counting_and_reenable_recovers"
+   ],
+   "package": "udf-skeleton-infra",
+   "features": ""
+  },
+  "ptp": {
+   "args": [
+    "-p",
+    "udf-skeleton-infra",
+    "--features",
+    "pool",
+    "--test",
+    "pooled_thread_pool",
+    "submit_borrows_runs_and_returns_buffer"
+   ],
+   "package": "udf-skeleton-infra",
+   "features": ""
+  },
+  "sclass": {
+   "args": [
+    "-p",
+    "udf-skeleton-infra",
+    "--features",
+    "pool",
+    "--test",
+    "size_class_pool",
+    "acquire_rounds_up_to_the_smallest_satisfying_class"
+   ],
+   "package": "udf-skeleton-infra",
+   "features": ""
+  },
+  "compose": {
+   "args": [
+    "-p",
+    "udf-skeleton-infra",
+    "--features",
+    "compose,log,memgov",
+    "--test",
+    "counter_concurrency",
+    "route_misses_concurrent_misses_are_exact"
+   ],
+   "package": "udf-skeleton-infra",
+   "features": ""
+  },
+  "cmut": {
+   "args": [
+    "-p",
+    "udf-skeleton-infra",
+    "--features",
+    "compose",
+    "--test",
+    "compose_mut",
+    "working_copy_isolates_siblings_and_parent_fields"
+   ],
+   "package": "udf-skeleton-infra",
+   "features": ""
+  },
+  "config": {
+   "args": [
+    "-p",
+    "udf-skeleton-infra",
+    "--features",
+    "config-json",
+    "--test",
+    "config_limit",
+    "file_layer_accepts_exactly_limit_via_builder_override"
+   ],
+   "package": "udf-skeleton-infra",
+   "features": ""
+  }
+ },
+ "mutants": {
+  "M-skel-ns-02": {
+   "id": "M-skel-ns-02",
+   "group": "skel-ns",
+   "file": "skeleton/src/lib.rs",
+   "symbol": "validate_effect_namespaces（Inverted 倒置判定）",
+   "line": 368,
+   "description": "lo>hi 倒置声明不再拒绝：畸形区间静默入表，typed Inverted 词表失守",
+   "mutation_type": "gate-elision（判定恒假）",
+   "old": "        if a.lo > a.hi {",
+   "new": "        if false {",
+   "anchor_check": "全文件恰 1 处（单行全文唯一）",
+   "expected": "survived",
+   "killers": [
+    "effect_namespace::inverted_range_rejected"
+   ],
+   "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features compose --test effect_namespace inverted_range_rejected",
+   "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
+  },
+  "M-skel-sub-02": {
+   "id": "M-skel-sub-02",
+   "group": "skel-sub",
+   "file": "skeleton/src/lib.rs",
+   "symbol": "Subscription::unsubscribe（显式注销 panic 载荷回传）",
+   "line": 1134,
+   "description": "显式注销改吞载荷：catch_unwind 返回值恒 Ok——原始 panic payload 丢失，「Err(原始载荷) 原样上交」契约失守",
+   "mutation_type": "payload-forgery（Err→恒 Ok）",
+   "old": "        std::panic::catch_unwind(std::panic::AssertUnwindSafe(unsubscribe))",
+   "new": "        Ok(())",
+   "anchor_check": "恰 1 处（8 空格行首锚定显式 unsubscribe 体；Drop 体同形行有 `if …is_err()` 前后缀不命中）",
+   "expected": "survived",
+   "killers": [
+    "subscription_teardown::explicit_unsubscribe_returns_original_panic_payload"
+   ],
+   "direct": "cargo +1.96.0 test -p udf-skeleton --test subscription_teardown explicit_unsubscribe_returns_original_panic_payload",
+   "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
+  },
+  "M-skel-sink-01": {
+   "id": "M-skel-sink-01",
+   "group": "skel-sink",
+   "file": "skeleton/src/sink.rs",
+   "symbol": "SinkLease::upto（宽度预算钳制，issue#250）",
+   "line": 124,
+   "description": "钳制剥除：子租约借走父 sink 全部剩余额度而非 min(r, cap)——D-250-1 宽度相关峰值（单分支吃光暂存预算）复现",
+   "mutation_type": "clamp-drop（min 剥除）",
+   "old": "            .map(|r| sink.reserve_staging(r.min(cap)))",
+   "new": "            .map(|r| sink.reserve_staging(r))",
+   "anchor_check": "全文件恰 1 处（单行全文唯一）",
+   "expected": "survived",
+   "killers": [
+    "sink_lease_upto::upto_clamps_to_parent_remaining_and_returns_on_drop",
+    "sink_lease_upto::upto_takes_less_than_remaining_and_keeps_parent_headroom"
+   ],
+   "direct": "cargo +1.96.0 test -p udf-skeleton --test sink_lease_upto upto_clamps_to_parent_remaining_and_returns_on_drop",
+   "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
+  },
+  "M-skel-clock-02": {
+   "id": "M-skel-clock-02",
+   "group": "skel-clock",
+   "file": "skeleton/src/clock.rs",
+   "symbol": "MockClock::now_system（挂钟面 = EPOCH+offset）",
+   "line": 187,
+   "description": "挂钟面锚死 EPOCH：offset 不参战——now_system 恒 UNIX_EPOCH，双口分流的面语义失真（挂钟展示面退化为常量）",
+   "mutation_type": "offset-drop（读数腿剥除）",
+   "old": "            .checked_add(self.lock().offset)",
+   "new": "            .checked_add(Duration::ZERO)",
+   "anchor_check": "全文件恰 1 处（单行全文唯一）",
+   "expected": "survived",
+   "killers": [
+    "clock::tests::mock_advance_moves_system_face_from_epoch"
+   ],
+   "direct": "cargo +1.96.0 test -p udf-skeleton --lib mock_advance_moves_system_face_from_epoch",
+   "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
+  },
+  "M-skel-config-02": {
+   "id": "M-skel-config-02",
+   "group": "skel-config",
+   "file": "skeleton/src/config.rs",
+   "symbol": "MockEnv::get（字节精确查找）",
+   "line": 186,
+   "description": "键查找改大小写折叠：字节精确语义（恒区分大小写，镜像 Unix）失守——Windows 环境大小写不归一的坑面装甲被反向破坏",
+   "mutation_type": "case-fold（精确改折叠）",
+   "old": "        self.vars.get(key).cloned().ok_or(EnvError::Missing)",
+   "new": "        self.vars.get(&key.to_lowercase()).cloned().ok_or(EnvError::Missing)",
+   "anchor_check": "全文件恰 1 处（单行全文唯一）",
+   "expected": "survived",
+   "killers": [
+    "config::tests::mock_env_is_byte_exact_case_sensitive"
+   ],
+   "direct": "cargo +1.96.0 test -p udf-skeleton --lib mock_env_is_byte_exact_case_sensitive",
+   "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
+  },
+  "M-skel-lint-02": {
+   "id": "M-skel-lint-02",
+   "group": "skel-lint",
+   "file": "skeleton/src/lint.rs",
+   "symbol": "post_process（首个 Err 短路）",
+   "line": 564,
+   "description": "短路剥除：Err 后继续跑后续阶段——「短路后 cfg 保留已发生改动、后续不跑」契约失守",
+   "mutation_type": "short-circuit-elision（return 剥除）",
+   "old": "        if let Err(mut err) = stage.run(cfg) {\n            err.stage.get_or_insert_with(|| stage.name());\n            return Err(err);\n        }",
+   "new": "        if let Err(mut err) = stage.run(cfg) {\n            err.stage.get_or_insert_with(|| stage.name());\n        }",
+   "anchor_check": "4 行组合恰 1 处（单点唯一）",
+   "expected": "survived",
+   "killers": [
+    "lint::first_error_short_circuits_and_keeps_prior_mutations"
+   ],
+   "direct": "cargo +1.96.0 test -p udf-skeleton --test lint first_error_short_circuits_and_keeps_prior_mutations",
+   "note_verdict": "2026-12-14 --direct 实测 survived：登记杀手 stages_run_in_registration_order 注册互异阶段，get_or_insert→replace 变异对其无可观察差异（需重复名注册构造才判别）——转后续补测材料（同 #260 模式）"
+  },
+  "M-skel-lint-03": {
+   "id": "M-skel-lint-03",
+   "group": "skel-lint",
+   "file": "skeleton/src/lint.rs",
+   "symbol": "post_process（stage 归属补填，get_or_insert 语义）",
+   "line": 565,
+   "description": "补填改强写：内层编排器已填好的归属被外层覆盖——「已带归属不覆盖」契约失守（外层替内层的错背锅）",
+   "mutation_type": "payload-forgery（get_or_insert_with→replace）",
+   "old": "            err.stage.get_or_insert_with(|| stage.name());",
+   "new": "            err.stage.replace(stage.name());",
+   "anchor_check": "全文件恰 1 处（单行全文唯一；与 M-skel-lint-02 锚嵌套，各自独立解压应用互不冲突）",
+   "expected": "survived",
+   "killers": [
+    "lint::nested_error_keeps_its_own_stage_attribution"
+   ],
+   "direct": "cargo +1.96.0 test -p udf-skeleton --test lint nested_error_keeps_its_own_stage_attribution",
+   "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
+  },
+  "M-timefmt-02": {
+   "id": "M-timefmt-02",
+   "group": "timefmt",
+   "file": "std-ext/src/clock.rs",
+   "symbol": "push_unit（零分量省略）",
+   "line": 73,
+   "description": "零分量照发：humantime omit-zero 语义失守（\"2h 37m\" 变 \"0days 0h 2h 37m\" 形）",
+   "mutation_type": "omit-elision（判定恒假）",
+   "old": "    if value == 0 {",
+   "new": "    if false {",
+   "anchor_check": "该代码行全文件恰 1 处（push_unit 体内；`if value == 0` 无第二处）",
+   "expected": "survived",
+   "killers": [
+    "clock::tests::format_compound_omits_zero_components",
+    "clock::tests::format_subsecond_units"
+   ],
+   "direct": "cargo +1.96.0 test -p udf-std-ext --lib format_compound_omits_zero_components",
+   "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
+  },
+  "M-encode-01": {
+   "id": "M-encode-01",
+   "group": "encode",
+   "file": "std-ext/src/encode.rs",
+   "symbol": "hex_encode（高低 nibble 装配）",
+   "line": 149,
+   "description": "nibble 装配反转：高低半字节互换——Base16 编码全错位（RFC 4648 §8 官方向量必炸）",
+   "mutation_type": "payload-forgery（hi<<4|lo→lo<<4|hi）",
+   "old": "        out.push(hi << 4 | lo);",
+   "new": "        out.push(lo << 4 | hi);",
+   "anchor_check": "全文件恰 1 处（单行全文唯一）",
+   "expected": "survived",
+   "killers": [
+    "encode::tests::hex_encode_rfc4648_base16_vectors",
+    "encode::tests::hex_roundtrip"
+   ],
+   "direct": "cargo +1.96.0 test -p udf-std-ext --lib hex_encode_rfc4648_base16_vectors",
+   "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
+  },
+  "M-encode-02": {
+   "id": "M-encode-02",
+   "group": "encode",
+   "file": "std-ext/src/encode.rs",
+   "symbol": "base64_decode（非规范尾位拒绝，RFC §3.5 拍板）",
+   "line": 384,
+   "description": "尾位验收剥除：尾字符未用位非零也放行——「静默丢失信息位」的宽容解码坑（base64 crate 0.23 默认拒绝语义失守）",
+   "mutation_type": "gate-elision（判定恒假）",
+   "old": "            if c1 & 0x0F != 0 {",
+   "new": "            if false {",
+   "anchor_check": "恰 1 处（2 尾组臂的 0x0F 掩码唯一；3 尾组臂为 0x03 掩码不同文本）",
+   "expected": "survived",
+   "killers": [
+    "encode::tests::base64_decode_rejects_non_canonical_tail"
+   ],
+   "direct": "cargo +1.96.0 test -p udf-std-ext --lib base64_decode_rejects_non_canonical_tail",
+   "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
+  },
+  "M-fsx-02": {
+   "id": "M-fsx-02",
+   "group": "fsx",
+   "file": "std-ext/src/fsx.rs",
+   "symbol": "TempDir::drop（RAII 树清理）",
+   "line": 1049,
+   "description": "RAII 清理剥除：Drop 不再 rm_all——临时目录树残留（temp RAII 契约失守；显式 close 报错路径仍在，行为可鉴别）",
+   "mutation_type": "RAII-elision（清理腿剥除）",
+   "old": "        if let Err(failure) = rm_all(&self.path) {\n            // Drop is strictly best-effort: no host tracing subscriber, no\n            // infallible stderr macro, and no reporter panic may escape.\n            // Explicit close() remains the error-reporting path.\n            let (path, err) = (&self.path, &failure.err);\n            contain_drop_report(|| report_tempdir_cleanup_failure(path, err));\n        }",
+   "new": "        let _ = &self.path;",
+   "anchor_check": "7 行组合恰 1 处（含 3 行注释字面量，全文唯一）",
+   "expected": "survived",
+   "killers": [
+    "fsx::temp_dir_drop_removes_tree"
+   ],
+   "direct": "cargo +1.96.0 test -p udf-std-ext --test fsx temp_dir_drop_removes_tree",
+   "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
+  },
+  "M-hash-02": {
+   "id": "M-hash-02",
+   "group": "hash",
+   "file": "std-ext/src/hash.rs",
+   "symbol": "xxh64（长度参战，spec Step 4）",
+   "line": 242,
+   "description": "长度不参战：acc 不加 len——XXH64 输出偏离 spec（python-xxhash 发布锚必炸；长度碰撞语义失真）",
+   "mutation_type": "payload-forgery（len→0）",
+   "old": "    acc = acc.wrapping_add(len as u64);",
+   "new": "    acc = acc.wrapping_add(0);",
+   "anchor_check": "全文件恰 1 处（单行全文唯一）",
+   "expected": "survived",
+   "killers": [
+    "hash::tests::xxh64_published_anchors",
+    "hash::tests::xxh64_differential_ladder_covers_all_branch_paths"
+   ],
+   "direct": "cargo +1.96.0 test -p udf-std-ext --lib xxh64_published_anchors",
+   "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
+  },
+  "M-id-03": {
+   "id": "M-id-03",
+   "group": "id",
+   "file": "std-ext/src/id.rs",
+   "symbol": "assemble（RFC 9562 var=10 位面）",
+   "line": 505,
+   "description": "变体位伪造：var=10 改 var=11——UUIDv7 变体位漂移（「自造变体」坑面，位面常量集中装配的装甲失守）",
+   "mutation_type": "payload-forgery（0b10→0b11）",
+   "old": "        | (0b10u128 << 62)",
+   "new": "        | (0b11u128 << 62)",
+   "anchor_check": "全文件恰 1 处（单行全文唯一；模块 doc 的 \"var=10\" 为注释文本不命中）",
+   "expected": "survived",
+   "killers": [
+    "id::layout_matches_rfc9562",
+    "id::string_form_is_rfc_hyphenated"
+   ],
+   "direct": "cargo +1.96.0 test -p udf-std-ext --test id layout_matches_rfc9562",
+   "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
+  },
+  "M-iter-02": {
+   "id": "M-iter-02",
+   "group": "iter",
+   "file": "std-ext/src/iter.rs",
+   "symbol": "minmax（首对 min/max 装配）",
+   "line": 332,
+   "description": "首对装配反转：y<x 时取 (x,y) 否则 (y,x)——min/max 互换，「单遍成对法 2 元素 3 比较」语义失守",
+   "mutation_type": "order-swap（分支臂互换）",
+   "old": "        (Some(x), Some(y)) => {\n            if y < x {\n                (y, x)\n            } else {\n                (x, y)\n            }\n        }",
+   "new": "        (Some(x), Some(y)) => {\n            if y < x {\n                (x, y)\n            } else {\n                (y, x)\n            }\n        }",
+   "anchor_check": "6 行组合恰 1 处（单点唯一）",
+   "expected": "survived",
+   "killers": [
+    "iter::tests::minmax_regular_and_unsorted",
+    "iter::tests::minmax_matches_std_two_pass"
+   ],
+   "direct": "cargo +1.96.0 test -p udf-std-ext --lib minmax_regular_and_unsorted",
+   "note": "[2,1] 期望 MinMax(1,2)，变异后 (2,1) → 确定性红；未选 `>=`→`>` 等值翻转（全等值只比值不比身份，现有测必盲）",
+   "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
+  },
+  "M-json-01": {
+   "id": "M-json-01",
+   "group": "json",
+   "file": "std-ext/src/json.rs",
+   "symbol": "decode（64 MiB 上限闸）",
+   "line": 74,
+   "description": "超限闸剥除：take(MAX+1) 读到的 MAX+1 字节不再拒——「超限报错而非截断成功」契约失守（fail-visible 上限语义）",
+   "mutation_type": "gate-elision（判定恒假）",
+   "old": "    if buf.len() > MAX_INPUT_BYTES {",
+   "new": "    if false {",
+   "anchor_check": "恰 1 处（decode 体内的 buf.len 形唯一；decode_str 为 s.len 形不同文本）",
+   "expected": "survived",
+   "killers": [
+    "json::input_over_limit_is_error_not_truncation"
+   ],
+   "direct": "cargo +1.96.0 test -p udf-std-ext --features json --test json input_over_limit_is_error_not_truncation",
+   "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
+  },
+  "M-paths-02": {
+   "id": "M-paths-02",
+   "group": "paths",
+   "file": "std-ext/src/paths.rs",
+   "symbol": "relative_to（path==base → \".\"）",
+   "line": 301,
+   "description": "等值标记伪造：相等路径返回空串形——pathdiff 的 Option/空串坑位（「显式为当前目录标记」）复现",
+   "mutation_type": "payload-forgery（\".\"→空）",
+   "old": "        Ok(rel) if rel.as_os_str().is_empty() => Ok(PathBuf::from(\".\")),",
+   "new": "        Ok(rel) if rel.as_os_str().is_empty() => Ok(PathBuf::new()),",
+   "anchor_check": "全文件恰 1 处（单行全文唯一）",
+   "expected": "survived",
+   "killers": [
+    "paths::tests::equal_paths_yield_dot"
+   ],
+   "direct": "cargo +1.96.0 test -p udf-std-ext --lib equal_paths_yield_dot",
+   "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
+  },
+  "M-retry-02": {
+   "id": "M-retry-02",
+   "group": "retry",
+   "file": "std-ext/src/retry.rs",
+   "symbol": "retry_if（裁决序·可重试闸）",
+   "line": 395,
+   "description": "判定器拒绝闸剥除：不可重试错误照常重试至次数耗尽（快路径零睡眠 armor 失守，attempts 记满 5 非 1、时间线不再停在 0）",
+   "mutation_type": "gate-elision（判定恒假）",
+   "old": "                // 裁决序：次数 → 可重试 → 预算；睡前裁决，不为不会发生的重试等待。\n                // 每条停判都先把 typed 错误成形，再发事件：诊断失败不得顶替返回值。\n                if attempts >= policy.max_attempts {\n                    let err = RetryError::Exhausted { attempts, last: e };\n                    embed_event!(info, target: \"skeleton::retry::verdict\", attempt = attempts, decision = \"stop_max_attempts\");\n                    return Err(err);\n                }\n                if !retryable(&e) {",
+   "new": "                // 裁决序：次数 → 可重试 → 预算；睡前裁决，不为不会发生的重试等待。\n                // 每条停判都先把 typed 错误成形，再发事件：诊断失败不得顶替返回值。\n                if attempts >= policy.max_attempts {\n                    let err = RetryError::Exhausted { attempts, last: e };\n                    embed_event!(info, target: \"skeleton::retry::verdict\", attempt = attempts, decision = \"stop_max_attempts\");\n                    return Err(err);\n                }\n                if false {",
+   "expected": "survived",
+   "killers": [
+    "retry::non_retryable_error_stops_immediately"
+   ],
+   "direct": "cargo +1.96.0 test -p udf-std-ext --test retry non_retryable_error_stops_immediately",
+   "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）",
+   "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
+  },
+  "M-text-02": {
+   "id": "M-text-02",
+   "group": "text",
+   "file": "std-ext/src/text.rs",
+   "symbol": "edit_distance（替换代价项）",
+   "line": 379,
+   "description": "替换代价恒 0：Levenshtein 退化为纯插入/删除距离（kitten/sitting=2 非 3；字节面中文对=0 非 3；经典向量全红）",
+   "mutation_type": "cost-freeze（substitution 1→0）",
+   "old": "                .min(diag + usize::from(sc != tc));",
+   "new": "                .min(diag + usize::from(false));",
+   "expected": "survived",
+   "killers": [
+    "text::tests::edit_distance_classic_vectors",
+    "text::tests::edit_distance_is_byte_level"
+   ],
+   "direct": "cargo +1.96.0 test -p udf-std-ext --lib edit_distance_classic_vectors",
+   "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）",
+   "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
+  },
+  "M-simrt-02": {
+   "id": "M-simrt-02",
+   "group": "simrt",
+   "file": "skeleton-infra/src/testing.rs",
+   "symbol": "ScriptedRuntime::run（Script::Emit 回灌腿）",
+   "line": 155,
+   "description": "Emit 回灌腿剥除：脚本 Emit 不再回灌 action（store 状态停在初值；闭门拒绝断言一并消失——fail-closed 链测试照红）",
+   "mutation_type": "effect-elision（回灌腿剥除）",
+   "old": "                        assert!(back.dispatch(a), \"scripted Emit rejected: store closed\");",
+   "new": "                        let _ = a;",
+   "expected": "survived",
+   "killers": [
+    "testing::tests::emit_script_feeds_action_back"
+   ],
+   "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features testing --lib emit_script_feeds_action_back",
+   "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）",
+   "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
+  },
+  "M-pmock-02": {
+   "id": "M-pmock-02",
+   "group": "pmock",
+   "file": "skeleton-infra/src/parse_mock.rs",
+   "symbol": "MockParseError::Display（错误文案载荷）",
+   "line": 84,
+   "description": "罐装错误消息顶替为占位串：Display 契约「msg 原样在手」失守（消费方按错误文本分流的断言红）",
+   "mutation_type": "payload-forgery（Display 文案常量化）",
+   "old": "        write!(f, \"mock parse error: {}\", self.msg)",
+   "new": "        write!(f, \"mock parse error: <payload elided>\")",
+   "expected": "survived",
+   "killers": [
+    "parse_mock_contracts::doubles_inject_through_generic_consumers"
+   ],
+   "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features testing --test parse_mock_contracts doubles_inject_through_generic_consumers",
+   "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）",
+   "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
+  },
+  "M-viewb-02": {
+   "id": "M-viewb-02",
+   "group": "viewb",
+   "file": "skeleton-infra/src/view.rs",
+   "symbol": "on_notify（投影计数留痕）",
+   "line": 1944,
+   "description": "投影计数冻结：通知路径 projection_runs 恒 0（「静默陈旧可检出」签名①失守——哨兵漏报检测依赖该读数）",
+   "mutation_type": "counter-freeze（fetch_add 1→0）",
+   "old": "            self.projection_runs.fetch_add(1, Ordering::Relaxed);",
+   "new": "            self.projection_runs.fetch_add(0, Ordering::Relaxed);",
+   "expected": "survived",
+   "killers": [
+    "view_bridge_test::narrow_input_leaks_stale_and_is_detectable"
+   ],
+   "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features view,runtime --test view_bridge_test narrow_input_leaks_stale_and_is_detectable",
+   "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）",
+   "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
+  },
+  "M-rread-02": {
+   "id": "M-rread-02",
+   "group": "rread",
+   "file": "skeleton-infra/src/view/read.rs",
+   "symbol": "read_lock_free（lock-free 形态 odd 序列闸）",
+   "line": 289,
+   "description": "lock-free 入口 odd 拒收闸剥除：原子序列 odd（写者真在途）时照读照收（seqlock 只接受 even 的核心判据失守）",
+   "mutation_type": "gate-elision（判定恒假）",
+   "old": "            if before % 2 != 0 {\n                continue; // odd = 写事务进行中：本次不得接受\n            }",
+   "new": "            if false {\n                continue; // odd = 写事务进行中：本次不得接受\n            }",
+   "expected": "survived",
+   "killers": [
+    "view_region_wire::lock_free_reader_reports_writer_in_progress_from_odd_atomic"
+   ],
+   "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features view,runtime --test view_region_wire lock_free_reader_reports_writer_in_progress_from_odd_atomic",
+   "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）",
+   "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
+  },
+  "M-logfac-02": {
+   "id": "M-logfac-02",
+   "group": "logfac",
+   "file": "skeleton-infra/src/logx.rs",
+   "symbol": "ChannelRegistry::emit（掩码唯一布点闸）",
+   "line": 1766,
+   "description": "掩码布点反转：有密钥时明文直写、无密钥时空转掩码（「set_secrets 后所有通道写前统一过 mask」红线失守=明文落盘）",
+   "mutation_type": "comparison-flip（is_empty→!is_empty）",
+   "old": "        if mask.is_empty() {",
+   "new": "        if !mask.is_empty() {",
+   "expected": "survived",
+   "killers": [
+    "logx_channels::secrets_masked_at_single_choke_point_for_every_channel"
+   ],
+   "direct": "cargo +1.96.0 test -p udf-skeleton-infra --features log --test logx_channels secrets_masked_at_single_choke_point_for_every_channel",
+   "anchor_check": "预检：`old` 全文件恰命中 1 处（HEAD 8588a198，机械计数）",
+   "note_verdict": "2026-12-14 mut-batchF 108 全量 --direct 实测 survived（确定性红证据在 verify/mutation-work/logs/）：登记杀手对本变异不判别——多为组内第二变体复用首测做杀手。转后续补测材料（同 #260 模式），非产品缺陷（变异存活=覆盖缺口）"
+  }
+ }
+}

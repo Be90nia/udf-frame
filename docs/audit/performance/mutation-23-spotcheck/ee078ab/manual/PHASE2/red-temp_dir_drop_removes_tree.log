@@ -1,0 +1,43 @@
+
+running 1 test
+test temp_dir_drop_removes_tree ... FAILED
+
+failures:
+
+---- temp_dir_drop_removes_tree stdout ----
+
+thread 'temp_dir_drop_removes_tree' (12248) panicked at std-ext\tests\fsx.rs:670:5:
+assertion failed: !path.exists()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    temp_dir_drop_removes_tree
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 44 filtered out; finished in 0.00s
+
+   Compiling udf-std-ext v0.1.0 (E:\Projcet\udf-frame\verify\2026-12-20-final\mutation-23\work\std-ext)
+warning: function `report_tempdir_cleanup_failure_to` is never used
+    --> std-ext\src\fsx.rs:1104:4
+     |
+1104 | fn report_tempdir_cleanup_failure_to(writer: &mut impl Write, path: &Path, err: &io::Error) {
+     |    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `report_tempdir_cleanup_failure` is never used
+    --> std-ext\src\fsx.rs:1114:4
+     |
+1114 | fn report_tempdir_cleanup_failure(path: &Path, err: &io::Error) {
+     |    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `contain_drop_report` is never used
+    --> std-ext\src\fsx.rs:1123:4
+     |
+1123 | fn contain_drop_report(report: impl FnOnce()) {
+     |    ^^^^^^^^^^^^^^^^^^^
+
+warning: `udf-std-ext` (lib) generated 3 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.71s
+     Running tests\fsx.rs (target\debug\deps\fsx-48fa50f628619abe.exe)
+error: test failed, to rerun pass `-p udf-std-ext --test fsx`

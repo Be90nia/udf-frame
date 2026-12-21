@@ -1,0 +1,9 @@
+
+running 1 test
+test testing::tests::emit_script_feeds_action_back ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 141 filtered out; finished in 0.00s
+
+   Compiling udf-skeleton-infra v0.1.0 (E:\Projcet\udf-frame\verify\2026-12-20-final\mutation-23\work\skeleton-infra)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.58s
+     Running unittests src\lib.rs (target\debug\deps\skeleton_infra-da4e412ed16acc8f.exe)

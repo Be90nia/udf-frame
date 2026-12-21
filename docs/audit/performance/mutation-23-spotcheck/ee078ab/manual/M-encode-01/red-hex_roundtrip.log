@@ -1,0 +1,23 @@
+
+running 1 test
+test encode::tests::hex_roundtrip ... FAILED
+
+failures:
+
+---- encode::tests::hex_roundtrip stdout ----
+
+thread 'encode::tests::hex_roundtrip' (17148) panicked at std-ext\src\encode.rs:802:13:
+assertion `left == right` failed
+  left: [0, 247, 8, 255, 2, 22, 38, 54, 2, 78, 139, 218]
+ right: [0, 127, 128, 255, 32, 97, 98, 99, 32, 228, 184, 173]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    encode::tests::hex_roundtrip
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 212 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.11s
+     Running unittests src\lib.rs (target\debug\deps\std_ext-1f1a3ccde969d4ee.exe)
+error: test failed, to rerun pass `-p udf-std-ext --lib`

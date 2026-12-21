@@ -1,0 +1,123 @@
+[09:03:09] HEAD=ee078abc4dee1c5419a312f42a08169f3397de33  WORK=E:\Projcet\udf-frame\verify\2026-12-20-final\mutation-23\work
+[09:03:10] snapshot extracted
+[09:03:10] M-skel-lint-02: evolved anchor OK — lint.rs:704-708 evolved（G11-D3 归属行新增，等值剥除 return Err）
+[09:03:10] M-fsx-02: evolved anchor OK — fsx.rs TempDir::drop evolved 块（13 行）整体剥除，等值=Drop 不清理
+[09:03:10] == M-skel-sub-02 (skel-sub, skeleton/src/lib.rs)
+[09:03:11]   M-skel-sub-02 red filt=explicit_unsubscribe_returns_original_panic_payload rc=101 nrun=1 hit=1 FAIL (1s)
+[09:03:12]   M-skel-sub-02 green filt=explicit_unsubscribe_returns_original_panic_payload rc=0 nrun=1 hit=1 ok (1s)
+[09:03:12] == M-skel-sink-01 (skel-sink, skeleton/src/sink.rs)
+[09:03:13]   M-skel-sink-01 red filt=upto_clamps_to_parent_remaining_and_returns_on_drop rc=0 nrun=1 hit=1 ok (1s)
+[09:03:13]   M-skel-sink-01 red filt=upto_takes_less_than_remaining_and_keeps_parent_headroom rc=101 nrun=1 hit=1 FAIL (0s)
+[09:03:14]   M-skel-sink-01 green filt=upto_takes_less_than_remaining_and_keeps_parent_headroom rc=0 nrun=1 hit=1 ok (1s)
+[09:03:14] == M-skel-clock-02 (skel-clock, skeleton/src/clock.rs)
+[09:03:15]   M-skel-clock-02 red filt=mock_advance_moves_system_face_from_epoch rc=101 nrun=1 hit=1 FAIL (1s)
+[09:03:16]   M-skel-clock-02 green filt=mock_advance_moves_system_face_from_epoch rc=0 nrun=1 hit=1 ok (1s)
+[09:03:16] == M-skel-config-02 (skel-config, skeleton/src/config.rs)
+[09:03:16]   M-skel-config-02 red filt=mock_env_is_byte_exact_case_sensitive rc=101 nrun=1 hit=1 FAIL (1s)
+[09:03:17]   M-skel-config-02 green filt=mock_env_is_byte_exact_case_sensitive rc=0 nrun=1 hit=1 ok (1s)
+[09:03:17] == M-skel-lint-02 (skel-lint, skeleton/src/lint.rs)
+[09:03:19]   M-skel-lint-02 red filt=first_error_short_circuits_and_keeps_prior_mutations rc=101 nrun=1 hit=1 FAIL (2s)
+[09:03:20]   M-skel-lint-02 green filt=first_error_short_circuits_and_keeps_prior_mutations rc=0 nrun=1 hit=1 ok (1s)
+[09:03:20] == M-skel-lint-03 (skel-lint, skeleton/src/lint.rs)
+[09:03:21]   M-skel-lint-03 red filt=nested_error_keeps_its_own_stage_attribution rc=101 nrun=1 hit=1 FAIL (1s)
+[09:03:22]   M-skel-lint-03 green filt=nested_error_keeps_its_own_stage_attribution rc=0 nrun=1 hit=1 ok (1s)
+[09:03:22] == M-timefmt-02 (timefmt, std-ext/src/clock.rs)
+[09:03:37]   M-timefmt-02 red filt=format_compound_omits_zero_components rc=101 nrun=1 hit=1 FAIL (15s)
+[09:03:37]   M-timefmt-02 red filt=format_subsecond_units rc=101 nrun=1 hit=1 FAIL (0s)
+[09:03:38]   M-timefmt-02 green filt=format_compound_omits_zero_components rc=0 nrun=1 hit=1 ok (1s)
+[09:03:38] == M-encode-01 (encode, std-ext/src/encode.rs)
+[09:03:39]   M-encode-01 red filt=hex_encode_rfc4648_base16_vectors rc=0 nrun=1 hit=1 ok (1s)
+[09:03:40]   M-encode-01 red filt=hex_roundtrip rc=101 nrun=1 hit=1 FAIL (0s)
+[09:03:41]   M-encode-01 green filt=hex_roundtrip rc=0 nrun=1 hit=1 ok (1s)
+[09:03:41] == M-encode-02 (encode, std-ext/src/encode.rs)
+[09:03:42]   M-encode-02 red filt=base64_decode_rejects_non_canonical_tail rc=101 nrun=1 hit=1 FAIL (1s)
+[09:03:43]   M-encode-02 green filt=base64_decode_rejects_non_canonical_tail rc=0 nrun=1 hit=1 ok (1s)
+[09:03:43] == M-fsx-02 (fsx, std-ext/src/fsx.rs)
+[09:03:43]   M-fsx-02 red filt=temp_dir_drop_removes_tree rc=101 nrun=0 hit=0 NO_MATCH (0s)
+[09:03:43] == M-hash-02 (hash, std-ext/src/hash.rs)
+[09:03:45]   M-hash-02 red filt=xxh64_published_anchors rc=101 nrun=1 hit=1 FAIL (1s)
+[09:03:45]   M-hash-02 red filt=xxh64_differential_ladder_covers_all_branch_paths rc=101 nrun=1 hit=1 FAIL (0s)
+[09:03:46]   M-hash-02 green filt=xxh64_published_anchors rc=0 nrun=1 hit=1 ok (1s)
+[09:03:46] == M-id-03 (id, std-ext/src/id.rs)
+[09:03:48]   M-id-03 red filt=layout_matches_rfc9562 rc=101 nrun=1 hit=1 FAIL (2s)
+[09:03:48]   M-id-03 red filt=string_form_is_rfc_hyphenated rc=101 nrun=1 hit=1 FAIL (0s)
+[09:03:49]   M-id-03 green filt=layout_matches_rfc9562 rc=0 nrun=1 hit=1 ok (1s)
+[09:03:49] == M-iter-02 (iter, std-ext/src/iter.rs)
+[09:03:50]   M-iter-02 red filt=minmax_regular_and_unsorted rc=101 nrun=1 hit=1 FAIL (1s)
+[09:03:50]   M-iter-02 red filt=minmax_matches_std_two_pass rc=101 nrun=1 hit=1 FAIL (0s)
+[09:03:52]   M-iter-02 green filt=minmax_regular_and_unsorted rc=0 nrun=1 hit=1 ok (1s)
+[09:03:52] == M-json-01 (json, std-ext/src/json.rs)
+[09:03:53]   M-json-01 red filt=input_over_limit_is_error_not_truncation rc=0 nrun=1 hit=1 ok (2s)
+[09:03:53] == M-paths-02 (paths, std-ext/src/paths.rs)
+[09:03:54]   M-paths-02 red filt=equal_paths_yield_dot rc=101 nrun=1 hit=1 FAIL (1s)
+[09:03:56]   M-paths-02 green filt=equal_paths_yield_dot rc=0 nrun=1 hit=1 ok (1s)
+[09:03:56] == M-retry-02 (retry, std-ext/src/retry.rs)
+[09:03:57]   M-retry-02 red filt=non_retryable_error_stops_immediately rc=101 nrun=1 hit=1 FAIL (1s)
+[09:03:58]   M-retry-02 green filt=non_retryable_error_stops_immediately rc=0 nrun=1 hit=1 ok (1s)
+[09:03:58] == M-text-02 (text, std-ext/src/text.rs)
+[09:03:59]   M-text-02 red filt=edit_distance_classic_vectors rc=101 nrun=1 hit=1 FAIL (1s)
+[09:03:59]   M-text-02 red filt=edit_distance_is_byte_level rc=101 nrun=1 hit=1 FAIL (0s)
+[09:04:01]   M-text-02 green filt=edit_distance_classic_vectors rc=0 nrun=1 hit=1 ok (1s)
+[09:04:01] == M-skel-ns-02 (skel-ns, skeleton/src/lib.rs)
+[09:04:09]   M-skel-ns-02 red filt=inverted_range_rejected rc=101 nrun=1 hit=1 FAIL (8s)
+[09:04:10]   M-skel-ns-02 green filt=inverted_range_rejected rc=0 nrun=1 hit=1 ok (2s)
+[09:04:10] == M-simrt-02 (simrt, skeleton-infra/src/testing.rs)
+[09:04:18]   M-simrt-02 red filt=emit_script_feeds_action_back rc=101 nrun=1 hit=1 FAIL (8s)
+[09:04:22]   M-simrt-02 green filt=emit_script_feeds_action_back rc=0 nrun=1 hit=1 ok (4s)
+[09:04:22] == M-pmock-02 (pmock, skeleton-infra/src/parse_mock.rs)
+[09:04:24]   M-pmock-02 red filt=doubles_inject_through_generic_consumers rc=101 nrun=1 hit=1 FAIL (2s)
+[09:04:25]   M-pmock-02 green filt=doubles_inject_through_generic_consumers rc=0 nrun=1 hit=1 ok (1s)
+[09:04:25] == M-viewb-02 (viewb, skeleton-infra/src/view.rs)
+[09:04:28]   M-viewb-02 red filt=narrow_input_leaks_stale_and_is_detectable rc=0 nrun=0 hit=0 NO_MATCH (3s)
+[09:04:28] == M-rread-02 (rread, skeleton-infra/src/view/read.rs)
+[09:04:30]   M-rread-02 red filt=lock_free_reader_reports_writer_in_progress_from_odd_atomic rc=0 nrun=1 hit=1 ok (1s)
+[09:04:30] == M-logfac-02 (logfac, skeleton-infra/src/logx.rs)
+[09:04:41]   M-logfac-02 red filt=secrets_masked_at_single_choke_point_for_every_channel rc=101 nrun=1 hit=1 FAIL (11s)
+[09:04:42]   M-logfac-02 green filt=secrets_masked_at_single_choke_point_for_every_channel rc=0 nrun=1 hit=1 ok (1s)
+[09:04:42] === PHASE1 DONE ===
+[09:04:42] killed=19 survived-candidate=2 other=2
+[09:04:42] M-skel-sub-02: killed  runs=[('FAIL', 101, 'explicit_unsubscribe_returns_original_panic_payload')]
+[09:04:42] M-skel-sink-01: killed  runs=[('ok', 0, 'upto_clamps_to_parent_remaining_and_returns_on_drop'), ('FAIL', 101, 'upto_takes_less_than_remaining_and_keeps_parent_headroom')]
+[09:04:42] M-skel-clock-02: killed  runs=[('FAIL', 101, 'mock_advance_moves_system_face_from_epoch')]
+[09:04:42] M-skel-config-02: killed  runs=[('FAIL', 101, 'mock_env_is_byte_exact_case_sensitive')]
+[09:04:42] M-skel-lint-02: killed  runs=[('FAIL', 101, 'first_error_short_circuits_and_keeps_prior_mutations')]
+[09:04:42] M-skel-lint-03: killed  runs=[('FAIL', 101, 'nested_error_keeps_its_own_stage_attribution')]
+[09:04:42] M-timefmt-02: killed  runs=[('FAIL', 101, 'format_compound_omits_zero_components'), ('FAIL', 101, 'format_subsecond_units')]
+[09:04:42] M-encode-01: killed  runs=[('ok', 0, 'hex_encode_rfc4648_base16_vectors'), ('FAIL', 101, 'hex_roundtrip')]
+[09:04:42] M-encode-02: killed  runs=[('FAIL', 101, 'base64_decode_rejects_non_canonical_tail')]
+[09:04:42] M-fsx-02: broken-run  runs=[('NO_MATCH', 101, 'temp_dir_drop_removes_tree')]
+[09:04:42] M-hash-02: killed  runs=[('FAIL', 101, 'xxh64_published_anchors'), ('FAIL', 101, 'xxh64_differential_ladder_covers_all_branch_paths')]
+[09:04:42] M-id-03: killed  runs=[('FAIL', 101, 'layout_matches_rfc9562'), ('FAIL', 101, 'string_form_is_rfc_hyphenated')]
+[09:04:42] M-iter-02: killed  runs=[('FAIL', 101, 'minmax_regular_and_unsorted'), ('FAIL', 101, 'minmax_matches_std_two_pass')]
+[09:04:42] M-json-01: survived-candidate  runs=[('ok', 0, 'input_over_limit_is_error_not_truncation')]
+[09:04:42] M-paths-02: killed  runs=[('FAIL', 101, 'equal_paths_yield_dot')]
+[09:04:42] M-retry-02: killed  runs=[('FAIL', 101, 'non_retryable_error_stops_immediately')]
+[09:04:42] M-text-02: killed  runs=[('FAIL', 101, 'edit_distance_classic_vectors'), ('FAIL', 101, 'edit_distance_is_byte_level')]
+[09:04:42] M-skel-ns-02: killed  runs=[('FAIL', 101, 'inverted_range_rejected')]
+[09:04:42] M-simrt-02: killed  runs=[('FAIL', 101, 'emit_script_feeds_action_back')]
+[09:04:42] M-pmock-02: killed  runs=[('FAIL', 101, 'doubles_inject_through_generic_consumers')]
+[09:04:42] M-viewb-02: broken-run  runs=[('NO_MATCH', 0, 'narrow_input_leaks_stale_and_is_detectable')]
+[09:04:42] M-rread-02: survived-candidate  runs=[('ok', 0, 'lock_free_reader_reports_writer_in_progress_from_odd_atomic')]
+[09:04:42] M-logfac-02: killed  runs=[('FAIL', 101, 'secrets_masked_at_single_choke_point_for_every_channel')]
+[09:05:38] fsx-02 applied (evolved block elided)
+[09:05:40]   red filt=temp_dir_drop_removes_tree rc=101 nrun=1 hit=1 FAIL (2s)
+[09:05:42]   green filt=temp_dir_drop_removes_tree rc=0 nrun=1 hit=1 ok (2s)
+[09:05:42] viewb-02 applied (projection_runs fetch_add 1→0)
+[09:05:45]   red filt=narrow_input_leaks_stale_and_is_detectable rc=101 nrun=1 hit=1 FAIL (3s)
+[09:05:47]   green filt=narrow_input_leaks_stale_and_is_detectable rc=0 nrun=1 hit=1 ok (2s)
+[09:05:47] PHASE2 DONE: M-fsx-02=killed, M-viewb-02=killed
+[09:08:35] rread-02 battery: mutation applied
+[09:08:37]   rc=0 result=('ok', '20', '0') ran=20 (2s) -> manual\M-rread-02\battery-view_region_wire.log
+[09:08:37]   rc=0 result=('ok', '21', '0') ran=21 (1s) -> manual\M-rread-02\battery-view_bridge_test.log
+[09:08:37] rread-02 battery done; work restored
+[09:08:37] json-01 battery: mutation applied
+[09:08:39]   rc=0 result=('ok', '12', '0') ran=12 (1s) -> manual\M-json-01\battery-json.log
+[09:08:40]   rc=0 result=('ok', '6', '0') ran=6 (1s) -> manual\M-json-01\battery-g25_json_priority.log
+[09:08:40] json-01 battery done; work restored
+[09:08:42]   rc=101 result=('FAILED', '0', '1') ran=1 (2s) -> e2e\M-skel-lint-02\reproduce-red.log
+[09:08:42] E2E M-skel-lint-02 [evolved]: REPRODUCED (red rc=101)
+[09:08:56]   rc=101 result=('FAILED', '0', '1') ran=1 (13s) -> e2e\M-fsx-02\reproduce-red.log
+[09:08:56] E2E M-fsx-02 [evolved-block]: REPRODUCED (red rc=101)
+[09:09:11]   rc=101 result=('FAILED', '0', '1') ran=1 (14s) -> e2e\M-logfac-02\reproduce-red.log
+[09:09:11] E2E M-logfac-02 [canonical]: REPRODUCED (red rc=101)
+[09:09:11] === PHASE3 DONE ===

@@ -1,0 +1,23 @@
+
+running 1 test
+test hash::tests::xxh64_differential_ladder_covers_all_branch_paths ... FAILED
+
+failures:
+
+---- hash::tests::xxh64_differential_ladder_covers_all_branch_paths stdout ----
+
+thread 'hash::tests::xxh64_differential_ladder_covers_all_branch_paths' (13628) panicked at std-ext\src\hash.rs:465:13:
+assertion `left == right` failed: len=1
+  left: 10061941552271555728
+ right: 16804241149081757544
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hash::tests::xxh64_differential_ladder_covers_all_branch_paths
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 212 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.11s
+     Running unittests src\lib.rs (target\debug\deps\std_ext-1f1a3ccde969d4ee.exe)
+error: test failed, to rerun pass `-p udf-std-ext --lib`
