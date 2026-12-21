@@ -120,7 +120,7 @@ def main():
     (GH / "pairs.csv").write_text(
         "round,threads,mode,cmp,order,median_on_ns,median_x_ns,log_ratio\n" +
         "".join(f"{r},t{t},{mode},{c},{o},{a:.4f},{b:.4f},{lr:.6f}\n"
-                for r, t, mode, c, o, a, b, lr in pair_rows), encoding="utf-8")
+                for r, t, mode, c, o, a, b, lr in pair_rows), encoding="utf-8", newline="\n")
 
     # ---- 汇总表（几何平均中位数）----
     summary = {}
@@ -229,7 +229,7 @@ def main():
               "- INCONCLUSIVE(CI跨0) = 无法排除零增量（禁写零成本）；分辨率 >5% 仅意味着更小的假想差异不可分辨，",
               "  不影响本实验各 ≥56% 效应的判定。",
               "- 0.214 ns/bump 仅为本实验前 RMW 独占下界背景，不作本实验读数。"]
-    (GH / "analysis.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (GH / "analysis.md").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     print("\n".join(lines[:14]))
     print("... -> analysis.md / pairs.csv 落盘")
 
