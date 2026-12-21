@@ -1,0 +1,7 @@
+# 实验 TU（#266 P3/P4 补证臂；本文件与 benches/infra_g40_p3p4.rs 均为
+# verify/2026-12-20-final/m2-iso 内的隔离副本，不入库、不回植主仓）。
+[[bench]]
+name = "infra_g40_p3p4"
+harness = false
+required-features = ["log"]
+

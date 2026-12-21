@@ -49,8 +49,8 @@
 - 原始件：`raw/<pair>_<arm>/<group>/<arm>/{base,new}/{estimates,sample}.json`
   （criterion 原生）；逐 run 双流日志 `logs/<pair>_<arm>.log`；轮换表
   `logs/rotation.csv`。
-- 判定复算：`cd .. && python analyze_m2.py`（bootstrap 种子 20261220，已验证
-  确定性重跑同哈希）；配对逐行值在 `pairs.csv`。
+- 判定复算：`python tools/analyze_m2.py`（重建件落 `repro/`，与归档判定件
+  cmp 应逐字节一致；bootstrap 种子 20261220）；配对逐行值在 `pairs.csv`。
 - 完整复现：`reproduce.sh`（快照→构建→采集→统计全序列）。
 
 ## 台账回写要点（归 PM，canonical 零改动）
@@ -58,12 +58,14 @@
 - perf-evidence-ledger §3-G40#2（G40-2）：建议登记本单 artifact 路径与
   C1/C2/C3 判定；scorecard 改分与 manifest.toml 新组（`g40_flush_strategy`）
   登记归 PM 晋级流。
-- 实验 TU 与 [[bench]] 声明只存在于 `../m2-iso/`（verify 隔离区）；是否回植
-  canonical benches/ 归 PM 裁决（本单禁越界）。
+- 实验 TU 与 [[bench]] 声明节快照存本包 `tools/`（gh-335 审计复核入库；
+  canonical benches/ 仍不含）；是否回植 canonical 归 PM 裁决（本单禁越界）。
 
 ## 产物清单（本目录）
 
 prereg.md（v1.1）、results.md（本文件）、pairs.csv、analysis.json、
 SHA256SUMS、reproduce.sh、logs/（36 run 双流 + rotation.csv）、
-raw/（36 run criterion 原生件）。共用件：`../run_collect_m2.py`、
-`../analyze_m2.py`、`../env.json`、`../m2-iso/`（冻结快照 + 实验 TU + 构建）。
+raw/（36 run criterion 原生件）。复现链套件：`tools/`（run_collect_m2.py、
+analyze_m2.py、env.json、infra_g40_p3p4.rs、cargo-bench-decl.toml，
+2026-12-21 追加）；冻结快照经 reproduce.sh 路径 B 重建（git archive ee078ab +
+TU/声明节回植）。

@@ -16,6 +16,26 @@
 - 方向全部与预注册一致（ON ≥ OFF）；漂移哨兵全过（最大 5.8%，阈值 15%）。
 - 12 轮 × 6 臂 = 72 run，每比较 12/12 有效配对（6 AB + 6 BA，验收线 ≥8）。
 
+## C2 极端 outlier 说明（r08/r09：存在、未剔除、median 稳健）
+
+- **现象**：r08 ON 臂 median 39 782.3 ns（该臂其余 11 轮中位 9 961.2 ns 的
+  ≈4.0×，log_ratio +2.09989）；r09 OFF 臂 median 45 429.0 ns（该臂其余 11 轮
+  中位 5 257.9 ns 的 ≈8.6×，log_ratio −1.52273）。两轮进程级均无异常记录
+  （rc=0、样本数 20，stderr 仅 criterion 常规进度行），异常仅体现为整轮读数
+  抬升；成因未取证归因，如实存疑不宣称。
+- **处置：未剔除，保留全部 12 轮**（每比较 12/12 有效配对，与判定表一致）。
+  两条极端 log-ratio 恰居 12 个样本排序的两端，中位数由中间两位（r01
+  0.63897 / r02 0.64174）决定，对两端极端值不敏感：实测剔除 r08/r09 后
+  med_log 0.64035（+89.71%）不变，95% bootstrap CI 仅由 [0.61316, 0.68574]
+  微收窄至 [0.61350, 0.68428]，判定（CHANGE-CONFIRMED，CI 远离 MDE_log
+  0.13976）不变。臂级轮次中位数同理（ON 10 076.1→9 961.2 ns、OFF
+  5 311.1→5 257.9 ns，量级不变）。漂移哨兵取窗内 median，单轮极端值不传导
+  （maskoff 4kib 末4窗含 r09，窗 median 5 156 ns 仍与首4窗 5 456 ns 同带，
+  drift 5.8% 全过）。
+- **事后删轮禁止声明**：本单未剔除、未重定义任何有效样本，判定按 prereg
+  判定序以全部 12 有效配对机械落定；事后按结果删轮/缩样 = 违反预注册纪律，
+  禁止。
+
 ## 结论（G40-6 台账行闭合素材，派单口径：差异>MDE 才算实成本）
 
 1. **掩码步是实成本**（同 TU 配对——A1「mask 臂只接受同 TU 判定」裁决的合规
@@ -46,8 +66,9 @@
 
 - 原始件：`raw/<pair>_<arm>/g40_mask_commit/<arm>/{base,new}/`；逐 run 日志
   `logs/`；轮换表 `logs/rotation.csv`。
-- 判定复算：`cd .. && python analyze_m2.py`（种子 20261220，确定性已验证）；
-  逐对值 `pairs.csv`；完整复现 `reproduce.sh`。
+- 判定复算：`python tools/analyze_m2.py`（重建件落 `repro/`，与归档判定件
+  cmp 应逐字节一致；种子 20261220）；逐对值 `pairs.csv`；完整复现
+  `reproduce.sh`。
 
 ## 台账回写要点（归 PM，canonical 零改动）
 
@@ -59,5 +80,7 @@
 
 prereg.md（v1.1）、results.md（本文件）、pairs.csv、analysis.json、
 SHA256SUMS、reproduce.sh、logs/（72 run 双流 + rotation.csv）、
-raw/（72 run criterion 原生件）。共用件：`../run_collect_m2.py`、
-`../analyze_m2.py`、`../env.json`、`../m2-iso/`。
+raw/（72 run criterion 原生件）。复现链套件：`tools/`（run_collect_m2.py、
+analyze_m2.py、env.json、infra_g40_p3p4.rs、cargo-bench-decl.toml，
+2026-12-21 追加）；冻结快照经 reproduce.sh 路径 B 重建（git archive ee078ab +
+TU/声明节回植）。
