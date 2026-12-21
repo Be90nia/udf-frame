@@ -1,0 +1,13 @@
+$ E:\Projcet\udf-frame\verify\2026-12-20-final\m2-iso\target-bench\release\deps\infra_g40_p3p4-f3a1ed647fb07892.exe --bench --noplot -- maskon_commit_4kib
+--- STDOUT ---
+g40_mask_commit/maskon_commit_4kib
+                        time:   [10.407 µs 10.447 µs 10.493 µs]
+                        thrpt:  [372.28 MiB/s 373.91 MiB/s 375.34 MiB/s]
+
+
+--- STDERR ---
+Gnuplot not found, using plotters backend
+Benchmarking g40_mask_commit/maskon_commit_4kib
+Benchmarking g40_mask_commit/maskon_commit_4kib: Warming up for 100.00 ms
+Benchmarking g40_mask_commit/maskon_commit_4kib: Collecting 20 samples in estimated 302.56 ms (24k iterations)
+Benchmarking g40_mask_commit/maskon_commit_4kib: Analyzing

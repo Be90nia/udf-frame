@@ -1,0 +1,15 @@
+$ E:\Projcet\udf-frame\verify\2026-12-20-final\m2-iso\target-bench\release\deps\infra_g40_p3p4-f3a1ed647fb07892.exe --bench --noplot -- flushnever_raw_128b
+--- STDOUT ---
+g40_flush_strategy/flushnever_raw_128b
+                        time:   [35.600 µs 39.847 µs 46.227 µs]
+Found 3 outliers among 20 measurements (15.00%)
+  1 (5.00%) high mild
+  2 (10.00%) high severe
+
+
+--- STDERR ---
+Gnuplot not found, using plotters backend
+Benchmarking g40_flush_strategy/flushnever_raw_128b
+Benchmarking g40_flush_strategy/flushnever_raw_128b: Warming up for 50.000 ms
+Benchmarking g40_flush_strategy/flushnever_raw_128b: Collecting 20 samples in estimated 342.26 ms (840 iterations)
+Benchmarking g40_flush_strategy/flushnever_raw_128b: Analyzing

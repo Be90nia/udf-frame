@@ -1,0 +1,94 @@
+{
+  "fid": "P3",
+  "arms": {
+    "flushalways_line_128b": {
+      "median_ns": 109126.9535,
+      "n": 12,
+      "drift": 0.0001754525272490426
+    },
+    "flushauto_batch_128b": {
+      "median_ns": 4931.7705000000005,
+      "n": 12,
+      "drift": 0.05800993805021193
+    },
+    "flushnever_raw_128b": {
+      "median_ns": 4850.195,
+      "n": 12,
+      "drift": 0.04192543292341955
+    }
+  },
+  "comparisons": [
+    {
+      "cid": "C1",
+      "a": "flushalways_line_128b",
+      "b": "flushauto_batch_128b",
+      "question": "产品逐行 flush ↔ 批量提交（耐久语义↔成本分账核心）",
+      "n": 12,
+      "missing_pairs": [],
+      "ab": 6,
+      "ba": 6,
+      "median_log": 3.097199057046013,
+      "ratio_pct": 2113.59,
+      "ci": [
+        3.08027,
+        3.11557
+      ],
+      "iqr": [
+        3.07852,
+        3.11719
+      ],
+      "mad": 0.01779,
+      "a_median_ns": 109126.9535,
+      "b_median_ns": 4931.7705000000005,
+      "decision": "CHANGE-CONFIRMED"
+    },
+    {
+      "cid": "C2",
+      "a": "flushauto_batch_128b",
+      "b": "flushnever_raw_128b",
+      "question": "批量提交屏障 ↔ 无耐久契约地板",
+      "n": 12,
+      "missing_pairs": [],
+      "ab": 6,
+      "ba": 6,
+      "median_log": 0.015691652772077052,
+      "ratio_pct": 1.58,
+      "ci": [
+        0.01292,
+        0.02522
+      ],
+      "iqr": [
+        0.01266,
+        0.02811
+      ],
+      "mad": 0.00353,
+      "a_median_ns": 4931.7705000000005,
+      "b_median_ns": 4850.195,
+      "decision": "NO-CHANGE"
+    },
+    {
+      "cid": "C3",
+      "a": "flushalways_line_128b",
+      "b": "flushnever_raw_128b",
+      "question": "总耐久溢价（C1/C2 交叉验证）",
+      "n": 12,
+      "missing_pairs": [],
+      "ab": 6,
+      "ba": 6,
+      "median_log": 3.115646276492451,
+      "ratio_pct": 2154.8,
+      "ci": [
+        3.10074,
+        3.12871
+      ],
+      "iqr": [
+        3.09897,
+        3.12907
+      ],
+      "mad": 0.01307,
+      "a_median_ns": 109126.9535,
+      "b_median_ns": 4850.195,
+      "decision": "CHANGE-CONFIRMED"
+    }
+  ]
+}

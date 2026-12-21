@@ -1,0 +1,15 @@
+$ E:\Projcet\udf-frame\verify\2026-12-20-final\m2-iso\target-bench\release\deps\infra_g40_p3p4-f3a1ed647fb07892.exe --bench --noplot -- maskoff_api_128b
+--- STDOUT ---
+g40_mask_commit/maskoff_api_128b
+                        time:   [172.40 ns 175.08 ns 179.14 ns]
+                        thrpt:  [681.43 MiB/s 697.23 MiB/s 708.07 MiB/s]
+Found 1 outliers among 20 measurements (5.00%)
+  1 (5.00%) high severe
+
+
+--- STDERR ---
+Gnuplot not found, using plotters backend
+Benchmarking g40_mask_commit/maskoff_api_128b
+Benchmarking g40_mask_commit/maskoff_api_128b: Warming up for 100.00 ms
+Benchmarking g40_mask_commit/maskoff_api_128b: Collecting 20 samples in estimated 300.02 ms (1.7M iterations)
+Benchmarking g40_mask_commit/maskoff_api_128b: Analyzing

@@ -1,0 +1,15 @@
+$ E:\Projcet\udf-frame\verify\2026-12-20-final\m2-iso\target-bench\release\deps\infra_g40_p3p4-f3a1ed647fb07892.exe --bench --noplot -- flushauto_batch_128b
+--- STDOUT ---
+g40_flush_strategy/flushauto_batch_128b
+                        time:   [0.0155 ps 0.0177 ps 0.0218 ps]
+Found 2 outliers among 20 measurements (10.00%)
+  1 (5.00%) high mild
+  1 (5.00%) high severe
+
+
+--- STDERR ---
+Gnuplot not found, using plotters backend
+Benchmarking g40_flush_strategy/flushauto_batch_128b
+Benchmarking g40_flush_strategy/flushauto_batch_128b: Warming up for 50.000 ms
+Benchmarking g40_flush_strategy/flushauto_batch_128b: Collecting 20 samples in estimated 300.00 ms (818B iterations)
+Benchmarking g40_flush_strategy/flushauto_batch_128b: Analyzing

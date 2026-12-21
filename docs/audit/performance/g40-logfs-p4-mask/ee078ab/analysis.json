@@ -1,0 +1,109 @@
+{
+  "fid": "P4",
+  "arms": {
+    "maskon_commit_128b": {
+      "median_ns": 2012.1865,
+      "n": 12,
+      "drift": 0.002952049929481282
+    },
+    "maskoff_commit_128b": {
+      "median_ns": 1744.7445,
+      "n": 12,
+      "drift": 0.013866970760815667
+    },
+    "maskon_commit_4kib": {
+      "median_ns": 10076.0595,
+      "n": 12,
+      "drift": 0.03518544952032787
+    },
+    "maskoff_commit_4kib": {
+      "median_ns": 5311.081,
+      "n": 12,
+      "drift": 0.05811169266257976
+    },
+    "maskon_api_128b": {
+      "median_ns": 305.0485,
+      "n": 12,
+      "drift": 0.010952466657970339
+    },
+    "maskoff_api_128b": {
+      "median_ns": 171.95749999999998,
+      "n": 12,
+      "drift": 0.0006630952588688732
+    }
+  },
+  "comparisons": [
+    {
+      "cid": "C1",
+      "a": "maskon_commit_128b",
+      "b": "maskoff_commit_128b",
+      "question": "128B 事件端到端内联掩码成本",
+      "n": 12,
+      "missing_pairs": [],
+      "ab": 6,
+      "ba": 6,
+      "median_log": 0.14024526424939476,
+      "ratio_pct": 15.06,
+      "ci": [
+        0.13295,
+        0.15677
+      ],
+      "iqr": [
+        0.1323,
+        0.15717
+      ],
+      "mad": 0.01087,
+      "a_median_ns": 2012.1865,
+      "b_median_ns": 1744.7445,
+      "decision": "CHANGE-CONFIRMED"
+    },
+    {
+      "cid": "C2",
+      "a": "maskon_commit_4kib",
+      "b": "maskoff_commit_4kib",
+      "question": "4KiB 事件端到端（掩码放大档）",
+      "n": 12,
+      "missing_pairs": [],
+      "ab": 6,
+      "ba": 6,
+      "median_log": 0.6403520243580023,
+      "ratio_pct": 89.71,
+      "ci": [
+        0.61316,
+        0.68574
+      ],
+      "iqr": [
+        0.613,
+        0.68648
+      ],
+      "mad": 0.03573,
+      "a_median_ns": 10076.0595,
+      "b_median_ns": 5311.081,
+      "decision": "CHANGE-CONFIRMED"
+    },
+    {
+      "cid": "C3",
+      "a": "maskon_api_128b",
+      "b": "maskoff_api_128b",
+      "question": "隔离步成本锚（同 TU 配对）",
+      "n": 12,
+      "missing_pairs": [],
+      "ab": 6,
+      "ba": 6,
+      "median_log": 0.5699866170156835,
+      "ratio_pct": 76.82,
+      "ci": [
+        0.56606,
+        0.57934
+      ],
+      "iqr": [
+        0.56516,
+        0.57951
+      ],
+      "mad": 0.00644,
+      "a_median_ns": 305.0485,
+      "b_median_ns": 171.95749999999998,
+      "decision": "CHANGE-CONFIRMED"
+    }
+  ]
+}

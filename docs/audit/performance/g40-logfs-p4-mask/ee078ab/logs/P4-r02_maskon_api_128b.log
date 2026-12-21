@@ -1,0 +1,15 @@
+$ E:\Projcet\udf-frame\verify\2026-12-20-final\m2-iso\target-bench\release\deps\infra_g40_p3p4-f3a1ed647fb07892.exe --bench --noplot -- maskon_api_128b
+--- STDOUT ---
+g40_mask_commit/maskon_api_128b
+                        time:   [302.15 ns 303.56 ns 305.55 ns]
+                        thrpt:  [399.51 MiB/s 402.13 MiB/s 404.00 MiB/s]
+Found 2 outliers among 20 measurements (10.00%)
+  2 (10.00%) high mild
+
+
+--- STDERR ---
+Gnuplot not found, using plotters backend
+Benchmarking g40_mask_commit/maskon_api_128b
+Benchmarking g40_mask_commit/maskon_api_128b: Warming up for 100.00 ms
+Benchmarking g40_mask_commit/maskon_api_128b: Collecting 20 samples in estimated 300.02 ms (981k iterations)
+Benchmarking g40_mask_commit/maskon_api_128b: Analyzing
