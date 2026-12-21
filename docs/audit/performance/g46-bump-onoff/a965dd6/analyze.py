@@ -55,10 +55,16 @@ def load_runs():
             "median": st.median(ns),
             "mean": st.mean(ns),
             "p50": st.median(ns),
-            "p95": sorted(ns)[int(0.95 * len(ns)) - 1],
-            "p99": sorted(ns)[int(0.99 * len(ns)) - 1],
+            "p95": nearest_rank(ns, 0.95),
+            "p99": nearest_rank(ns, 0.99),
         }
     return runs, rows, skipped
+
+
+def nearest_rank(ns, q):
+    # nearest-rank 分位数：第 ⌈q·n⌉ 个次序统计量（1-based，n 边界安全）
+    s = sorted(ns)
+    return s[min(int(math.ceil(q * len(s))), len(s)) - 1]
 
 
 def gmean(vals):
@@ -131,6 +137,7 @@ def main():
              f"- 冻结 SHA: a965dd62b46ba88b780476bc8ce8bfd250ca73b4",
              f"- 采样：每 run 50 样本 × 固定批量（t1=4e6/t4=1e6/t16=4e5 bumps），per-sample ns/bump = times/FIXED_N",
              f"- 配对：12 轮 AB/BA（奇轮 On 先行，偶轮 On 收尾），mean log-ratio ± t(0.975,11)=2.201·SD/√12",
+             "- 分位数定义：p50 = 样本中位数；p95/p99 = nearest-rank 第⌈q·n⌉个次序统计量，sorted(ns)[min(int(math.ceil(q*n)), n)-1]（n=50 → p95=第48、p99=第50个）。prereg 未钉死分位数公式（仅列为次指标）；2026-12-21 按 nearest-rank 修正，原实现 int(q*n)-1 偏低一阶；修正仅影响下方各臂表 p95/p99 两列，主判读与 pairs.csv 不变。",
              "",
               "## 主判读：On 相对 off 臂的增量（paired log-ratio，95% CI）",
               "",
