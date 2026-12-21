@@ -525,6 +525,34 @@ fn lock_free_reader_reports_writer_in_progress_from_odd_atomic() {
     );
 }
 
+/// 判定权次序：odd 原子序列（写者真在途）**优先于** scan 的头部结构校验
+/// （len→Truncated / magic→BadMagic / major→UnsupportedVersion / flags→Malformed）。
+/// seqlock 写事务窗口内背衬字节可以是任意半写/畸形形态，lock-free 入口在 odd 序列
+/// 下根本不进 scan——必须报 WriterInProgress 而非结构错误（#335 M-rread-02 复核：
+/// 入口闸剥除后该判别路径即失效，此测试把它钉死）。
+#[test]
+fn lock_free_reader_reports_writer_in_progress_before_scan_structure_errors() {
+    let decls = decls();
+
+    // odd 原子序列 + truncated 背衬（短于 HEADER_LEN 的半写窗口）。
+    let truncated = SplitBacking::new(vec![0u8; HEADER_LEN / 2], INITIAL_SEQ + 1);
+    let err = RegionReader::read_lock_free(&truncated, &decls, 3)
+        .expect_err("odd 原子序列 ⇒ 不进 scan，报写者在途而非 Truncated");
+    assert!(
+        matches!(err, RegionError::WriterInProgress { sequence } if sequence == INITIAL_SEQ + 1),
+        "{err}"
+    );
+
+    // odd 原子序列 + magic 畸形背衬（长度过得了 Truncated 闸、过不了 magic 闸）。
+    let bad_magic = SplitBacking::new(vec![0xABu8; HEADER_LEN], INITIAL_SEQ + 1);
+    let err = RegionReader::read_lock_free(&bad_magic, &decls, 3)
+        .expect_err("odd 原子序列 ⇒ 不进 scan，报写者在途而非 BadMagic");
+    assert!(
+        matches!(err, RegionError::WriterInProgress { sequence } if sequence == INITIAL_SEQ + 1),
+        "{err}"
+    );
+}
+
 /// 每次 load 返回**不同的 even** 值（持续提交的写者）：前后永不相等 ⇒ 重试耗尽
 /// （与「原子值一直是 odd」的 writer-in-progress 区分开）。
 struct ChurnBacking {

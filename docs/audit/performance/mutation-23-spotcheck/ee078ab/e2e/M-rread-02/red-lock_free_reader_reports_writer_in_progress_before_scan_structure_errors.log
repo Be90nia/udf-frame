@@ -1,0 +1,22 @@
+   Compiling udf-skeleton-infra v0.1.0 (E:\Projcet\udf-frame\skeleton-infra)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.75s
+     Running tests\view_region_wire.rs (target\debug\deps\view_region_wire-1a287d654c299e4e.exe)
+
+running 1 test
+test lock_free_reader_reports_writer_in_progress_before_scan_structure_errors ... FAILED
+
+failures:
+
+---- lock_free_reader_reports_writer_in_progress_before_scan_structure_errors stdout ----
+
+thread 'lock_free_reader_reports_writer_in_progress_before_scan_structure_errors' (19916) panicked at skeleton-infra\tests\view_region_wire.rs:541:5:
+region truncated: need 32, got 16
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    lock_free_reader_reports_writer_in_progress_before_scan_structure_errors
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p udf-skeleton-infra --test view_region_wire`

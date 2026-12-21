@@ -440,7 +440,7 @@
   ]
  },
  "M-rread-02": {
-  "verdict": "survived-candidate",
+  "verdict": "killed-by-new-test",
   "runs": [
    {
     "killer": "view_region_wire::lock_free_reader_reports_writer_in_progress_from_odd_atomic",
@@ -452,6 +452,27 @@
     "status": "ok",
     "secs": 1,
     "log": "manual/M-rread-02/red-lock_free_reader_reports_writer_in_progress_from_odd_atomic.log"
+   },
+   {
+    "killer": "view_region_wire::lock_free_reader_reports_writer_in_progress_before_scan_structure_errors",
+    "filter": "lock_free_reader_reports_writer_in_progress_before_scan_structure_errors",
+    "phase": "red",
+    "rc": 101,
+    "nrun": 1,
+    "hit": 1,
+    "status": "FAIL",
+    "secs": 2,
+    "log": "e2e/M-rread-02/red-lock_free_reader_reports_writer_in_progress_before_scan_structure_errors.log"
+   },
+   {
+    "filter": "lock_free_reader_reports_writer_in_progress_before_scan_structure_errors",
+    "phase": "green",
+    "rc": 0,
+    "nrun": 1,
+    "hit": 1,
+    "status": "ok",
+    "secs": 6,
+    "log": "e2e/M-rread-02/green-lock_free_reader_reports_writer_in_progress_before_scan_structure_errors.log"
    }
   ],
   "anchor": "canonical"

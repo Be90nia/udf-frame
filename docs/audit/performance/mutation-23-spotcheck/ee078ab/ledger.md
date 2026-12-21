@@ -8,14 +8,16 @@
 
 ## 一、结论
 
-**翻案 21/23（killed），保留 2/23（真 survived，均为等价变异，非测试欠账）。**
+**翻案 21/23（killed），保留 1/23（真 survived：M-json-01，等价变异，非测试欠账）。**
+**最终口径（2026-12-21 审计复核修正后）：21 killed + 1 equivalent（M-json-01）+ 1 killed-by-new-test（M-rread-02），见 §八。**
 
 | 判决 | 只数 | 说明 |
 |---|---|---|
 | **killed（翻案）** | **21** | 登记杀手在正确 feature 面 + 隔离快照下全红（rc=101）；还原 HEAD 复跑同杀手全绿（rc=0）——红绿差唯一归因补丁 |
-| **真 survived（保留）** | **2** | M-json-01、M-rread-02：登记杀手绿 + **全测试目标电池绿** + 代码级证明**行为等价变异**（剥除的闸是纵深冗余，存在产出完全同型 typed 错误的第二道闸）——无行为路径可判别，杀手缺口=结构性不存在，非测试欠账 |
+| **killed-by-new-test（2026-12-21 修正）** | **1** | M-rread-02：原等价证明遗漏 scan 头部结构校验（Truncated/BadMagic 等）先于其 odd 序列闸的顺序——「odd 原子序列 + 损坏背衬」窗口判别路径真实存在；定向测试补齐判别力后改判，见 §三.2 修正横幅与 §八 |
+| **真 survived（保留）** | **1** | M-json-01：登记杀手绿 + **全测试目标电池绿** + 代码级证明**行为等价变异**（剥除的闸是纵深冗余，存在产出完全同型 typed 错误的第二道闸）——无行为路径可判别，杀手缺口=结构性不存在，非测试欠账 |
 
-原 batchF「23 只同源污染」的说法**部分成立**：20 只确系复核跑错过滤器（组过滤器 = 同组已 killed 姊妹变异的杀手，本变异登记杀手从未被执行）；2 只系 runner 只跑组过滤器（=登记杀手 #1），登记杀手 #2 从未执行且 #2 才有判别力（M-skel-sink-01、M-encode-01）；1 只（M-json-01）batchF 绿是忠实执行——它本来就不可判别（等价变异）。M-rread-02 属第一类（跑错过滤器），复核后落到等价变异。
+原 batchF「23 只同源污染」的说法**部分成立**：20 只确系复核跑错过滤器（组过滤器 = 同组已 killed 姊妹变异的杀手，本变异登记杀手从未被执行）；2 只系 runner 只跑组过滤器（=登记杀手 #1），登记杀手 #2 从未执行且 #2 才有判别力（M-skel-sink-01、M-encode-01）；1 只（M-json-01）batchF 绿是忠实执行——它本来就不可判别（等价变异）。M-rread-02 属第一类（跑错过滤器），复核时先判等价，2026-12-21 经审计复核改判 killed-by-new-test（§八）。
 
 ## 二、23 行逐只台账
 
@@ -46,12 +48,12 @@
 | 19 | M-simrt-02 | simrt | skeleton-infra/src/testing.rs | udf-skeleton-infra,testing / --lib | `emit_script_feeds_action_back` | 101 FAIL | 0 ok | **killed** | 原跑组过滤器=simrt-01 杀手 `panic_script_yields_panicked` |
 | 20 | M-pmock-02 | pmock | skeleton-infra/src/parse_mock.rs | udf-skeleton-infra,testing / parse_mock_contracts | `doubles_inject_through_generic_consumers` | 101 FAIL | 0 ok | **killed** | 原跑组过滤器=pmock-01 杀手 `doubles_inject_through_dyn_port_objects` |
 | 21 | M-viewb-02 | viewb | skeleton-infra/src/view.rs | udf-skeleton-infra,view,runtime / **view_bridge_test** | `narrow_input_leaks_stale_and_is_detectable` | 101 FAIL | 0 ok | **killed** | 原跑组过滤器=viewb-01 杀手 `seqlock_interleavings…`；登记杀手真身在 `tests/view_bridge_test.rs`（非组参数的 view_region_wire 目标）——phase1 目标错配 0 tests（无效 log 留 `manual/M-viewb-02/`），phase2 纠正后本行证据有效（`manual/PHASE2/`） |
-| 22 | M-rread-02 | rread | skeleton-infra/src/view/read.rs | udf-skeleton-infra,view,runtime / view_region_wire | 登记杀手 `lock_free_reader_reports_writer_in_progress_from_odd_atomic` **绿**；全目标电池 view_region_wire 20/20 绿 + view_bridge_test 21/21 绿 | 0 ok | — | **真 survived（等价变异）** | 原跑组过滤器=rread-01 杀手 `snapshot_reader_rejects_odd_and_flags`（错过滤器，但结论恰巧不变）；见 §三.2 |
+| 22 | M-rread-02 | rread | skeleton-infra/src/view/read.rs | udf-skeleton-infra,view,runtime / view_region_wire | 登记杀手 `lock_free_reader_reports_writer_in_progress_from_odd_atomic` 绿；全目标电池 view_region_wire 20/20 绿 + view_bridge_test 21/21 绿；**2026-12-21 定向测试** `lock_free_reader_reports_writer_in_progress_before_scan_structure_errors` 红（rc=101，变异版返回 `Truncated{need:32, got:16}`） | 101 FAIL | 0 ok（HEAD 原实现两场景绿） | **killed-by-new-test（2026-12-21 修正）** | 原跑组过滤器=rread-01 杀手 `snapshot_reader_rejects_odd_and_flags`（错过滤器，但结论恰巧不变）；复核先判等价、审计复核改判；见 §三.2 与 §八 |
 | 23 | M-logfac-02 | logfac | skeleton-infra/src/logx.rs | udf-skeleton-infra,log / logx_channels | `secrets_masked_at_single_choke_point_for_every_channel` | 101 FAIL | 0 ok | **killed** | 原跑组过滤器=logfac-01 杀手 `per_channel_level_filters…`；E2E 复现 ✓ |
 
 killed 21 只明细：19 只由**首个**登记杀手红（单杀手翻案）；6 只有第二登记杀手的（#2/#7/#8/#11/#12/#13/#17）双杀手皆红（#2/#8 首杀手绿、次杀手红——正是「runner 只跑组过滤器」漏掉的判别腿）。
 
-## 三、2 只真 survived 的缺口分析（上报口径：不写测试、不修产品码）
+## 三、原判真 survived 的缺口分析（当时上报口径：不写测试、不修产品码；M-rread-02 已于 2026-12-21 改判 killed-by-new-test，见 §八）
 
 ### 三.1 M-json-01：`decode()` 超限闸剥除（std-ext/src/json.rs:96 `if buf.len() > MAX_INPUT_BYTES` → `if false`）
 
@@ -63,11 +65,13 @@ killed 21 只明细：19 只由**首个**登记杀手红（单杀手翻案）；
 
 ### 三.2 M-rread-02：lock-free 读入口 odd 序列拒收闸剥除（skeleton-infra/src/view/read.rs:289-291 `if before % 2 != 0 { continue; }` → `if false`）
 
+> **【2026-12-21 改判：killed-by-new-test】下述等价变异证明不成立，原文留档。** 它遗漏了 `scan` 的头部结构校验（`len < HEADER_LEN → Truncated`、`magic → BadMagic`、`major → UnsupportedVersion`、`flags → Malformed`）位于其 odd 序列闸（read.rs:388-391）**之前**：odd 原子序列 + 损坏背衬（seqlock 写事务窗口内真实存在的字节形态）在变异版会进 `scan` 报结构错误，原实现 odd 不进 scan、耗尽后报 `WriterInProgress`——判别路径真实存在。定向测试 `lock_free_reader_reports_writer_in_progress_before_scan_structure_errors`（主树 `skeleton-infra/tests/view_region_wire.rs:528-554`）红绿日志见 `e2e/M-rread-02/`；全程叙述见 §八。
+
 **等价变异证明**：`read_lock_free`（:279-317）剥除循环闸后，`before` 为 odd 时不再跳过而直接 `scan::<Value>(bytes, decls, Some(before))`——但 `scan` 内部**首道一致性判定就是同一道闸**（:388-391：`authoritative_seq % 2 != 0 ⇒ return Err(RegionError::WriterInProgress { sequence })`，同 variant 同 sequence 值）。扫描期不解释字节序列（判定权只在原子参数），故 odd 参数必然在此被拒，随后 `after == before`（序列稳定 odd）⇒ 原样返回该 `WriterInProgress`——与非变异版「跳过→耗尽→last_seen odd ⇒ WriterInProgress{sequence}」逐字段相同。even 序列两版行为一致；瞬时 odd（真写者在途）两版都经 after≠before 重试或同型拒绝，且 scan 在解释任何条目字节**之前**已拒，无撕裂读暴露面。⇒ 可观测行为逐 case 相同，:289 循环闸是省一次空 scan 的快路径（纯纵深冗余）。
 
 **实证**：登记杀手绿（rc=0：SplitBacking 稳定 odd 下变异版返回 `WriterInProgress{INITIAL_SEQ+1}`，与断言逐字段吻合）+ 全目标电池 `--test view_region_wire` 20/20、`--test view_bridge_test` 21/21 全绿（`manual/M-rread-02/battery-*.log`）。
 
-**处置建议**：同三.1——reclassify 为等价变异/N-A；「odd=写者在途不得接受」契约由 scan :388-391 独立兑现，无覆盖缺口。
+**处置建议（已失效，2026-12-21）**：原建议 reclassify 为等价变异/N-A；审计复核后改判 killed-by-new-test（§八）。M-json-01（三.1）的处置建议不受影响。
 
 ## 四、E2E 抽查（3/3 复现）
 
@@ -111,3 +115,13 @@ verify/2026-12-20-final/mutation-23/
     ├── <id>/battery-*.log(.rc)                                    # 等价变异全目标电池（json-01/rread-02）
     └── PHASE2/{red,green}-*.log(.rc)                              # fsx-02/viewb-02 有效证据
 ```
+
+## 八、审计复核修正（2026-12-21）
+
+- **反驳成立（审计方 #335 12-21 12:36）**：§三.2 原等价证明遗漏 `scan` 的前置校验顺序——`bytes.len() < HEADER_LEN → Truncated`、`magic → BadMagic`、`major → UnsupportedVersion`、`flags → Malformed` 全部位于 `scan` 的 odd 序列闸（read.rs:388-391）**之前**。M-rread-02 剥除的是入口循环闸 `if before % 2 != 0 { continue; }`（read.rs:289-291）：原实现 odd 时 continue 不进 scan，耗尽后 `last_seen` odd ⇒ `WriterInProgress{sequence}`；变异版（闸改 `if false`）odd 时进入 `scan`，对损坏背衬（短于 HEADER_LEN / magic 畸形）返回 `Truncated` / `BadMagic`。「odd 原子序列 + 损坏背衬」在 seqlock 写事务进行中真实存在 ⇒ 判别路径存在，等价证明不成立。
+- **Step1 定向行为测试**（tracked，主树 `skeleton-infra/tests/view_region_wire.rs:528-554`，与登记杀手同目标同 face `view,runtime`）：`lock_free_reader_reports_writer_in_progress_before_scan_structure_errors`，两场景均断言 `WriterInProgress{INITIAL_SEQ+1}`：① odd 原子序列 + truncated 背衬（`vec![0u8; HEADER_LEN/2]`）；② odd + bad-magic 背衬（`vec![0xABu8; HEADER_LEN]`）。夹具复用本目标既有 `SplitBacking`（字节镜像与原子序列解耦）。
+- **Step2 红绿日志**（`e2e/M-rread-02/`，与既有 E2E 日志同位；LF 归一）：
+  - 绿相（HEAD 原实现，rc=0）：`green-lock_free_reader_reports_writer_in_progress_before_scan_structure_errors.log(.rc)`——`1 passed; 0 failed; 20 filtered out`，两场景均 `WriterInProgress`；
+  - 红相（入口闸临时改 `if false`，rc=101）：`red-lock_free_reader_reports_writer_in_progress_before_scan_structure_errors.log(.rc)`——FAILED 于 view_region_wire.rs:541，`region truncated: need 32, got 16`（变异版返回 Truncated，审计预测的判别路径被行为证实）。跑完 `serena undo` 还原主树，`git diff` 对 read.rs 零残留（锚 `if before % 2 != 0 {` 复位 :289）。
+- **Step3/4 裁决与口径**：M-rread-02 改判 **killed-by-new-test**（本文件 §一/§二行 22/§三.2 同步）；summary.json 同步（verdict=killed-by-new-test + 定向测试红/绿 run 记录）。**M1 最终结论 = 21 killed + 1 equivalent（M-json-01）+ 1 killed-by-new-test（M-rread-02）**。PM 交付帖的「20 假 survived + 2 等价 + 1 忠实执行」是复核阶段的过程口径：20 只错过滤器、2 只杀手集不完整当场翻案为 killed，M-json-01 忠实执行维持等价，M-rread-02 当时判等价、本日经定向测试改判 killed——台账本节为最终口径。
+- **归档件变更**：新增 `e2e/M-rread-02/` 4 件（LF）；ledger.md、summary.json 修改；`SHA256SUMS` 按包根相对路径排序、自排除口径重算。MANIFEST.md 为原始打包记录未改动（其「生成命令」节描述 2026-12-20 原始打包，不覆盖本修正）。
