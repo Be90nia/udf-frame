@@ -47,4 +47,4 @@ python judge.py
 
 ## 完整性
 
-`SHA256SUMS.staged` 为本目录全量权威清单（含 `criterion_raw/` 240 文件）；归档树经 `.gitattributes -text` 字节精确存档，工作树字节 = 入库字节。
+`SHA256SUMS.staged` 为本目录全量权威清单（含 `criterion_raw/` **489 文件** = new/ 240 + base/ 240 + change/ 9）；归档树经 `.gitattributes -text` 字节精确存档，工作树字节 = 入库字节。（更正记录：本节早期版本误写「240 文件」，240 仅是 new/ 子目录口径，已于第三轮补充统一为 489。）
