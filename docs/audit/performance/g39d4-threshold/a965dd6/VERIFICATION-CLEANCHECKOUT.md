@@ -65,3 +65,14 @@ python analyze_confirm.py
 
 脚本输出的位置语义（归档原件 vs 重建输出）见 GENERATION.md「产物位置口径」节；
 本证据第 3/5 步即为该口径的实测兑现：重建产物全部落在仓外临时区，归档树零写入。
+
+## 最终内容提交全链复现（2026-12-21，commit 589d12f5a912298642bf3aa7f3d430fcca1450e0）
+
+回应审计终核（#334 第三轮收尾项 2 的最终化）：对**最终内容提交 589d12f5**（= 9d03a87 + GENERATION 完整性口径更正 489 + g46 侧 LF 修正）的干净提取树完整重跑（同一提取树覆盖两归档）。
+
+1. `git archive 589d12f5a912298642bf3aa7f3d430fcca1450e0 | tar -x`（仓外 verify/2026-12-21-final/cleanX2）
+2. `sha256sum -c SHA256SUMS.staged`：**705/705 OK，0 FAILED，rc=0**
+3. `python analyze_confirm.py`：**rc=0，stderr=0 字节**；14/14 轮有效，三区间 12 格全不跨 1.0（NO_STABLE_THRESHOLD 维持）
+4. **归档历史产物不被覆盖实证**：`pairs.csv` / `confirm/judgment.json` 运行前后哈希相等（`2aa1b75a6f6fa185…` / `07c5a09adfc3f9f3…`，与审计独立复算记录的正典值一致）；重建输出实测落在干净树内 verify/ 区（仓外相对归档）
+
+时序说明：本节证据生成于提交 589d12f5，由其后继提交收录。

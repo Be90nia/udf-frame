@@ -59,3 +59,14 @@ ANALYZE_ARCHIVE=1 python analyze.py
 n=50 → p95=第 48、p99=第 50 个）。prereg 未钉死分位数公式（仅将 p50/p95/p99 列为
 「可稳定取得时」的次指标），故本次修正不构成对预注册的偏离；定义已在 `analysis.md`
 方法节与 `analyze.py`（`nearest_rank`）双处明示。
+
+## 最终内容提交全链复现（2026-12-21，commit 589d12f5a912298642bf3aa7f3d430fcca1450e0）
+
+回应审计终核（#333 第三轮）：对**最终内容提交 589d12f5** 的干净提取树完整重跑。
+
+1. `git archive 589d12f5a912298642bf3aa7f3d430fcca1450e0 | tar -x`（仓外 verify/2026-12-21-final/cleanX2）
+2. `sha256sum -c SHA256SUMS.staged`：**1743/1743 OK，0 FAILED，rc=0**（清单口径与审计已验证的 1743 条范围一致；本提交同时修正了上一版清单中 390 个条目的工作树 CRLF 字节偏斜——上一版按工作树字节计算而入库 blob 为 LF，干净树校验本会红；现工作树=入库字节=清单三方一致并经干净树实证）
+3. `ANALYZE_ARCHIVE=1 python analyze.py`：**rc=0，stderr=0 字节**
+4. 重生成 `pairs.csv` / `analysis.md` 与归档基准 **cmp 逐字节一致**（重生成前后文件哈希相等：d320a9a8…/b22f25ec…——analyze.py 两处 write_text 已补 `newline='\n'`，消除 Windows CRLF 差异）
+
+时序说明：本节证据生成于提交 589d12f5（=含 LF 修正的最终内容提交），由其后继提交收录。
