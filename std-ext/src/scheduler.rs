@@ -9,16 +9,67 @@
 //!   `advance`+`tick` 零真实 sleep，时间线逐毫秒可断言（retry 域 Sleeper
 //!   同哲学的调度版）；
 //! - **驱动线程（生产外挂）**：[`Scheduler::spawn_worker`] 起单线程驱动，
-//!   condvar park 到最近 deadline（零自旋），注册/关闭即时唤醒。驱动线程
+//!   采用 **候选 Z（Owner + Backup 双观察者 Wake Protocol）**：专用 Wake Gate
+//!   mutex 保护角色与唤醒槽位（`timer_owner`/`backup`/`waiters`），park 走
+//!   `thread::park` / `thread::park_timeout`（sticky token 封闭复检到入睡窗），
+//!   注册/取消/重臂/清扫四站点做 `generation++` + ≤2 定向 unpark。驱动线程
 //!   属真实时钟面——MockClock 时间只在显式 `advance` 时流动，park 它无
 //!   意义（tokio auto-advance 陷阱的反向对表：零自动前进，确定性面走
 //!   tick）。OS 线程创建失败可观察：走 [`Scheduler::try_spawn_worker`] 的
 //!   `io::Error`（失败零残留、调度器仍开放）；[`Scheduler::spawn_worker`]
 //!   是失败带因 panic 的便利入口（issue#87）。worker 数完全由宿主控制
-//!   （可多起、无 API 上限、无 worker registry）；task capacity 只约束任务
-//!   注册、**不限制** worker 数——生产建议单 worker（多 worker 互抢 pop，
-//!   共享 condvar 的 notify_all 有虚假唤醒放大；需要硬上限应另设 worker
-//!   admission，不复用 task capacity，G29-D10）。
+//!   （可多起、无 API 上限；Gate 内的 `waiters`/`timer_owner`/`backup` 是**唤醒路由用
+//!   功能性槽位**，一 live worker 至多一槽、退出/stop/close 及时摘除，不是诊断编号
+//!   账本、不累计 spawn 总数——#87 边界）；task capacity 只约束任务注册、
+//!   **不限制** worker 数——生产建议单 worker（多 worker 互抢 pop；
+//!   需要硬上限应另设 worker admission，不复用 task capacity，G29-D10）。
+
+//! ### Z 角色分离与 deadline 及时性合同
+//!
+//! - **观察者集合**：Timer Owner（唯一 owner，`owner_armed=true` 时为武装观察者；
+//!   `owner_armed=false` 表示执行 callback 的 Busy 态）与 Backup Observer（仅 owner
+//!   忙/未臂且 `waiters` 非空时恰一名，`backup=Some(b)` 恒蕴含 `b ∈ waiters`）。
+//!   其余在表 plain waiter 纯 `park()` 无限等，不持 deadline 观察臂。
+//! - **循环顶分派序（LP-1）**：`stop`/`closed_g` → 退出交接（P6′）；`timer_owner==self`
+//!   → owner 路径；`backup==self` → backup 路径；已在表/其余 → ④ State 重检后领取、
+//!   自任 owner 或 fresh publish。交接规则：**先交接再执行**——owner 领取到期任务时
+//!   若 `waiters` 非空，同 Gate CS pop 继任者并移交 `timer_owner`、定向 unpark 后，
+//!   本线程以普通身份执行回调；backup 领取不改 `timer_owner`（清 backup + E3 重选后
+//!   以普通 worker 身份执行）。**接管即检查**：继任者醒来首入口必经 State ④ 重检，
+//!   禁止「任命→直接 park」，禁止跨回调沿用旧锚入睡（R1）。
+//! - **backup 臂 H1–H5 与三相生命周期**：H1 Gate 读 `generation=g0` 与身份 → H2 独立
+//!   State 锁读最近有效 deadline `d_b`（跳墓碑）→ H3 Gate 复核 `generation==g0`、
+//!   身份在、`!closed_g`、`!stop` 后提交（`phase=committed`）→ H4 双锁外采样 Clock
+//!   计算 `timeout = d_b.map(|d| d.saturating_sub(now_s))` → H5 无锁 park（进入
+//!   `phase=pending`；`None` 空堆走 `park()` 无限 park，R2）。**醒后第一语句一律置
+//!   `phase=discharged`**（token / timeout / spurious 三源不分），无条件回 LP-1 重检，
+//!   绝不携带旧 `d_b` 直接再入睡。
+//! - **空堆与四站点通知**：空堆观察者无限 `park()`，不做周期轮询（R2）；所有使有效
+//!   deadline 从无到有或锚变化的成功发布路径（站点 1 注册 push、站点 2 cancel 赢家、
+//!   站点 3 reclaim 回收数 >0、站点 4 Every 重臂 push）均经 Wake Gate 做 `generation++`
+//!   并对 `timer_owner` 与 `backup` 各至多一次定向 unpark（合计每事件 **≤2** 定向 unpark；
+//!   producer 线程自身 id 豁免这两路冗余 unpark，但绝不豁免 `generation++`，也不豁免
+//!   身份移交/E3/stop/close 的唤醒）。四站点生产端恒为「先 State 锁、释放后再取 Gate」
+//!   两段顺序获取；全协议唯一锁嵌套方向为 **Gate ⊃ State**（close 先 Gate 后放再 State）。
+//! - **deadline 及时性四句式合同（非硬实时）**：
+//!   ① backup 按最近有效 deadline `d_b` 计算等待超时，**超时目标不晚于该 deadline**
+//!   （`max(0, d_b − now_s)` 的 `park_timeout`；空堆为无限 `park()`，正确性依赖
+//!   sticky token 与四站点通知完备）。
+//!   ② **timeout 到期后线程应重新检查 State；实际重新运行时间可能晚于 deadline**
+//!   （OS 调度与唤醒延迟无数学上界，`park_timeout` 不承诺实际返回时刻）。
+//!   ③ producer 锚变化**通过 `generation` 递增 + sticky unpark 使旧臂失效**（强制重采样）。
+//!   ④ 实际 deadline overshoot **只按 `observed_wall_clock_overshoot` 实测**
+//!   （p50/p95/p99/p99.9/max/样本量 N/负载分层/平台与 OS 版本）报告，**不承诺数学墙钟
+//!   上界**；max 一律标注「观测极值，非数学最坏界限」。本调度器不新增硬实时承诺。
+//! - **协议工作量模型（W-obs / W-duo）**：owner/继任观察步 = token 醒 + Gate×1 +
+//!   State×1 + 墓碑跳过（摊销）+ claim O(log n)（+ 可选交接 episode）；backup 臂步 =
+//!   token 醒 + Gate×2（初选快径 ×1）+ State×1（H2）+ 墓碑跳过与 E3 增量。显式排除：
+//!   mutex 等待时长、OS 调度延迟、Clock 采样实现时长、callback 执行时长（无墙钟上界）。
+//!   **劳动力可用性披露**：当 owner 忙且全部非 owner worker 都在执行 callback（在表
+//!   为空）时无空闲观察者，到期条目执行延迟 ≤ 剩余 callback 时长（披露口径，非缺口）。
+//! - **冗余醒披露**：D1 懒降级不清醒旧 backup（owner 重新臂时同 CS 清 `backup` 不
+//!   unpark），旧 backup 醒后自降 plain——每 episode 至多 1 次冗余醒（有界、零领取）；
+//!   stop 对无关 worker 不再造成共享 Condvar 广播虚假醒（定向 unpark）。
 //!
 //! 姿态（骨架哲学：fail-visible/显式/禁静默；语义对标 JDK
 //! ScheduledThreadPoolExecutor 双形态、tokio `MissedTickBehavior`（gotchas
@@ -55,16 +106,27 @@
 //!   barrier，不是 in-flight completion barrier——已出堆条目不在堆内，close
 //!   不追踪它们，G29-D3）；join 只 join 自己的线程，join-all 必须逐个 join
 //!   全部句柄；
-//! - **回调 panic 不杀驱动**：点火 catch_unwind 摘除 + [`Scheduler::panic_count`]
-//!   留痕（池审计回调同款纪律）；周期任务 panic 后摘除不再臂（JDK 语义）；
-//!   驱动循环对 `tick()` 点火驱动段另有兜底 catch：命中=框架自身 bug，计数后
-//!   退出该 worker（不静默带病续跑）——「驱动线程 panic 静默死亡 = 全部任务
-//!   静默停摆」在点火段被结构性排除；**循环其余框架步骤**（墓碑清扫、park
-//!   锚计算、时钟取样、condvar 等待）的 panic 不在此 catch 内：沿 OS 线程
-//!   unwind，经 [`WorkerHandle::join`] 原样重抛（丢弃句柄时不可观察）且**不
-//!   计入** [`Scheduler::panic_count`]（G29-D6）；点火段 panic 退出的 worker，
-//!   其出堆未退役条目的额度由该句柄 cancel/Drop 或调度器消亡释放（不在
-//!   close 清扫面内）；
+//! - **回调 panic 不杀驱动与三层 catch 边界**：用户 callback 由 L1 `catch_unwind` 摘除
+//!   并计 [`Scheduler::panic_count`]（周期任务 panic 后摘除不再臂，JDK 语义）。worker
+//!   驱动循环采用 L2/L3 分层死前交接：
+//!   - **L2（fire 点火驱动段 catch）**：包住单条目出堆后的 `fire` 调用——命中非 L1 的
+//!     框架 panic ⇒ `panic_count` +1 → P6′ 死前交接 → 正常 `return`（`join` 得 `Ok`，
+//!     不静默带病续跑，G29-D6）。L2 消费 panic 后不 rethrow。
+//!   - **L3（本方案新增的外层 loop-step catch）**：在锁临界区外包裹每一轮循环体框架步
+//!     （`worker_passes`、stop/closed 检查、`reclaim_cancelled` 含锁外用户捕获物析构、
+//!     循环锚计算、锁外 Clock 取样、LP-1/P2′/P2b/P3′ 非 fire 段、H1–H4 握手、H5 park
+//!     调用）。因 catch 位于闭包外，捕获时全部局部锁 guard 已随 unwind drop（本线程
+//!     0 锁）。命中后先经 `p6_prime_l3_safe`（单 Gate 锁 `into_inner` 毒化恢复、零分配、
+//!     不取 State 锁、纯字段/槽位整理与自洽校验，外再套内层 `catch_unwind`）完成 P6′
+//!     清账/继任/E3，再 `resume_unwind` **原 panic payload**（不替换、不吞、**不计入**
+//!     `panic_count`），经 [`WorkerHandle::join`] 原样重抛（句柄 Drop 弃置时不可观察）。
+//!     若交接函数内部二次 panic 或自洽验证失败，立即 `std::process::abort()` fail-stop
+//!     ——理由：名册半更新不能留给其余 worker 继续按不变量使用，而 Rust 对 unwind 中
+//!     二次 panic 的原生处理同样是 abort；显式 abort 立即由内核终止进程，不执行额外
+//!     析构器/宿主回调、不做二次 panic 格式化分配，干净可预期。正常路径下交接成功且
+//!     校验通过必走 `resume_unwind` 原 payload，不吞原 panic。
+//!   - 点火段 panic 退出的 worker，其出堆未退役条目的额度由该句柄 cancel/Drop 或
+//!     调度器消亡释放（不在 close 清扫面内）；
 //! - **时钟回拨**：deadline 全程走单调面（SystemClock=Instant 不回拨；
 //!   MockClock 后退在类型层不可表达）——回拨坑不存在；**前跳**（advance
 //!   大步 / Instant 前跳）= 到期即火 + 周期任务按超载规则重锚（不补跳空
@@ -85,7 +147,8 @@
 //!   一次**释放；既有 `after`/`every` 触顶时 panic（fail-visible），typed
 //!   拒绝面走 `try_after`/`try_every`；
 //! - **惰性墓碑 + 阈值清扫**（#52 阈值；#109/#123 触发面 =「取消代数 +
-//!   扫描纪元」）：cancel 不摘堆（O(1)，只递增单调取消代数），死亡条目到点
+//!   扫描纪元」）：cancel 不摘堆（O(1) 提交 + 有界 Wake Gate 同步：CAS + `cancel_epoch`
+//!   递增 + Gate ×1 + ≤2 定向 unpark，**不取 State 锁**、不扫堆、无分配），死亡条目到点
 //!   弹出时摘除且**不递减**任何计数（下次扫描按堆内实况重算）；驱动 park
 //!   锚跳过堆顶墓碑（墓碑不是有效 deadline ⇒ 驱动不为它多醒一拍）；
 //!   「上次扫描以来的取消数」达绝对下限时锁内扫堆统计**真实**墓碑数，真实
@@ -141,8 +204,12 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering as AtomicOrd};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+#[cfg(test)]
+use std::sync::Condvar;
+use std::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrd,
+};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -268,9 +335,230 @@ struct HeapState {
     scanned_epoch: u64,
 }
 
-/// 驱动线程名（诊断面：线程列表可归因谁在跑；多 worker 共用同名——worker
-/// 数不计数，无编号可加，#87 明确不引入 worker 账本）。
+/// 驱动线程名（诊断面：线程列表可归因谁在跑；多 worker 共用同名，#87）。
+/// Z 的内部 `WorkerId` 仅用于 Gate 内唤醒路由与 self-exclusion 比较，不作
+/// 公开诊断编号、不进日志字段（#87 边界）。
 const WORKER_THREAD_NAME: &str = "scheduler-worker";
+
+/// Z 唤醒路由 worker id（spawn 序单调分配，u32，仅内部路由/身份比较用）。
+type WorkerId = u32;
+
+/// `WorkerNode::wait_slot` 空值哨兵（不在 `GateState::waiters` 内）。
+const SLOT_NONE: usize = usize::MAX;
+
+/// worker 生命周期/唤醒意图角色（编码进原子 u8；写点全部在 Gate CS，仅
+/// `node` 字段本身经原子写以支持 `Arc<WorkerNode>` 共享，Gate 互斥保证序）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Role {
+    Starting = 0,
+    TimerOwner = 1,
+    WorkWaiter = 2,
+    Running = 3,
+    Exiting = 4,
+    Exited = 5,
+}
+
+impl Role {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::TimerOwner,
+            2 => Self::WorkWaiter,
+            3 => Self::Running,
+            4 => Self::Exiting,
+            5 => Self::Exited,
+            _ => Self::Starting,
+        }
+    }
+}
+
+/// backup arm 三相生命周期（§4.1）：栈上局部相位，不占 Gate/State 生产字段。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum ArmPhase {
+    None = 0,
+    Committed = 1,
+    Pending = 2,
+    Discharged = 3,
+}
+
+/// Z 唤醒路由节点：Gate 保护的角色/槽位载体。
+///
+/// 所有可变槽位字段（`wait_slot`/`pending_role`/`role`）仅在 Gate 临界区内
+/// 读写（Gate mutex 提供 happens-before，故原子序用 Relaxed）；`stop` 按
+/// #72 / M-4 用 SeqCst；`handle` 线程体首指令 `set`（INV-HANDLE 先于入表）。
+/// **无 `backup` 专属缓存字段**（名册唯一事实源在 `GateState`）。
+struct WorkerNode {
+    id: WorkerId,
+    handle: OnceLock<Arc<thread::Thread>>,
+    wait_slot: AtomicUsize,
+    stop: Arc<AtomicBool>,
+    pending_role: AtomicU8,
+    role: AtomicU8,
+    #[cfg(test)]
+    unpark_count: AtomicUsize,
+    #[cfg(test)]
+    park_state: AtomicBool,
+}
+
+impl WorkerNode {
+    fn new(id: WorkerId) -> Self {
+        Self {
+            id,
+            handle: OnceLock::new(),
+            wait_slot: AtomicUsize::new(SLOT_NONE),
+            stop: Arc::new(AtomicBool::new(false)),
+            pending_role: AtomicU8::new(Role::Starting as u8),
+            role: AtomicU8::new(Role::Starting as u8),
+            #[cfg(test)]
+            unpark_count: AtomicUsize::new(0),
+            #[cfg(test)]
+            park_state: AtomicBool::new(false),
+        }
+    }
+
+    fn role(&self) -> Role {
+        Role::from_u8(self.role.load(AtomicOrd::Relaxed))
+    }
+}
+
+/// Wake Gate 保护域（`Mutex<GateState>`，与 State 锁的唯一嵌套方向为 Gate ⊃ State）。
+///
+/// `timer_owner` / `backup` 持有对应 `WorkerNode` 的 `Arc`（身份判定取 `.id`），
+/// 使四站点与交接/E3 对句柄做 **O(1) 定向 unpark** 而无需遍历 `waiters`；
+/// 身份唯一事实源仍为这两字段 + `waiters`（`INV-BACKUP`：`backup=Some(b)` ⇒
+/// `b ∈ waiters ∧ timer_owner.is_some() ∧ !owner_armed`）。
+struct GateState {
+    generation: u64,
+    timer_owner: Option<Arc<WorkerNode>>,
+    owner_armed: bool,
+    backup: Option<Arc<WorkerNode>>,
+    waiters: Vec<Arc<WorkerNode>>,
+    closed_g: bool,
+}
+
+impl GateState {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            timer_owner: None,
+            owner_armed: false,
+            backup: None,
+            waiters: Vec::new(),
+            closed_g: false,
+        }
+    }
+}
+
+/// Z 测试基建（仅 `cfg(test)` 构建存在，生产零字段零分支）。
+#[cfg(test)]
+struct ZTestInfra {
+    // 停靠闸（SettleGate 形态；H1–H4 停靠在对应锁释放后的协议边 e1–e4，防持锁互等）
+    backup_elect_dock: SettleGate,
+    backup_reelect_dock: SettleGate,
+    h1_dock: SettleGate,
+    h2_dock: SettleGate,
+    h3_dock: SettleGate,
+    h4_dock: SettleGate,
+    e0_dock: SettleGate,
+    e5_dock: SettleGate,
+    pre_lp1_dock: SettleGate,
+    owner_arm_hook: SettleGate,
+    transfer_dock: SettleGate,
+    exit_dock: SettleGate,
+    tau0_dock: SettleGate,
+    tau0_sp_dock: SettleGate,
+    /// 一次性 spurious 注入令牌（0=无，1=ForceSpurious；AtomicUsize::swap 消费）。
+    park_fault: AtomicU8,
+    /// L3 故障注入器（§8.6 FaultHook）：site 1=reclaim / 2=clock_sample / 3=next_pending_deadline / 4=gate_cs。
+    fault_site: AtomicU8,
+    fault_mode: AtomicU8,
+    fault_consumed: AtomicBool,
+    // 探针账
+    backup_arm_gen: AtomicU64,
+    backup_phase: AtomicU8,
+    tok_ret_cnt: AtomicU64,
+    timeout_ret_cnt: AtomicU64,
+    sp_ret_cnt: AtomicU64,
+    h5_return_total: AtomicU64,
+    h2_state_read_seq: AtomicU64,
+    last_h5_entry_h2_seq: AtomicU64,
+    last_h2_seq_at_spurious_return: AtomicU64,
+    tok_ret_at_sp_return: AtomicU64,
+    last_h5_timeout_ms: AtomicU64,
+    h5_inflight: AtomicUsize,
+    max_h5_inflight: AtomicUsize,
+    prev_h5_entry_h2_seq: AtomicU64,
+    h5_without_h2_reentry: AtomicU64,
+    p6_exit_handoff_total: AtomicU64,
+    l3_enter_cnt: AtomicU64,
+    handoff_done_before_unwind: AtomicBool,
+}
+
+#[cfg(test)]
+impl ZTestInfra {
+    fn new() -> Self {
+        Self {
+            backup_elect_dock: SettleGate::new(),
+            backup_reelect_dock: SettleGate::new(),
+            h1_dock: SettleGate::new(),
+            h2_dock: SettleGate::new(),
+            h3_dock: SettleGate::new(),
+            h4_dock: SettleGate::new(),
+            e0_dock: SettleGate::new(),
+            e5_dock: SettleGate::new(),
+            pre_lp1_dock: SettleGate::new(),
+            owner_arm_hook: SettleGate::new(),
+            transfer_dock: SettleGate::new(),
+            exit_dock: SettleGate::new(),
+            tau0_dock: SettleGate::new(),
+            tau0_sp_dock: SettleGate::new(),
+            park_fault: AtomicU8::new(0),
+            fault_site: AtomicU8::new(0),
+            fault_mode: AtomicU8::new(0),
+            fault_consumed: AtomicBool::new(false),
+            backup_arm_gen: AtomicU64::new(0),
+            backup_phase: AtomicU8::new(ArmPhase::None as u8),
+            tok_ret_cnt: AtomicU64::new(0),
+            timeout_ret_cnt: AtomicU64::new(0),
+            sp_ret_cnt: AtomicU64::new(0),
+            h5_return_total: AtomicU64::new(0),
+            h2_state_read_seq: AtomicU64::new(0),
+            last_h5_entry_h2_seq: AtomicU64::new(0),
+            last_h2_seq_at_spurious_return: AtomicU64::new(0),
+            tok_ret_at_sp_return: AtomicU64::new(0),
+            last_h5_timeout_ms: AtomicU64::new(0),
+            h5_inflight: AtomicUsize::new(0),
+            max_h5_inflight: AtomicUsize::new(0),
+            prev_h5_entry_h2_seq: AtomicU64::new(u64::MAX),
+            h5_without_h2_reentry: AtomicU64::new(0),
+            p6_exit_handoff_total: AtomicU64::new(0),
+            l3_enter_cnt: AtomicU64::new(0),
+            handoff_done_before_unwind: AtomicBool::new(false),
+        }
+    }
+
+    fn arm_force_spurious(&self) {
+        self.park_fault.store(1, AtomicOrd::SeqCst);
+    }
+
+    fn arm_fault(&self, site: u8, mode: u8) {
+        self.fault_consumed.store(false, AtomicOrd::SeqCst);
+        self.fault_mode.store(mode, AtomicOrd::SeqCst);
+        self.fault_site.store(site, AtomicOrd::SeqCst);
+    }
+
+    fn fault_check(&self, site: u8, mode: u8, tag: &'static str) {
+        // site=2 时钟采样按 #101 恒锁外执行（§8.6 lock_held 格对 Clock 亦为无锁调用）。
+        let mode_hit = site == 2 || self.fault_mode.load(AtomicOrd::Relaxed) == mode;
+        if self.fault_site.load(AtomicOrd::Relaxed) == site
+            && mode_hit
+            && !self.fault_consumed.swap(true, AtomicOrd::SeqCst)
+        {
+            std::panic::panic_any(tag);
+        }
+    }
+}
 
 /// OS 线程创建注入缝（issue#87，仅测试替换）：生产恒 [`spawn_worker_thread`]。
 ///
@@ -368,9 +656,10 @@ struct Shared {
     // 语义；驱动线程单线程形态下注册竞争非热路径，分片锁/无锁堆留待真实
     // 多注册方负载出现再升。
     state: Mutex<HeapState>,
-    /// 注册/关闭/取消唤醒（驱动线程 park 早醒源；取消唤醒只为墓碑清扫后
-    /// 重算 park 锚——#52）。
-    signal: Condvar,
+    /// Wake Gate（Z 协议角色/槽位/generation/closed_g 唯一同步域）。锁序：只允许
+    /// Gate ⊃ State 嵌套；producer 四站点 State→Gate 顺序两段（禁持 State 取 Gate）。
+    gate: Mutex<GateState>,
+    next_worker_id: AtomicU32,
     panics: AtomicU64,
     worker_passes: AtomicU64,
     /// 活跃注册数（#58）：未退役的注册数——堆内待执行条目 + **执行中**的
@@ -393,6 +682,9 @@ struct Shared {
     /// 代数留痕促成下次再扫。
     #[cfg(test)]
     reclaim_gate: SettleGate,
+    /// Z 测试停靠与探针基建（仅 `cfg(test)` 字段，生产零布局增量）。
+    #[cfg(test)]
+    z_test: ZTestInfra,
     /// 取消代数（#109/#123）：每次**成功**取消 +1（O(1)，不摘堆、不取状态锁、
     /// 不扫堆）。单调不减、永不归零——清扫按它相对 `HeapState::scanned_epoch`
     /// 的增量决定是否扫堆；落在扫描快照之后的取消仍比已发布的扫描新，因而
@@ -482,7 +774,8 @@ impl Scheduler {
                     next_seq: 0,
                     scanned_epoch: 0,
                 }),
-                signal: Condvar::new(),
+                gate: Mutex::new(GateState::new()),
+                next_worker_id: AtomicU32::new(1),
                 panics: AtomicU64::new(0),
                 worker_passes: AtomicU64::new(0),
                 live: AtomicUsize::new(0),
@@ -492,6 +785,8 @@ impl Scheduler {
                 register_gate: SettleGate::new(),
                 #[cfg(test)]
                 reclaim_gate: SettleGate::new(),
+                #[cfg(test)]
+                z_test: ZTestInfra::new(),
                 cancel_epoch: AtomicU64::new(0),
                 spawn,
             }),
@@ -713,9 +1008,9 @@ impl Scheduler {
             // 额度占用：注册成功即占一条（退役时恰好释放一次，#58）。
             self.shared.live.fetch_add(1, AtomicOrd::SeqCst);
         }
-        // 唤醒驱动线程：更早 deadline 的注册即时生效（非睡满旧锚）。
-        // Telemetry must not sit before this mandatory wakeup.
-        self.shared.signal.notify_all();
+        // Z 站点 1：State 已释放后取 Gate（generation++ + ≤2 定向 unpark）。
+        // 唤醒必须先于 host telemetry（订阅方 IO 不挡 mandatory wakeup）。
+        notify_four_sites(&self.shared);
         embed_event!(debug, target: "skeleton::scheduler::register", seq = seq, kind = kind_name, delay_ms = crate::retry::telemetry_ms(delay));
         Ok(TaskHandle {
             cell,
@@ -821,7 +1116,10 @@ impl Scheduler {
                             task: Arc::clone(&entry.task),
                         }));
                         drop(s);
-                        // 不 notify：重臂只会把 deadline 推后，park 锚提前无害。
+                        // Z 站点 4（R3/R4 强制通知义务，§3.4）：重臂 push 可能使
+                        // 空堆转非空（或提前新观察者的锚），必须 Gate 通知 owner/backup
+                        // （worker 侧 self-exclusion 只豁免冗余 unpark(self)，不豁免 gen++）。
+                        notify_four_sites(&self.shared);
                         // Publish the new heap entry before invoking the host subscriber.
                         #[cfg(feature = "log-embed")]
                         if overloaded {
@@ -852,13 +1150,29 @@ impl Scheduler {
     /// 与公共面 [`Scheduler::next_deadline`] 的口径差异是刻意的：公共面
     /// 答「堆顶是什么」（含惰性墓碑），本方法答「下一个要醒的 deadline」。
     fn next_pending_deadline(&self) -> Option<Instant> {
+        self.prune_top_tombstones();
+        let s = lock(&self.shared.state);
+        #[cfg(test)]
+        self.shared.z_test.fault_check(3, 1, "L3_FAULT_ANCHOR");
+        let d = s.heap.peek().map(|Reverse(e)| e.deadline);
+        drop(s);
+        #[cfg(test)]
+        self.shared.z_test.fault_check(3, 0, "L3_FAULT_ANCHOR");
+        d
+    }
+
+    /// 堆顶墓碑清扫（PM-F1）：State **单锁** CS 内一次只 pop 一个墓碑到局部
+    /// `Option<Entry>`（不建临时 Vec、零分配），释放 State 后才 `drop(entry)`
+    /// 析构用户捕获物，再重查堆顶直至非墓碑。供进 Gate 前的 pre-step 调用，
+    /// 使 Gate⊃State 段内绝无任何临时 Vec 分配与墓碑析构。
+    fn prune_top_tombstones(&self) {
         loop {
             let tombstone = {
                 let mut s = lock(&self.shared.state);
                 let is_tombstone = s
                     .heap
                     .peek()
-                    .is_some_and(|Reverse(e)| e.task.state.load(AtomicOrd::SeqCst) == CANCELLED);
+                    .is_some_and(|Reverse(e)| e.task.state.load(AtomicOrd::SeqCst) != PENDING);
                 if is_tombstone {
                     s.heap.pop().map(|Reverse(e)| e)
                 } else {
@@ -866,13 +1180,10 @@ impl Scheduler {
                 }
             };
             match tombstone {
-                // 锁外析构：捕获闭包的析构不得持堆锁。
                 Some(entry) => drop(entry),
                 None => break,
             }
         }
-        let s = lock(&self.shared.state);
-        s.heap.peek().map(|Reverse(e)| e.deadline)
     }
 
     /// 关闸：此后注册显式 `Err(Closed)`；清空 pending（全部标 Cancelled，
@@ -883,8 +1194,26 @@ impl Scheduler {
     /// close 不追踪、不等待它们，回调照常跑完（同步代码无中断面）。驱动
     /// 线程随之退出（[`WorkerHandle::join`] 只 join 自己的线程）。
     ///
-    /// 回调内调用合法（重入安全，测试钉死）。
+    /// **Z Gate 广播（P5′）**：先在 Wake Gate CS 内置 `closed_g=true` 并对
+    /// `timer_owner` 与全部 `waiters` 摘除槽位 + 定向 unpark（含 `backup` 清账），
+    /// **释放 Gate 后**再取 State 锁关闸清堆（Gate 恒先于 State，无 ABBA）。
+    /// 不 join、不等在途回调（G29-D3/D4/D5 保持）；回调内重入合法（幂等）。
     pub fn close(&self) {
+        {
+            let mut g = lock_gate(&self.shared.gate);
+            if !g.closed_g {
+                g.closed_g = true;
+                if let Some(owner) = g.timer_owner.take() {
+                    unpark_node(&owner);
+                }
+                while let Some(w) = g.waiters.pop() {
+                    w.wait_slot.store(SLOT_NONE, AtomicOrd::Relaxed);
+                    unpark_node(&w);
+                }
+                g.backup = None;
+                g.owner_armed = false;
+            }
+        }
         let drained = {
             let mut s = lock(&self.shared.state);
             if s.closed {
@@ -906,8 +1235,6 @@ impl Scheduler {
             // 恰好一次）。退役与析构均在状态锁外。
             self.shared.retire(&e.task, CANCELLED);
         }
-        // 唤醒驱动线程：close 即退（park 中早醒重算）。必须先于同步 subscriber。
-        self.shared.signal.notify_all();
         // 终态（close）：清 pending 计数留痕；幂等重入（已 closed 早退）不发。
         embed_event!(info, target: "skeleton::scheduler::close", cleared = cleared);
     }
@@ -923,13 +1250,16 @@ impl Scheduler {
     ///
     /// 扫描纪元在**锁内**发布（`scanned_epoch = 快照`）：落在快照之后的取消
     /// 推进了 `cancel_epoch`，仍比已发布的扫描新 ⇒ 强制下次再扫，绝不被归零
-    /// 抹掉（#109）。取消本身仍 O(1)：只递增原子代数，不取状态锁、不扫堆。
+    /// 抹掉（#109）。取消提交本身 O(1)：递增 `cancel_epoch` + Gate 有界通知，
+    /// 不取 State 锁、不扫堆（Gate `generation` 与 `cancel_epoch` 账本独立）。
     ///
     /// 清扫在状态锁内重建堆（只保留 PENDING 条目），被摘条目**移出锁外**
     /// 析构（回调捕获的析构不得在堆锁内跑）。返回被回收的条目数。
     fn reclaim_cancelled(&self) -> usize {
         let removed = {
             let mut s = lock(&self.shared.state);
+            #[cfg(test)]
+            self.shared.z_test.fault_check(1, 1, "L3_FAULT_RECLAIM");
             // 快照在锁内取：其后落地的取消会推进 cancel_epoch ⇒ 比本快照新。
             let snapshot = self.shared.cancel_epoch.load(AtomicOrd::SeqCst);
             // wrapping_sub：单调代数只会在 u64 回绕（不可达）时倒挂，且方向是
@@ -972,8 +1302,8 @@ impl Scheduler {
         // 锁外析构：捕获闭包的析构不得持堆锁（issue#52 硬要求）。
         drop(removed);
         if reclaimed > 0 {
-            // 唤醒驱动线程：park 锚（堆顶 deadline）可能提前 ⇒ 重算。
-            self.shared.signal.notify_all();
+            // Z 站点 3：reclaimed > 0 重建释放 State 锁后 Gate 通知 owner/backup。
+            notify_four_sites(&self.shared);
             embed_event!(debug, target: "skeleton::scheduler::fire", reclaimed = reclaimed as u64);
         }
         reclaimed
@@ -983,13 +1313,13 @@ impl Scheduler {
         lock(&self.shared.state).closed
     }
 
-    /// 点火 catch_unwind 命中计数（fail-visible 留痕读侧；正常零）。
+    /// 点火/驱动 catch_unwind 命中计数（fail-visible 留痕读侧；正常零）。
     ///
-    /// 计入范围（G29-D6）：fire 层的 callback panic + 驱动循环对 `tick()`
-    /// 点火驱动段的兜底 catch。**不计入**循环其余框架步骤（墓碑清扫、
-    /// park 锚计算、时钟取样、condvar 等待）的 panic——那些沿 OS 线程
-    /// unwind，经 [`WorkerHandle::join`] 原样重抛；丢弃句柄（Drop detach）
-    /// 时不可观察。
+    /// 计入范围（G29-D6）：L1 fire 层的 callback panic + L2 驱动循环对 `fire`
+    /// 点火驱动段的兜底 catch（L2 命中计 1 后做 P6′ 交接并正常退出线程）。
+    /// **不计入** L3 循环其余框架步骤（`reclaim_cancelled`、锚计算、时钟取样、
+    /// H1–H5 握手/park）的 panic——那些先 P6′ 交接再沿 OS 线程原 payload unwind，
+    /// 经 [`WorkerHandle::join`] 原样重抛；丢弃句柄（Drop detach）时不可观察。
     pub fn panic_count(&self) -> u64 {
         self.shared.panics.load(AtomicOrd::SeqCst)
     }
@@ -999,8 +1329,8 @@ impl Scheduler {
         self.shared.worker_passes.load(AtomicOrd::SeqCst)
     }
 
-    /// 起驱动线程（生产形态）：park 到最近 deadline（零自旋）→ 到期点火；
-    /// 注册（更早 deadline）即时唤醒重算。可多起（互抢 pop，典型 1 个）：
+    /// 起驱动线程（生产形态）：Z Owner+Backup 观察者协议（park/park_timeout
+    /// 零自旋），到期领取与交接执行。可多起（互抢 pop，典型 1 个）：
     /// 每个 worker 有自己的停信标——丢弃一个 [`WorkerHandle`] 只停它自己，
     /// 不关闸、不影响其余 worker 与既有登记（#72）。
     ///
@@ -1009,7 +1339,7 @@ impl Scheduler {
     ///
     /// MockClock 时间不自动流动，驱动线程对其无意义——确定性测试走
     /// [`Scheduler::tick`]。**配对约束（G29-D11）**：`MockClock + tick`、
-    /// `SystemClock + worker`；禁止虚拟钟 + Condvar worker 组合（park 是
+    /// `SystemClock + worker`；禁止虚拟钟 + 真实 park worker 组合（park 是
     /// 真实 OS 等待，虚拟钟不随它流动）。若未来需要虚拟钟 worker，须
     /// clock 提供 wait/notify 驱动接口，不得混用 OS timeout。
     ///
@@ -1046,19 +1376,23 @@ impl Scheduler {
     /// spawn 并发同理（check-spawn race 不消除，worker 同样空转即退）。
     /// `Err` 只来自 OS 创建失败。
     pub fn try_spawn_worker(self: &Arc<Self>) -> std::io::Result<WorkerHandle> {
-        // 闭包只持 `Arc<Scheduler>` + 本 worker 停信标（#72）；spawn 失败时
-        // std 丢弃闭包 ⇒ 两个克隆随闭包消失（不留残余所有权）。
-        let stop = Arc::new(AtomicBool::new(false));
+        // 闭包持 `Arc<Scheduler>` + 本 worker 的 `Arc<WorkerNode>`；`WorkerNode`
+        // 不含 `Arc<Scheduler>`/`Arc<Shared>` 反向引用，spawn 失败时闭包随 std
+        // 丢弃 ⇒ 节点随之释放且从未进过 Gate（失败零残留，调度器仍开放）。
+        let id = self.shared.next_worker_id.fetch_add(1, AtomicOrd::Relaxed);
+        let node = Arc::new(WorkerNode::new(id));
+        let stop = Arc::clone(&node.stop);
         let body = Box::new({
             let sched = Arc::clone(self);
-            let stop = Arc::clone(&stop);
-            move || worker_loop(sched, stop)
+            let node = Arc::clone(&node);
+            move || worker_loop(sched, node)
         });
         let thread = (self.shared.spawn)(WORKER_THREAD_NAME, body)?;
         Ok(WorkerHandle {
             thread: Some(thread),
             sched: Arc::clone(self),
             stop,
+            node,
         })
     }
 }
@@ -1102,6 +1436,10 @@ impl TaskHandle {
     /// 返回后才进入用户代码（非中断语义；强取消需 RUNNING 态 + 协作
     /// cancellation token，本件不承诺线程级中断）。
     ///
+    /// **Z 同步合同（§9.1/9.2）**：O(1) 提交 + 有界 Wake Gate 同步——TaskCell CAS
+    /// （锁外）→ 赢后 `cancel_epoch.fetch_add`（锁外，#109 账本独立）→ Gate CS
+    /// `generation++` + ≤2 定向 unpark（worker 重入时 self-exclusion 只免冗余
+    /// unpark(self)）。**不取 State 锁、不扫堆、无分配**（非 lock-free / 非 zero-lock）。
     /// 显式调用发 `skeleton::scheduler::cancel` 埋点事件；[`Drop`] 走同一取消
     /// 语义但**不发任何事件**（宿主 subscriber 回调不得在析构里同步执行）。
     pub fn cancel(&self) -> bool {
@@ -1120,11 +1458,12 @@ impl TaskHandle {
                 // 退役（PENDING→CANCELLED）：CAS 赢家释放额度（#58，恰好一次）。
                 let won = shared.retire(&self.cell, CANCELLED);
                 if won {
-                    // 取消代数（#109/#123）：O(1) 递增（不摘堆、不取状态锁、
+                    // 取消代数（#109/#123）：O(1) 递增（不摘堆、不取 State 锁、
                     // 不扫堆）——清扫按「代数差 + 扫描纪元」决定是否扫堆。
+                    // 与 Gate generation 严格分账，绝不互相吞并。
                     shared.cancel_epoch.fetch_add(1, AtomicOrd::SeqCst);
-                    // 唤醒驱动线程：park 锚可能需重算（墓碑被清扫后锚提前）。
-                    shared.signal.notify_all();
+                    // Z 站点 2（cancel 赢家）：Gate generation++ + ≤2 定向 unpark。
+                    notify_four_sites(&shared);
                 }
                 won
             }
@@ -1183,9 +1522,12 @@ pub struct WorkerHandle {
     /// 移出字段）；`None` = 已 join。
     thread: Option<JoinHandle<()>>,
     sched: Arc<Scheduler>,
-    /// per-worker 停信标（#72）：置位 + 唤醒共享 condvar ⇒ 本 worker 退出；
-    /// 与调度器的 `closed` 闸解耦（丢句柄不得停无关 worker/取消登记）。
+    /// per-worker 停信标（#72，与 `node.stop` 同一 `Arc`）：P4′ 在 Gate CS 内置位
+    /// 并定向 unpark ⇒ 本 worker 退出；与调度器的 `closed` 闸解耦。
     stop: Arc<AtomicBool>,
+    /// 本 worker 的 Z 路由节点（供 Drop P4′ O(1) 摘槽）；持有 Arc 不构成
+    /// 循环引用（`WorkerNode` 不持有 `Scheduler`/`Shared`）。
+    node: Arc<WorkerNode>,
 }
 
 impl WorkerHandle {
@@ -1212,10 +1554,11 @@ impl Drop for WorkerHandle {
     /// （#72）：关闸是 scheduler-wide 操作（[`Scheduler::close`]），丢一个句柄不得
     /// 停无关 worker、不得取消既有登记。
     ///
-    /// 信标在状态锁内置位、解锁后再 `notify_all`：worker 的 park 判定（含
-    /// 信标）同在这把锁内 ⇒ 无丢失唤醒（worker 不会在「判定后、wait 前」
-    /// 错过置位）。唤醒走共享 condvar 的 `notify_all`——无关 worker 虚假醒来
-    /// 重算后重 park（worker 数典型 1，不到可测成本不做 per-worker condvar）。
+    /// Z P4′：信标在 Wake Gate CS 内置位（SeqCst）并 O(1) 摘除 `waiters` 槽位
+    /// （若 target 为 backup 则同 CS E3 重选新 backup 并 unpark），Gate 内对
+    /// 目标句柄定向 `unpark` ×1——sticky token 封闭「判定后、park 前」窗口；
+    /// 无关 worker 不被唤醒（owner 若 Busy 在跑 callback，信标不中断，待其
+    /// 返回后进 LP-1 退位继任）。
     ///
     /// 禁 join：句柄可能在 worker 自身回调内被 drop ⇒ 自等死锁。
     ///
@@ -1226,118 +1569,794 @@ impl Drop for WorkerHandle {
     /// 丢弃路径**不确认**线程终止、**不传播** worker panic（仅
     /// [`WorkerHandle::join`] 确认终止并原样重抛 panic）。
     fn drop(&mut self) {
-        let s = lock(&self.sched.shared.state);
-        self.stop.store(true, AtomicOrd::SeqCst);
-        drop(s);
-        self.sched.shared.signal.notify_all();
+        let _ = &self.stop; // 与 node.stop 同一 Arc 信标，P4′ 统一经 node.stop 落 Gate CS
+        stop_worker_node(&self.sched.shared, &self.node);
         // thread（Option<JoinHandle>）随之 drop ⇒ std 语义 = detach（非阻塞）。
     }
 }
 
-/// 驱动主循环：park 到最近 deadline（condvar，零自旋），到期点火；本 worker
-/// 的停信标置位（[`WorkerHandle`] Drop）或调度器关闸（[`Scheduler::close`] /
-/// [`WorkerHandle::join`]）即退。
+thread_local! {
+    /// 当前线程若是 Z worker 则为其路由 id，外部 producer 线程为 `None`
+    /// （§3.2/§7.1 self-exclusion 身份载体；O(1) 读，零 OS tid 查询）。
+    static CURRENT_WORKER_ID: std::cell::Cell<Option<WorkerId>> = const { std::cell::Cell::new(None) };
+}
+
+fn current_worker_id() -> Option<WorkerId> {
+    CURRENT_WORKER_ID.with(std::cell::Cell::get)
+}
+
+/// Wake Gate 锁：中毒恢复 `into_inner`（禁 `.unwrap()`，§7.7.1）。
+fn lock_gate(gate: &Mutex<GateState>) -> MutexGuard<'_, GateState> {
+    gate.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn slot_of(node: &WorkerNode) -> Option<usize> {
+    let i = node.wait_slot.load(AtomicOrd::Relaxed);
+    if i == SLOT_NONE { None } else { Some(i) }
+}
+
+fn is_backup_node(g: &GateState, id: WorkerId) -> bool {
+    g.backup.as_ref().is_some_and(|b| b.id == id)
+}
+
+fn owner_busy(g: &GateState) -> bool {
+    g.timer_owner.is_some() && !g.owner_armed
+}
+
+fn unpark_node(node: &WorkerNode) {
+    #[cfg(test)]
+    node.unpark_count.fetch_add(1, AtomicOrd::Relaxed);
+    // 不 clone Arc：直接借引用调用；句柄未发布或线程已终止均安全（§7.7.1）。
+    if let Some(h) = node.handle.get() {
+        h.unpark();
+    }
+}
+
+/// swap_remove(i) + 被移动末位节点 `wait_slot` 同步改写（INV-SLOT 同 CS 原子）。
+/// 调用方须保证 `i < g.waiters.len()`。
+fn remove_waiter_at(g: &mut GateState, i: usize) {
+    let removed = g.waiters.swap_remove(i);
+    removed.wait_slot.store(SLOT_NONE, AtomicOrd::Relaxed);
+    if let Some(moved) = g.waiters.get(i) {
+        moved.wait_slot.store(i, AtomicOrd::Relaxed);
+    }
+}
+
+/// 摘除 `node` 的表槽（先验 slot 下标与 id，不符再纯读线性扫定位）：零分配、
+/// 不 panic，返回是否确实移除了表项。被摘出的 `Arc<WorkerNode>` 立即释放
+/// （纯 std 析构，无用户回调代码）。
+fn remove_waiter_node_safe(g: &mut GateState, node: &WorkerNode) -> bool {
+    let pos = match slot_of(node) {
+        Some(i) if g.waiters.get(i).is_some_and(|w| w.id == node.id) => Some(i),
+        _ => g.waiters.iter().position(|w| w.id == node.id),
+    };
+    node.wait_slot.store(SLOT_NONE, AtomicOrd::Relaxed);
+    if let Some(i) = pos {
+        remove_waiter_at(g, i);
+        true
+    } else {
+        false
+    }
+}
+
+/// P1′ 四站点同构通知（§3.2）：Gate CS 内 `generation++` 严格先于双路定向
+/// unpark；self-exclusion 仅跳过 `id == self_worker_id` 的那一路 unpark，
+/// **绝不豁免 `generation++`**（M-R53-1/5）。外部 producer 的 `self_id` 为
+/// `None`（恒不匹配任何 worker id）；worker 侧经 `CURRENT_WORKER_ID` 自动识别。
+fn notify_four_sites(shared: &Shared) {
+    let self_id = current_worker_id();
+    let mut g = lock_gate(&shared.gate);
+    g.generation += 1;
+    if let Some(owner) = &g.timer_owner {
+        if Some(owner.id) != self_id {
+            unpark_node(owner);
+        }
+    }
+    if let Some(b) = &g.backup {
+        if Some(b.id) != self_id {
+            unpark_node(b);
+        }
+    }
+}
+
+/// P4′ 定向 stop：Gate CS 内置信标 + O(1) 摘槽 + E3 重选（若 target 是 backup）
+/// + 定向 unpark ×1；不取 State 锁、不中断在途 callback、不影响无关 worker。
+fn stop_worker_node(shared: &Shared, node: &WorkerNode) {
+    {
+        let mut g = lock_gate(&shared.gate);
+        node.stop.store(true, AtomicOrd::SeqCst);
+        remove_waiter_node_safe(&mut g, node);
+        if node.role() != Role::Exited {
+            node.role.store(Role::Exiting as u8, AtomicOrd::Relaxed);
+        }
+        shared.reconcile_backup(&mut g);
+        unpark_node(node);
+    }
+}
+
+impl Shared {
+    /// E3/D1/D4 名册收敛（Gate CS 内调用）：非 owner_busy（owner 已臂或空缺）
+    /// ⇒ `backup = None`（D1 懒降级不 unpark）；owner Busy ⇒ 保留仍在表的有效
+    /// backup，否则从 `waiters` 末位提升新 backup 并 unpark（承接 unpark 不豁免）。
+    fn reconcile_backup(&self, g: &mut GateState) {
+        if !owner_busy(g) {
+            g.backup = None;
+            return;
+        }
+        let valid = g.backup.as_ref().is_some_and(|b| {
+            slot_of(b).is_some_and(|i| g.waiters.get(i).is_some_and(|w| Arc::ptr_eq(w, b)))
+        });
+        if valid {
+            return;
+        }
+        g.backup = None;
+        if let Some(last) = g.waiters.last() {
+            let next = Arc::clone(last);
+            g.backup = Some(Arc::clone(&next));
+            #[cfg(test)]
+            self.z_test.backup_reelect_dock.park();
+            unpark_node(&next);
+        }
+    }
+
+    #[cfg(test)]
+    fn gate_owner_id(&self) -> Option<WorkerId> {
+        lock_gate(&self.gate).timer_owner.as_ref().map(|o| o.id)
+    }
+
+    #[cfg(test)]
+    fn gate_backup_id(&self) -> Option<WorkerId> {
+        lock_gate(&self.gate).backup.as_ref().map(|b| b.id)
+    }
+
+    #[cfg(test)]
+    fn backup_armed_count(&self) -> usize {
+        usize::from(lock_gate(&self.gate).backup.is_some())
+    }
+
+    #[cfg(test)]
+    fn gate_waiter_len(&self) -> usize {
+        lock_gate(&self.gate).waiters.len()
+    }
+
+    /// §8.6 只读名册快照：`(owner_id, backup_id, waiter_ids, slots_ok, owner_armed)`。
+    #[cfg(test)]
+    fn gate_snapshot_for_test(
+        &self,
+    ) -> (
+        Option<WorkerId>,
+        Option<WorkerId>,
+        Vec<WorkerId>,
+        bool,
+        bool,
+    ) {
+        let g = lock_gate(&self.gate);
+        let slots_ok = g
+            .waiters
+            .iter()
+            .enumerate()
+            .all(|(i, w)| slot_of(w) == Some(i));
+        (
+            g.timer_owner.as_ref().map(|o| o.id),
+            g.backup.as_ref().map(|b| b.id),
+            g.waiters.iter().map(|w| w.id).collect(),
+            slots_ok,
+            g.owner_armed,
+        )
+    }
+
+    #[cfg(test)]
+    fn check_gate_invariants(&self) -> bool {
+        let g = lock_gate(&self.gate);
+        let slot_ok = g.waiters.iter().enumerate().all(|(i, w)| {
+            slot_of(w) == Some(i) && g.waiters.iter().filter(|x| x.id == w.id).count() == 1
+        });
+        let inv_backup = match &g.backup {
+            Some(b) => {
+                let in_table =
+                    slot_of(b).is_some_and(|i| g.waiters.get(i).is_some_and(|w| Arc::ptr_eq(w, b)));
+                in_table && owner_busy(&g)
+            }
+            None => true,
+        };
+        // owner 不在 waiters 表内（槽位角色互斥：owner 槽与表槽不双身份）。
+        let owner_out_of_table = g
+            .timer_owner
+            .as_ref()
+            .is_none_or(|o| slot_of(o).is_none() && !g.waiters.iter().any(|w| w.id == o.id));
+        slot_ok && inv_backup && owner_out_of_table
+    }
+}
+
+/// P6′ L3-safe 内部 E3（无测试停靠、无分配）：纯字段写 + 非 self 承接 unpark。
+fn p6_e3_safe(g: &mut GateState) {
+    if !owner_busy(g) {
+        g.backup = None;
+        return;
+    }
+    let valid = g.backup.as_ref().is_some_and(|b| {
+        slot_of(b).is_some_and(|i| g.waiters.get(i).is_some_and(|w| Arc::ptr_eq(w, b)))
+    });
+    if valid {
+        return;
+    }
+    g.backup = None;
+    if let Some(last) = g.waiters.last() {
+        let next = Arc::clone(last);
+        g.backup = Some(Arc::clone(&next));
+        unpark_node(&next);
+    }
+}
+
+/// `p6_prime_l3_safe`（§7.7.1 骨架）：**单 Gate 锁 + `into_inner`、不取 State
+/// 锁、零堆分配、零 unwrap/assert**、自清槽位/backup + owner 退位继任/E3 +
+/// 非 panic 自洽验证（返回 `true` = 交接且自洽通过）。
+fn p6_prime_l3_safe(gate: &Mutex<GateState>, node: &WorkerNode) -> bool {
+    let mut g = lock_gate(gate);
+    // 1) 先完成 self 槽位自清 ⇒ 下方继任 pop 池内不可能含 self。
+    remove_waiter_node_safe(&mut g, node);
+    // 2) self 为 backup ⇒ 清 backup + E3-safe。
+    if is_backup_node(&g, node.id) {
+        g.backup = None;
+        p6_e3_safe(&mut g);
+    }
+    // 3) self 为 owner ⇒ 退位 pop 继任（D2 若 pop 到 backup 身份移交）或置空。
+    if g.timer_owner.as_ref().is_some_and(|o| o.id == node.id) {
+        if let Some(v) = g.waiters.pop() {
+            v.wait_slot.store(SLOT_NONE, AtomicOrd::Relaxed);
+            if is_backup_node(&g, v.id) {
+                g.backup = None; // D2
+            }
+            g.timer_owner = Some(Arc::clone(&v));
+            g.owner_armed = false;
+            v.pending_role
+                .store(Role::TimerOwner as u8, AtomicOrd::Relaxed);
+            v.role.store(Role::TimerOwner as u8, AtomicOrd::Relaxed);
+            unpark_node(&v); // 继任承接 unpark，不受 self-exclusion 豁免
+            p6_e3_safe(&mut g);
+        } else {
+            g.timer_owner = None;
+            g.owner_armed = false;
+            g.backup = None;
+        }
+    } else {
+        p6_e3_safe(&mut g);
+    }
+    node.role.store(Role::Exited as u8, AtomicOrd::Relaxed);
+    node.wait_slot.store(SLOT_NONE, AtomicOrd::Relaxed);
+    // 4) 非 panic 验证（禁 assert!/debug_assert!；纯切片迭代与字段读）。
+    let slots_ok = g
+        .waiters
+        .iter()
+        .enumerate()
+        .all(|(idx, w)| slot_of(w) == Some(idx));
+    let inv_backup_ok = match &g.backup {
+        Some(b) => owner_busy(&g) && slot_of(b).is_some(),
+        None => true,
+    };
+    let ok = g.timer_owner.as_ref().is_none_or(|o| o.id != node.id)
+        && g.backup.as_ref().is_none_or(|b| b.id != node.id)
+        && g.waiters.iter().all(|w| w.id != node.id)
+        && slots_ok
+        && inv_backup_ok;
+    drop(g);
+    ok
+}
+
+/// 共用安全 P6′ 包装（§7.7.5）：内层 `catch_unwind` 兜住 handler 二次 panic，
+/// 与自洽验证 `false` 一并走显式 `std::process::abort()` fail-stop。
+fn run_p6_prime_safe(shared: &Shared, node: &WorkerNode) {
+    let r = catch_unwind(AssertUnwindSafe(|| p6_prime_l3_safe(&shared.gate, node)));
+    if !matches!(r, Ok(true)) {
+        std::process::abort();
+    }
+    #[cfg(test)]
+    shared
+        .z_test
+        .p6_exit_handoff_total
+        .fetch_add(1, AtomicOrd::Relaxed);
+}
+
+/// H5 / owner ⑧ / plain ⑧ 共用 park 薄包装（§8.4）：生产恒真走 `park_timeout(d)`
+/// 或 `park()`（空堆 `None` 无限 park）；测试一次性 `ForceSpurious` 短路返回且不
+/// 调 OS park、不 unpark、不消费 sticky token。返回 `true` 表示注入的 spurious。
+fn gate_park(shared: &Shared, park_dur: Option<Duration>) -> bool {
+    #[cfg(test)]
+    if shared.z_test.park_fault.swap(0, AtomicOrd::SeqCst) == 1 {
+        return true;
+    }
+    #[cfg(not(test))]
+    let _ = shared;
+    match park_dur {
+        None => thread::park(),
+        Some(d) => thread::park_timeout(d),
+    }
+    false
+}
+
+fn park_tracked(shared: &Shared, node: &WorkerNode, dur: Option<Duration>) {
+    #[cfg(test)]
+    node.park_state.store(true, AtomicOrd::Relaxed);
+    #[cfg(not(test))]
+    let _ = node;
+    let _ = gate_park(shared, dur);
+    #[cfg(test)]
+    node.park_state.store(false, AtomicOrd::Relaxed);
+}
+
+/// H5 包装（§4.1/§4.2/§8.1）：进入 `pending`，醒后第一语句归 `discharged`
+/// （不分返回源），并做测试面三源互斥账与 τ0/τ0_sp 停靠。
+fn h5_park(shared: &Shared, node: &WorkerNode, timeout: Option<Duration>) -> ArmPhase {
+    #[cfg(not(test))]
+    let _ = ArmPhase::Pending; // 生产栈相位标记：H5 进入即 pending（§4.1）
+    #[cfg(test)]
+    {
+        shared
+            .z_test
+            .backup_phase
+            .store(ArmPhase::Pending as u8, AtomicOrd::Relaxed);
+        shared.z_test.last_h5_entry_h2_seq.store(
+            shared.z_test.h2_state_read_seq.load(AtomicOrd::Relaxed),
+            AtomicOrd::Relaxed,
+        );
+        node.park_state.store(true, AtomicOrd::Relaxed);
+        let cur_h2 = shared.z_test.h2_state_read_seq.load(AtomicOrd::Relaxed);
+        let prev_h2 = shared.z_test.prev_h5_entry_h2_seq.load(AtomicOrd::Relaxed);
+        if prev_h2 != u64::MAX && prev_h2 == cur_h2 {
+            shared
+                .z_test
+                .h5_without_h2_reentry
+                .fetch_add(1, AtomicOrd::Relaxed);
+        }
+        shared
+            .z_test
+            .prev_h5_entry_h2_seq
+            .store(cur_h2, AtomicOrd::Relaxed);
+        let inflight_now = shared.z_test.h5_inflight.fetch_add(1, AtomicOrd::Relaxed) + 1;
+        shared
+            .z_test
+            .max_h5_inflight
+            .fetch_max(inflight_now, AtomicOrd::Relaxed);
+        shared.z_test.last_h5_timeout_ms.store(
+            timeout.map_or(u64::MAX, |d| d.as_millis() as u64),
+            AtomicOrd::Relaxed,
+        );
+        shared.z_test.e5_dock.park(); // e5 边：fresh 重臂已提交、进 H5 前（二段布防用）
+    }
+    #[cfg(not(test))]
+    let _ = node;
+    let injected_sp = gate_park(shared, timeout);
+    // 醒后第一语句：本轮观察义务已兑付 ⇒ discharged（禁沿用旧 d_b 续睡）。
+    let phase = ArmPhase::Discharged;
+    #[cfg(not(test))]
+    let _ = injected_sp;
+    #[cfg(test)]
+    {
+        shared.z_test.h5_inflight.fetch_sub(1, AtomicOrd::Relaxed);
+        node.park_state.store(false, AtomicOrd::Relaxed);
+        shared
+            .z_test
+            .backup_phase
+            .store(phase as u8, AtomicOrd::Relaxed);
+        shared
+            .z_test
+            .h5_return_total
+            .fetch_add(1, AtomicOrd::Relaxed);
+        if injected_sp {
+            shared.z_test.last_h2_seq_at_spurious_return.store(
+                shared.z_test.h2_state_read_seq.load(AtomicOrd::Relaxed),
+                AtomicOrd::Relaxed,
+            );
+            shared.z_test.tok_ret_at_sp_return.store(
+                shared.z_test.tok_ret_cnt.load(AtomicOrd::Relaxed),
+                AtomicOrd::Relaxed,
+            );
+            shared.z_test.sp_ret_cnt.fetch_add(1, AtomicOrd::Relaxed);
+        } else if timeout.is_some_and(|d| d.is_zero()) {
+            shared
+                .z_test
+                .timeout_ret_cnt
+                .fetch_add(1, AtomicOrd::Relaxed);
+        } else {
+            shared.z_test.tok_ret_cnt.fetch_add(1, AtomicOrd::Relaxed);
+        }
+        // τ0 与 τ0_sp 共用「discharged 后、LP-1 前」物理停靠位置（§8.2）。
+        if injected_sp {
+            shared.z_test.tau0_sp_dock.park();
+        } else {
+            shared.z_test.tau0_dock.park();
+        }
+    }
+    phase
+}
+
+/// LP-4 backup 臂 H1–H5（`initial_g0 = Some` 为 E1 初选快径：选举 CS 已兼作
+/// H1，§4.2）。H3 复核失败弃 `d_b` 直接返回 LP-1；H5 醒后必回 LP-1 重检。
+fn run_backup_h1_to_h5(sched: &Scheduler, node: &WorkerNode, initial_g0: Option<u64>) {
+    let shared = &sched.shared;
+    #[cfg(not(test))]
+    let _ = ArmPhase::None; // 进入本轮臂时 phase 初值为 none（§4.1）
+    #[cfg(test)]
+    {
+        shared
+            .z_test
+            .backup_phase
+            .store(ArmPhase::None as u8, AtomicOrd::Relaxed);
+        shared.z_test.e0_dock.park(); // e0 边：进入本轮 H1 之前（初相位 none）
+    }
+    let g0 = match initial_g0 {
+        Some(g0) => g0,
+        None => {
+            // H1：Gate 单锁确认身份与读 generation=g0，H1 尾即释放。
+            let g = lock_gate(&shared.gate);
+            if g.closed_g || node.stop.load(AtomicOrd::SeqCst) || !is_backup_node(&g, node.id) {
+                drop(g);
+                return;
+            }
+            let g0 = g.generation;
+            drop(g);
+            #[cfg(test)]
+            shared.z_test.h1_dock.park(); // e1 边（H1 Gate 释放后）
+            g0
+        }
+    };
+    // H2：State 单锁读 d_b（跳墓碑；next_pending_deadline 自带锁外析构墓碑），
+    // 全程与 Gate 无嵌套，H2 尾即释放。
+    let d_b = sched.next_pending_deadline();
+    #[cfg(test)]
+    {
+        shared
+            .z_test
+            .h2_state_read_seq
+            .fetch_add(1, AtomicOrd::Relaxed);
+        shared.z_test.h2_dock.park(); // e2 边（H2 后、H3 前）
+    }
+    // H3：Gate 单锁复核 ¬closed_g ∧ ¬stop ∧ backup==self ∧ generation==g0。
+    let committed = {
+        let g = lock_gate(&shared.gate);
+        let ok = !g.closed_g
+            && !node.stop.load(AtomicOrd::SeqCst)
+            && is_backup_node(&g, node.id)
+            && g.generation == g0;
+        #[cfg(test)]
+        if ok {
+            // 提交臂的代数快照 g0（M-ZC-a「臂代数 ≥ 事件代数」簿记判据载体）。
+            shared.z_test.backup_arm_gen.store(g0, AtomicOrd::Relaxed);
+        }
+        ok
+    };
+    #[cfg(test)]
+    {
+        shared.z_test.backup_phase.store(
+            if committed {
+                ArmPhase::Committed as u8
+            } else {
+                ArmPhase::None as u8
+            },
+            AtomicOrd::Relaxed,
+        );
+        shared.z_test.h3_dock.park(); // H3 Gate 释放后（含复核失败点停靠）
+    }
+    if !committed {
+        // 弃 d_b（禁携带复用）→ 回循环顶分派重入。
+        return;
+    }
+    // H4（步骤 4.5 白名单：H3 unlock 至 H5 park 之间仅 {phase 栈写, Clock 采样,
+    // saturating_sub}：零锁、零阻塞、零 token 消费点，Clock 双锁外取样 M-R53-4）。
+    let phase = ArmPhase::Committed;
+    #[cfg(not(test))]
+    let _ = phase;
+    let now_s = shared.clock.now_instant();
+    let timeout = d_b.map(|d| d.saturating_duration_since(now_s));
+    #[cfg(test)]
+    {
+        debug_assert_eq!(phase, ArmPhase::Committed);
+        shared.z_test.fault_check(2, 0, "L3_FAULT_CLOCK");
+        shared.z_test.h4_dock.park(); // e4 边（H4 后、H5 前）
+    }
+    let after = h5_park(shared, node, timeout);
+    debug_assert_eq!(after, ArmPhase::Discharged);
+    // 无条件回 LP-1（外层下一轮循环顶分派），绝不复用 d_b。
+}
+
+enum StepFlow {
+    Continue,
+    ExitNormal,
+    ExitL2Panic,
+}
+
+enum LoopAction {
+    Exit,
+    Run {
+        entry: Entry,
+        handed_off: bool,
+    },
+    /// 在 Gate⊃State 内 pop 出单枚墓碑条目，所有权移出到锁外（Gate/State 均释放后）
+    /// 才 `drop`——零分配且用户捕获物析构绝不发生在 Gate CS 内。
+    PruneOne(Entry),
+    OwnerPark(Option<Instant>),
+    PlainPark,
+    BackupArm(Option<u64>),
+}
+
+enum StateStep {
+    Tombstone(Entry),
+    Claim(Entry),
+    Idle(Option<Instant>),
+}
+
+/// Gate⊃S 内的无分配读取原语（PM-F1）：**禁 Vec/禁分配/禁在锁内 drop Entry**。
+/// 单步 pop 至多一个条目（墓碑或到期 PENDING 活条目）并以 `StateStep` 移出所有权，
+/// 或直接给出非墓碑堆顶的 `Idle(d)`。
+fn step_state_locked(s: &mut HeapState, now: Instant) -> StateStep {
+    match s.heap.peek() {
+        Some(Reverse(e)) if e.task.state.load(AtomicOrd::SeqCst) != PENDING => match s.heap.pop() {
+            Some(Reverse(e)) => StateStep::Tombstone(e),
+            None => StateStep::Idle(None),
+        },
+        Some(Reverse(e)) if e.deadline <= now => match s.heap.pop() {
+            Some(Reverse(e)) => StateStep::Claim(e),
+            None => StateStep::Idle(None),
+        },
+        Some(Reverse(e)) => StateStep::Idle(Some(e.deadline)),
+        None => StateStep::Idle(None),
+    }
+}
+
+/// 一轮 LP-1 循环体（整体位于 L3 `catch_unwind` 闭包内；所有锁 guard 均为本
+/// 函数局部变量，panic unwind 时先于此函数返回而释放 ⇒ L3 handler 入口 0 锁）。
+fn run_one_loop_step(sched: &Arc<Scheduler>, node: &Arc<WorkerNode>) -> StepFlow {
+    let shared = &sched.shared;
+    shared.worker_passes.fetch_add(1, AtomicOrd::SeqCst);
+    if node.stop.load(AtomicOrd::SeqCst) || sched.is_closed() {
+        return StepFlow::ExitNormal;
+    }
+    // pre-tick 框架步：reclaim_cancelled（含锁外析构用户捕获物）与堆顶墓碑剪除
+    // （State 单锁、锁外析构、零临时 Vec）在 L3 覆盖内、进 Gate 前完成（PM-F1）。
+    sched.reclaim_cancelled();
+    sched.prune_top_tombstones();
+    #[cfg(test)]
+    shared.z_test.pre_lp1_dock.park(); // pre-LP-1 无锁窗（PM-F1 守卫与竞态构造用）
+    #[cfg(test)]
+    shared.z_test.fault_check(1, 0, "L3_FAULT_RECLAIM"); // State 锁已释放后的锁外注入点
+
+    #[cfg(test)]
+    shared.z_test.fault_check(2, 0, "L3_FAULT_CLOCK");
+    // LP-1 判定样本在 State/Gate 锁外取样（issue#101 / C-12：Clock 禁入锁内）。
+    let now = shared.clock.now_instant();
+
+    let action = {
+        // ① Gate CS（LP-1）：closed/stop 最优先 → owner → backup → 在表/plain。
+        let mut g = lock_gate(&shared.gate);
+        #[cfg(test)]
+        shared.z_test.fault_check(4, 1, "L3_FAULT_GATE"); // Gate CS 持锁注入（测 Gate poison）
+
+        if g.closed_g || node.stop.load(AtomicOrd::SeqCst) {
+            LoopAction::Exit
+        } else {
+            // P2′③ timer_owner 空缺 ⇒ 当前 idle worker 自任 owner（若自身尚在
+            // waiters 表先摘槽，保持 owner 不同时在表内）。
+            if g.timer_owner.is_none() {
+                remove_waiter_node_safe(&mut g, node);
+                g.timer_owner = Some(Arc::clone(node));
+                g.owner_armed = false;
+                node.pending_role
+                    .store(Role::TimerOwner as u8, AtomicOrd::Relaxed);
+                node.role.store(Role::TimerOwner as u8, AtomicOrd::Relaxed);
+            }
+            let is_owner = g.timer_owner.as_ref().is_some_and(|o| o.id == node.id);
+            let is_backup = is_backup_node(&g, node.id);
+
+            if is_owner {
+                // LP-2 owner 路径（P2′④ + P3′ 先交接再执行 + ⑥′ 定稿）。
+                let step = {
+                    let mut s = lock(&shared.state); // Gate ⊃ State：仅无分配 peek/pop
+                    step_state_locked(&mut s, now)
+                };
+                if let StateStep::Tombstone(t) = step {
+                    // 窗口内新落的墓碑：不在表内变动身份、不按墓碑锚入睡，直接锁外析构后重查。
+                    LoopAction::PruneOne(t)
+                } else if let StateStep::Claim(entry) = step {
+                    // ④ 有 ready work：绝不带工作入睡。交接规则（先交接再执行）：
+                    // waiters 非空 ⇒ pop 末位移交 owner（D2 若 pop 到 backup）后
+                    // 本 worker 以普通身份跑回调；表空 ⇒ E2 owner 转 Busy 自跑。
+                    let mut handed_off = false;
+                    if let Some(v) = g.waiters.pop() {
+                        v.wait_slot.store(SLOT_NONE, AtomicOrd::Relaxed);
+                        if is_backup_node(&g, v.id) {
+                            g.backup = None; // D2：backup 接管为 owner-transitioning
+                        }
+                        g.timer_owner = Some(Arc::clone(&v));
+                        g.owner_armed = false;
+                        v.pending_role
+                            .store(Role::TimerOwner as u8, AtomicOrd::Relaxed);
+                        v.role.store(Role::TimerOwner as u8, AtomicOrd::Relaxed);
+                        unpark_node(&v);
+                        shared.reconcile_backup(&mut g);
+                        handed_off = true;
+                    } else {
+                        // E2：owner 转 Busy（表空 ⇒ 无 backup 义务）。
+                        g.owner_armed = false;
+                        g.backup = None;
+                    }
+                    node.pending_role
+                        .store(Role::WorkWaiter as u8, AtomicOrd::Relaxed);
+                    node.role.store(Role::Running as u8, AtomicOrd::Relaxed);
+                    LoopAction::Run { entry, handed_off }
+                } else if let StateStep::Idle(d) = step {
+                    // ⑥′ owner 臂定稿（D1）：owner_armed=true 同 CS 清 backup（懒降级不 unpark）。
+                    g.owner_armed = true;
+                    g.backup = None;
+                    node.role.store(Role::TimerOwner as u8, AtomicOrd::Relaxed);
+                    LoopAction::OwnerPark(d)
+                } else {
+                    LoopAction::PlainPark // 不可达（上方 Tombstone 已截获）
+                }
+            } else if is_backup {
+                // LP-4 backup 醒后/进入路径（P2b④）：④ State 重检 ready ⇒
+                // backup=None + 自清表槽 + E3 重选 + claim，以普通 worker 身份执行；
+                // 非 ready ⇒ H1–H5 重臂。
+                let step = {
+                    let mut s = lock(&shared.state); // Gate ⊃ State：仅无分配 peek/pop
+                    step_state_locked(&mut s, now)
+                };
+                if let StateStep::Tombstone(t) = step {
+                    LoopAction::PruneOne(t)
+                } else if let StateStep::Claim(entry) = step {
+                    remove_waiter_node_safe(&mut g, node);
+                    g.backup = None;
+                    shared.reconcile_backup(&mut g);
+                    node.pending_role
+                        .store(Role::WorkWaiter as u8, AtomicOrd::Relaxed);
+                    node.role.store(Role::Running as u8, AtomicOrd::Relaxed);
+                    LoopAction::Run {
+                        entry,
+                        handed_off: false,
+                    }
+                } else {
+                    LoopAction::BackupArm(None)
+                }
+            } else {
+                // LP-3 plain / 在表重决路径：④ 重检后 ready 则领取（不 publish），
+                // 否则 ⑥″ publish 入表并按 E1 决定是否当选 backup。
+                let step = {
+                    let mut s = lock(&shared.state); // Gate ⊃ State（INV-PUBLISH 前置 ④；无分配）
+                    step_state_locked(&mut s, now)
+                };
+                if let StateStep::Tombstone(t) = step {
+                    LoopAction::PruneOne(t)
+                } else if let StateStep::Claim(entry) = step {
+                    node.pending_role
+                        .store(Role::WorkWaiter as u8, AtomicOrd::Relaxed);
+                    node.role.store(Role::Running as u8, AtomicOrd::Relaxed);
+                    LoopAction::Run {
+                        entry,
+                        handed_off: false,
+                    }
+                } else {
+                    if slot_of(node).is_none() {
+                        node.wait_slot.store(g.waiters.len(), AtomicOrd::Relaxed);
+                        g.waiters.push(Arc::clone(node));
+                    }
+                    node.pending_role
+                        .store(Role::WorkWaiter as u8, AtomicOrd::Relaxed);
+                    node.role.store(Role::WorkWaiter as u8, AtomicOrd::Relaxed);
+                    if !g.owner_armed && g.backup.is_none() {
+                        // E1：publish 与选举同 Gate CS（INV-PUBLISH 已由上方 ④ 检查）。
+                        g.backup = Some(Arc::clone(node));
+                        #[cfg(test)]
+                        shared.z_test.backup_elect_dock.park();
+                        // 初选快径：本选举 CS 兼作 H1（直接带 g0 进 H2–H5）。
+                        LoopAction::BackupArm(Some(g.generation))
+                    } else {
+                        // plain waiter：无观察臂，纯 park() 等 handoff/stop/close 唤醒。
+                        LoopAction::PlainPark
+                    }
+                }
+            }
+        }
+    };
+
+    match action {
+        LoopAction::Exit => StepFlow::ExitNormal,
+        LoopAction::PruneOne(entry) => {
+            // 断言锚：此处 Gate 与 State 锁均已释放（action 块已结束）⇒ 用户捕获物
+            // Drop 不在 Gate CS 内运行；堆分配在上方 Gate CS 内全程零发生。
+            drop(entry);
+            StepFlow::Continue
+        }
+        LoopAction::Run { entry, handed_off } => {
+            #[cfg(not(test))]
+            let _ = handed_off;
+            #[cfg(test)]
+            if handed_off {
+                shared.z_test.transfer_dock.park();
+            }
+            // L2：只包 fire 点火驱动段（含 fire 内重臂 Clock 采样/框架 bug）；
+            // 用户 callback panic 已由 L1 摘除。L2 命中后消费 panic（不 rethrow）
+            // ⇒ 外层 L3 永远收不到 L2 panic（层间零重叠，§7.7.2）。
+            let r = catch_unwind(AssertUnwindSafe(|| {
+                sched.fire(entry, now);
+            }));
+            if r.is_err() {
+                StepFlow::ExitL2Panic
+            } else {
+                StepFlow::Continue
+            }
+        }
+        LoopAction::OwnerPark(d) => {
+            // ⑦ 已释放 Gate（action 块结束即 drop(g)）→ ⑧ owner_arm_hook 与 park；
+            // Clock 双锁外取样 M-R52-4，醒后回 LP-1 重采样。
+            #[cfg(test)]
+            shared.z_test.owner_arm_hook.park();
+            let now_s = shared.clock.now_instant();
+            let timeout = d.map(|d| d.saturating_duration_since(now_s));
+            park_tracked(shared, node, timeout);
+            StepFlow::Continue
+        }
+        LoopAction::PlainPark => {
+            park_tracked(shared, node, None);
+            StepFlow::Continue
+        }
+        LoopAction::BackupArm(h1_g0) => {
+            run_backup_h1_to_h5(sched, node, h1_g0);
+            StepFlow::Continue
+        }
+    }
+}
+
+/// 驱动主循环（Z Owner + Backup）：外层 loop 每轮迭代体包 **L3 loop-step
+/// `catch_unwind`**（包在锁临界区之外，捕获时局部 guard 已全部 drop ⇒ 本线程 0 锁）；
+/// 内层 L2 只包 `fire` 且消费 panic 不 rethrow ⇒ L3 永不收到 L2 panic。
 ///
-/// panic catch 覆盖范围（G29-D6）：只包 `tick()` 点火驱动段（命中=计数+
-/// 退出，不静默带病续跑）；循环其余框架步骤（`reclaim_cancelled`、
-/// `next_pending_deadline`、时钟取样、condvar park）的 panic 沿线程 unwind
-/// ——经 [`WorkerHandle::join`] 重抛、Drop 弃置时不可观察、不计
-/// [`Scheduler::panic_count`]。
-fn worker_loop(sched: Arc<Scheduler>, stop: Arc<AtomicBool>) {
+/// 三条终止控制流（§7.7.4/7.7.5）全部先经 `p6_prime_l3_safe` 死前交接（带内层
+/// catch→abort 保护）：
+/// - 正常退出（stop/closed）：P6′ 后 `return`（join 得 `Ok`）；
+/// - L2 命中：`panics` +1 → P6′ → `return`（join 得 `Ok`，G29-D6 不变）；
+/// - L3 命中（非 fire 框架步 panic）：不增 `panic_count`，P6′ 验证通过后
+///   `resume_unwind` **原 payload**（join 原样重抛，§9.3-7 新增 L3 合同）。
+///
+/// teardown 路径不发同步 `embed_event!`（§9.3 / G29-D7）。
+fn worker_loop(sched: Arc<Scheduler>, node: Arc<WorkerNode>) {
+    // INV-HANDLE：线程体首指令发布句柄，先于任何入表/owner 任命动作。
+    let _ = node.handle.set(Arc::new(thread::current()));
+    CURRENT_WORKER_ID.with(|c| c.set(Some(node.id)));
     loop {
-        sched.shared.worker_passes.fetch_add(1, AtomicOrd::SeqCst);
-        if stop.load(AtomicOrd::SeqCst) {
-            // 终态（worker 退出）：只停本 worker（信标），不关闸。
-            // No synchronous telemetry on a bounded-progress teardown path.
-            return;
-        }
-        if sched.is_closed() {
-            // 终态（worker 退出）：close 是唯一正常出口。
-            return;
-        }
-        // 墓碑清扫（#52）：取消后尽快回收，避免驱动为墓碑多醒一拍。
-        sched.reclaim_cancelled();
-        // park 锚 = 最近**有效** deadline（跳过堆顶墓碑——墓碑不是有效
-        // deadline，驱动不该为它多醒一拍，#52）。
-        let park_until = sched.next_pending_deadline();
-        let now = sched.shared.clock.now_instant();
-        match park_until {
-            Some(d) if d <= now => {
-                // 到期：确定性内核点火（回调在驱动线程锁外跑）。
-                // 循环体兜底 catch：正常零命中（回调 panic 已被 fire 层
-                // catch_unwind 摘除）；命中 = 框架自身 bug，留痕后退出
-                // （不静默带病续跑）。
-                if catch_unwind(AssertUnwindSafe(|| sched.tick())).is_err() {
-                    sched.shared.panics.fetch_add(1, AtomicOrd::SeqCst);
-                    // 异常路径（驱动内部 panic）：留痕后退出，不静默带病续跑。
-                    // Do not invoke a synchronous host subscriber while terminating the worker.
-                    return;
-                }
+        match catch_unwind(AssertUnwindSafe(|| run_one_loop_step(&sched, &node))) {
+            Ok(StepFlow::Continue) => continue,
+            Ok(StepFlow::ExitNormal) => {
+                run_p6_prime_safe(&sched.shared, &node);
+                #[cfg(test)]
+                sched.shared.z_test.exit_dock.park();
+                CURRENT_WORKER_ID.with(|c| c.set(None));
+                return;
             }
-            Some(d) => {
-                // park 到最近 deadline；注册（更早锚）/close/停信标即时唤醒
-                // 重算。虚假唤醒醒来重算剩余时间继续 park——非自旋（每次醒
-                // 必 park）。信标判定在状态锁内：置位（Drop）同持此锁 ⇒
-                // 「判定后、wait 前」的窗口不会错过唤醒。
-                //
-                // 剩余时长用本轮**锁外**样本（上方 `now`，issue#101）：注入 Clock
-                // 不得在 state mutex 下执行 ⇒ 这里取锁只为「再检查 + 等」，
-                // 而检查在本样本之后、且在持锁内完成 ⇒ 取样窗口内入堆的更早
-                // deadline / 关闸 / 停信标都会被看见（丢唤醒防护）。
-                let s = lock(&sched.shared.state);
-                if stop.load(AtomicOrd::SeqCst) || s.closed {
-                    return;
-                }
-                // 双检（与 None 分支对称）：拿锁前可能有更早 deadline 注册入堆
-                // ——按旧锚 park 会迟到（有界自愈不丢任务，但迟到无谓）；回主
-                // 循环重算锚。
-                if s.heap.peek().is_some_and(|Reverse(e)| e.deadline < d) {
-                    drop(s);
-                    continue;
-                }
-                // 墓碑双检（#52 flake 第五支，CI run 50807294498）：堆顶取消是
-                // **状态锁外**原子 CAS（#109 锁外取消契约）——锚计算（堆顶仍
-                // PENDING）与本临界区之间，堆顶可能已成墓碑，cancel 的 notify
-                // 也可能已空放（worker 未在 wait）。按陈旧锚 park ⇒ 驱动睡满
-                // 墓碑原 deadline（违背 #52「不为墓碑多醒一拍」）。按锚 park
-                // 前重查堆顶终态：是 ⇒ 回主循环重算锚（剪墓碑）。残余窗口 =
-                // CAS 落在本复检与 wait 原子放锁之间（ns 级）；全闭合需取消
-                // 侧持锁，被 #109 停靠测试钉死禁止（reclaim_gate 测试）。
-                if s.heap
-                    .peek()
-                    .is_some_and(|Reverse(e)| e.task.state.load(AtomicOrd::SeqCst) != PENDING)
+            Ok(StepFlow::ExitL2Panic) => {
+                sched.shared.panics.fetch_add(1, AtomicOrd::SeqCst);
+                run_p6_prime_safe(&sched.shared, &node);
+                #[cfg(test)]
+                sched.shared.z_test.exit_dock.park();
+                CURRENT_WORKER_ID.with(|c| c.set(None));
+                return;
+            }
+            Err(payload) => {
+                #[cfg(test)]
+                sched
+                    .shared
+                    .z_test
+                    .l3_enter_cnt
+                    .fetch_add(1, AtomicOrd::Relaxed);
+                run_p6_prime_safe(&sched.shared, &node);
+                #[cfg(test)]
                 {
-                    drop(s);
-                    continue;
+                    sched.shared.z_test.exit_dock.park();
+                    sched
+                        .shared
+                        .z_test
+                        .handoff_done_before_unwind
+                        .store(true, AtomicOrd::Relaxed);
                 }
-                // 剩余时长来自本轮锁外样本 `now`（issue#101：注入 Clock 不在
-                // state mutex 下执行）；`d > now` 由外层匹配臂保证（`d <= now`
-                // 已走点火分支）。样本可能略旧 ⇒ 至多晚醒一次持锁等待的时长，
-                // 不会漏醒（复检均在此样本之后）。
-                let guard = sched
-                    .shared
-                    .signal
-                    .wait_timeout(s, d - now)
-                    .unwrap_or_else(PoisonError::into_inner);
-                drop(guard);
-            }
-            None => {
-                // 空堆：无限期 park，等 close/注册/停信标唤醒（零自旋的关键面）。
-                let s = lock(&sched.shared.state);
-                if stop.load(AtomicOrd::SeqCst) || s.closed {
-                    return;
-                }
-                // 双检：拿锁前可能有注册入堆——有活就回主循环重算锚。
-                if s.heap.peek().is_some() {
-                    drop(s);
-                    continue;
-                }
-                let guard = sched
-                    .shared
-                    .signal
-                    .wait(s)
-                    .unwrap_or_else(PoisonError::into_inner);
-                drop(guard);
+                std::panic::resume_unwind(payload);
             }
         }
     }
@@ -1686,7 +2705,7 @@ mod tests {
         ///
         /// 确定性序：首批 16 靶取消（埋底：deadline 晚于存活锚）⇒ 驱动首圈重建
         /// 停靠 `reclaim_gate`（持状态锁）；窗口内再取消 16 靶——取消不取状态锁
-        /// （#109 同款），通知被闸吞（驱动停在闸 cv，不在 signal 上）⇒ 放行后
+        /// （#109 同款），park 唤醒无法到达（驱动停在闸 cv 上）⇒ 放行后
         /// 留有 delta=16 的第二次重建与 16 条埋底墓碑。放行后驱动锚定 3600s
         /// 存活锚 park（仿钟冻结 ⇒ 永不自然醒）。50ms settle 只为让驱动走完
         /// 「放行 → 锚计算 → park」的 µs 级尾段再注入 tick；红方向无竞态：
@@ -1745,10 +2764,7 @@ mod tests {
             for handle in anchors.drain(..) {
                 handle.detach();
             }
-            let state = lock(&sched.shared.state);
-            worker.stop.store(true, AtomicOrd::SeqCst);
-            drop(state);
-            sched.shared.signal.notify_all();
+            stop_worker_node(&sched.shared, &worker.node);
             if let Some(thread) = worker.thread.take() {
                 thread.join().expect("worker 退出");
             }
@@ -1803,10 +2819,7 @@ mod tests {
                 "reclaimed==0 的 tick 不得唤醒 park 中的驱动（圈数须在窗口内冻结）"
             );
             watcher.join().expect("观察线程退出");
-            let state = lock(&sched.shared.state);
-            worker.stop.store(true, AtomicOrd::SeqCst);
-            drop(state);
-            sched.shared.signal.notify_all();
+            stop_worker_node(&sched.shared, &worker.node);
             if let Some(thread) = worker.thread.take() {
                 thread.join().expect("worker 退出");
             }
@@ -2023,10 +3036,7 @@ mod tests {
             // observe unrelated cross-thread contention as a false "clock under
             // lock" positive. Mirror WorkerHandle::drop's lock/flag/wakeup protocol,
             // then join explicitly so the test still proves worker termination.
-            let state = lock(&sched.shared.state);
-            worker.stop.store(true, AtomicOrd::SeqCst);
-            drop(state);
-            sched.shared.signal.notify_all();
+            stop_worker_node(&sched.shared, &worker.node);
             if let Some(thread) = worker.thread.take() {
                 thread.join().expect("worker exits after stop signal");
             }
@@ -2357,6 +3367,2852 @@ mod tests {
                 joined.is_err(),
                 "worker 侧 clock panic 原样传播（join 重抛）"
             );
+        }
+    }
+
+    // ── Z（Owner + Backup Wake Protocol）协议与注入缝单测（全部 SystemClock + 真 worker，G29-D11）──
+    mod z_protocol {
+        use std::sync::mpsc;
+
+        use skeleton::clock::SystemClock;
+
+        use super::*;
+
+        fn ms(n: u64) -> Duration {
+            Duration::from_millis(n)
+        }
+
+        fn wait_until_z(what: &str, mut ready: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !ready() {
+                assert!(Instant::now() < deadline, "{what}：超时（3s 工程阈值/SLO）");
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        fn cond_gate() -> Arc<(Mutex<bool>, Condvar)> {
+            Arc::new((Mutex::new(false), Condvar::new()))
+        }
+
+        fn open_gate(g: &Arc<(Mutex<bool>, Condvar)>) {
+            *g.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            g.1.notify_all();
+        }
+
+        /// panic 兜底开门：测试断言失败展开时也不把 worker 永久留在回调门上。
+        struct OpenOnDrop(Arc<(Mutex<bool>, Condvar)>);
+
+        impl Drop for OpenOnDrop {
+            fn drop(&mut self) {
+                open_gate(&self.0);
+            }
+        }
+
+        /// 先 `sched.close()` 关闸唤醒全部在册 worker，再逐个 join（顺序禁反）。
+        fn join_raw_threads(handles: &mut [WorkerHandle], sched: &Scheduler) {
+            sched.close();
+            for h in handles.iter_mut() {
+                if let Some(t) = h.thread.take() {
+                    t.join().expect("worker 线程正常退出");
+                }
+            }
+        }
+
+        /// T-Z2 形态：owner_arm_hook 停在 ⑦→⑧（Gate 已释放）窗，窗内 register
+        /// 不被 Gate 阻塞且 sticky token 使随后 park 立即返回。
+        #[test]
+        fn z_owner_arm_hook_window_token_covers_park() {
+            let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+            sched
+                .after(Duration::from_secs(60), || {})
+                .expect("注册远锚成功")
+                .detach();
+            sched.shared.z_test.owner_arm_hook.arm();
+            let worker = sched.spawn_worker();
+            assert!(
+                sched
+                    .shared
+                    .z_test
+                    .owner_arm_hook
+                    .wait_entered(Duration::from_secs(3)),
+                "owner 必须停靠在 ⑦→⑧ 窗"
+            );
+            // 若 ⑦→⑧ 窗仍持 Gate，本 register 会阻塞（有界 join 由后续超时暴露）。
+            let fired = Arc::new(AtomicU64::new(0));
+            let f2 = Arc::clone(&fired);
+            sched
+                .after(ms(20), move || {
+                    f2.fetch_add(1, AtomicOrd::SeqCst);
+                })
+                .expect("窗内注册成功")
+                .detach();
+            let cancelled_fired = Arc::new(AtomicU64::new(0));
+            let cf2 = Arc::clone(&cancelled_fired);
+            let h_cancel = sched
+                .after(Duration::from_millis(150), move || {
+                    cf2.fetch_add(1, AtomicOrd::SeqCst);
+                })
+                .expect("注册待取消条目成功");
+            assert!(h_cancel.cancel(), "窗内 cancel 成功");
+            let passes0 = sched.worker_passes();
+            sched.shared.z_test.owner_arm_hook.release();
+            wait_until_z(
+                "sticky token 使 owner 立即重算并点火早锚 D",
+                || fired.load(AtomicOrd::SeqCst) == 1,
+            );
+            // 回调效果可见 ≠ 下一圈簿记已落账：worker_passes 下一轮自增用有界轮询。
+            wait_until_z("owner 醒后圈数推进且保持唯一 owner", || {
+                sched.worker_passes() > passes0
+                    && sched.shared.gate_owner_id() == Some(worker.node.id)
+            });
+            assert_eq!(
+                sched.shared.gate_owner_id(),
+                Some(worker.node.id),
+                "T-Z2 后仍为 TimerOwner"
+            );
+            assert_eq!(cancelled_fired.load(AtomicOrd::SeqCst), 0, "窗内取消项未火");
+            assert!(
+                sched.shared.check_gate_invariants(),
+                "INV-SLOT/INV-BACKUP 成立"
+            );
+            drop(worker); // P4′ 停本 worker
+            sched.close();
+        }
+
+        /// E1 选举唯一性 + INV-BACKUP + P4′ stop backup 后 E3 同 CS 重选。
+        #[test]
+        fn z_e1_unique_backup_and_e3_reelects_on_stop() {
+            let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+            let hold = cond_gate();
+            let entered = Arc::new(AtomicBool::new(false));
+            let e2 = Arc::clone(&entered);
+            let h2 = Arc::clone(&hold);
+            sched
+                .after(Duration::ZERO, move || {
+                    e2.store(true, AtomicOrd::SeqCst);
+                    let mut b = h2.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    while !*b {
+                        b = h2.1.wait(b).unwrap_or_else(PoisonError::into_inner);
+                    }
+                })
+                .expect("注册 owner 占用任务成功")
+                .detach();
+            let mut workers = vec![
+                sched.spawn_worker(),
+                sched.spawn_worker(),
+                sched.spawn_worker(),
+            ];
+            let _gate_guard = OpenOnDrop(Arc::clone(&hold));
+            wait_until_z("owner callback 已进窗", || {
+                entered.load(AtomicOrd::SeqCst)
+            });
+            wait_until_z("两名非 owner 入表且选出恰一 backup", || {
+                sched.shared.gate_waiter_len() == 2 && sched.shared.backup_armed_count() == 1
+            });
+            assert_eq!(sched.shared.backup_armed_count(), 1);
+            let owner_id = sched.shared.gate_owner_id();
+            assert!(owner_id.is_some());
+            assert!(sched.shared.check_gate_invariants());
+
+            let b_id = sched.shared.gate_backup_id().expect("backup 在册");
+            let target_idx = workers
+                .iter()
+                .position(|w| w.node.id == b_id)
+                .expect("backup 对应已 spawn 句柄");
+            let target_node = Arc::clone(&workers[target_idx].node);
+            let stopped_handle = workers.remove(target_idx); // 真 drop WorkerHandle 走 P4′
+            drop(stopped_handle);
+
+            // P4′③ 同 CS E3：余表非空且 owner busy ⇒ 提升余表为 backup 并 unpark。
+            wait_until_z("E3 重选出非退出者的新 backup", || {
+                sched.shared.gate_backup_id().is_some_and(|id| id != b_id)
+            });
+            assert_eq!(
+                sched.shared.gate_owner_id(),
+                owner_id,
+                "backup stop 不改 timer_owner"
+            );
+            assert_eq!(sched.shared.gate_waiter_len(), 1, "旧 backup 已 O(1) 摘槽");
+            assert!(sched.shared.check_gate_invariants());
+            wait_until_z("被 stop 的旧 backup 线程 P6′ 后退出", || {
+                target_node.role() == Role::Exited
+            });
+
+            open_gate(&hold);
+            join_raw_threads(&mut workers, &sched);
+        }
+
+        /// T-ZB2a + T-ZB2b(i)：空堆 backup 无限 park 零周期醒（窗内 H2 读与
+        /// unpark 均零增量）；空堆→非空 register 站点唤醒 backup 领取并在
+        /// owner 回调仍持住时点火新条目。
+        #[test]
+        fn z_empty_heap_infinite_park_and_register_wake() {
+            let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+            let hold = cond_gate();
+            let entered = Arc::new(AtomicBool::new(false));
+            let e2 = Arc::clone(&entered);
+            let h2 = Arc::clone(&hold);
+            sched
+                .after(Duration::ZERO, move || {
+                    e2.store(true, AtomicOrd::SeqCst);
+                    let mut b = h2.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    while !*b {
+                        b = h2.1.wait(b).unwrap_or_else(PoisonError::into_inner);
+                    }
+                })
+                .expect("注册成功")
+                .detach();
+            let mut workers = vec![sched.spawn_worker()];
+            let _gate_guard = OpenOnDrop(Arc::clone(&hold));
+            wait_until_z("owner A 持住回调", || entered.load(AtomicOrd::SeqCst));
+            workers.push(sched.spawn_worker());
+            wait_until_z("B 当选 backup", || {
+                sched.shared.backup_armed_count() == 1
+                    && workers[1].node.park_state.load(AtomicOrd::Relaxed)
+            });
+            let b_id = sched.shared.gate_backup_id().expect("B 为 backup");
+            assert_eq!(workers[1].node.id, b_id);
+            let b_node = Arc::clone(&workers[1].node);
+
+            // 先 settle 让 B 完全进入 H5 无限 park，再封零周期窗。
+            thread::sleep(ms(30));
+            assert!(
+                b_node.park_state.load(AtomicOrd::Relaxed),
+                "B 仍在无限 park 中（未被周期哨兵唤醒）"
+            );
+            let unparks0 = b_node.unpark_count.load(AtomicOrd::Relaxed);
+            let h2_reads0 = sched
+                .shared
+                .z_test
+                .h2_state_read_seq
+                .load(AtomicOrd::Relaxed);
+            thread::sleep(ms(80));
+            assert_eq!(
+                b_node.unpark_count.load(AtomicOrd::Relaxed),
+                unparks0,
+                "空堆零站点期间 backup unpark 增量必须为 0"
+            );
+            assert_eq!(
+                sched
+                    .shared
+                    .z_test
+                    .h2_state_read_seq
+                    .load(AtomicOrd::Relaxed),
+                h2_reads0,
+                "空堆无限 park 不得有周期重臂（H2 读增量须为 0）"
+            );
+            assert!(sched.shared.check_gate_invariants());
+
+            // 空堆→非空：站点 1 唤醒 B，B 在 owner A 仍阻塞时领取并点火。
+            let fired = Arc::new(AtomicU64::new(0));
+            let f2 = Arc::clone(&fired);
+            sched
+                .after(ms(30), move || {
+                    f2.fetch_add(1, AtomicOrd::SeqCst);
+                })
+                .expect("注册近任务成功")
+                .detach();
+            wait_until_z(
+                "backup B 在 owner 忙时经新 deadline 臂领取点火",
+                || fired.load(AtomicOrd::SeqCst) == 1,
+            );
+            assert!(sched.shared.backup_armed_count() <= 1);
+            assert!(sched.shared.check_gate_invariants());
+
+            open_gate(&hold);
+            join_raw_threads(&mut workers, &sched);
+        }
+
+        /// T-ZB2b(ii) 站点 4（Every 重臂）判别场景：B 领取 Every 后 E3 提升 C，
+        /// C 于 H2 读得空堆 None 进入无限 park；B 回调返回重臂 push ⇒ 站点 4
+        /// 必须唤醒 C，使 T@next 在 owner A 未返回前点火（M-ZC-f 红点形态）。
+        #[test]
+        fn z_site4_every_rearm_wakes_infinite_parked_backup() {
+            let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+            let gate_a = cond_gate();
+            let a_entered = Arc::new(AtomicBool::new(false));
+            let (ae2, ga2) = (Arc::clone(&a_entered), Arc::clone(&gate_a));
+            sched
+                .after(Duration::ZERO, move || {
+                    ae2.store(true, AtomicOrd::SeqCst);
+                    let mut b = ga2.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    while !*b {
+                        b = ga2.1.wait(b).unwrap_or_else(PoisonError::into_inner);
+                    }
+                })
+                .expect("owner A 占用任务注册成功")
+                .detach();
+            let mut workers = vec![sched.spawn_worker()];
+            let _ga_guard = OpenOnDrop(Arc::clone(&gate_a));
+            wait_until_z("A 已忙", || a_entered.load(AtomicOrd::SeqCst));
+
+            // B 先 spawn 成唯一 waiter ⇒ E1 backup；C 后 spawn ⇒ plain。
+            workers.push(sched.spawn_worker());
+            wait_until_z("B 为唯一 waiter 且当选 backup", || {
+                sched.shared.gate_waiter_len() == 1 && sched.shared.backup_armed_count() == 1
+            });
+            workers.push(sched.spawn_worker());
+            wait_until_z("C 以 plain 入表（backup 唯一性保持）", || {
+                sched.shared.gate_waiter_len() == 2
+                    && sched.shared.backup_armed_count() == 1
+                    && workers[2].node.park_state.load(AtomicOrd::Relaxed)
+            });
+            assert!(sched.shared.check_gate_invariants());
+
+            let b_gate = cond_gate();
+            let _bg_guard = OpenOnDrop(Arc::clone(&b_gate));
+            let t_hits = Arc::new(AtomicU64::new(0));
+            let (th2, bg2) = (Arc::clone(&t_hits), Arc::clone(&b_gate));
+            sched
+                .every(ms(60), move || {
+                    th2.fetch_add(1, AtomicOrd::SeqCst);
+                    let mut b = bg2.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    while !*b {
+                        b = bg2.1.wait(b).unwrap_or_else(PoisonError::into_inner);
+                    }
+                })
+                .expect("Every 注册成功")
+                .detach();
+
+            // B（backup）被站点 1 定向唤醒并领取 T（C 为 plain 不被站点 1 unpark，
+            // A 仍持 gate_a）。B 回调挂 b_gate ⇒ 堆在 B 回调窗内为空。
+            wait_until_z("B 领取 T 首次点火并进回调门", || {
+                t_hits.load(AtomicOrd::SeqCst) == 1
+            });
+            let c_node = Arc::clone(&workers[2].node);
+            wait_until_z("E3 提升 C 为新 backup（owner 仍 A）", || {
+                sched.shared.gate_backup_id() == Some(c_node.id)
+                    && sched.shared.gate_owner_id().is_some()
+            });
+            wait_until_z(
+                "C 在空堆上进入 H5 睡态（d_b=None 无限 park）",
+                || c_node.park_state.load(AtomicOrd::Relaxed),
+            );
+            thread::sleep(ms(30));
+            assert!(
+                c_node.park_state.load(AtomicOrd::Relaxed),
+                "C 在无限 park 未自旋"
+            );
+            let c_unparks0 = c_node.unpark_count.load(AtomicOrd::Relaxed);
+            let gen0 = lock_gate(&sched.shared.gate).generation;
+
+            open_gate(&b_gate); // B 重臂 push T_next ⇒ 站点 4 通知
+            wait_until_z(
+                "站点 4 唤醒 C 并在 owner A 未返回时点火 T@next",
+                || t_hits.load(AtomicOrd::SeqCst) >= 2,
+            );
+            assert!(c_node.unpark_count.load(AtomicOrd::Relaxed) > c_unparks0);
+            assert!(
+                lock_gate(&sched.shared.gate).generation > gen0,
+                "站点 4 gen++ 必进"
+            );
+            assert!(sched.shared.backup_armed_count() <= 1);
+            assert!(sched.shared.check_gate_invariants());
+
+            open_gate(&gate_a);
+            join_raw_threads(&mut workers, &sched);
+        }
+
+        /// ForceSpurious 接缝 + τ0_sp 停靠 + 三相 discharged + H5 三源账恒等式
+        /// + M-ZC-h 跨 H5 必经 H2 重读序探针。
+        #[test]
+        fn z_force_spurious_discharge_and_h2_recheck_ledger() {
+            let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+            let hold = cond_gate();
+            let entered = Arc::new(AtomicBool::new(false));
+            let (e2, h2g) = (Arc::clone(&entered), Arc::clone(&hold));
+            sched
+                .after(Duration::ZERO, move || {
+                    e2.store(true, AtomicOrd::SeqCst);
+                    let mut b = h2g.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    while !*b {
+                        b = h2g.1.wait(b).unwrap_or_else(PoisonError::into_inner);
+                    }
+                })
+                .expect("占用任务注册成功")
+                .detach();
+            sched
+                .after(Duration::from_secs(60), || {})
+                .expect("远锚注册成功")
+                .detach();
+            let mut workers = vec![sched.spawn_worker()];
+            let _gate_guard = OpenOnDrop(Arc::clone(&hold));
+            wait_until_z("owner A 忙", || entered.load(AtomicOrd::SeqCst));
+            workers.push(sched.spawn_worker());
+            wait_until_z("B 当选 backup 且进 H5 睡态", || {
+                sched.shared.backup_armed_count() == 1
+                    && workers[1].node.park_state.load(AtomicOrd::Relaxed)
+            });
+            thread::sleep(ms(20));
+            let zt = &sched.shared.z_test;
+            let tok0 = zt.tok_ret_cnt.load(AtomicOrd::Relaxed);
+            let sp0 = zt.sp_ret_cnt.load(AtomicOrd::Relaxed);
+            let tot0 = zt.h5_return_total.load(AtomicOrd::Relaxed);
+
+            zt.tau0_sp_dock.arm();
+            zt.arm_force_spurious();
+            // B 当前可能已在 OS park_timeout 内（已过 gate_park 检查点）⇒ 定向 unpark
+            // 唤醒本轮 sleep 使其回 H1–H5 重臂并在下一次 gate_park 消费注入令牌。
+            unpark_node(&workers[1].node);
+            assert!(
+                zt.tau0_sp_dock.wait_entered(Duration::from_secs(3)),
+                "须停在 τ0_sp"
+            );
+            assert_eq!(
+                zt.sp_ret_cnt.load(AtomicOrd::Relaxed),
+                sp0 + 1,
+                "sp_ret_cnt 恰 +1"
+            );
+            assert_eq!(
+                zt.tok_ret_cnt.load(AtomicOrd::Relaxed),
+                zt.tok_ret_at_sp_return.load(AtomicOrd::Relaxed),
+                "spurious 返回时 token 消费计数不变（tok_consume_cnt_after == before）"
+            );
+            assert!(zt.tok_ret_cnt.load(AtomicOrd::Relaxed) >= tok0);
+            assert!(zt.h5_return_total.load(AtomicOrd::Relaxed) > tot0);
+            assert_eq!(
+                zt.h5_return_total.load(AtomicOrd::Relaxed),
+                zt.tok_ret_cnt.load(AtomicOrd::Relaxed)
+                    + zt.timeout_ret_cnt.load(AtomicOrd::Relaxed)
+                    + zt.sp_ret_cnt.load(AtomicOrd::Relaxed),
+                "τ0 处三源恒等式成立"
+            );
+            assert_eq!(
+                zt.backup_phase.load(AtomicOrd::Relaxed),
+                ArmPhase::Discharged as u8,
+                "spurious 返回后第一语句即 discharged"
+            );
+            let h2_at_sp = zt.last_h2_seq_at_spurious_return.load(AtomicOrd::Relaxed);
+            assert!(sched.shared.check_gate_invariants());
+
+            zt.tau0_sp_dock.release();
+            wait_until_z(
+                "spurious 后下一次进入 H5 前已完成新 H2 State 重读",
+                || zt.last_h5_entry_h2_seq.load(AtomicOrd::Relaxed) > h2_at_sp,
+            );
+            assert!(zt.h2_state_read_seq.load(AtomicOrd::Relaxed) > h2_at_sp);
+            assert_eq!(
+                zt.h5_return_total.load(AtomicOrd::Relaxed),
+                zt.tok_ret_cnt.load(AtomicOrd::Relaxed)
+                    + zt.timeout_ret_cnt.load(AtomicOrd::Relaxed)
+                    + zt.sp_ret_cnt.load(AtomicOrd::Relaxed),
+                "H5 三源返回恒等式 h5_return_total == tok + timeout + sp"
+            );
+            let (arm_gen, g_gen) = (
+                zt.backup_arm_gen.load(AtomicOrd::Relaxed),
+                lock_gate(&sched.shared.gate).generation,
+            );
+            assert!(
+                arm_gen > 0 && arm_gen <= g_gen,
+                "backup_arm_gen 为最近提交代"
+            );
+            // 放行后再进入一次完整 H1–H5 后核对：任意两次 H5 入口之间必经新 H2（M-ZC-g/h）。
+            thread::sleep(ms(20));
+            assert_eq!(
+                zt.h5_without_h2_reentry.load(AtomicOrd::Relaxed),
+                0,
+                "M-ZC-g/h：两次 H5 进入之间必有 H2 State 重读（禁 H5→H5 直回路）"
+            );
+
+            open_gate(&hold);
+            join_raw_threads(&mut workers, &sched);
+        }
+
+        /// 取消账本独立性与 #109 契约：CAS 赢家锁外 cancel_epoch+1 且 Gate
+        /// PM-F1 真实 worker 判别守卫：墓碑在 pre-Gate 剪堆之后才落进堆 ⇒ worker
+        /// 必走 Gate⊃State 内的 `PruneOne` 分支；其捕获物 `Drop` 在 worker 线程执行时
+        /// 对 Gate 与 State 调 `try_lock` 必须双双 Ok（若 `Drop` 仍在 Gate CS 内执行，
+        /// 非重入 std Mutex 的 `try_lock` 必返 `WouldBlock` ⇒ 计数不增 ⇒ 测试红）。
+        #[test]
+        fn z_pm_f1_prune_one_drops_outside_gate_cs_on_worker() {
+            struct LockCheckDrop {
+                target: std::sync::Weak<Scheduler>,
+                outside_ok: Arc<AtomicUsize>,
+            }
+            impl Drop for LockCheckDrop {
+                fn drop(&mut self) {
+                    if let Some(s) = self.target.upgrade() {
+                        let g = s.shared.gate.try_lock();
+                        let st = s.shared.state.try_lock();
+                        if g.is_ok() && st.is_ok() {
+                            self.outside_ok.fetch_add(1, AtomicOrd::SeqCst);
+                        }
+                    }
+                }
+            }
+
+            let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+            sched.shared.z_test.pre_lp1_dock.arm();
+            let worker = sched.spawn_worker();
+            assert!(
+                sched
+                    .shared
+                    .z_test
+                    .pre_lp1_dock
+                    .wait_entered(Duration::from_secs(3)),
+                "worker 须停在 pre-LP-1 无锁窗"
+            );
+            let outside_ok = Arc::new(AtomicUsize::new(0));
+            let probe = LockCheckDrop {
+                target: Arc::downgrade(&sched),
+                outside_ok: Arc::clone(&outside_ok),
+            };
+            let h = sched
+                .after(Duration::from_secs(60), move || drop(probe))
+                .expect("注册成功");
+            assert!(h.cancel(), "停靠窗内落地取消成墓碑");
+            drop(h); // 主线程 Arc 先释放；堆内 Entry 持最后一份 TaskCell 强引用
+            assert_eq!(outside_ok.load(AtomicOrd::SeqCst), 0, "尚未析构");
+            sched.shared.z_test.pre_lp1_dock.release();
+            // 墓碑 deadline 为 60s 远期：只有被 ④/PruneOne 主动摘除才会立即析构（不等 60s）。
+            wait_until_z(
+                "worker 在 Gate/State 双锁外析构该墓碑闭包",
+                || outside_ok.load(AtomicOrd::SeqCst) == 1,
+            );
+            assert_eq!(sched.heap_len(), 0);
+            assert!(sched.shared.check_gate_invariants());
+            drop(worker);
+            sched.close();
+        }
+
+        #[test]
+        fn z_cancel_epoch_and_gate_generation_independent() {
+            let sched = Scheduler::new(Arc::new(SystemClock));
+            let h = sched
+                .after(Duration::from_secs(60), || {})
+                .expect("注册成功");
+            let (ce0, g0) = (
+                sched.shared.cancel_epoch.load(AtomicOrd::Relaxed),
+                lock_gate(&sched.shared.gate).generation,
+            );
+            assert!(h.cancel(), "首次 cancel 赢 CAS");
+            let (ce1, g1) = (
+                sched.shared.cancel_epoch.load(AtomicOrd::Relaxed),
+                lock_gate(&sched.shared.gate).generation,
+            );
+            assert_eq!(ce1, ce0 + 1, "cancel_epoch 独立 +1");
+            assert_eq!(g1, g0 + 1, "Gate generation 站点 2 无条件 +1");
+            assert!(!h.cancel(), "重复 cancel CAS 输家返 false");
+            assert_eq!(sched.shared.cancel_epoch.load(AtomicOrd::Relaxed), ce1);
+            assert_eq!(lock_gate(&sched.shared.gate).generation, g1);
+            sched.close();
+        }
+
+        /// T-Z8b-L3 子集：FaultHook 三注入点 × 锁外/锁内（含 Gate mutex poison）
+        /// 参数化——L3 先 P6′ 落账后原 payload 传播、不计 panic_count、名册无残留。
+        fn run_l3_fault_case(site: u8, mode: u8, tag: &'static str) {
+            let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+            let hold = cond_gate();
+            let hold_guard = OpenOnDrop(Arc::clone(&hold));
+            let mut workers = Vec::new();
+            if site == 3 {
+                // next_pending_deadline 故障钩位于 H2（backup 臂路径）：先让 A 忙、
+                // B 当选 E1 backup 并进入 H1–H5，确保故障点被真实执行到。
+                let entered = Arc::new(AtomicBool::new(false));
+                let (e2, hg) = (Arc::clone(&entered), Arc::clone(&hold));
+                sched
+                    .after(Duration::ZERO, move || {
+                        e2.store(true, AtomicOrd::SeqCst);
+                        let mut b = hg.0.lock().unwrap_or_else(PoisonError::into_inner);
+                        while !*b {
+                            b = hg.1.wait(b).unwrap_or_else(PoisonError::into_inner);
+                        }
+                    })
+                    .expect("占用任务注册成功")
+                    .detach();
+                workers.push(sched.spawn_worker());
+                wait_until_z("owner A 忙", || entered.load(AtomicOrd::SeqCst));
+            } else {
+                sched
+                    .after(Duration::from_secs(60), || {})
+                    .expect("远锚注册成功")
+                    .detach();
+                workers.push(sched.spawn_worker());
+            }
+            workers.push(sched.spawn_worker());
+            if site == 3 {
+                wait_until_z("B 当选 backup 并进 H5", || {
+                    sched.shared.backup_armed_count() == 1
+                        && sched.shared.gate_backup_id().is_some()
+                });
+            } else {
+                wait_until_z("双 worker 已进入名册", || {
+                    sched.shared.gate_owner_id().is_some()
+                        && (sched.shared.gate_waiter_len() >= 1
+                            || sched.shared.backup_armed_count() == 1)
+                });
+            }
+            let zt = &sched.shared.z_test;
+            let p6_0 = zt.p6_exit_handoff_total.load(AtomicOrd::Relaxed);
+            let l3_0 = zt.l3_enter_cnt.load(AtomicOrd::Relaxed);
+            let panics0 = sched.panic_count();
+            zt.arm_fault(site, mode);
+            // 唤醒睡着的 worker 使其进入下一轮 loop-step 触发一次性注入。
+            for w in &workers {
+                unpark_node(&w.node);
+            }
+
+            let mut jhs = Vec::new();
+            for w in &mut workers {
+                jhs.push(w.thread.take().expect("未 join"));
+            }
+            let (tx, rx) = mpsc::channel();
+            for (i, jh) in jhs.into_iter().enumerate() {
+                let tx = tx.clone();
+                thread::spawn(move || {
+                    let _ = tx.send((i, jh.join()));
+                });
+            }
+            drop(tx);
+
+            // 只有一个一次性 fault ⇒ 先结束者必为被注入命中的 worker。
+            let (dead_idx, dead_res) = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("fault 注入 worker 必须有界终止");
+            let payload = dead_res.expect_err("L3 必须原样传播 panic（Err）");
+            assert_eq!(
+                payload.downcast_ref::<&'static str>().copied(),
+                Some(tag),
+                "L3 payload 必须逐字等于注入 tag（禁替换）"
+            );
+            let dead_id = workers[dead_idx].node.id;
+
+            // 不调 WorkerHandle::join（其内含 close 会洗名册）——直接读未关闸 Gate 快照。
+            assert_eq!(
+                zt.p6_exit_handoff_total.load(AtomicOrd::Relaxed),
+                p6_0 + 1,
+                "P6′ 交接在 join 返回前已落账恰 +1"
+            );
+            assert_eq!(zt.l3_enter_cnt.load(AtomicOrd::Relaxed), l3_0 + 1);
+            assert_eq!(sched.panic_count(), panics0, "L3 不增 panic_count");
+            assert!(zt.handoff_done_before_unwind.load(AtomicOrd::Relaxed));
+            let snap = sched.shared.gate_snapshot_for_test();
+            assert_ne!(
+                snap.0,
+                Some(dead_id),
+                "owner 槽无死 id 残留（gate_snapshot_for_test）"
+            );
+            assert_ne!(snap.1, Some(dead_id), "backup 槽无死 id 残留");
+            assert!(
+                snap.2.iter().all(|&id| id != dead_id) && snap.3,
+                "waiters 无死 id 残留且槽位齐整"
+            );
+            if site == 4 {
+                assert!(
+                    sched.shared.gate.is_poisoned(),
+                    "site=4 真实在 Gate CS 内投毒"
+                );
+            } else if site == 1 && mode == 1 {
+                assert!(
+                    sched.shared.state.is_poisoned(),
+                    "reclaim lock_held 真实在 State CS 内投毒"
+                );
+            } else if site == 3 && mode == 1 {
+                assert!(
+                    sched.shared.state.is_poisoned(),
+                    "anchor lock_held 真实在 State CS 内投毒"
+                );
+            }
+            assert!(sched.shared.check_gate_invariants());
+
+            // 存活 worker 接管后继续可点火（先放占坑回调门，使被占住 owner 可返回领取）。
+            open_gate(&hold);
+            drop(hold_guard);
+            let fired = Arc::new(AtomicU64::new(0));
+            let f2 = Arc::clone(&fired);
+            sched
+                .after(Duration::ZERO, move || {
+                    f2.fetch_add(1, AtomicOrd::SeqCst);
+                })
+                .expect("故障后调度器仍开放")
+                .detach();
+            wait_until_z("存活 worker 接管后点火新任务", || {
+                fired.load(AtomicOrd::SeqCst) == 1
+            });
+
+            sched.close();
+            let (_other_idx, other_res) = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("另一 worker 在 close 广播后有界退出");
+            other_res.expect("未注入 worker 正常 Ok 退出");
+            // 若死的是 owner 或 A 曾被持住，close 后 worker 均会退出；raw join 兜底。
+            for w in &mut workers {
+                if let Some(t) = w.thread.take() {
+                    t.join()
+                        .expect("存活 worker 线程已回收（join 句柄已移走的跳过）");
+                }
+            }
+            drop(workers);
+        }
+
+        #[test]
+        fn z_l3_reclaim_lock_free_fault_handoffs_and_rethrows() {
+            run_l3_fault_case(1, 0, "L3_FAULT_RECLAIM");
+        }
+
+        #[test]
+        fn z_l3_reclaim_lock_held_state_poison_recovers_and_handoffs() {
+            run_l3_fault_case(1, 1, "L3_FAULT_RECLAIM");
+        }
+
+        #[test]
+        fn z_l3_next_pending_deadline_backup_fault_e3_recovers() {
+            run_l3_fault_case(3, 0, "L3_FAULT_ANCHOR");
+        }
+
+        #[test]
+        fn z_l3_gate_cs_fault_gate_poison_into_inner_recovers() {
+            run_l3_fault_case(4, 1, "L3_FAULT_GATE");
+        }
+
+        /// h1_dock（e1 边）与 transfer_dock（交接后、callback 前）接线验证。
+        #[test]
+        fn z_docks_h1_and_transfer_observe_protocol_points() {
+            let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+            let hold = cond_gate();
+            let entered = Arc::new(AtomicBool::new(false));
+            let (e2, hg) = (Arc::clone(&entered), Arc::clone(&hold));
+            sched
+                .after(Duration::ZERO, move || {
+                    e2.store(true, AtomicOrd::SeqCst);
+                    let mut b = hg.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    while !*b {
+                        b = hg.1.wait(b).unwrap_or_else(PoisonError::into_inner);
+                    }
+                })
+                .expect("A 占用任务注册成功")
+                .detach();
+            let mut workers = vec![sched.spawn_worker()];
+            let _gate_guard = OpenOnDrop(Arc::clone(&hold));
+            wait_until_z("A 为 owner 且持住 callback", || {
+                entered.load(AtomicOrd::SeqCst) && sched.shared.gate_owner_id().is_some()
+            });
+
+            // h1_dock：B E1 初选快径跳 H1 进 H2–H5；被下一次外部 register unpark 后
+            // 回 LP-1 → P2b④ → 完整 H1，在 e1 边停靠。
+            workers.push(sched.spawn_worker());
+            let b_node = Arc::clone(&workers[1].node);
+            wait_until_z("B 当选 backup 并入 H5 睡", || {
+                sched.shared.backup_armed_count() == 1
+                    && sched.shared.gate_backup_id() == Some(b_node.id)
+                    && b_node.park_state.load(AtomicOrd::Relaxed)
+            });
+            let h1 = &sched.shared.z_test.h1_dock;
+            h1.arm();
+            sched
+                .after(Duration::from_secs(40), || {})
+                .expect("触发站点 1 唤醒 backup 重入 H1")
+                .detach();
+            assert!(
+                h1.wait_entered(Duration::from_secs(3)),
+                "B 必须在 e1 H1 后停靠"
+            );
+            h1.release();
+            assert!(sched.shared.check_gate_invariants());
+
+            open_gate(&hold);
+            // 等 A 跑完回 idle 后构造 transfer：保留 B 在 waiters 表，A 为 armed owner。
+            drop(_gate_guard);
+            join_raw_threads(&mut workers, &sched);
+
+            // transfer_dock 独立精确验证：A armed owner + B 在 waiters，到期任务到来 ⇒
+            // A 在 P3′④ pop B 移交 timer_owner 后停在 transfer_dock，T2 回调尚未执行。
+            let sched2 = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+            sched2
+                .after(Duration::from_secs(60), || {})
+                .expect("远锚注册成功")
+                .detach();
+            let mut w2 = vec![sched2.spawn_worker(), sched2.spawn_worker()];
+            // 等其中一人为 armed owner、另一人在 waiters 表。
+            wait_until_z("一 armed owner 一在表 waiter", || {
+                sched2.shared.gate_waiter_len() == 1
+            });
+            let owner_node = {
+                let g = lock_gate(&sched2.shared.gate);
+                Arc::clone(g.timer_owner.as_ref().expect("owner 在册"))
+            };
+            sched2.shared.z_test.transfer_dock.arm();
+            let t2_ran = Arc::new(AtomicBool::new(false));
+            let t2r = Arc::clone(&t2_ran);
+            // 立即到期任务 ⇒ owner 醒后 P3′④ 先交接给 B 再执行 T2。
+            sched2
+                .after(Duration::ZERO, move || {
+                    t2r.store(true, AtomicOrd::SeqCst);
+                })
+                .expect("T2 注册成功")
+                .detach();
+            assert!(
+                sched2
+                    .shared
+                    .z_test
+                    .transfer_dock
+                    .wait_entered(Duration::from_secs(3)),
+                "owner 必须在交接后、callback 前停在 transfer_dock"
+            );
+            assert_ne!(
+                sched2.shared.gate_owner_id(),
+                Some(owner_node.id),
+                "停靠时 owner 身份已移交 waiter（交接先于 callback）"
+            );
+            assert!(
+                !t2_ran.load(AtomicOrd::SeqCst),
+                "停靠在 callback 前 ⇒ T2 尚未执行"
+            );
+            sched2.shared.z_test.transfer_dock.release();
+            wait_until_z("放行后 T2 回调执行", || {
+                t2_ran.load(AtomicOrd::SeqCst)
+            });
+            assert!(sched2.shared.check_gate_invariants());
+            join_raw_threads(&mut w2, &sched2);
+        }
+
+        // ═══════════ Stage 2：正典 §8 全量规格测试批 ═══════════
+
+        fn join_bounded(jh: JoinHandle<()>, timeout: Duration, what: &str) {
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let _ = tx.send(jh.join());
+            });
+            match rx.recv_timeout(timeout) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => panic!(
+                    "{what}：worker 非预期 panic：{:?}",
+                    e.downcast_ref::<&str>()
+                ),
+                Err(_) => panic!("{what}：有界 join 超时（工程测试阈值 {timeout:?}）"),
+            }
+        }
+
+        fn close_and_join_bounded(workers: &mut [WorkerHandle], sched: &Scheduler) {
+            sched.close();
+            for h in workers.iter_mut() {
+                if let Some(t) = h.thread.take() {
+                    join_bounded(t, Duration::from_secs(4), "close 后 worker 退出");
+                }
+            }
+        }
+
+        fn block_on_gate(g: &Arc<(Mutex<bool>, Condvar)>) {
+            let mut b = g.0.lock().unwrap_or_else(PoisonError::into_inner);
+            while !*b {
+                b = g.1.wait(b).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+
+        mod z_t_spec {
+            use super::*;
+
+            /// T-Z1：owner parked@60s 旧锚；注册 D=now+100ms ⇒ 在 [D, D+2s] 点火且远早于旧锚。
+            #[test]
+            fn t_z1_owner_parked_far_early_d_fires() {
+                let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+                sched
+                    .after(Duration::from_secs(60), || {})
+                    .unwrap()
+                    .detach();
+                let mut w = vec![sched.spawn_worker()];
+                wait_until_z("owner armed@60s", || {
+                    sched.shared.gate_snapshot_for_test().4
+                });
+                let t_reg = sched.shared.clock.now_instant();
+                let fire_at = Arc::new(Mutex::new(None));
+                let fa2 = Arc::clone(&fire_at);
+                sched
+                    .after(Duration::from_millis(100), move || {
+                        *fa2.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+                    })
+                    .unwrap()
+                    .detach();
+                wait_until_z("D 在 SLO 内点火", || {
+                    fire_at
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_some()
+                });
+                let f = fire_at
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .unwrap();
+                assert!(
+                    f >= t_reg + Duration::from_millis(100),
+                    "不得早于 deadline D"
+                );
+                assert!(f <= t_reg + Duration::from_millis(2100), "D+2s 工程阈值内");
+                assert!(f < t_reg + Duration::from_secs(5), "不晚于旧锚 60s");
+                close_and_join_bounded(&mut w, &sched);
+            }
+
+            /// T-Z3：transfer_dock 停交接后窗；并发 stop(新 owner) 与 register ⇒
+            /// 恰一 owner、被 stop 者不在 owner/waiters、全部线程有界 exit。
+            #[test]
+            fn t_z3_owner_transfer_racing_stop_and_register() {
+                let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+                sched
+                    .after(Duration::from_secs(60), || {})
+                    .unwrap()
+                    .detach();
+                let mut w = vec![
+                    sched.spawn_worker(),
+                    sched.spawn_worker(),
+                    sched.spawn_worker(),
+                ];
+                wait_until_z("一 owner 二 waiter", || {
+                    sched.shared.gate_waiter_len() == 2 && sched.shared.gate_owner_id().is_some()
+                });
+                sched.shared.z_test.transfer_dock.arm();
+                sched.after(Duration::ZERO, || {}).unwrap().detach();
+                assert!(
+                    sched
+                        .shared
+                        .z_test
+                        .transfer_dock
+                        .wait_entered(Duration::from_secs(3))
+                );
+                let (cur_owner, _, _waiters, slots_ok, _) = sched.shared.gate_snapshot_for_test();
+                assert!(slots_ok);
+                let cur_owner = cur_owner.expect("交接后已有新 owner");
+                let v_node = w
+                    .iter()
+                    .find(|h| h.node.id == cur_owner)
+                    .map(|h| Arc::clone(&h.node))
+                    .expect("新 owner 属本组 worker");
+                let v_id = v_node.id;
+
+                let s2 = Arc::clone(&sched);
+                let vn2 = Arc::clone(&v_node);
+                let t_stop = thread::spawn(move || stop_worker_node(&s2.shared, &vn2));
+                let s3 = Arc::clone(&sched);
+                let t_reg = thread::spawn(move || {
+                    s3.after(Duration::from_millis(30), || {}).unwrap().detach();
+                });
+                sched.shared.z_test.transfer_dock.release();
+                t_stop.join().unwrap();
+                t_reg.join().unwrap();
+
+                wait_until_z(
+                    "被 stop 的新 owner 退出且后继 owner 唯一且不在表",
+                    || {
+                        let (o, _, ws_ids, ok, _) = sched.shared.gate_snapshot_for_test();
+                        match o {
+                            Some(oid) => {
+                                v_node.role() == Role::Exited
+                                    && oid != v_id
+                                    && ok
+                                    && !ws_ids.contains(&oid)
+                                    && !ws_ids.contains(&v_id)
+                            }
+                            None => false,
+                        }
+                    },
+                );
+                assert_eq!(v_node.wait_slot.load(AtomicOrd::Relaxed), SLOT_NONE);
+                assert!(sched.shared.check_gate_invariants());
+                // 全部剩余 worker 也能在 close 后有界退出（无 waiter 遗失/死线程卡名册）。
+                close_and_join_bounded(&mut w, &sched);
+            }
+
+            /// T-Z4：owner callback（callback_gate）持住期间 timer_owner 已交接 ≠ 旧 owner；
+            /// 新 owner 臂期间早锚事件被新 owner 吸收并在工程阈值内点火。
+            #[test]
+            fn t_z4_handoff_before_callback_new_owner_absorbs_anchor() {
+                let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+                sched
+                    .after(Duration::from_secs(60), || {})
+                    .unwrap()
+                    .detach();
+                let mut w = vec![sched.spawn_worker()];
+                wait_until_z("A armed owner", || sched.shared.gate_snapshot_for_test().4);
+                let a_id = sched.shared.gate_owner_id().unwrap();
+                w.push(sched.spawn_worker());
+                wait_until_z("B 在 waiters 表内", || {
+                    sched.shared.gate_waiter_len() == 1
+                });
+
+                let cb_gate = cond_gate();
+                let cb_guard = OpenOnDrop(Arc::clone(&cb_gate));
+                let t1_entered = Arc::new(AtomicBool::new(false));
+                let (te2, cg2) = (Arc::clone(&t1_entered), Arc::clone(&cb_gate));
+                sched
+                    .after(Duration::ZERO, move || {
+                        te2.store(true, AtomicOrd::SeqCst);
+                        block_on_gate(&cg2);
+                    })
+                    .unwrap()
+                    .detach();
+                wait_until_z("A 领取 T1 进 callback 持住", || {
+                    t1_entered.load(AtomicOrd::SeqCst)
+                });
+                let new_owner = sched.shared.gate_owner_id().expect("owner 已交接给 B");
+                assert_ne!(
+                    new_owner, a_id,
+                    "callback 持住期间 timer_owner ≠ 旧 owner A"
+                );
+                assert!(sched.shared.check_gate_invariants());
+
+                let d_fired = Arc::new(AtomicU64::new(0));
+                let df2 = Arc::clone(&d_fired);
+                sched
+                    .after(Duration::from_millis(40), move || {
+                        df2.fetch_add(1, AtomicOrd::SeqCst);
+                    })
+                    .unwrap()
+                    .detach();
+                wait_until_z(
+                    "新 owner 臂期间吸收早锚并点火 D（A 仍持 callback）",
+                    || d_fired.load(AtomicOrd::SeqCst) == 1,
+                );
+                assert_eq!(
+                    sched.shared.gate_owner_id(),
+                    Some(new_owner),
+                    "owner 身份保持 B"
+                );
+                open_gate(&cb_gate);
+                drop(cb_guard);
+                close_and_join_bounded(&mut w, &sched);
+            }
+
+            /// T-Z5：N=4 ready + M=3 waiters（共 4 worker）⇒ 并行链同时进入 4 个回调、
+            /// 执行线程 ≤ 4（1 owner + 3 handoff 执行者），链在排空后终止且空闲零自旋。
+            #[test]
+            fn t_z5_parallel_handoff_chain_and_termination() {
+                let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+                let bar = cond_gate();
+                let bar_guard = OpenOnDrop(Arc::clone(&bar));
+                let entered = Arc::new(AtomicUsize::new(0));
+                let completed = Arc::new(AtomicUsize::new(0));
+                let threads = Arc::new(Mutex::new(std::collections::HashSet::new()));
+                for _ in 0..4 {
+                    let (en2, co2, th2, bg2) = (
+                        Arc::clone(&entered),
+                        Arc::clone(&completed),
+                        Arc::clone(&threads),
+                        Arc::clone(&bar),
+                    );
+                    sched
+                        .after(Duration::ZERO, move || {
+                            en2.fetch_add(1, AtomicOrd::SeqCst);
+                            th2.lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .insert(thread::current().id());
+                            block_on_gate(&bg2);
+                            co2.fetch_add(1, AtomicOrd::SeqCst);
+                        })
+                        .unwrap()
+                        .detach();
+                }
+                let mut w = vec![
+                    sched.spawn_worker(),
+                    sched.spawn_worker(),
+                    sched.spawn_worker(),
+                    sched.spawn_worker(),
+                ];
+                let all_in =
+                    wait_until_z_ok("4 任务全部并行进入（非单线程串行）", || {
+                        entered.load(AtomicOrd::SeqCst) == 4
+                    });
+                open_gate(&bar);
+                drop(bar_guard);
+                assert!(
+                    all_in,
+                    "4 个 ready 任务未在 SLO 内并行进入（交接链断裂/串行退化）"
+                );
+                wait_until_z("全部回调完成", || {
+                    completed.load(AtomicOrd::SeqCst) == 4
+                });
+                assert!(
+                    threads.lock().unwrap_or_else(PoisonError::into_inner).len() <= 4,
+                    "执行者线程数 ≤ worker 数 4"
+                );
+                assert_eq!(sched.heap_len(), 0);
+                assert!(sched.shared.check_gate_invariants());
+                // 链在无 ready 后终止：空堆无限 park 下圈数在窗内零增长。
+                thread::sleep(ms(40));
+                let p0 = sched.worker_passes();
+                thread::sleep(ms(60));
+                assert_eq!(
+                    sched.worker_passes(),
+                    p0,
+                    "排空后 owner 重锚/park 静止无链空转"
+                );
+                close_and_join_bounded(&mut w, &sched);
+            }
+
+            /// T-Z6：stop(owner parked) ⇒ owner 定向醒并退出，B/C 恰一成为新 owner。
+            #[test]
+            fn t_z6_stop_owner_targeted_and_successor() {
+                let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+                let hold = cond_gate();
+                let hold_guard = OpenOnDrop(Arc::clone(&hold));
+                let entered = Arc::new(AtomicBool::new(false));
+                let cb_done = Arc::new(AtomicBool::new(false));
+                let (e2, d2, hg) = (
+                    Arc::clone(&entered),
+                    Arc::clone(&cb_done),
+                    Arc::clone(&hold),
+                );
+                sched
+                    .after(Duration::ZERO, move || {
+                        e2.store(true, AtomicOrd::SeqCst);
+                        block_on_gate(&hg);
+                        d2.store(true, AtomicOrd::SeqCst);
+                    })
+                    .unwrap()
+                    .detach();
+                let mut w = vec![sched.spawn_worker()];
+                wait_until_z("owner A 持住 callback", || {
+                    entered.load(AtomicOrd::SeqCst)
+                });
+                let owner_id = sched.shared.gate_owner_id().unwrap();
+                w.push(sched.spawn_worker());
+                w.push(sched.spawn_worker());
+                wait_until_z("B/C 两名 waiter 在表且 backup 已定", || {
+                    sched.shared.gate_waiter_len() == 2 && sched.shared.backup_armed_count() == 1
+                });
+                let owner_node = w
+                    .iter()
+                    .find(|h| h.node.id == owner_id)
+                    .map(|h| Arc::clone(&h.node))
+                    .unwrap();
+                let other_unparks0: Vec<usize> = w
+                    .iter()
+                    .filter(|h| h.node.id != owner_id)
+                    .map(|h| h.node.unpark_count.load(AtomicOrd::Relaxed))
+                    .collect();
+                stop_worker_node(&sched.shared, &owner_node);
+                assert!(
+                    !cb_done.load(AtomicOrd::SeqCst),
+                    "读窗内 owner 未离开 callback（未进 P6′）"
+                );
+                let other_unparks1: Vec<usize> = w
+                    .iter()
+                    .filter(|h| h.node.id != owner_id)
+                    .map(|h| h.node.unpark_count.load(AtomicOrd::Relaxed))
+                    .collect();
+                assert_eq!(
+                    other_unparks0, other_unparks1,
+                    "P4′ 同步段不 unpark 无关 worker"
+                );
+                open_gate(&hold);
+                drop(hold_guard);
+                wait_until_z("owner 退出且 B 或 C 恰一接管", || {
+                    let (o, _, wids, ok, _) = sched.shared.gate_snapshot_for_test();
+                    owner_node.role() == Role::Exited
+                        && o.is_some_and(|id| id != owner_id && wids.iter().all(|&x| x != id))
+                        && ok
+                });
+                assert!(sched.shared.check_gate_invariants());
+                close_and_join_bounded(&mut w, &sched);
+            }
+
+            /// T-Z7：stop(队列中 waiter W) ⇒ 同步摘除槽位 len−1、被移节点槽位修正（INV-SLOT）、W 退出。
+            #[test]
+            fn t_z7_stop_waiter_slot_compaction() {
+                let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+                sched
+                    .after(Duration::from_secs(60), || {})
+                    .unwrap()
+                    .detach();
+                let mut w = vec![
+                    sched.spawn_worker(),
+                    sched.spawn_worker(),
+                    sched.spawn_worker(),
+                    sched.spawn_worker(),
+                ];
+                wait_until_z("一 armed owner 三 plain waiter", || {
+                    sched.shared.gate_waiter_len() == 3 && sched.shared.gate_snapshot_for_test().4
+                });
+                let target_node = {
+                    let g = lock_gate(&sched.shared.gate);
+                    let n = g.waiters.get(1).expect("表内下标 1 存在");
+                    assert_eq!(slot_of(n), Some(1));
+                    Arc::clone(n)
+                };
+                stop_worker_node(&sched.shared, &target_node);
+                assert_eq!(sched.shared.gate_waiter_len(), 2, "P4′ 同步摘槽 len−1");
+                assert_eq!(target_node.wait_slot.load(AtomicOrd::Relaxed), SLOT_NONE);
+                assert!(
+                    sched.shared.check_gate_invariants(),
+                    "INV-SLOT 反向索引已修正"
+                );
+                wait_until_z("被 stop waiter 正常退出", || {
+                    target_node.role() == Role::Exited
+                });
+                assert_eq!(sched.shared.gate_waiter_len(), 2);
+                assert!(sched.shared.check_gate_invariants());
+                close_and_join_bounded(&mut w, &sched);
+            }
+
+            /// T-Z8：exit_dock 停退出收尾；并发 register(早锚) 与 close 两轮交错，无观测真空。
+            #[test]
+            fn t_z8_owner_exit_race_register_and_close() {
+                for round in 0..2 {
+                    let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+                    sched
+                        .after(Duration::from_secs(60), || {})
+                        .unwrap()
+                        .detach();
+                    let mut w = vec![sched.spawn_worker(), sched.spawn_worker()];
+                    wait_until_z("owner + 1 waiter 在册", || {
+                        sched.shared.gate_owner_id().is_some()
+                            && sched.shared.gate_waiter_len() == 1
+                    });
+                    let owner_id = sched.shared.gate_owner_id().unwrap();
+                    sched.shared.z_test.exit_dock.arm();
+                    if round == 0 {
+                        // 轮 1：stop 死前交接后停 exit_dock ⇒ 继任已落位，早锚由继任点火。
+                        let on = w
+                            .iter()
+                            .find(|h| h.node.id == owner_id)
+                            .map(|h| Arc::clone(&h.node))
+                            .unwrap();
+                        stop_worker_node(&sched.shared, &on);
+                        assert!(
+                            sched
+                                .shared
+                                .z_test
+                                .exit_dock
+                                .wait_entered(Duration::from_secs(3))
+                        );
+                        assert!(
+                            sched
+                                .shared
+                                .gate_owner_id()
+                                .is_some_and(|id| id != owner_id),
+                            "P6′② 余表非空时必须同 CS 任命继任者（非 None）"
+                        );
+                        let fired = Arc::new(AtomicU64::new(0));
+                        let f2 = Arc::clone(&fired);
+                        sched
+                            .after(Duration::ZERO, move || {
+                                f2.fetch_add(1, AtomicOrd::SeqCst);
+                            })
+                            .unwrap()
+                            .detach();
+                        sched.shared.z_test.exit_dock.release();
+                        wait_until_z("继任者在工程阈值内点火早锚", || {
+                            fired.load(AtomicOrd::SeqCst) == 1
+                        });
+                    } else {
+                        let s2 = Arc::clone(&sched);
+                        let closer = thread::spawn(move || s2.close());
+                        let fired = Arc::new(AtomicU64::new(0));
+                        sched
+                            .after(Duration::ZERO, move || {
+                                fired.fetch_add(1, AtomicOrd::SeqCst);
+                            })
+                            .ok();
+                        sched.shared.z_test.exit_dock.release();
+                        closer.join().expect("close 有界完成");
+                        assert!(sched.is_closed());
+                        sched.shared.z_test.exit_dock.release();
+                    }
+                    close_and_join_bounded(&mut w, &sched);
+                    assert!(sched.shared.check_gate_invariants());
+                }
+            }
+
+            /// T-Z9：owner parked + 3 waiters + 1 外部在途回调（cb_gate 持住）⇒ close
+            /// 有界返回不等在途，全部 parked worker 早醒并退出，句柄侧全 Cancelled。
+            #[test]
+            fn t_z9_close_broadcast_with_inflight_callback() {
+                let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+                let cb_gate = cond_gate();
+                let cb_guard = OpenOnDrop(Arc::clone(&cb_gate));
+                let inflight_entered = Arc::new(AtomicBool::new(false));
+                let (ie2, cg2) = (Arc::clone(&inflight_entered), Arc::clone(&cb_gate));
+                sched
+                    .after(Duration::ZERO, move || {
+                        ie2.store(true, AtomicOrd::SeqCst);
+                        block_on_gate(&cg2);
+                    })
+                    .unwrap()
+                    .detach();
+                let s_tick = Arc::clone(&sched);
+                let t_cb = thread::spawn(move || {
+                    s_tick.tick();
+                });
+                wait_until_z("外部回调在途持住", || {
+                    inflight_entered.load(AtomicOrd::SeqCst)
+                });
+
+                sched
+                    .after(Duration::from_secs(60), || {})
+                    .unwrap()
+                    .detach();
+                let h_pending = sched.after(Duration::from_secs(120), || {}).unwrap();
+                let mut w = vec![
+                    sched.spawn_worker(),
+                    sched.spawn_worker(),
+                    sched.spawn_worker(),
+                    sched.spawn_worker(),
+                ];
+                wait_until_z("owner parked + 恰 3 waiters", || {
+                    sched.shared.gate_waiter_len() == 3 && sched.shared.gate_snapshot_for_test().4
+                });
+                let t0 = Instant::now();
+                sched.close();
+                assert!(
+                    t0.elapsed() < Duration::from_millis(500),
+                    "close 不等在途回调有界返回"
+                );
+                for h in w.iter_mut() {
+                    if let Some(t) = h.thread.take() {
+                        join_bounded(t, Duration::from_secs(2), "T-Z9 parked worker 全醒退出");
+                    }
+                }
+                assert!(
+                    !h_pending.cancel(),
+                    "句柄侧 pending 任务已被 close 标 Cancelled（幂等 cancel 返 false）"
+                );
+                assert_eq!(
+                    sched.live_registrations(),
+                    1,
+                    "在途条目未在堆内，额度待其回调退役释放（G29-D3）"
+                );
+                assert!(sched.shared.check_gate_invariants());
+                open_gate(&cb_gate);
+                drop(cb_guard);
+                t_cb.join().expect("在途回调放行后正常收尾");
+                assert_eq!(
+                    sched.live_registrations(),
+                    0,
+                    "在途回调退役后 #58 额度恰好一次回收至 0"
+                );
+                drop(w);
+            }
+
+            /// T-Z10：live W=2，累计 spawn/drop 1000 次 ⇒ 全程 waiters.len ≤ 2、名册
+            /// INV 不破，终态无残留（驻留不随累计 churn 增长）。
+            #[test]
+            fn t_z10_churn_1000_spawn_exit_residency() {
+                let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+                let mut base = [sched.spawn_worker(), sched.spawn_worker()];
+                wait_until_z("2 常驻 worker 落位（1 owner + ≤1 waiter）", || {
+                    sched.shared.gate_owner_id().is_some() && sched.shared.gate_waiter_len() <= 1
+                });
+                let mut max_waiters = sched.shared.gate_waiter_len();
+                let mut invariant_ok = true;
+                for _ in 0..1000 {
+                    let t = sched.spawn_worker();
+                    drop(t); // P4′ stop，线程随后自退
+                    let wl = sched.shared.gate_waiter_len();
+                    if wl > max_waiters {
+                        max_waiters = wl;
+                    }
+                    if wl > 2 || !sched.shared.check_gate_invariants() {
+                        invariant_ok = false;
+                    }
+                }
+                assert!(
+                    invariant_ok,
+                    "churn 全程 INV-SLOT/INV-BACKUP 成立且 waiters.len ≤ 2"
+                );
+                assert!(max_waiters <= 2, "驻留峰值 ≤ 2（实际 max={max_waiters}）");
+                close_and_join_bounded(&mut base, &sched);
+                let (_, b, wids, ok, _) = sched.shared.gate_snapshot_for_test();
+                assert!(b.is_none() && wids.is_empty() && ok, "终态名册无残留");
+            }
+
+            /// T-Z11（mid-flight PM 缺口）：A callback 持住 → B 领 T2 持住 → T3 DUE 注入 →
+            /// A 返回进 idle ⇒ T3 在 A 的 idle 检查窗内被 A 领取执行，A 未入 waiters，不等 B 返回。
+            #[test]
+            fn t_z11_mid_flight_a_idle_claims_t3_not_waiters() {
+                let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+                let ga = cond_gate();
+                let gb = cond_gate();
+                let ga_guard = OpenOnDrop(Arc::clone(&ga));
+                let gb_guard = OpenOnDrop(Arc::clone(&gb));
+                let ea = Arc::new(AtomicBool::new(false));
+                let eb = Arc::new(AtomicBool::new(false));
+                let (ea2, ga2) = (Arc::clone(&ea), Arc::clone(&ga));
+                sched
+                    .after(Duration::ZERO, move || {
+                        ea2.store(true, AtomicOrd::SeqCst);
+                        block_on_gate(&ga2);
+                    })
+                    .unwrap()
+                    .detach();
+                let mut w = vec![sched.spawn_worker()];
+                wait_until_z("A owner 忙持 T1", || {
+                    ea.load(AtomicOrd::SeqCst) && sched.shared.gate_owner_id().is_some()
+                });
+                let a_id = sched.shared.gate_owner_id().unwrap();
+                w.push(sched.spawn_worker());
+                // 等 B 成为 backup（在 waiters 内）。
+                wait_until_z("B 成为 backup", || {
+                    sched.shared.gate_backup_id().is_some_and(|id| id != a_id)
+                });
+                let (eb2, gb2) = (Arc::clone(&eb), Arc::clone(&gb));
+                sched
+                    .after(Duration::ZERO, move || {
+                        eb2.store(true, AtomicOrd::SeqCst);
+                        block_on_gate(&gb2);
+                    })
+                    .unwrap()
+                    .detach();
+                wait_until_z(
+                    "B 领 T2 持住（P2b④ 清 backup 后以普通 worker 跑）",
+                    || eb.load(AtomicOrd::SeqCst) && sched.shared.gate_backup_id().is_none(),
+                );
+
+                let t3_fired = Arc::new(AtomicU64::new(0));
+                let tf2 = Arc::clone(&t3_fired);
+                sched
+                    .after(Duration::ZERO, move || {
+                        tf2.fetch_add(1, AtomicOrd::SeqCst);
+                    })
+                    .unwrap()
+                    .detach();
+                assert_eq!(
+                    t3_fired.load(AtomicOrd::SeqCst),
+                    0,
+                    "T3 注入时 A/B 均持住尚未火"
+                );
+                open_gate(&ga); // 仅放 A，不放 B
+                drop(ga_guard);
+                wait_until_z(
+                    "T3 在 A 的 idle ④ 检查窗内被 A 领取点火（不等 B 返回）",
+                    || t3_fired.load(AtomicOrd::SeqCst) == 1,
+                );
+                assert!(eb.load(AtomicOrd::SeqCst), "B 仍持 T2 未完成");
+                assert!(
+                    w.iter()
+                        .all(|h| slot_of(&h.node).is_none() || h.node.id != a_id)
+                );
+                assert!(
+                    !sched.shared.gate_snapshot_for_test().2.contains(&a_id),
+                    "A 未进入 waiters"
+                );
+                open_gate(&gb);
+                drop(gb_guard);
+                close_and_join_bounded(&mut w, &sched);
+            }
+
+            /// T-Z12：callback 返回后旧锚 d_far=60s 不沿用 ⇒ 回调期间注 D=+300ms 重采样按期点火。
+            #[test]
+            fn t_z12_owner_callback_return_resamples_anchor() {
+                let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+                sched
+                    .after(Duration::from_secs(60), || {})
+                    .unwrap()
+                    .detach(); // 旧锚 d_far ≈ 60s 留堆
+                let hold = cond_gate();
+                let hold_guard = OpenOnDrop(Arc::clone(&hold));
+                let entered = Arc::new(AtomicBool::new(false));
+                let (e2, hg) = (Arc::clone(&entered), Arc::clone(&hold));
+                sched
+                    .after(Duration::ZERO, move || {
+                        e2.store(true, AtomicOrd::SeqCst);
+                        block_on_gate(&hg);
+                    })
+                    .unwrap()
+                    .detach();
+                let mut w = vec![sched.spawn_worker()];
+                wait_until_z("唯一 worker 领 T1（waiters=∅）持住", || {
+                    entered.load(AtomicOrd::SeqCst) && sched.shared.gate_waiter_len() == 0
+                });
+                let t_dreg = sched.shared.clock.now_instant();
+                let fire_at = Arc::new(Mutex::new(None));
+                let fa2 = Arc::clone(&fire_at);
+                sched
+                    .after(Duration::from_millis(300), move || {
+                        *fa2.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+                    })
+                    .unwrap()
+                    .detach();
+                thread::sleep(ms(50));
+                assert!(
+                    fire_at
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_none()
+                );
+                open_gate(&hold);
+                drop(hold_guard);
+                wait_until_z("D 在重采样后 [D, D+2s] 内点火", || {
+                    fire_at
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_some()
+                });
+                let f = fire_at
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .unwrap();
+                assert!(
+                    f >= t_dreg + Duration::from_millis(300),
+                    "D 不早于 deadline"
+                );
+                assert!(
+                    f <= t_dreg + Duration::from_millis(2300),
+                    "D 在 D+2s SLO 内"
+                );
+                assert!(f < t_dreg + Duration::from_secs(5), "未沿用旧锚 60s");
+                close_and_join_bounded(&mut w, &sched);
+            }
+
+            /// T-ZB1：owner callback 期间到期 ⇒ backup 臂至 d_b 并 P2b④ 领取（owner 身份不动）。
+            #[test]
+            fn t_zb1_owner_busy_backup_claims_at_deadline() {
+                let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+                let hold = cond_gate();
+                let hold_guard = OpenOnDrop(Arc::clone(&hold));
+                let entered = Arc::new(AtomicBool::new(false));
+                let (e2, hg) = (Arc::clone(&entered), Arc::clone(&hold));
+                sched
+                    .after(Duration::ZERO, move || {
+                        e2.store(true, AtomicOrd::SeqCst);
+                        block_on_gate(&hg);
+                    })
+                    .unwrap()
+                    .detach();
+                let mut w = vec![sched.spawn_worker()];
+                wait_until_z("owner A 忙", || entered.load(AtomicOrd::SeqCst));
+                let a_id = sched.shared.gate_owner_id().unwrap();
+                sched
+                    .after(Duration::from_secs(60), || {})
+                    .unwrap()
+                    .detach();
+                w.push(sched.spawn_worker());
+                wait_until_z("backup 当选并武装", || {
+                    sched.shared.backup_armed_count() == 1
+                });
+
+                let t_reg = sched.shared.clock.now_instant();
+                let fire_at = Arc::new(Mutex::new(None));
+                let fa2 = Arc::clone(&fire_at);
+                sched
+                    .after(Duration::from_millis(150), move || {
+                        *fa2.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+                    })
+                    .unwrap()
+                    .detach();
+                wait_until_z(
+                    "backup 在 d_b 到期重检后领取点火（owner 仍忙）",
+                    || {
+                        fire_at
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .is_some()
+                    },
+                );
+                let f = fire_at
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .unwrap();
+                assert!(f >= t_reg + Duration::from_millis(150));
+                assert!(f <= t_reg + Duration::from_millis(2150));
+                assert_eq!(
+                    sched.shared.gate_owner_id(),
+                    Some(a_id),
+                    "INV-OWNER：backup 领取不改 owner"
+                );
+                assert!(sched.shared.backup_armed_count() <= 1);
+                assert!(sched.shared.check_gate_invariants());
+                open_gate(&hold);
+                drop(hold_guard);
+                close_and_join_bounded(&mut w, &sched);
+            }
+
+            /// T-ZB3：backup 移除即席重选后竞争领取仍 exactly-once、无幽灵账。
+            #[test]
+            fn t_zb3_e3_reelect_then_contention_claim_exactly_once() {
+                let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+                let hold = cond_gate();
+                let hold_guard = OpenOnDrop(Arc::clone(&hold));
+                let entered = Arc::new(AtomicBool::new(false));
+                let (e2, hg) = (Arc::clone(&entered), Arc::clone(&hold));
+                sched
+                    .after(Duration::ZERO, move || {
+                        e2.store(true, AtomicOrd::SeqCst);
+                        block_on_gate(&hg);
+                    })
+                    .unwrap()
+                    .detach();
+                let mut w = vec![sched.spawn_worker()];
+                wait_until_z("A 忙", || entered.load(AtomicOrd::SeqCst));
+                w.push(sched.spawn_worker());
+                w.push(sched.spawn_worker());
+                wait_until_z("2 waiter 在表且 1 backup", || {
+                    sched.shared.gate_waiter_len() == 2 && sched.shared.backup_armed_count() == 1
+                });
+                let old_b = sched.shared.gate_backup_id().unwrap();
+                let idx = w.iter().position(|h| h.node.id == old_b).unwrap();
+                let victim = w.remove(idx);
+                drop(victim); // P4′ stop ⇒ E3 重选
+                wait_until_z("E3 提升另一 waiter 为新 backup", || {
+                    sched.shared.gate_backup_id().is_some_and(|id| id != old_b)
+                        && sched.shared.gate_waiter_len() == 1
+                });
+                let fired = Arc::new(AtomicU64::new(0));
+                let f2 = Arc::clone(&fired);
+                sched
+                    .after(Duration::from_millis(60), move || {
+                        f2.fetch_add(1, AtomicOrd::SeqCst);
+                    })
+                    .unwrap()
+                    .detach();
+                wait_until_z("新 backup 到期领取任务", || {
+                    fired.load(AtomicOrd::SeqCst) >= 1
+                });
+                thread::sleep(ms(80));
+                assert_eq!(fired.load(AtomicOrd::SeqCst), 1, "竞争领取 exactly-once");
+                assert!(sched.shared.backup_armed_count() <= 1);
+                assert!(sched.shared.check_gate_invariants());
+                open_gate(&hold);
+                drop(hold_guard);
+                close_and_join_bounded(&mut w, &sched);
+            }
+
+            /// T-ZB4：owner busy + backup B + 余 waiter C；B 框架步 panic ⇒ P6′ E3 先重选 C
+            /// 再 resume_unwind，C 接管后早锚 D 在 A 仍忙时点火（u0-u6 顺序承接）。
+            #[test]
+            fn t_zb4_backup_panic_reelects_c_before_propagate() {
+                let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+                let hold = cond_gate();
+                let hold_guard = OpenOnDrop(Arc::clone(&hold));
+                let entered = Arc::new(AtomicBool::new(false));
+                let (e2, hg) = (Arc::clone(&entered), Arc::clone(&hold));
+                sched
+                    .after(Duration::ZERO, move || {
+                        e2.store(true, AtomicOrd::SeqCst);
+                        block_on_gate(&hg);
+                    })
+                    .unwrap()
+                    .detach();
+                let mut w = vec![sched.spawn_worker()];
+                wait_until_z("A owner 忙", || entered.load(AtomicOrd::SeqCst));
+                w.push(sched.spawn_worker());
+                w.push(sched.spawn_worker());
+                wait_until_z("B=backup、C 在表 plain", || {
+                    sched.shared.backup_armed_count() == 1 && sched.shared.gate_waiter_len() == 2
+                });
+                let b_id = sched.shared.gate_backup_id().unwrap();
+                let b_idx = w.iter().position(|h| h.node.id == b_id).unwrap();
+                let b_jh = w[b_idx].thread.take().unwrap();
+                let c_id = {
+                    let g = lock_gate(&sched.shared.gate);
+                    g.waiters
+                        .iter()
+                        .map(|n| n.id)
+                        .find(|&id| id != b_id)
+                        .expect("余表另一 waiter C")
+                };
+                let (tx, rx) = mpsc::channel();
+                thread::spawn(move || {
+                    let _ = tx.send(b_jh.join());
+                });
+
+                let l3_0 = sched.shared.z_test.l3_enter_cnt.load(AtomicOrd::Relaxed);
+                sched.shared.z_test.arm_fault(2, 0); // clock_sample 锁外注入
+                // 唤醒 backup 触发 L3。
+                {
+                    let g = lock_gate(&sched.shared.gate);
+                    for n in &g.waiters {
+                        if n.id == b_id {
+                            unpark_node(n);
+                        }
+                    }
+                }
+                let res = rx
+                    .recv_timeout(Duration::from_secs(4))
+                    .expect("B 有界 panic 终止（join 句柄被外部 join 线程回收）");
+                let payload = res.expect_err("B 的 join 必须返回 Err");
+                assert_eq!(
+                    payload.downcast_ref::<&'static str>().copied(),
+                    Some("L3_FAULT_CLOCK")
+                );
+                assert!(sched.shared.z_test.l3_enter_cnt.load(AtomicOrd::Relaxed) > l3_0);
+                assert_eq!(sched.panic_count(), 0);
+                assert_ne!(
+                    sched.shared.gate_backup_id(),
+                    Some(b_id),
+                    "backup 幽灵槽已清"
+                );
+                assert_eq!(
+                    sched.shared.gate_backup_id(),
+                    Some(c_id),
+                    "P6′③ E3 必须在 resume_unwind 前重选余表唯一的 C"
+                );
+
+                // 残余在表 C 承接：owner 仍忙时注入早锚 D ⇒ 新 backup 醒后领取点火。
+                let d_fired = Arc::new(AtomicU64::new(0));
+                let df2 = Arc::clone(&d_fired);
+                sched
+                    .after(Duration::from_millis(50), move || {
+                        df2.fetch_add(1, AtomicOrd::SeqCst);
+                    })
+                    .unwrap()
+                    .detach();
+                wait_until_z("E3 承接 backup 在 owner 忙时点火 D", || {
+                    d_fired.load(AtomicOrd::SeqCst) == 1
+                });
+                assert!(sched.shared.check_gate_invariants());
+                open_gate(&hold);
+                drop(hold_guard);
+                close_and_join_bounded(&mut w, &sched);
+            }
+
+            /// T-ZB5（引理 D-传播）：owner 忙、backup 睡旧远锚 60s ⇒ register 早锚 D'=now+150ms
+            /// 的双醒 backup 路送达 ⇒ B token 醒重采 d_b（H2 新读、arm_gen 前进）并在 D' 领取。
+            #[test]
+            fn t_zb5_backup_anchor_propagation_on_early_register() {
+                let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+                let hold = cond_gate();
+                let hold_guard = OpenOnDrop(Arc::clone(&hold));
+                let entered = Arc::new(AtomicBool::new(false));
+                let (e2, hg) = (Arc::clone(&entered), Arc::clone(&hold));
+                sched
+                    .after(Duration::ZERO, move || {
+                        e2.store(true, AtomicOrd::SeqCst);
+                        block_on_gate(&hg);
+                    })
+                    .unwrap()
+                    .detach();
+                let mut w = vec![sched.spawn_worker()];
+                wait_until_z("A 忙", || entered.load(AtomicOrd::SeqCst));
+                sched
+                    .after(Duration::from_secs(60), || {})
+                    .unwrap()
+                    .detach(); // 旧锚 60s
+                w.push(sched.spawn_worker());
+                wait_until_z("B 当选 backup 睡远锚", || {
+                    sched.shared.gate_backup_id().is_some()
+                        && !sched.shared.gate_snapshot_for_test().4
+                        && w[1].node.park_state.load(AtomicOrd::Relaxed)
+                });
+                thread::sleep(ms(30));
+                let arm_gen0 = sched.shared.z_test.backup_arm_gen.load(AtomicOrd::Relaxed);
+                let h2_0 = sched
+                    .shared
+                    .z_test
+                    .h2_state_read_seq
+                    .load(AtomicOrd::Relaxed);
+                let up0 = w[1].node.unpark_count.load(AtomicOrd::Relaxed);
+
+                let t_reg = sched.shared.clock.now_instant();
+                let fired = Arc::new(AtomicU64::new(0));
+                let f2 = Arc::clone(&fired);
+                sched
+                    .after(Duration::from_millis(150), move || {
+                        f2.fetch_add(1, AtomicOrd::SeqCst);
+                    })
+                    .unwrap()
+                    .detach();
+                // 先验证锚传播（B 重读 H2 且收到 unpark、arm_gen 前进），再等 D' 点火。
+                wait_until_z(
+                    "backup 锚变化 token 醒且重读 H2/arm_gen 更新",
+                    || {
+                        w[1].node.unpark_count.load(AtomicOrd::Relaxed) > up0
+                            && sched
+                                .shared
+                                .z_test
+                                .h2_state_read_seq
+                                .load(AtomicOrd::Relaxed)
+                                > h2_0
+                            && sched.shared.z_test.backup_arm_gen.load(AtomicOrd::Relaxed)
+                                > arm_gen0
+                    },
+                );
+                wait_until_z(
+                    "D' 在新臂到期时由 backup 领取点火（owner 仍忙）",
+                    || fired.load(AtomicOrd::SeqCst) == 1,
+                );
+                let elapsed_ok = t_reg.elapsed() <= Duration::from_millis(2150);
+                assert!(elapsed_ok, "D' 在工程阈值内点火");
+                assert!(sched.shared.check_gate_invariants());
+                open_gate(&hold);
+                drop(hold_guard);
+                close_and_join_bounded(&mut w, &sched);
+            }
+
+            fn wait_until_z_ok(_what: &str, mut ready: impl FnMut() -> bool) -> bool {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !ready() {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    thread::sleep(ms(2));
+                }
+                true
+            }
+
+            /// L2 实例（T-Z8b / G29-D6(a)）：fire 内框架 panic（重臂 Clock 取样）⇒
+            /// panics+1 且 P6′ 交接后正常退出（join Ok），不计 L3、由继任继续服务。
+            #[test]
+            fn t_z8b_l2_fire_panic_counted_and_p6_handoff() {
+                struct RearmPanicClock {
+                    inner: SystemClock,
+                    armed: AtomicBool,
+                    target_tid: Mutex<Option<std::thread::ThreadId>>,
+                }
+                impl Clock for RearmPanicClock {
+                    fn now_instant(&self) -> Instant {
+                        if self.armed.load(AtomicOrd::SeqCst)
+                            && *self
+                                .target_tid
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                == Some(thread::current().id())
+                        {
+                            std::panic::panic_any("L2_REARM_CLOCK_FAULT");
+                        }
+                        self.inner.now_instant()
+                    }
+                    fn now_system(&self) -> std::time::SystemTime {
+                        self.inner.now_system()
+                    }
+                }
+                let clock = Arc::new(RearmPanicClock {
+                    inner: SystemClock,
+                    armed: AtomicBool::new(false),
+                    target_tid: Mutex::new(None),
+                });
+                let sched = Arc::new(Scheduler::new(clock.clone()));
+                let cb_clk = clock.clone();
+                sched
+                    .every(Duration::from_millis(40), move || {
+                        *cb_clk
+                            .target_tid
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = Some(thread::current().id());
+                        cb_clk.armed.store(true, AtomicOrd::SeqCst);
+                    })
+                    .unwrap()
+                    .detach();
+                let mut w = vec![sched.spawn_worker(), sched.spawn_worker()];
+                wait_until_z("Every 首火回调 arm 时钟并触发 L2", || {
+                    sched.panic_count() == 1
+                });
+                assert_eq!(sched.panic_count(), 1);
+                assert_eq!(
+                    sched.shared.z_test.l3_enter_cnt.load(AtomicOrd::Relaxed),
+                    0,
+                    "L2 命中不得冒泡到 L3"
+                );
+                wait_until_z("L2 退出 worker 完成 P6′ 落账", || {
+                    sched
+                        .shared
+                        .z_test
+                        .p6_exit_handoff_total
+                        .load(AtomicOrd::Relaxed)
+                        == 1
+                });
+                let dead_idx = w
+                    .iter()
+                    .position(|h| h.node.role() == Role::Exited)
+                    .expect("恰一 worker 已退出");
+                let dead_id = w[dead_idx].node.id;
+                let jh = w[dead_idx].thread.take().unwrap();
+                let (tx, rx) = mpsc::channel();
+                thread::spawn(move || {
+                    let _ = tx.send(jh.join());
+                });
+                let r = rx
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("L2 退出线程有界回收");
+                assert!(r.is_ok(), "L2 退出必须正常 return（join Ok），实得 Err");
+                assert_ne!(
+                    sched.shared.gate_owner_id(),
+                    Some(dead_id),
+                    "死 owner 槽已交接"
+                );
+                assert!(sched.shared.check_gate_invariants());
+                close_and_join_bounded(&mut w, &sched);
+            }
+
+            /// T-Z8b-L3 主套件：3 step × 2 poison_mode 共 6 格 + Gate CS poison 格全量执行。
+            #[test]
+            fn t_z8b_l3_six_grid_and_gate_poison() {
+                super::run_l3_fault_case(1, 0, "L3_FAULT_RECLAIM");
+                super::run_l3_fault_case(1, 1, "L3_FAULT_RECLAIM");
+                super::run_l3_fault_case(2, 0, "L3_FAULT_CLOCK");
+                super::run_l3_fault_case(2, 1, "L3_FAULT_CLOCK");
+                super::run_l3_fault_case(3, 0, "L3_FAULT_ANCHOR");
+                super::run_l3_fault_case(3, 1, "L3_FAULT_ANCHOR");
+                super::run_l3_fault_case(4, 1, "L3_FAULT_GATE");
+            }
+
+            /// M-ZC-a/b 判别：H2 后、H3 前 generation 被 register 推进 ⇒ H3 必须弃
+            /// 旧 d_b（本轮不提交）且重入 H2 后以新锚（<5s 而非旧 60s）进入下一次 H5。
+            #[test]
+            fn t_zb6_h3_recheck_abandons_stale_db() {
+                let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+                let hold_a = cond_gate();
+                let hold_guard = OpenOnDrop(Arc::clone(&hold_a));
+                let a_entered = Arc::new(AtomicBool::new(false));
+                let (ae2, ha2) = (Arc::clone(&a_entered), Arc::clone(&hold_a));
+                sched
+                    .after(Duration::ZERO, move || {
+                        ae2.store(true, AtomicOrd::SeqCst);
+                        block_on_gate(&ha2);
+                    })
+                    .unwrap()
+                    .detach();
+                let mut ws = vec![sched.spawn_worker()];
+                wait_until_z("A 忙", || a_entered.load(AtomicOrd::SeqCst));
+                sched
+                    .after(Duration::from_secs(60), || {})
+                    .unwrap()
+                    .detach(); // 旧 d_b = 60s 远锚
+                ws.push(sched.spawn_worker());
+                let b_node = Arc::clone(&ws[1].node);
+                let zt = &sched.shared.z_test;
+                wait_until_z("B 初 H5 睡稳", || {
+                    b_node.park_state.load(AtomicOrd::Relaxed)
+                });
+                thread::sleep(ms(15));
+
+                zt.h2_dock.arm();
+                unpark_node(&b_node);
+                assert!(
+                    zt.h2_dock.wait_entered(Duration::from_secs(3)),
+                    "B 停在 H2 后 H3 前"
+                );
+                let gen0 = lock_gate(&sched.shared.gate).generation;
+                let arm_gen0 = zt.backup_arm_gen.load(AtomicOrd::Relaxed);
+
+                // H2 后 H3 前注入早锚 D（150ms 远早于旧 60s，gen 变为 g0+1）。
+                sched
+                    .after(Duration::from_millis(150), || {})
+                    .unwrap()
+                    .detach();
+                assert_eq!(lock_gate(&sched.shared.gate).generation, gen0 + 1);
+
+                zt.h3_dock.arm();
+                zt.h2_dock.release();
+                assert!(
+                    zt.h3_dock.wait_entered(Duration::from_secs(3)),
+                    "停在 H3 决策后"
+                );
+                assert_ne!(
+                    zt.backup_phase.load(AtomicOrd::Relaxed),
+                    ArmPhase::Committed as u8,
+                    "M-ZC-a：generation 已变（g≠g0）H3 不得提交旧 d_b"
+                );
+                assert_eq!(
+                    zt.backup_arm_gen.load(AtomicOrd::Relaxed),
+                    arm_gen0,
+                    "未产生新提交"
+                );
+
+                // 放行 H3 失败回环，在下一次 H5 入口核对 timeout 必须来自新锚 D（≈150ms）而非旧 60s。
+                zt.e5_dock.arm();
+                zt.h3_dock.release();
+                assert!(
+                    zt.e5_dock.wait_entered(Duration::from_secs(3)),
+                    "M-ZC-b：复核失败必须重入后续到达 H5"
+                );
+                let next_to_ms = zt.last_h5_timeout_ms.load(AtomicOrd::Relaxed);
+                zt.e5_dock.release();
+                assert!(
+                    next_to_ms < 5000,
+                    "M-ZC-b：禁携带复用旧 60s d_b（实测下次 H5 timeout={next_to_ms}ms）"
+                );
+                assert_eq!(zt.h5_without_h2_reentry.load(AtomicOrd::Relaxed), 0);
+
+                open_gate(&hold_a);
+                drop(hold_guard);
+                close_and_join_bounded(&mut ws, &sched);
+            }
+
+            /// M-ZC-c 判别：H4（H3 提交后、H5 前）落入的站点 token 必须存续到 H5
+            /// 并令 H5 立即返回重采，禁在中间段被额外 park 吞掉。
+            #[test]
+            fn t_zb6_h4_token_survives_to_h5() {
+                let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+                let hold_a = cond_gate();
+                let hold_guard = OpenOnDrop(Arc::clone(&hold_a));
+                let a_entered = Arc::new(AtomicBool::new(false));
+                let (ae2, ha2) = (Arc::clone(&a_entered), Arc::clone(&hold_a));
+                sched
+                    .after(Duration::ZERO, move || {
+                        ae2.store(true, AtomicOrd::SeqCst);
+                        block_on_gate(&ha2);
+                    })
+                    .unwrap()
+                    .detach();
+                let mut ws = vec![sched.spawn_worker()];
+                wait_until_z("A 忙", || a_entered.load(AtomicOrd::SeqCst));
+                sched
+                    .after(Duration::from_secs(60), || {})
+                    .unwrap()
+                    .detach();
+                ws.push(sched.spawn_worker());
+                let zt = &sched.shared.z_test;
+                zt.h4_dock.arm();
+                assert!(zt.h4_dock.wait_entered(Duration::from_secs(3)), "B 须停 H4");
+                assert_eq!(
+                    zt.backup_phase.load(AtomicOrd::Relaxed),
+                    ArmPhase::Committed as u8
+                );
+
+                let d_fired = Arc::new(AtomicU64::new(0));
+                let df2 = Arc::clone(&d_fired);
+                sched
+                    .after(Duration::from_millis(80), move || {
+                        df2.fetch_add(1, AtomicOrd::SeqCst);
+                    })
+                    .unwrap()
+                    .detach();
+                zt.h4_dock.release();
+                wait_until_z(
+                    "H4 窗 token 存活至 H5 ⇒ H5 立即返回并按期点火 D",
+                    || d_fired.load(AtomicOrd::SeqCst) == 1,
+                );
+                assert!(zt.h5_return_total.load(AtomicOrd::Relaxed) >= 1);
+                assert!(sched.shared.check_gate_invariants());
+                open_gate(&hold_a);
+                drop(hold_guard);
+                close_and_join_bounded(&mut ws, &sched);
+            }
+
+            /// T-ZB3 变体 / M-ZB-g：backup B 领取 T1 时同 CS 清 backup、摘除表槽、
+            /// E3 重选 C；B 持 T1 回调期间新到期的第二任务 D2 由 C 领取点火。
+            #[test]
+            fn t_zb3_backup_claim_clears_and_reelects_second_task() {
+                let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+                let hold_a = cond_gate();
+                let hold_t1 = cond_gate();
+                let ga_guard = OpenOnDrop(Arc::clone(&hold_a));
+                let gt_guard = OpenOnDrop(Arc::clone(&hold_t1));
+                let ea = Arc::new(AtomicBool::new(false));
+                let (ea2, ha2) = (Arc::clone(&ea), Arc::clone(&hold_a));
+                sched
+                    .after(Duration::ZERO, move || {
+                        ea2.store(true, AtomicOrd::SeqCst);
+                        block_on_gate(&ha2);
+                    })
+                    .unwrap()
+                    .detach();
+                let mut ws = vec![sched.spawn_worker()];
+                wait_until_z("A 忙", || ea.load(AtomicOrd::SeqCst));
+                let a_id = sched.shared.gate_owner_id().unwrap();
+                ws.push(sched.spawn_worker());
+                wait_until_z("B 当选 backup", || sched.shared.backup_armed_count() == 1);
+                let b_id = sched.shared.gate_backup_id().unwrap();
+                ws.push(sched.spawn_worker());
+                wait_until_z("C 入表且 backup 仍 B", || {
+                    sched.shared.gate_waiter_len() == 2
+                        && sched.shared.gate_backup_id() == Some(b_id)
+                });
+                let c_id = ws
+                    .iter()
+                    .map(|h| h.node.id)
+                    .find(|&id| id != a_id && id != b_id)
+                    .unwrap();
+                let b_node = Arc::clone(&ws.iter().find(|h| h.node.id == b_id).unwrap().node);
+
+                let t1_entered = Arc::new(AtomicBool::new(false));
+                let (te2, ht2) = (Arc::clone(&t1_entered), Arc::clone(&hold_t1));
+                sched
+                    .after(Duration::from_millis(30), move || {
+                        te2.store(true, AtomicOrd::SeqCst);
+                        block_on_gate(&ht2);
+                    })
+                    .unwrap()
+                    .detach();
+                wait_until_z("B 领取 T1 并进 T1 回调门", || {
+                    t1_entered.load(AtomicOrd::SeqCst)
+                });
+                assert_eq!(
+                    sched.shared.gate_backup_id(),
+                    Some(c_id),
+                    "M-ZB-g：P2b④ claim 须清 backup 并 E3 提升 C"
+                );
+                assert_eq!(
+                    b_node.wait_slot.load(AtomicOrd::Relaxed),
+                    SLOT_NONE,
+                    "领取者自清表槽"
+                );
+                assert!(
+                    !sched.shared.gate_snapshot_for_test().2.contains(&b_id),
+                    "B 不在 waiters"
+                );
+                assert!(sched.shared.check_gate_invariants());
+
+                let d2_fired = Arc::new(AtomicU64::new(0));
+                let df2 = Arc::clone(&d2_fired);
+                sched
+                    .after(Duration::from_millis(40), move || {
+                        df2.fetch_add(1, AtomicOrd::SeqCst);
+                    })
+                    .unwrap()
+                    .detach();
+                wait_until_z(
+                    "第二到期任务由重选的新 backup C 点火（B 与 A 均忙）",
+                    || d2_fired.load(AtomicOrd::SeqCst) == 1,
+                );
+                open_gate(&hold_t1);
+                open_gate(&hold_a);
+                drop(ga_guard);
+                drop(gt_guard);
+                close_and_join_bounded(&mut ws, &sched);
+            }
+
+            /// T-ZB2a 唯一性变体 / M-ZB-h：B 已当选并在 H5 睡中，C 后续 publish 不得
+            /// 覆盖已有 backup 形成双在 H5 睡的「双臂观察者」。
+            #[test]
+            fn t_zb2_unique_backup_single_h5_armed() {
+                let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+                let hold_a = cond_gate();
+                let hold_guard = OpenOnDrop(Arc::clone(&hold_a));
+                let ea = Arc::new(AtomicBool::new(false));
+                let (ea2, ha2) = (Arc::clone(&ea), Arc::clone(&hold_a));
+                sched
+                    .after(Duration::ZERO, move || {
+                        ea2.store(true, AtomicOrd::SeqCst);
+                        block_on_gate(&ha2);
+                    })
+                    .unwrap()
+                    .detach();
+                let mut ws = vec![sched.spawn_worker()];
+                wait_until_z("A 忙", || ea.load(AtomicOrd::SeqCst));
+                ws.push(sched.spawn_worker());
+                let b_id = {
+                    wait_until_z("B 当选 backup 并入 H5 睡", || {
+                        sched.shared.backup_armed_count() == 1
+                            && ws[1].node.park_state.load(AtomicOrd::Relaxed)
+                    });
+                    sched.shared.gate_backup_id().unwrap()
+                };
+                assert_eq!(b_id, ws[1].node.id);
+                ws.push(sched.spawn_worker()); // C：在 owner busy、backup 已有时 publish
+                thread::sleep(ms(80));
+                assert_eq!(
+                    sched.shared.gate_backup_id(),
+                    Some(b_id),
+                    "M-ZB-h：已有 backup 不得被新 publish 覆盖"
+                );
+                assert_eq!(
+                    sched.shared.z_test.max_h5_inflight.load(AtomicOrd::Relaxed),
+                    1,
+                    "H5 同时在睡 backup ≤ 1"
+                );
+                assert_eq!(sched.shared.backup_armed_count(), 1);
+                assert!(sched.shared.check_gate_invariants());
+                open_gate(&hold_a);
+                drop(hold_guard);
+                close_and_join_bounded(&mut ws, &sched);
+            }
+
+            /// 同步直调 `p6_prime_l3_safe`（零线程调度不确定性）：owner 退位 pop 继任
+            /// 置 `owner_armed=false`（任命转换窗，禁直接 armed 入睡）；backup 退出先自清+E3。
+            #[test]
+            fn t_p6_prime_synchronous_successor_invariants() {
+                // Case 1：owner 退位，waiters={B} ⇒ timer_owner=B、owner_armed=false（先 ④ 后臂）。
+                let gate: Mutex<GateState> = Mutex::new(GateState::new());
+                let w_owner = Arc::new(WorkerNode::new(1001));
+                let w_b = Arc::new(WorkerNode::new(1002));
+                {
+                    let mut g = gate.lock().unwrap_or_else(PoisonError::into_inner);
+                    g.timer_owner = Some(Arc::clone(&w_owner));
+                    g.owner_armed = true; // armed owner 被打断/异常退出
+                    g.waiters.push(Arc::clone(&w_b));
+                    w_b.wait_slot.store(0, AtomicOrd::Relaxed);
+                }
+                let ok1 = p6_prime_l3_safe(&gate, &w_owner);
+                assert!(ok1, "P6′ 自洽校验必须通过");
+                {
+                    let g = gate.lock().unwrap_or_else(PoisonError::into_inner);
+                    assert_eq!(
+                        g.timer_owner.as_ref().map(|o| o.id),
+                        Some(w_b.id),
+                        "M-Z8：pop 继任非 None"
+                    );
+                    assert!(
+                        !g.owner_armed,
+                        "M-Z8b-b：继任为未臂转换窗（先首入口 ④ 重检再 ⑥′ 定稿）"
+                    );
+                    assert_eq!(
+                        w_b.pending_role.load(AtomicOrd::Relaxed),
+                        Role::TimerOwner as u8
+                    );
+                    assert_eq!(slot_of(&w_b), None);
+                    assert!(g.waiters.is_empty() && g.backup.is_none());
+                    assert_eq!(w_owner.role(), Role::Exited);
+                }
+
+                // Case 2：owner_busy 下 backup B2 退出 ⇒ 自清槽 + E3 提升余表末位 C（非 self）。
+                let gate2: Mutex<GateState> = Mutex::new(GateState::new());
+                let n_owner = Arc::new(WorkerNode::new(2001));
+                let n_b2 = Arc::new(WorkerNode::new(2002));
+                let n_c = Arc::new(WorkerNode::new(2003));
+                {
+                    let mut g = gate2.lock().unwrap_or_else(PoisonError::into_inner);
+                    g.timer_owner = Some(Arc::clone(&n_owner));
+                    g.owner_armed = false;
+                    g.waiters.push(Arc::clone(&n_b2)); // idx 0
+                    g.waiters.push(Arc::clone(&n_c)); // idx 1
+                    n_b2.wait_slot.store(0, AtomicOrd::Relaxed);
+                    n_c.wait_slot.store(1, AtomicOrd::Relaxed);
+                    g.backup = Some(Arc::clone(&n_b2));
+                }
+                assert!(p6_prime_l3_safe(&gate2, &n_b2));
+                {
+                    let g = gate2.lock().unwrap_or_else(PoisonError::into_inner);
+                    assert_eq!(
+                        g.backup.as_ref().map(|b| b.id),
+                        Some(n_c.id),
+                        "E3 提升 C 且 C≠self"
+                    );
+                    assert_eq!(slot_of(&n_c), Some(0), "swap_remove 后 C 槽位修正为 0");
+                    assert_eq!(g.waiters.len(), 1);
+                    assert_eq!(
+                        g.timer_owner.as_ref().map(|o| o.id),
+                        Some(n_owner.id),
+                        "owner 不变"
+                    );
+                }
+            }
+
+            #[test]
+            fn t_zb6_mzc_h_spurious_recheck() {
+                super::z_force_spurious_discharge_and_h2_recheck_ledger();
+            }
+
+            /// M-ZC-g 判别：timeout 返回 discharged 后必须先回 LP-1/H2 重检再进 H5，
+            /// 禁携带旧 timeout 形成 H5→H5 直回路（簿记探针直判，不靠 token 掩护）。
+            /// M-ZB-c 判别：B 冻结在 SettleGate 停靠上（无法自行跑 P6′/E1 自愈），主线程
+            /// 同步调 P4′ stop(B) 后即刻核对 E3 已同 CS 提升 C（禁等懒 E1 修复造成假绿）。
+            #[test]
+            fn t_zb3_p4p_sync_e3_promotes_without_lazy_mask() {
+                let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+                let hold_a = cond_gate();
+                let hold_guard = OpenOnDrop(Arc::clone(&hold_a));
+                let a_entered = Arc::new(AtomicBool::new(false));
+                let (ae2, ha2) = (Arc::clone(&a_entered), Arc::clone(&hold_a));
+                sched
+                    .after(Duration::ZERO, move || {
+                        ae2.store(true, AtomicOrd::SeqCst);
+                        block_on_gate(&ha2);
+                    })
+                    .unwrap()
+                    .detach();
+                let mut ws = vec![sched.spawn_worker()];
+                wait_until_z("A owner 忙", || a_entered.load(AtomicOrd::SeqCst));
+                ws.push(sched.spawn_worker());
+                wait_until_z("B 为 backup", || sched.shared.backup_armed_count() == 1);
+                let b_id = sched.shared.gate_backup_id().unwrap();
+                assert_eq!(b_id, ws[1].node.id);
+                ws.push(sched.spawn_worker());
+                let c_id = ws[2].node.id;
+                wait_until_z("C 在 waiters 表内且 backup 仍 B", || {
+                    sched.shared.gate_waiter_len() == 2
+                        && sched.shared.gate_backup_id() == Some(b_id)
+                });
+                let zt = &sched.shared.z_test;
+                zt.h4_dock.arm();
+                // 唤醒 B 走到 H4 停靠（若在初 H5 睡中，unpark 促其完成一轮进 e4 边）
+                unpark_node(&ws[1].node);
+                assert!(
+                    zt.h4_dock.wait_entered(Duration::from_secs(3)),
+                    "B 冻结在 h4_dock"
+                );
+                let b_node = Arc::clone(&ws[1].node);
+                stop_worker_node(&sched.shared, &b_node);
+                assert_eq!(
+                    sched.shared.gate_backup_id(),
+                    Some(c_id),
+                    "P4′ 返回瞬间 E3 必须已同步提升 C（B 仍冻在闸上未跑任何自救代码）"
+                );
+                assert!(sched.shared.check_gate_invariants());
+                zt.h4_dock.release();
+                wait_until_z("被 stop 的 B 随后退出", || {
+                    b_node.role() == Role::Exited
+                });
+                assert!(sched.shared.check_gate_invariants());
+                open_gate(&hold_a);
+                drop(hold_guard);
+                close_and_join_bounded(&mut ws, &sched);
+            }
+
+            #[test]
+            fn t_zb6_timeout_discharge_rechecks_before_next_h5() {
+                let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+                let hold_a = cond_gate();
+                let hold_guard = OpenOnDrop(Arc::clone(&hold_a));
+                let a_entered = Arc::new(AtomicBool::new(false));
+                let (ae2, ha2) = (Arc::clone(&a_entered), Arc::clone(&hold_a));
+                sched
+                    .after(Duration::ZERO, move || {
+                        ae2.store(true, AtomicOrd::SeqCst);
+                        block_on_gate(&ha2);
+                    })
+                    .unwrap()
+                    .detach();
+                let mut ws = vec![sched.spawn_worker()];
+                wait_until_z("A 忙", || a_entered.load(AtomicOrd::SeqCst));
+                sched
+                    .after(Duration::from_millis(130), || {})
+                    .unwrap()
+                    .detach();
+                ws.push(sched.spawn_worker());
+                let b_node = Arc::clone(&ws[1].node);
+                let zt = &sched.shared.z_test;
+                wait_until_z("B 进入 H5 睡", || {
+                    b_node.park_state.load(AtomicOrd::Relaxed)
+                });
+                let up0 = b_node.unpark_count.load(AtomicOrd::Relaxed);
+                wait_until_z("首个 H5 自然 timeout 返回", || {
+                    zt.h5_return_total.load(AtomicOrd::Relaxed) >= 1
+                });
+                assert_eq!(
+                    b_node.unpark_count.load(AtomicOrd::Relaxed),
+                    up0,
+                    "首 H5 返回零 token 干扰"
+                );
+                thread::sleep(ms(120));
+                assert_eq!(
+                    zt.h5_without_h2_reentry.load(AtomicOrd::Relaxed),
+                    0,
+                    "M-ZC-g：timeout discharge 后再次进入 H5 之间必有 H2 State 重读"
+                );
+                open_gate(&hold_a);
+                drop(hold_guard);
+                close_and_join_bounded(&mut ws, &sched);
+            }
+        }
+
+        /// T-ZB6 三源 84 格参数化矩阵（§8.2 边 × 8.3 格账）：
+        /// token 36 = {e0..e5}×6 操作；timeout 24 = τ0×6 + {e0,e1,e2}×6；spurious 24 同构于 τ0_sp。
+        mod z_tzb6_matrix {
+            use super::*;
+            use super::{close_and_join_bounded, join_bounded};
+
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            enum WakeSrc {
+                Token,
+                Timeout,
+                Spurious,
+            }
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            enum CellEdge {
+                E0,
+                E1,
+                E2,
+                E3,
+                E4,
+                E5,
+                Tau0,
+                Tau0Sp,
+            }
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            enum CellOp {
+                Register,
+                Cancel,
+                Reclaim,
+                Rearm,
+                Stop,
+                Close,
+            }
+
+            const OPS: [CellOp; 6] = [
+                CellOp::Register,
+                CellOp::Cancel,
+                CellOp::Reclaim,
+                CellOp::Rearm,
+                CellOp::Stop,
+                CellOp::Close,
+            ];
+
+            fn gen_of(sched: &Scheduler) -> u64 {
+                lock_gate(&sched.shared.gate).generation
+            }
+
+            /// 把 backup B 定位到目标边停靠点，返回 `(active_dock, guard 放锁状态证明已在外)`。
+            /// 所有停靠均在 SettleGate（B 不持 Gate/State 锁）。
+            fn position_backup<'a>(
+                b_node: &Arc<WorkerNode>,
+                zt: &'a ZTestInfra,
+                src: WakeSrc,
+                edge: CellEdge,
+            ) -> &'a SettleGate {
+                let ctx = format!("{src:?}/{edge:?} 定位");
+                match src {
+                    WakeSrc::Token => {
+                        // 初 H5 已睡稳（owner_armed 不影响 backup 身份）。
+                        wait_until_z("B 初 H5 睡稳", || {
+                            b_node.park_state.load(AtomicOrd::Relaxed)
+                        });
+                        thread::sleep(ms(15));
+                        let up0 = b_node.unpark_count.load(AtomicOrd::Relaxed);
+                        let h5_tot0 = zt.h5_return_total.load(AtomicOrd::Relaxed);
+                        match edge {
+                            CellEdge::E0 => {
+                                zt.e0_dock.arm();
+                                unpark_node(b_node);
+                                assert!(zt.e0_dock.wait_entered(Duration::from_secs(3)), "{ctx}");
+                                assert!(
+                                    b_node.unpark_count.load(AtomicOrd::Relaxed) > up0,
+                                    "{ctx} token 醒"
+                                );
+                                assert!(
+                                    zt.h5_return_total.load(AtomicOrd::Relaxed) > h5_tot0,
+                                    "{ctx} 已跨过一次 H5"
+                                );
+                                assert_eq!(
+                                    zt.backup_phase.load(AtomicOrd::Relaxed),
+                                    ArmPhase::None as u8,
+                                    "{ctx} none"
+                                );
+                                &zt.e0_dock
+                            }
+                            CellEdge::E1 => {
+                                zt.h1_dock.arm();
+                                unpark_node(b_node);
+                                assert!(zt.h1_dock.wait_entered(Duration::from_secs(3)), "{ctx}");
+                                assert_eq!(
+                                    zt.backup_phase.load(AtomicOrd::Relaxed),
+                                    ArmPhase::None as u8
+                                );
+                                &zt.h1_dock
+                            }
+                            CellEdge::E2 => {
+                                zt.h2_dock.arm();
+                                unpark_node(b_node);
+                                assert!(zt.h2_dock.wait_entered(Duration::from_secs(3)), "{ctx}");
+                                assert_eq!(
+                                    zt.backup_phase.load(AtomicOrd::Relaxed),
+                                    ArmPhase::None as u8
+                                );
+                                &zt.h2_dock
+                            }
+                            CellEdge::E3 => {
+                                zt.h3_dock.arm();
+                                unpark_node(b_node);
+                                assert!(zt.h3_dock.wait_entered(Duration::from_secs(3)), "{ctx}");
+                                assert_eq!(
+                                    zt.backup_phase.load(AtomicOrd::Relaxed),
+                                    ArmPhase::Committed as u8,
+                                    "{ctx} H3 已提交 committed"
+                                );
+                                &zt.h3_dock
+                            }
+                            CellEdge::E4 => {
+                                zt.h4_dock.arm();
+                                unpark_node(b_node);
+                                assert!(zt.h4_dock.wait_entered(Duration::from_secs(3)), "{ctx}");
+                                assert_eq!(
+                                    zt.backup_phase.load(AtomicOrd::Relaxed),
+                                    ArmPhase::Committed as u8,
+                                    "{ctx} H4 段仍 committed（未进 H5）"
+                                );
+                                &zt.h4_dock
+                            }
+                            CellEdge::E5 => {
+                                // 二段：先 τ0 停在 discharged 点，再布防 e5_dock 于下一次 fresh H5 入口。
+                                zt.tau0_dock.arm();
+                                unpark_node(b_node);
+                                assert!(
+                                    zt.tau0_dock.wait_entered(Duration::from_secs(3)),
+                                    "{ctx} τ0"
+                                );
+                                assert_eq!(
+                                    zt.backup_phase.load(AtomicOrd::Relaxed),
+                                    ArmPhase::Discharged as u8,
+                                    "{ctx} τ0 discharged"
+                                );
+                                let tot_at_tau = zt.h5_return_total.load(AtomicOrd::Relaxed);
+                                zt.e5_dock.arm();
+                                zt.tau0_dock.release();
+                                assert!(
+                                    zt.e5_dock.wait_entered(Duration::from_secs(3)),
+                                    "{ctx} e5"
+                                );
+                                assert_eq!(
+                                    zt.h5_return_total.load(AtomicOrd::Relaxed),
+                                    tot_at_tau,
+                                    "{ctx} 重检后尚未完成第二次 H5"
+                                );
+                                assert_eq!(
+                                    zt.backup_phase.load(AtomicOrd::Relaxed),
+                                    ArmPhase::Pending as u8,
+                                    "{ctx} 进入下一次 H5"
+                                );
+                                &zt.e5_dock
+                            }
+                            _ => unreachable!("token 源不含 τ0/τ0_sp"),
+                        }
+                    }
+                    WakeSrc::Timeout => {
+                        // 基态已停于 tau0_dock（调用前已构造好纯 timeout 返回）；直接 e0 场景切目标。
+                        if edge == CellEdge::Tau0 {
+                            return &zt.tau0_dock;
+                        }
+                        match edge {
+                            CellEdge::E0 => {
+                                zt.e0_dock.arm();
+                                zt.tau0_dock.release();
+                                assert!(zt.e0_dock.wait_entered(Duration::from_secs(3)), "{ctx}");
+                                &zt.e0_dock
+                            }
+                            CellEdge::E1 => {
+                                zt.h1_dock.arm();
+                                zt.tau0_dock.release();
+                                assert!(
+                                    zt.h1_dock.wait_entered(Duration::from_secs(3)),
+                                    "{ctx} role={:?} phase={} parked={} h5tot={}",
+                                    b_node.role(),
+                                    zt.backup_phase.load(AtomicOrd::Relaxed),
+                                    b_node.park_state.load(AtomicOrd::Relaxed),
+                                    zt.h5_return_total.load(AtomicOrd::Relaxed)
+                                );
+                                &zt.h1_dock
+                            }
+                            CellEdge::E2 => {
+                                zt.h2_dock.arm();
+                                zt.tau0_dock.release();
+                                assert!(zt.h2_dock.wait_entered(Duration::from_secs(3)), "{ctx}");
+                                &zt.h2_dock
+                            }
+                            _ => unreachable!("timeout 源扩展边仅 e0/e1/e2 与 τ0"),
+                        }
+                    }
+                    WakeSrc::Spurious => {
+                        if edge == CellEdge::Tau0Sp {
+                            return &zt.tau0_sp_dock;
+                        }
+                        let tot0 = zt.h5_return_total.load(AtomicOrd::Relaxed);
+                        let d_ref = match edge {
+                            CellEdge::E0 => {
+                                zt.e0_dock.arm();
+                                zt.tau0_sp_dock.release();
+                                assert!(zt.e0_dock.wait_entered(Duration::from_secs(3)), "{ctx}");
+                                &zt.e0_dock
+                            }
+                            CellEdge::E1 => {
+                                zt.h1_dock.arm();
+                                zt.tau0_sp_dock.release();
+                                assert!(zt.h1_dock.wait_entered(Duration::from_secs(3)), "{ctx}");
+                                &zt.h1_dock
+                            }
+                            CellEdge::E2 => {
+                                zt.h2_dock.arm();
+                                zt.tau0_sp_dock.release();
+                                assert!(zt.h2_dock.wait_entered(Duration::from_secs(3)), "{ctx}");
+                                &zt.h2_dock
+                            }
+                            _ => unreachable!("spurious 源扩展边仅 e0/e1/e2 与 τ0_sp"),
+                        };
+                        assert_eq!(
+                            zt.h5_return_total.load(AtomicOrd::Relaxed),
+                            tot0,
+                            "{ctx} spurious discharge 后直达目标边未夹带额外 H5"
+                        );
+                        d_ref
+                    }
+                }
+            }
+
+            fn run_one_cell(src: WakeSrc, edge: CellEdge, op: CellOp) {
+                let ctx = format!("{src:?}/{edge:?}/{op:?}");
+                let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+                let hold_a = cond_gate();
+                let hold_guard = OpenOnDrop(Arc::clone(&hold_a));
+                let a_entered = Arc::new(AtomicBool::new(false));
+                let (ae2, ha2) = (Arc::clone(&a_entered), Arc::clone(&hold_a));
+                sched
+                    .after(Duration::ZERO, move || {
+                        ae2.store(true, AtomicOrd::SeqCst);
+                        block_on_gate(&ha2);
+                    })
+                    .unwrap()
+                    .detach();
+
+                let mut ws = vec![sched.spawn_worker()];
+                wait_until_z("A owner 忙持住", || {
+                    a_entered.load(AtomicOrd::SeqCst) && sched.shared.gate_owner_id().is_some()
+                });
+                let a_id = sched.shared.gate_owner_id().unwrap();
+                // 基锚：timeout 源用 110ms 短锚，其余 60s 远锚；A 已持住回调后再入堆防提前被领。
+                let base_delay = if src == WakeSrc::Timeout {
+                    Duration::from_millis(110)
+                } else {
+                    Duration::from_secs(60)
+                };
+                let h_base = sched.after(base_delay, || {}).unwrap();
+
+                let zt = &sched.shared.z_test;
+                if src == WakeSrc::Spurious {
+                    zt.tau0_sp_dock.arm();
+                    zt.arm_force_spurious();
+                } else if src == WakeSrc::Timeout {
+                    zt.tau0_dock.arm();
+                }
+
+                ws.push(sched.spawn_worker());
+                let b_node = Arc::clone(&ws[1].node);
+                let b_id = b_node.id;
+
+                // 基态停靠：确认来源纯度（timeout 零 unpark；spurious 不消费 token）。
+                match src {
+                    WakeSrc::Token => {}
+                    WakeSrc::Timeout => {
+                        wait_until_z("B 进入初 H5 睡态", || {
+                            b_node.park_state.load(AtomicOrd::Relaxed)
+                        });
+                        thread::sleep(ms(10));
+                        let up_before = b_node.unpark_count.load(AtomicOrd::Relaxed);
+                        assert!(
+                            zt.tau0_dock.wait_entered(Duration::from_secs(3)),
+                            "{ctx} τ0 基态停靠"
+                        );
+                        assert_eq!(
+                            b_node.unpark_count.load(AtomicOrd::Relaxed),
+                            up_before,
+                            "{ctx} timeout 返回前无任何 unpark 送达 ⇒ 纯自然到期返回"
+                        );
+                        assert_eq!(
+                            zt.backup_phase.load(AtomicOrd::Relaxed),
+                            ArmPhase::Discharged as u8
+                        );
+                        if edge != CellEdge::Tau0 {
+                            // 已证明 timeout 返回纯度后移除基锚（墓碑+主线程单锁剪除），防
+                            // B 放行后在 LP-1 领取已到期基锚而走 E1 快径跳过 H1/H2 目标停靠。
+                            assert!(h_base.cancel(), "{ctx} 基锚取消");
+                            sched.prune_top_tombstones();
+                        }
+                    }
+                    WakeSrc::Spurious => {
+                        assert!(
+                            zt.tau0_sp_dock.wait_entered(Duration::from_secs(3)),
+                            "{ctx} τ0_sp 基态停靠"
+                        );
+                        assert_eq!(
+                            zt.tok_ret_cnt.load(AtomicOrd::Relaxed),
+                            zt.tok_ret_at_sp_return.load(AtomicOrd::Relaxed),
+                            "{ctx} spurious 不消费 token"
+                        );
+                        assert_eq!(
+                            zt.backup_phase.load(AtomicOrd::Relaxed),
+                            ArmPhase::Discharged as u8
+                        );
+                    }
+                }
+
+                let active_dock: &SettleGate = position_backup(&b_node, zt, src, edge);
+
+                // 格内注入六操作之一，并写死格终态/不变式判据（非恒真）。
+                match op {
+                    CellOp::Register => {
+                        let g0 = gen_of(&sched);
+                        let fired = Arc::new(AtomicU64::new(0));
+                        let f2 = Arc::clone(&fired);
+                        sched
+                            .after(Duration::ZERO, move || {
+                                f2.fetch_add(1, AtomicOrd::SeqCst);
+                            })
+                            .unwrap()
+                            .detach();
+                        assert_eq!(gen_of(&sched), g0 + 1, "{ctx} 站点 1 gen++ 恰 +1");
+                        active_dock.release();
+                        wait_until_z(
+                            "Register 格早锚 D 在 SLO 内点火（owner A 仍忙）",
+                            || fired.load(AtomicOrd::SeqCst) == 1,
+                        );
+                        assert!(
+                            a_entered.load(AtomicOrd::SeqCst) && !is_gate_open(&hold_a),
+                            "{ctx} owner 未靠重跑"
+                        );
+                    }
+                    CellOp::Cancel => {
+                        let x_fired = Arc::new(AtomicU64::new(0));
+                        let xf2 = Arc::clone(&x_fired);
+                        let hx = sched
+                            .after(Duration::from_millis(120), move || {
+                                xf2.fetch_add(1, AtomicOrd::SeqCst);
+                            })
+                            .unwrap();
+                        let (g0, ce0) = (
+                            gen_of(&sched),
+                            sched.shared.cancel_epoch.load(AtomicOrd::Relaxed),
+                        );
+                        assert!(hx.cancel(), "{ctx} cancel CAS 赢");
+                        assert!(!hx.cancel(), "{ctx} cancel 幂等输家返 false");
+                        assert_eq!(gen_of(&sched), g0 + 1, "{ctx} 站点 2 仅赢家 gen++ 一次");
+                        assert_eq!(
+                            sched.shared.cancel_epoch.load(AtomicOrd::Relaxed),
+                            ce0 + 1,
+                            "{ctx} cancel_epoch 独立恰 +1（M-ZC-d）"
+                        );
+                        active_dock.release();
+                        drop(hx);
+                        // 存活 liveness：后续到期探针照常由 B 点火。
+                        let probe = Arc::new(AtomicU64::new(0));
+                        let p2 = Arc::clone(&probe);
+                        sched
+                            .after(Duration::ZERO, move || {
+                                p2.fetch_add(1, AtomicOrd::SeqCst);
+                            })
+                            .unwrap()
+                            .detach();
+                        wait_until_z("Cancel 后 B 仍存活并点火后续探针", || {
+                            probe.load(AtomicOrd::SeqCst) == 1
+                        });
+                        assert_eq!(x_fired.load(AtomicOrd::SeqCst), 0, "{ctx} 被取消项零点火");
+                    }
+                    CellOp::Reclaim => {
+                        let mut th = Vec::new();
+                        for _ in 0..16 {
+                            th.push(sched.after(Duration::from_secs(180), || {}).unwrap());
+                        }
+                        for h in &th {
+                            assert!(h.cancel());
+                        }
+                        drop(th);
+                        // 16 次取消各有站点 2 gen++；reclaim 前封 gen 快照，断言站点 3 恰 gen++ 一次且不碰 cancel_epoch。
+                        let (g0, ce0) = (
+                            gen_of(&sched),
+                            sched.shared.cancel_epoch.load(AtomicOrd::Relaxed),
+                        );
+                        let reclaimed = sched.reclaim_cancelled();
+                        assert!(reclaimed >= 16, "{ctx} 清扫实际重建回收墓碑（{reclaimed}）");
+                        assert_eq!(
+                            gen_of(&sched),
+                            g0 + 1,
+                            "{ctx} 站点 3 reclaimed>0 恰 gen++ 一次"
+                        );
+                        assert_eq!(
+                            sched.shared.cancel_epoch.load(AtomicOrd::Relaxed),
+                            ce0,
+                            "{ctx} reclaim 不改写 cancel_epoch"
+                        );
+                        active_dock.release();
+                        assert!(sched.shared.check_gate_invariants(), "{ctx}");
+                    }
+                    CellOp::Rearm => {
+                        let e_hits = Arc::new(AtomicU64::new(0));
+                        let eh2 = Arc::clone(&e_hits);
+                        let g0 = gen_of(&sched);
+                        sched
+                            .every(Duration::from_millis(25), move || {
+                                eh2.fetch_add(1, AtomicOrd::SeqCst);
+                            })
+                            .unwrap()
+                            .detach();
+                        assert_eq!(gen_of(&sched), g0 + 1, "{ctx} Every 注册站点 1 gen+1");
+                        active_dock.release();
+                        // 重臂 push 后站点 4 义务：next 周期继续火 ⇒ 至少第 2 次命中（owner 仍忙）。
+                        wait_until_z("站点 4 重臂传播后 Every 第 2 次点火", || {
+                            e_hits.load(AtomicOrd::SeqCst) >= 2
+                        });
+                        assert!(sched.shared.check_gate_invariants(), "{ctx}");
+                    }
+                    CellOp::Stop => {
+                        stop_worker_node(&sched.shared, &b_node);
+                        assert!(b_node.stop.load(AtomicOrd::SeqCst), "{ctx} S2 信标已线性化");
+                        active_dock.release();
+                        wait_until_z("stop 目标 B 退出（S 结局）", || {
+                            b_node.role() == Role::Exited
+                        });
+                        let (o, b, wids, ok, _) = sched.shared.gate_snapshot_for_test();
+                        assert_ne!(o, Some(b_id), "{ctx} timer_owner 不含退出者");
+                        assert_ne!(b, Some(b_id), "{ctx} backup 不含退出者");
+                        assert!(!wids.contains(&b_id) && ok, "{ctx} waiters 无退出者槽");
+                        assert!(!sched.is_closed(), "{ctx} stop 不关闸");
+                    }
+                    CellOp::Close => {
+                        let t0 = Instant::now();
+                        sched.close();
+                        assert!(
+                            t0.elapsed() < Duration::from_millis(500),
+                            "{ctx} close 有界"
+                        );
+                        assert!(sched.is_closed(), "{ctx} X 义务消灭 closed");
+                        assert!(
+                            lock_gate(&sched.shared.gate).closed_g,
+                            "{ctx} closed_g 已发布"
+                        );
+                        assert_eq!(sched.shared.backup_armed_count(), 0, "{ctx} D3 backup 清账");
+                        active_dock.release();
+                        let jh = ws[1].thread.take().expect("B JoinHandle 未取过");
+                        join_bounded(jh, Duration::from_secs(3), "close 后 B 线程正常退出");
+                        assert_eq!(b_node.role(), Role::Exited, "{ctx} B 角色 Exited");
+                    }
+                }
+
+                // 统一恒等式（每格执行后核对 H5 三源返回账）与名册自洽。
+                assert_eq!(
+                    zt.h5_return_total.load(AtomicOrd::Relaxed),
+                    zt.tok_ret_cnt.load(AtomicOrd::Relaxed)
+                        + zt.timeout_ret_cnt.load(AtomicOrd::Relaxed)
+                        + zt.sp_ret_cnt.load(AtomicOrd::Relaxed),
+                    "{ctx} h5_return_total == tok + timeout + sp"
+                );
+                if op != CellOp::Close {
+                    assert_eq!(
+                        sched.shared.gate_owner_id(),
+                        Some(a_id),
+                        "{ctx} A 持住期间 owner 槽未变"
+                    );
+                } else {
+                    assert_eq!(
+                        sched.shared.gate_owner_id(),
+                        None,
+                        "{ctx} close 后 owner 槽已清"
+                    );
+                }
+                assert!(sched.shared.check_gate_invariants(), "{ctx} 终态 INV");
+                assert_eq!(
+                    zt.h5_without_h2_reentry.load(AtomicOrd::Relaxed),
+                    0,
+                    "{ctx} M-ZC-g/h：两次 H5 进入之间必有 H2 State 重读"
+                );
+
+                open_gate(&hold_a);
+                drop(hold_guard);
+                close_and_join_bounded(&mut ws, &sched);
+            }
+
+            fn is_gate_open(g: &Arc<(Mutex<bool>, Condvar)>) -> bool {
+                *g.0.lock().unwrap_or_else(PoisonError::into_inner)
+            }
+
+            #[test]
+            fn t_zb6_three_source_84_cell_matrix() {
+                let mut executed_cells = 0usize;
+                let (mut n_token, mut n_timeout, mut n_spurious) = (0usize, 0usize, 0usize);
+
+                for op in OPS {
+                    for edge in [
+                        CellEdge::E0,
+                        CellEdge::E1,
+                        CellEdge::E2,
+                        CellEdge::E3,
+                        CellEdge::E4,
+                        CellEdge::E5,
+                    ] {
+                        run_one_cell(WakeSrc::Token, edge, op);
+                        executed_cells += 1;
+                        n_token += 1;
+                    }
+                }
+                for op in OPS {
+                    for edge in [CellEdge::Tau0, CellEdge::E0, CellEdge::E1, CellEdge::E2] {
+                        run_one_cell(WakeSrc::Timeout, edge, op);
+                        executed_cells += 1;
+                        n_timeout += 1;
+                    }
+                }
+                for op in OPS {
+                    for edge in [CellEdge::Tau0Sp, CellEdge::E0, CellEdge::E1, CellEdge::E2] {
+                        run_one_cell(WakeSrc::Spurious, edge, op);
+                        executed_cells += 1;
+                        n_spurious += 1;
+                    }
+                }
+
+                assert_eq!(
+                    executed_cells, 84,
+                    "T-ZB6 总执行格数必须恰为 84（禁空转/漏格）"
+                );
+                assert_eq!(
+                    (n_token, n_timeout, n_spurious),
+                    (36, 24, 24),
+                    "三源格账 36+24+24"
+                );
+            }
         }
     }
 }
