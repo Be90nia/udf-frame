@@ -261,6 +261,15 @@ fn worker_tombstone_top_register_near_wakes_and_fires() {
 
     // 现状锚：近条目已退役；远墓碑占堆顶时驱动重算 park 锚把它**弹出回收**
     // （#52「park 锚跳过/回收堆顶墓碑」的实现形态），堆随之排空。
+    // near_fired 在回调内先可见，retire 落账与后续 park 锚墓碑回收均在其后异步完成。
+    let settle_deadline = Instant::now() + ms(2000);
+    while sched.live_registrations() != 0 || sched.heap_len() != 0 {
+        assert!(
+            Instant::now() < settle_deadline,
+            "近任务退役与墓碑回收应有界完成"
+        );
+        std::thread::sleep(ms(1));
+    }
     assert_eq!(sched.live_registrations(), 0);
     assert_eq!(sched.heap_len(), 0, "堆顶墓碑在驱动重算锚时被弹出回收");
 
