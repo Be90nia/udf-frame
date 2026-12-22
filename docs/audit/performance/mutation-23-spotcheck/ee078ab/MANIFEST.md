@@ -1,5 +1,7 @@
 # MANIFEST — M1 mutation-23 抽查证据包（#335 索要归档）
 
+> 本文件为**原始打包记录（2026-12-20）**；2026-12-21 裁决修订见文末。
+
 - 归档位置：`docs/audit/performance/mutation-23-spotcheck/ee078ab/`
 - 目录名：`ee078ab` = 产品冻结 SHA `ee078abc4dee1c5419a312f42a08169f3397de33` 7 位前缀（本单全程 git-archive 快照隔离、主树零接触，ledger.md 头部钉值；命名风格对齐 g46-bump-onoff / g39d4-threshold 先例）
 - 来源：`verify/2026-12-20-final/mutation-23/`（gitignored 一次性夹具区）
@@ -38,3 +40,10 @@
 2. 红绿复现：`git archive ee078ab` 重建快照 → 按 ledger §二 行内命令直跑红相；还原 HEAD 同命令应绿（E2E 三行同理，日志见 `e2e/<id>/`）。
 3. 等价变异两只（M-json-01 / M-rread-02）证明件 = ledger §三 + `manual/<id>/battery-*.log`。
 4. 字节校验：包根执行 `sha256sum -c SHA256SUMS`。
+
+## 2026-12-21 裁决修订
+
+审计复核修正后，最终互斥口径统一为：**21 killed + 1 equivalent（M-json-01）+ 1 killed-by-new-test（M-rread-02）**（与 ledger.md §八、summary.json 一致；不采用合并总数口径，保持互斥类别）。
+
+- M-rread-02：原等价证明遗漏 scan() 头部结构校验先于 odd 序列闸的顺序；定向测试补齐判别力后改判 killed-by-new-test（原打包记录中"2 只真 survived"的说法据此作废）。
+- 本节为文字修订，包内其余文件（ledger.md / summary.json / canonical mutants.json / scorecard / e2e/ 日志）不动；`SHA256SUMS` 已按修订后归档树重算。
