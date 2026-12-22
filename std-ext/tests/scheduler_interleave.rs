@@ -105,7 +105,17 @@ fn worker_cancel_beats_deadline_task_never_fires() {
         .expect("开放调度器注册必成")
         .detach();
     wait_hits("probe fires on surviving worker", &probe, 1);
-    assert_eq!(sched.live_registrations(), 0, "探针点火即退役");
+    // 回调效果可见 ≠ 退役已落账：fire() 文档化顺序为「先执行回调、后 retire 落账」
+    // （执行窗内 cancel 必须赢 retire，G29-D2），两观察面非原子——立即读会落窗
+    // （CI 实证 run 50986244403）。退役由 #58「恰好一次」保证必然发生，改有界轮询。
+    let retire_deadline = Instant::now() + ms(2000);
+    while sched.live_registrations() != 0 {
+        assert!(
+            Instant::now() < retire_deadline,
+            "探针退役应有界完成（fire 先执行后 retire 为文档化顺序）"
+        );
+        std::thread::sleep(ms(1));
+    }
 
     join_bounded(worker, "cancel-beats-deadline");
     assert!(sched.is_closed());
