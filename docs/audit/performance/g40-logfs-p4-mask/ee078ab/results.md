@@ -66,9 +66,43 @@
 
 - 原始件：`raw/<pair>_<arm>/g40_mask_commit/<arm>/{base,new}/`；逐 run 日志
   `logs/`；轮换表 `logs/rotation.csv`。
+- raw-to-result 全链：`python tools/raw_parser.py`（raw Criterion 原生件独立
+  重建，见下节；2026-12-22 gh-335 审计 B 节追加）。
 - 判定复算：`python tools/analyze_m2.py`（重建件落 `repro/`，与归档判定件
   cmp 应逐字节一致；种子 20261220）；逐对值 `pairs.csv`；完整复现
-  `reproduce.sh`。
+  `reproduce.sh`（路径 A0 raw 全链 + 负向测试 → 路径 A 判定复算 → 路径 B
+  快照→构建→采集→统计全序列）。
+
+## raw-to-result 完整重建链（2026-12-22 gh-335 审计 B 节追加）
+
+审计指出 analyze_m2.py 只读汇总后的 rotation.csv，只能证明
+rotation→pairs→analysis。现补 `tools/raw_parser.py`：从 raw/ 的 Criterion
+原生件（estimates.json / sample.json）独立重建全链 raw → rotation.csv（派生
+输出）→ pairs.csv → analysis.json，rotation.csv 不再是分析器可用输入。
+
+- **口径（严格按 prereg v1.1，代码注释钉死）**：P4 主指标 = estimates.json
+  median.point_estimate（P-11 标准 b.iter；criterion 0.5.1 Linear 采样下该值
+  = 纯 median(times[i]/iters[i])，无单位换算、无缩放），round(·,3) 与采集器
+  逐位同口径——归档 72 行 rotation 读数重建零偏差（P3 包 36 行同，其口径为
+  sample.json ÷ 固定 N 自算）。
+- **比对结果**：pairs.csv / analysis.json 与归档件逐字节一致（BIT-FOR-BIT
+  IDENTICAL）；rotation.csv 派生七列（face,pair,arm,round,order,median_ns,
+  valid，含行序）与归档一致。**派生边界（如实声明）**：rotation 的 ts/wall_s
+  两列是采集墙钟元数据，raw 数据不可推导——重建件置空、比对排除，禁把
+  rotation 派生列一致表述为 rotation 逐字节一致。
+- **完整性闸（代码级，硬失败点名 comparison/round/arm，不静默跳过不自动补
+  齐）**：未知 arm/未知 raw 条目/轮次越界/错误 face/缺 arm 缺轮/重复轮次/轮
+  次方向不平衡（逐条奇偶 + 每比较 AB=BA=6）/样本数≠20/无效数值（非正、非
+  有限、类型错）/单位不一致——单位闸 = estimates.median 与 median(times/
+  iters) 相对偏差 ≤1e-9（criterion 0.5.1 两者精确相等，两包 108 run 实证偏
+  差 0.0），任何 64×/192×/384×/1000× 级单位错位或跨 run 拼接在此硬失败。
+- **全部轮次与 outlier 结构性保留**：解析器无任何删轮/过滤/重采样代码路径，
+  12 轮 × 每 arm 强制在场方可通过（缺失即硬失败）——上文 C2 r08/r09 极端
+  样本在 raw 链下结构性保留，与「未剔除」处置声明一致。
+- **负向测试**：`tools/test_raw_parser.py` 11 场景（缺 arm / 缺 raw estimates
+  / 损坏 JSON / 缺 raw sample / 未知 arm / 错误 face / 样本数≠20 / 无效数值
+  / 单位不匹配 / 重复轮次 / AB-BA 方向破坏），全部断言非零退出 + 错误信息
+  点名具体 comparison/round/arm；夹具 `repro-test/` RAII 自清，归档件零触碰。
 
 ## 台账回写要点（归 PM，canonical 零改动）
 
@@ -82,5 +116,5 @@ prereg.md（v1.1）、results.md（本文件）、pairs.csv、analysis.json、
 SHA256SUMS、reproduce.sh、logs/（72 run 双流 + rotation.csv）、
 raw/（72 run criterion 原生件）。复现链套件：`tools/`（run_collect_m2.py、
 analyze_m2.py、env.json、infra_g40_p3p4.rs、cargo-bench-decl.toml，
-2026-12-21 追加）；冻结快照经 reproduce.sh 路径 B 重建（git archive ee078ab +
-TU/声明节回植）。
+2026-12-21 追加；raw_parser.py、test_raw_parser.py，2026-12-22 追加）；
+冻结快照经 reproduce.sh 路径 B 重建（git archive ee078ab + TU/声明节回植）。

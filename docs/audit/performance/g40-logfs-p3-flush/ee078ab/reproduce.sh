@@ -1,17 +1,33 @@
 #!/usr/bin/env bash
-# P3（G40-2 flush 策略）复现脚本——2026-12-21 gh-335 审计复核修订（自足化）。
-# 原始采集会话（S-20261220T092831）按 verify/2026-12-20-final/ 布局运行；本
-# 修订后两条复现路径在本包内自足（tools/ 携带全部外部件）：
-#   路径 A：判定复算（审计底线）——仅靠归档件 + tools/analyze_m2.py，任何装
-#           有 Python 3 的机器可跑；重建件与归档判定件逐字节 cmp。
+# P3（G40-2 flush 策略）复现脚本——2026-12-22 gh-335 审计 B 节修订（raw-to-
+# result 全链）。原始采集会话（S-20261220T092831）按 verify/2026-12-20-final/
+# 布局运行；本修订后三条复现路径在本包内自足（tools/ 携带全部外部件）：
+#   路径 A0：raw-to-result 完整重建链（审计底线，最强）——仅靠归档 raw/ +
+#           tools/，任何装有 Python 3 的机器可跑：SHA256SUMS 全包校验 →
+#           raw Criterion 原生件独立重建 rotation.csv（派生列）→ pairs.csv →
+#           analysis.json 并与归档件比对（pairs/analysis 逐字节一致；
+#           rotation 的 ts/wall_s 为采集墙钟元数据非派生列，重建件置空）；
+#           随跑 raw_parser 负向测试（10 场景全非零退出+点名）。
+#   路径 A：判定复算（rotation→pairs→analysis 腿）——tools/analyze_m2.py。
 #   路径 B：完整采集复现（可选）——需本机 Windows + rustup 1.96.0 + 本仓
 #           checkout（git archive 用）+ 磁盘 >5GB；重跑读数因机器/盘而异，
 #           不与归档值比较，判定协议/MDE/比较集合见 prereg.md。
 # 约定：归档件（raw/ logs/ pairs.csv analysis.json prereg.md results.md）一律
-# 只读；全部重跑产物落 repro*/（在本仓工作树内直接跑会留下未跟踪目录——复现
-# 请在干净提取树或包副本内执行，或跑完自行清理）。
+# 只读；全部重跑产物落 repro-raw/ repro/ repro-test/（测试夹具 RAII 自清）——
+# 在本仓工作树内直接跑会留下未跟踪目录，复现请在干净提取树或包副本内执行，
+# 或跑完自行清理。
 set -euo pipefail
 cd "$(dirname "$0")"
+export PYTHONDONTWRITEBYTECODE=1  # 禁 __pycache__ 污染 tracked 包目录
+
+# ── 路径 A0：raw-to-result 完整重建链 + 负向测试 ─────────────────────
+echo "== [A0] SHA256SUMS 全包校验 =="
+sha256sum --quiet -c SHA256SUMS
+echo "SHA256SUMS: OK（$(wc -l < SHA256SUMS) 条，相对包根、按路径排序、自排除）"
+echo "== [A0] raw → rotation.csv → pairs.csv → analysis.json =="
+python tools/raw_parser.py
+echo "== [A0] raw_parser 负向测试（缺 arm/缺件/损坏 JSON/未知 arm/错 face/样本数/无效值/单位/重复轮/方向）=="
+python tools/test_raw_parser.py
 
 # ── 路径 A：判定复算 ─────────────────────────────────────────────────
 # 输入 = logs/rotation.csv（归档）；重建件 = repro/{pairs.csv,analysis.json}。
