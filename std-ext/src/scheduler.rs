@@ -1295,6 +1295,21 @@ fn worker_loop(sched: Arc<Scheduler>, stop: Arc<AtomicBool>) {
                     drop(s);
                     continue;
                 }
+                // 墓碑双检（#52 flake 第五支，CI run 50807294498）：堆顶取消是
+                // **状态锁外**原子 CAS（#109 锁外取消契约）——锚计算（堆顶仍
+                // PENDING）与本临界区之间，堆顶可能已成墓碑，cancel 的 notify
+                // 也可能已空放（worker 未在 wait）。按陈旧锚 park ⇒ 驱动睡满
+                // 墓碑原 deadline（违背 #52「不为墓碑多醒一拍」）。按锚 park
+                // 前重查堆顶终态：是 ⇒ 回主循环重算锚（剪墓碑）。残余窗口 =
+                // CAS 落在本复检与 wait 原子放锁之间（ns 级）；全闭合需取消
+                // 侧持锁，被 #109 停靠测试钉死禁止（reclaim_gate 测试）。
+                if s.heap
+                    .peek()
+                    .is_some_and(|Reverse(e)| e.task.state.load(AtomicOrd::SeqCst) != PENDING)
+                {
+                    drop(s);
+                    continue;
+                }
                 // 剩余时长来自本轮锁外样本 `now`（issue#101：注入 Clock 不在
                 // state mutex 下执行）；`d > now` 由外层匹配臂保证（`d <= now`
                 // 已走点火分支）。样本可能略旧 ⇒ 至多晚醒一次持锁等待的时长，
@@ -2213,6 +2228,45 @@ mod tests {
                 fired.load(AtomicOrd::SeqCst),
                 1,
                 "取样窗口内入堆的更早 deadline 必须被复检看见（缺复检 ⇒ 只能等满 5s 锚）"
+            );
+        }
+        /// #52 flake 第五支回归（CI run 50807294498）：取消最早 deadline 的
+        /// CAS 落在「锚已按 PENDING 堆顶算出、wait 未进」窗口 ⇒ 锁外 notify
+        /// 空放，驱动按陈旧锚睡满 5s，墓碑不被剪除（scheduler_bounded_
+        /// admission 集成面间歇红）。闸钟停 worker 于取样处（issue#101 同款
+        /// 确定性交错——此刻堆顶仍 PENDING、锚已定），窗口内落地取消；放行
+        /// 后**不再有任何 notify**——能剪墓碑只能靠 park 前的堆顶终态复检。
+        /// 变异判别：删 park 分支墓碑双检 ⇒ 本条红（等满陈旧锚）。
+        #[test]
+        fn cancelled_earliest_deadline_while_sampling_is_not_missed() {
+            let mock = Arc::new(MockClock::new());
+            let clock = GateClock::new(Arc::clone(&mock));
+            let sched = Arc::new(Scheduler::new(Arc::clone(&clock) as Arc<dyn Clock>));
+
+            let handle = sched
+                .after(Duration::from_secs(5), || {})
+                .expect("注册必成");
+            clock.arm();
+            let worker = sched.spawn_worker();
+
+            clock.wait_at_gate(); // 锚已按 PENDING 堆顶算出（+5s），尚未拿 state 锁
+            assert!(handle.cancel(), "取消堆顶：CAS 在状态锁外落地（#109 契约）");
+            clock.release();
+            // 放行后无任何 notify 源（虚拟钟冻结、无注册/清扫通知）：
+            // 剪墓碑全靠 park 前复检。
+            let deadline = Instant::now() + Duration::from_millis(500);
+            let mut pruned = false;
+            while Instant::now() < deadline {
+                if sched.next_deadline().is_none() {
+                    pruned = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            worker.join(); // worker 侧 panic 原样重抛（fail-visible）
+            assert!(
+                pruned,
+                "取样窗口内落地的取消必须被 park 前复检看见（缺复检 ⇒ 睡满 5s 陈旧锚）"
             );
         }
 
