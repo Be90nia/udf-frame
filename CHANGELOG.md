@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### Changed(scheduler): #337 候选 Z Owner + Backup 双观察者唤醒协议（公开 API 签名零变更）
+- **内部机制替换**：驱动线程唤醒由 Condvar 改为专用 Wake Gate `Mutex`（`timer_owner`/`backup`/`waiters` 功能槽位）+ `thread::park` / `thread::park_timeout`；空堆无限 `park()` 不做周期轮询；注册、取消赢家、回收重建、周期重臂四站点在 Gate CS 做 `generation++` + ≤2 定向 `unpark`（producer 为 worker 自身时 self-exclusion 只免自身冗余 unpark）。
+- **角色与交接合同**：唯一 owner + 至多一名 backup（仅 owner 忙/未臂且 `waiters` 非空时选举）持有 deadline 观察臂，其余 waiter 纯 `park()`；backup 按 H1–H5 握手与三相生命周期（醒后首语句恒置 `discharged`，token / timeout / spurious 三源统一回 LP-1 重检，不携旧锚再入睡）；owner 领取任务若 `waiters` 非空先交接继任再执行回调（先交接再执行、接管即重检）。
+- **停机与取消同步更新**：`close`（P5′）先在 Gate CS 置 `closed_g`、摘 owner/waiters 槽并定向 unpark，释放 Gate 后再取 State 锁清 pending（保持「不等待在途回调」）；`WorkerHandle` Drop（P4′）在 Gate CS 置停信标、摘槽（目标是 backup 则同 CS E3 重选）并定向 unpark ×1，仍不 join、不关闸；`TaskHandle::cancel` 仍 O(1) 不取 State 锁，但成功取消会取有界 Gate 锁做 `generation++` 与 ≤2 unpark（每次成功取消均通知，非 lock-free）。
+- **panic 合同扩展（L3 新增）**：L1 回调 panic 与 L2 `fire` 驱动段兜底（命中 `panic_count` +1、P6′ 交接后该 worker 正常 `return`）保持；**新增 L3 循环其余框架步 catch**——命中**不增 `panic_count`**，先经 `p6_prime_l3_safe`（单 Gate 锁毒化恢复、零分配、不取 State 锁、内层 catch 失败 abort）死前交接再 `resume_unwind` 原 payload（`WorkerHandle::join` 原样重抛）。`#52`「析构/回收」rustdoc 合同措辞随实现一并修订（见 PR #338 合同 diff）。
+- **公开面与埋点**：所有公开 `pub fn`/`pub struct`/`pub enum` 签名零变更；`embed_event!` 调用点与 target/字段零变更（scheduler 仍 11 点）；按正典未新增正式性能 benchmark 采数，不宣称性能数值提升。活文档同步：`docs/reference.md` scheduler 节与 `std-ext/src/lib.rs` 模块表。
+
 ### Added(infra/compose): opt-in 原地 reduce（`FragmentMut` / `combine_mut` / `transactional_reduce`，ADR 0012）
 - **纯增量**：新模块 `skeleton_infra::compose_mut`（`compose` feature 门）——`FragmentMut`（状态出参 `&mut`，`State` 只需 `Send`，不要求 `Clone`）、`transactional_reduce`（整拍**唯一一次**根快照）、`combine_mut`/`CombineMut`（`get_mut` 取代 `set`，miss 零拷贝）、`BufferedMut`（旧 `Reducer` → 原地子件）。旧 `combine`/`combine_into`/`combine!`/`combine_into!`/`Fragment`/`FragmentInto` **一字不改**。
 - **语义**：工作副本隔离（`get_mut` 只借出本层切片，兄弟切片类型层面不可达）、panic / 效果预算溢出无部分提交（ADR 0011 全有或全无）、只消框架层 clone（用户 reducer 自己那份 `&CS -> CS` 保留）。
