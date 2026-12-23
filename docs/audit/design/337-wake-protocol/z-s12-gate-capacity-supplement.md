@@ -251,9 +251,10 @@ fn prepare_waiter_spare(shared: &Arc<Shared>, node: &WorkerNode) {
 为写判别测试，在 `#[cfg(test)]` `ZTestInfra` 上增补/复用以下测试专属字段（**绝不进入非测试构建、绝不暴露公开 API**）：
 - 复用现有：`cap_retry_insufficient`（stale B4 次数）、`cap_installs`、`cap_spare_skips`、`cap_drop_probe_ok`/`cap_drop_probe_fail`、`cap_prepared_outside`（阶段 B 准备轮次计数）、`last_installed_candidate_cap`、`cap_target_override`、`reserve_overflow_inject`、`cap_prep_once`/`cap_prep_dock`。
 - 新增测试探针：
-  - `cap_candidate_created: AtomicUsize`（每次 `prepare_waiter_spare` 进入时创建 `candidate` 处 +1；`Relaxed`）——用于证明一次 prepare 尝试内候选**只创建一次**；
+  - `cap_candidate_created: AtomicUsize`（**candidate `Vec` 栈值对象构造次数**：OLD 与 NEW 都紧贴实际执行 `Vec::new()` 构造 candidate 的那行之后 `fetch_add(1, Relaxed)`——即 OLD 在 loop 体内每次迭代构造处计数，NEW 在 loop 外唯一一次构造处计数；这样 OLD 计出 `PhaseB调用数 + stale重试次数`、NEW 计出 `PhaseB调用数`，二者差值恰好是 stale 驱动的候选值对象重建次数。**注意 `Vec::new()` 本身零堆分配**，它是「候选对象重建计数」而非「堆分配次数」，堆分配/释放账另由 `cap_reserve_calls`/`Δcapacity` 与 `cap_drop_probe_ok` 给出（见 §3.0.2））；
   - `cap_reserve_calls: AtomicUsize`（仅在 `candidate.capacity() < target` 且实际调用 `try_reserve_outside_gate` 分支内 +1，`Relaxed`）——用于证明保留候选容量足够时不发起多余 reserve；
-  - `cap_prep_barrier: OnceLock<Arc<std::sync::Barrier>>`（`OnceLock` 自 Rust 1.70 稳定；装运行时测试注入的 `Barrier`，非声明期固定值）——供多轮确定性锁步竞争测试使用。
+  - `cap_prep_barrier: OnceLock<Arc<std::sync::Barrier>>`（`OnceLock` 自 Rust 1.70 稳定；装运行时测试注入的 `Barrier`，非声明期固定值）——供多轮确定性锁步竞争测试使用；
+  - `h_pre_b4_arrived: AtomicUsize`（`H_PRE_B4` 测试钩子入口、park 之前递增）与 `every_rearm_notify_cnt: AtomicUsize`（放在现码 `scheduler.rs:1198` Every 重臂 `notify_four_sites` 调用点旁的 `#[cfg(test)]` 块内递增，不改 `notify_four_sites` 生产签名）——前者供 W7 hooked setup 精确核验到达钩子的 contender 数，后者供 W5 独立实测第 4 站点重臂通知次数（四站点独立计数对总 `Δg.generation` 对账，不做减法倒推再代回求和的恒等式假对账）。
 
 #### 2.3.1 锁外阶段 B 测试停靠钩子与目标匹配（支撑 §4.4 / §4.5；全部 `#[cfg(test)]`，生产零字段零分支）
 
@@ -278,6 +279,22 @@ fn prepare_waiter_spare(shared: &Arc<Shared>, node: &WorkerNode) {
 ---
 
 ## 3. 内存上界、复杂度证明与预注册
+
+### 3.0 容量单调性与对数饱和基本律（A3/A4/A5 负载设计的共同物理前提）
+
+在讨论任何扩容/争用性能负载之前，先钉死由 §1 第 2/5 款与 §3.2 F1/F2 直接推出的**四条无分配器假设数学定律**。它们解释了为什么「一个实例固定人口在几秒内不断几何扩容/不断 stale」在物理上不成立，也是本轮重构 W4/W6、收窄 W3 的根因：
+
+- **L1（容量只增不减且每次安装严格增长）**：`g.waiters` 永不 shrink；每次成功安装发生在满表（`len == cur_cap`）且 `C_new_actual ≥ required_growth = max(cur_cap+1, 2·cur_cap, 4) > cur_cap` ⇒ **`cur_cap` 在每次安装后严格增大**，两次安装之间 `cur_cap` 保持不变。
+- **L2（单实例终身安装次数的对数上界）**：每次安装 `C_k ≥ 2·C_{k-1}`，故 `k` 次安装后容量至少为 `C_0·2^k` ⇒ 一个 `Scheduler` 实例在整个生命周期内的总安装次数满足 **`m ≤ floor(log2(C_m / C_0))`**（`C_0` 为初始实测容量，`C_m` 为终态实测容量）。对于真实 OS worker 规模（例如峰值 `P_waiters ≤ 1024`、初始容量 `C_0 ≥ 4`），单实例全生命周期几何安装次数最多约 **`log2(1024/4) = 8` 次量级**（即使容量到 8192 也只有约 11 次）——**不可能在单个实例的 3 秒计量窗内产生成百上千次持续的几何倍增安装**；达到最终容量后，剩余时间里 `len` 不涨到新 `capacity` 就不会再发生安装。
+- **L3（Phase B 进入前提与自然 stale 的容量增长前置条件）**：
+  - LP-1 只在 worker **非 `timer_owner`、非 `backup`**（注意唯一 worker 在 `timer_owner` 为空时会先自任 owner，`:2633–2636`，故**单 worker 无预置 owner 永远进不了 LP-3 Phase B**）、`slot_of(node).is_none()` 且 `g.waiters.len() == g.waiters.capacity()`（满表）时才走 `PrepareCapacity`；`prepare_waiter_spare` 的 B1 若看到 `len < capacity`（有空闲槽）也会立即返回，不进入 reserve。
+  - **自然目标路径下 stale 必伴随容量增长**：B1 满表算出 `target ≥ 2·cur_cap_B1` 且 B2 后 `candidate.capacity() ≥ target`；若 B4 判 `Stale`，必为满表且 `candidate.capacity() < required_growth_B4 ≤ ...`（满表下 `required_growth = max(cur_cap+1, 2·cur_cap, 4)`），由 `cur_cap` 只增不减可推出 `cur_cap_B4 > cur_cap_B1`（除测试 `cap_target_override` 人为压低候选外）。即：**自然路径的一次 stale B4 背后，在 B1 到 B4 之间必有一次其他线程完成的安装把表容量推高，且该新 backing 在 C 进 B4 前又被新 push 重新填满了**。
+  - 推论：一旦 `capacity` 已增长到足以容纳全部并发 idle worker（`len` 不再回到 `== capacity`），实例上就不再发生 Phase B 进入、安装或自然 stale。因此 **W4 的多次增长/候选复用压力必须用「多轮全新实例 epoch」重放增长阶梯来累积，而不是假装单实例可以无限扩容**；一次性的 `Barrier` 起跑也不能替代对实际 stale/安装事件数的下限核验。
+- **L4（候选值构造 ≠ 堆分配）**：`Vec::new()` 只在栈上构造三元组，**本身不调用分配器（0 次 heap alloc）**。RCC 消除 stale 抖动在内存/分配器层面的真实因果链是：
+  - **栈值层**：`cap_candidate_created` 统计 `Vec` 值构造次数（OLD 每次 stale 后 loop 内重新 `Vec::new()` ⇒ `N_phaseB + N_stale`；RCC loop 外一次 ⇒ `N_phaseB`）；
+  - **堆分配侧**：`cap_reserve_calls` 统计实际进入 `try_reserve_outside_gate`（即 `try_reserve_exact`）的次数，结合实测前后 `candidate.capacity()` 差 `Δcapacity` 反映真实向分配器要 backing 的次数（RCC 在 `candidate.capacity() ≥ target` 时不调 reserve）；
+  - **堆释放侧**：`cap_drop_probe_ok` 统计锁外 `Vec` 析构释放 backing 的次数（OLD 每次 stale 先 `drop` 旧候选 backing 再重建 ⇒ 每次 stale 产生 **1 次堆 free + 后续 1 次堆 alloc** 的 churn 配对；RCC 跨 stale **不 drop candidate**，stale 分支 **0 次堆 free**，候选保留到安装换出或早退才释放一次）。**因此 RCC 内存/分配器收益主张必须以 `cap_drop_probe_ok`（释放次数）与 `cap_reserve_calls`/`Δcapacity`（分配次数与实际容量）的配对数据为依据，绝不能拿 `cap_candidate_created`（栈值构造次数）冒充堆分配次数。**
+
 
 ### 3.1 驻留内存与瞬时 candidate 内存：无条件精确式 vs 条件性 `α` 估算（对齐 Vec 公开契约）
 
@@ -341,98 +358,148 @@ fn prepare_waiter_spare(shared: &Arc<Shared>, node: &WorkerNode) {
 
 **结论**：单次安装 CS 瞬时 `O(当前 waiter 数)`（不吹 O(1)）；摊销到每次成功入表的 Gate CS 指针搬移 `≤ 2`（O(1)）；摊销结论**不构成**单次 CS 时长上界，尾延迟由 §3.3 判据承担。
 
-### 3.3 扩容尾延迟与 `O(n)` 持锁预注册场景（`FROZEN-PENDING / BLOCKED-BY-AUTH`，本轮零采数）
+### 3.3 扩容、通知与 stop/close 尾延迟预注册计划（`FROZEN-PENDING / BLOCKED-BY-AUTH`，本轮零采数）
 
-> 对齐裁决稿 §6「Gate 临界区尾延迟」与 `z-canonical.md` §9.5。本节不修改冻结正典或 `unified-prereg-r4.md`，统计参数**原样继承** §9.5（`MDE_log = ln(1.05) ≈ 0.04879`（5%）、≥ 12 有效 AB/BA 配对 blocks、配对 log-ratio 95% CI、INCONCLUSIVE 处置、`>15%` 回退规则、pilot 前置 `G-R52-3`）。正式性能采数保持 **`BLOCKED-BY-AUTH`**，未获明确采数授权前不得以任何 benchmark snippet 或旧实现数据替代。
+> 对齐裁决稿 §6、`z-canonical.md` §9.5 与 08:59 合并复核（`issuecomment-7986395274`）A1–A5、B1–B3、C1–C4。本节所有负载参数均为**先验冻结的具体 Profile**（不再用容易实现歧义的开区间组合），统计纪律原样继承冻结 §9.5（`MDE_log = ln(1.05) ≈ 0.04879`、`≥12` 有效配对 block、`INCONCLUSIVE` 处置、`>15%` 回退规则、`G-R52-3` pilot、G-R52-5/C-14 `SystemClock` + 真实 OS worker）。**正式性能采数保持 `BLOCKED-BY-AUTH`，零正式性能读数；基准 harness 未实现、未验收。**
 
-- **负载矩阵**：waiter 台阶 `N ∈ {4, 8, 16, 64, 256, 1024}`（压力档 `4096` 单列不并入包线）；同步 publisher burst `B ∈ {2, 8, 32, 64}`（`N ≥ 256` 加测 `B = N` 齐射档）；用**锁外** `Barrier`（重入点位于 `try_reserve_exact` 之后、重取 Gate 之前）集中对齐候选入 B4。背景模式：`L0` 纯 burst、`L1` 并发 `cancel`（含非最早取消）、`L2` 并发 `WorkerHandle` drop（stop P4′）/respawn、`L3` 并发 `close` 窗口（只报退出收敛与单臂分布）。
-- **测量指标**（Gate CS 内只写预分配无锁环形缓冲槽，零分配零格式化零 IO）：
-  - `M-CAP-1` Gate acquire wait / hold（分层：普通 push、安装 CS、`notify_four_sites` CS）p50/p95/p99/max（观测极值注明非数学最坏）；
-  - `M-CAP-2` 每次安装 `old_len`、`C_old`、`C_new_actual`、安装 CS hold 时长与安装前 stale 次数；
-  - `M-CAP-3` `cancel` 两段延迟（线性化 CAS 段 / 通知完成段各自 p50/p95/p99/max 与差值分布）；
-  - `M-CAP-4` register 提交延迟与 register-to-park 延迟；
-  - `M-CAP-5` 候选 requested bytes / 实际 `capacity()` bytes、同时存活候选数、`cap_retry_insufficient`（stale B4 次数）与 `cap_reserve_calls`（实际 reserve 次数）、候选 drop 次数、reserve 失败次数；
-  - `M-CAP-6` 峰值 RSS（按 OS 单位换算 MiB 并注明采集 API）；
-  - `M-CAP-7` publisher throughput 与 worker wake latency 分布。
-- **硬非劣判据与可用性并列**：`Gate wait p99`、`安装 hold p99`、`cancel 通知完成 p99` 的配对 log-ratio 95% CI 上界不得超过 `MDE_log`（越上界按 D-Z2 优化或回退；跨 0/判别力不足记 `INCONCLUSIVE`）；Tier S/M/L 各最大规模档（含 `N = 1024`）单独过门，不允许小档掩盖大档 O(N) CS 劣化。**性能非劣必须与可用性分开报告（正确性不能替代性能，性能不能替代可用性）**。
+#### 3.3.1 OLD↔NEW 同口径协议、线程核算、事件高水位与机器可读 manifest 作废规则
 
-#### 3.3.1 OLD↔NEW 同口径基准协议（对齐审计方 07:43 补充 C；全部门 `FROZEN-PENDING / BLOCKED-BY-AUTH`，未授权零采数）
+- **OLD / NEW 与对称测试面**：
+  - **OLD** = `std-ext/src/scheduler.rs` 基线 `3400817`（pre-RCC：loop 内 `Vec::new()`、stale 即 `drop` 重建、`saturating_mul`、B4 仅查 `>= len+1`）；manifest 写全 OLD commit SHA 与 `scheduler.rs` blob SHA256。
+  - **NEW** = 同基线只叠加**获批后**的 §2.2 RCC 与获批 C1/C2 生产补丁；manifest 写全 NEW commit SHA 与 blob SHA256（未获批实现前不存在 NEW，禁止拿 OLD 冒充 NEW）。
+  - **对称测试构建**：OLD 工作树在测试构建时叠加与 NEW **完全相同的 `#[cfg(test)]` 驱动模块与 `ZTestInfra` 探针字段定义**（但 OLD 生产控制流原样保留；`cap_candidate_created` 按 §2.3 对齐在各自实际 `Vec::new()` 后打点）。正式 runner 形态为 `scheduler.rs` 测试模块内 `#[test] #[ignore]` 函数 `z_prereg_old_new_bench`，用 **`cargo +1.96.0 test -p udf-std-ext --release --locked --lib z_prereg_old_new_bench -- --ignored --exact --nocapture`** 驱动。`udf-std-ext` 默认特性空、分配器为现码 `#[cfg(test)] #[global_allocator]` 转发的 `std::alloc::System`（两侧一致）。机器、CPU、电源、亲和性、`RUSTFLAGS`、`rustc -vV`、`Cargo.lock` 哈希全部入 manifest。
+- **进程隔离与配对顺序**：外层脚本为每个配对 block **新起干净测试二进制子进程**（OLD/NEW 不在同进程混跑，避免 RSS 高水位与堆碎片串扰）。每对 block 按预注册种子决定 AB/BA 顺序相邻执行并共享时间段。每个性能层先跑 `WARMUP_BLOCKS = 5` 个未计量配对 block（兼做 `G-R52-3` pilot：`2` 个 pilot block 的 `log-ratio` MAD 须 `≤ MDE_log/2`，不达标说明机器/负载未稳，修好前不进正式采数）。block 内先完成各层规定的未计量 warm-up（写入 manifest），再进入计量窗；测量数据只写**预分配固定容量缓冲**，测量结束后统一计算分位数并序列化原始样本到 JSONL，每对结束立即原子落盘（`.tmp` → rename）。
+- **计时窗外钩子纪律**：凡标注「计时窗内无阻塞钩子」的负载，进入计量 `t0` 前必须断言 `cap_prep_barrier.get().is_none()`、`cap_prep_once == false`、所有 `SettleGate` 相位 dock 处于 `!armed` 且 `pre_lp1_dock`/`exit_dock` 撤防；允许在 `t0` 前用一次性起跑闩锁对齐线程，但该闩锁必须在 `t0` 前已释放或于 `t0` 瞬间一次性放行且此后不再锁存任何 worker（W4/W6B/W7b 按各 Profile 规定执行）。
+- **四类 OS 线程量的精确定义（取代旧 `T_total`）**：
+  - `W_threads`：**调度器 OS worker 线程数**（全部由真实 `spawn_worker()` 创建；不含外部 producer、不含主控 harness 线程）；性能样本严禁放入无 OS 线程的 fixture 节点冒充 `P_waiters`；
+  - `P_prod`：**外部 producer OS 线程数**（在计量窗内执行 register/cancel 等外部驱动操作的独立 OS 线程）；
+  - `H_harness`：**benchmark 主控/控制 OS 线程数**（主测试驱动线程计 `1`，若另设波次/epoch 控制线程则显式枚举其数量与职责；未显式列出的辅助线程数 `T_other_explicit` 记 0）；
+  - **`T_load = W_threads + P_prod`**（负载直接产生线程）；
+  - **`T_process_os = T_load + H_harness + T_other_explicit`**（**进程总 OS 线程数的期望构成**，另加 OS/分配器内部可能存在的运行时辅助线程差值以实测进程 HWM 呈现）。
+- **事件驱动存活计数与高水位（取代每秒 1 次轮询）**：harness 维护 `#[cfg(test)]` 无锁原子计数 `h_spawned_ok`（每次 `spawn_worker()`/`try_spawn_worker()` 返回 `Ok` 后原子 `+1`）与 `h_joined_ok`（每次 `JoinHandle::join()` 返回后原子 `+1`），定义 **`live_unjoined = h_spawned_ok − h_joined_ok`**（从 spawn 成功到 join 完成之间计为「存活未回收」，是对真实存活 OS 线程的保守上界，全 join 后精确归零）；每次 spawn 成功与线程退出确认点用 **`fetch_max`**（`AtomicUsize::fetch_max` 自 Rust 1.45 稳定，兼容 MSRV 1.87）更新高水位 **`hwm_live_unjoined`**。硬上界判定以 **`hwm_live_unjoined` 事件高水位 + OS 进程级线程高水位交叉核验**为准，绝不用 1s 间隔采样推断上界。OS 进程线程数交叉核验来源（全部限测试 harness、零三方 crate）：Linux 读 `/proc/self/status` 的 `Threads` 或 `/proc/self/task` 目录项数；Windows 用 Toolhelp32 线程快照（`#[cfg(windows)]` extern 声明）在同步检查点计数；macOS 用 `task_threads` 计数（`#[cfg(target_os="macos")]` extern 声明）。资源 pilot 必须实测并记录 **`T_process_os_hwm_observed`**（进程 OS 线程 HWM），验证线程创建、栈空间/commit、句柄与 Peak RSS 可行且高水位符合预算，而不只验证 `T_load`。
+- **Worker / Owner / Backup 生命周期结局（每 block 必落盘）**：`h_spawned_ok`、`h_joined_ok`、未 join 残留数、`l3_enter_cnt` 增量（非注入层必须 0）、`panic_count()` 增量（必须 0）、`closed_g`、`check_gate_invariants()` 终值（必须 `true`）、`timer_owner`/`backup` 与角色分布。Gate CS 分配探针（`GATE_CS_LOAD_*_BY_TAG`，注意其 `:1728`/`!in_gate` 只统计 Gate CS 内分配）与 `cap_drop_probe_fail` 全程监控锁内零分配/零释放红线。
 
-> **核心纪律**：不得因 RCC 在算法上避免了候选重建就口头宣称「更快」或「更省」。OLD 与 NEW 的比较必须同编译器、同目标三元组、同机器、同分配器、同负载与同测量协议，且先冻结判据再采数。正式采数前还须满足冻结 §9.5 的三层解锁序（正确性门全绿 + mutation 改坏→红→还原归档 + 维护者验收 + 实现 SHA 回填）及 G1–G8 / G-R52-1..5 前置门。**当前状态：计划已写全，正式性能采数 `BLOCKED-BY-AUTH`，零性能读数。**
+**机器可读 manifest 字段与块作废规则（C2 硬门）**：
 
-- **OLD / NEW 定义与基线 SHA 锁定**：
-  - **OLD**：`std-ext/src/scheduler.rs` 生产与测试基线 `3400817`（已核实与 PR #338 当前生产代码逐字节一致）；正式采数脚本在 manifest 中写入 OLD 完整 commit SHA 与 `scheduler.rs` blob 哈希。
-  - **NEW**：同一基线树上**只叠加已获批的** §2.2 RCC 生产补丁与获批 C1/C2 生产补丁；正式采数脚本在 manifest 中写入 NEW 实现 commit SHA 与 `scheduler.rs` blob 哈希（未获批实现落地前不存在 NEW，禁止拿现码旧实现冒充 NEW 预跑充数）。
-  - **对称测试面**：为使 `#[cfg(test)]` 探针开销两侧完全一致，**OLD 工作树在测试构建时叠加与 NEW 完全相同的 `#[cfg(test)]` 基准驱动模块与 `ZTestInfra` 探针字段定义**（OLD 的 `prepare_waiter_spare` 生产控制流保持原样：loop 内新建 candidate、stale 即 drop 重建；测试钩子采样槽照写、值自然反映 OLD 的重建行为）。这与冻结 §9.5 `M-R52-1` 采用「测试面（`cfg(test)` runner）」的口径一致；若维护者额外要求非 `cfg(test)` 面交叉核验，获批后另用纯公开 API 外部驱动 example 补测，不改本主口径。
-- **工具链 / 构建 / 分配器 / 机器冻结**：编译器锁定 pinned **`cargo +1.96.0`**（与仓库正式 bench/perf 口径一致；MSRV `1.87` 仅作编译兼容门，不与 `1.96.0` 性能读数混池），manifest 记录完整 `rustc +1.96.0 -vV`、`cargo -V`、`Cargo.lock` 哈希、完整 `RUSTFLAGS`/`CARGO_*` 环境、目标三元组、CPU 型号/物理核数/微码、OS 版本/build、电源计划与性能模式。命令统一为 `cargo +1.96.0 test -p udf-std-ext --release --locked --lib <HARNESS> -- --ignored --exact --nocapture`。`udf-std-ext` 默认特性集为空、无三方运行依赖，`scheduler` 单元测试链接现码 `#[cfg(test)] #[global_allocator]`（内部严格转发 `std::alloc::System`）——OLD 与 NEW 分配器完全相同。采数机器在采集窗内关闭浏览器/索引/杀软扫描等无关负载，固定电源性能档，进程设置固定 CPU 亲和性掩码（掩码写入 manifest）。
-- **驱动与真实钟**：全部 worker 层负载使用 **`SystemClock` + 真实 `sched.spawn_worker()` OS 线程**（继承 G-R52-5 / C-14：禁止用 MockClock 配真实 worker）。除特定纯 producer 吞吐层外，worker 通过公开注册/取消/周期重臂/停机 API 驱动；内部 `candidate`/`capacity()`/计数探针在同 crate `#[cfg(test)]` 测试模块内读取，**不新增任何公开 metrics API、不新增 `std-ext` 第三方依赖**。
-- **子进程配对隔离（使 Peak RSS / CPU 时间可精确配对）**：基准驱动写为 `#[test] #[ignore]` 测试 harness（拟名 `z_prereg_old_new_bench`）。每个采样 block 由外层预注册 Python/PowerShell 脚本用 `std::process::Command` 语义**新起一个干净测试二进制子进程**运行，固定 `--exact` 参数与 `PREREG_SIDE=old|new` / `PREREG_STRATUM=Wk` / `PREREG_SEED` 环境参数；**OLD 与 NEW 绝不在同一进程内先后混跑**（避免堆碎片、已驻留页与 `VmHWM`/`PeakWorkingSetSize` 单调历史最大值被前序 run 污染）。每个配对 block 内 OLD/NEW 按预注册随机或交替 AB/BA 顺序相邻执行，共享同一时间段机器状态。
-- **热身后丢弃与样本独立落盘**：正式采样前每个层先跑 `WARMUP_BLOCKS = 5` 个未计量配对 block（同时承担 §9.5 `G-R52-3` 的 2-block pilot 稳定性核验；warm-up 数据全部丢弃不入 CI）。每个 block 内部先跑固定时长的 warm-up（预注册 `T_WARM = 2.0s` 或固定操作数 `N_WARM`，按层预先固定写入 manifest）再进入固定时长计量窗（`T_MEAS = 3.0s`，吞吐类按固定窗内完成操作数计吞吐；**W7 例外为逐样本独立实例重复测量：预注册 `N_CLOSE = 200` 个样本（stop 与 close 在各自的每个 W7 追赶参数档 `P_W7_A`/`P_W7_B` 下各采 200 个独立样本），每个样本都新建一个全新 `Scheduler` 实例、只执行一次对应的 close 或目标 worker stop 后完整 join 回收并丢弃该实例，样本按顺序一个接一个执行 ⇒ 任一时刻最多只有 1 个存活被测环境**，因此 W7 的 Peak RSS 不会被 200 个并发/累积 `Scheduler` 叠加污染）。所有延迟样本写入**测量前一次性预分配的内存缓冲**（容量上限预注册冻结，满则计数溢出并判该 block 无效，绝不运行时扩容），测量窗结束后才统一排序计算 p50/p95/p99/p99.9/max（max 一律标注「观测极值，非数学最坏界限」）并序列化原始逐样本数组与汇总到 JSONL。外层脚本每收完一对 block **立即原子落盘**（写 `.tmp` 后 rename）并保留原始样本与当轮完整 env manifest。
+每个 block 的 manifest JSON 固定包含：`schema_version`、`stratum_id`、`profile_id`、`side`（`old`/`new`）、`pair_index`、`block_index`、`ab_ba_order`、`seed`、`rustc_vv`、`cargo_lock_sha256`、`commit_sha`、`scheduler_blob_sha256`、`params`（完整冻结 Profile 参数对象）、`setup`（初始 `len`/`capacity`、实测 `W_threads`/`P_waiters`/`P_prod`/`H_harness`、对齐计数、setup 耗时、失败原因列表）、`counters`（`cap_candidate_created`、`cap_reserve_calls`、`cap_drop_probe_ok`、`cap_drop_probe_fail`、`cap_retry_insufficient`、`cap_installs`、`cap_prepared_outside`、`rebuild_scans_delta`、`gen_delta`、W5 的 `N1..N4`、实测 `hwm_live_unjoined`、`T_process_os_hwm_observed`、`C_peak_actual`、Peak RSS 字节、CPU 时间）、`timing`（方法标记、`n_raw_valid`、原始样本引用与汇总分位数）、`validity`（`status`: `VALID` | `FAIL_CORRECTNESS` | `INVALID_WORKLOAD`，及 `failure_codes: []`）。
 
-#### 3.3.2 七个必测工作负载层（W1–W7；参数先验冻结，种子固定）
+报告解析器在把任何 block 纳入配对 CI 之前**强制机器检查以下规则（不可人工豁免）**：
 
-> **精确术语与线程核算恒等式（W3/W6 及全性能层统一执行）**：
-> - `W_threads` = 当前存活的**调度器 OS worker 线程数**（全部由 `sched.spawn_worker()` 真实创建并处于 `worker_loop` 中的线程数；不含外部 producer 线程）；`P_waiters = g.waiters.len()` = Gate `waiters` **表内**等待者条目数（`set_capacity` 只限制任务注册条数，不是 worker/waiter 上限）；`P_prod` = 外部驱动/通知 producer 的独立 OS 线程数（producer 不是 scheduler worker，不计入 `W_threads`，但计入进程总线程预算）；**进程总 OS 线程数 `T_total = W_threads + P_prod`**（主控 harness 线程是否计入在 manifest 固定说明并全程一致）。
-> - **表内/表外精确恒等式**（依据 `owner_out_of_table` 与 `INV-BACKUP` 不变量：`:2037–2046`）：`timer_owner` 在 `waiters` **表外**（`slot_of == None`），而 `backup`（若存在）在 `waiters` **表内**（计入 `P_waiters` 而非额外名额）；其余处于 Phase B 未入表、回调执行中（`Running` 已摘槽）、或交接途中的 worker 也不在表内。故严格成立：**`W_threads_alive = P_waiters + I(timer_owner.is_some()) + N_other_outside_non_owner`**（`N_other_outside_non_owner` = 既非 `timer_owner` 又不在 `waiters` 的存活 worker 数）。
-> - **基线与 burst 最小 worker 数**：稳态无回调在途、无未入表 contender 时建立 `P_waiters = N` 的基线，需要**至少 `N + 1` 个真实 OS worker**（1 个表外 `timer_owner` + N 个表内 waiter；若有 backup 它就是这 N 个表内 waiter 之一，不再加 1）。同步 burst 对齐时若另有 `B` 个处于 Phase B 且尚未入表的 OS contender，则该对齐瞬间 **`W_threads = N + 1 + B`**，进程总线程 **`T_total = N + 1 + B + P_prod`**。
-> - **性能样本只用真实 OS worker**：W1–W7 正式性能样本中**禁止放入没有对应 OS 线程的 fixture `WorkerNode` 节点冒充 `P_waiters`**（无 OS 线程的 fixture 只用于 §4.1/§4.4/§4.5 的正确性测试，绝不混入性能样本池）；所有 `P_waiters` 都由真实 `spawn_worker()` 的 idle worker 经真实 LP-3 publish 入表形成。
+1. **正确性/硬红线优先（绝不许用「负载无效」掩盖缺陷）**：若出现 Gate CS `Δalloc`/`Δdealloc` 非零、`cap_drop_probe_fail > 0`、非注入负载 `l3_enter_cnt` 或 `panic_count()` 增量非零、`check_gate_invariants()` 为 `false`、预期线程未在失败保护预算内 join 返回、或任何硬断言破裂 ⇒ block 直接判 **`FAIL_CORRECTNESS`**（记为正确性失败证据，**不得**归类为 `INVALID_WORKLOAD` 重抽洗掉）。`W6B` 的 `M_total < C_m` 整数摊销违例与 `W5` 代数总账不符（由实现 bug 导致时）同样按正确性失败处理。
+2. **负载/事件前置未满足（无正确性红线时）**：若 block 未达所属 Profile 的事件地板 / 配额 / 初始状态相等条件（如 W4 stale/install 地板未达、W5 某站点配额未达、W1 稳态出现安装、W6A 留存窗出现安装、配对两侧初始 `capacity0` 不等）⇒ 判 **`INVALID_WORKLOAD`**（标签 `NO-EVENT`），**排除出 CI 与非劣计算**，原始数据与作废原因完整落盘。
+3. **补采与作废上限（防挑选好看样本）**：每个预定 `pair_index` 只允许按**完全相同的预注册 Profile 参数**成对替换作废块，**单 pair 最多 3 次替换尝试**（即最多采 4 次取首个有效对），全程记录每次尝试 manifest。若某层 `INVALID_WORKLOAD` 块占全部尝试块比例 **> 25%**，或经补采后有效配对数 **< 12**，则该层/Profile 最终裁决一律为 **`INCONCLUSIVE_NO_EVENT`**（保持阻塞，**绝不标 PASS，也绝不许用来宣称 RCC 性能收益或内存收益**）。
+4. **禁止看数据调参**：采数开始后绝不允许修改 `N`/`B`/`B_ep`/配额/地板或样本量来「凑出效果」；任何参数修改都必须换**新的 `profile_id`** 并重新走采数前预注册审批，旧参数数据独立归档、绝不混入同一 CI 池。
 
-| 层 ID | 对应审计方负载层 | 精确负载参数（预注册值） | 核心观测指标 |
-|---|---|---|---|
-| **W1** `hot_uncontended_no_growth` | 无竞争 / 不扩容热路径 | 预先把 `g.waiters` 容量 warm 到 ≥ 64 并保持 `P_waiters < capacity` 恒不触满表；producer 并发度 `P ∈ {1, 8}`（主报 `P=1` 与 `P=8` 两档），闭环执行「`try_after(60s)` 注册 → 立即 `cancel`」循环；worker `W_threads = 1` 与 `W_threads = 4` 两档 | 吞吐（ops/s）、register 提交延迟 p50/p95/p99/p99.9/max、cancel 两段延迟（CAS 段 / 通知完成段）、Gate CS `Δalloc/Δdealloc`（应为 0）、`cap_installs`/`cap_candidate_created` 增量（应恒为 0） |
-| **W2** `low_worker_count` | 单 worker 与低 worker 数 | `W_threads ∈ {1, 2, 4}`（逐档独立报），`P ∈ {2, 8}` producer 闭环注册 `delay ∈ {1ms, 10ms}` 到期即执行任务，回调固定为空操作 + 原子计数（回调开销两侧同一函数）；`SystemClock` | 吞吐、deadline overshoot（`fire_time − deadline`）p50/p95/p99/max、`register-to-park` 与 wake 延迟、M-R52-2 unpark 放大率、生命周期结局 |
-| **W3** `many_workers_sync_growth` | 多 worker 同步扩容 | 台阶按**表内初始 `P_waiters = N`** 记：`N ∈ {4, 8, 16, 64, 256, 1024}`（`N=1024` 单独判门）；burst contender 数 `B ∈ {8, 32, 64}`（`N ≥ 256` 加测 `B=N` 档），**`B` 严格定义为对齐时处于 Phase B 且尚未入表的额外真实 OS worker contender 数**（纯增量计数，不从基线 N 里重复扣除理解）。**全部为真实 OS worker，无 fixture 替身**：预建 `N + 1` 个真实 worker（1 个成为 `timer_owner` 在表外，N 个经 LP-3 入表至 `P_waiters = N`；满表起点满足 `len == capacity`，每 block 在 manifest 记录实测初始 `(len, capacity)`），再另起 `B` 个真实 worker contender 在锁外 `Barrier`（reserve 后、B4 前）对齐同步重入。**对齐峰值调度器 worker 数 `W_threads = N + 1 + B`**（如 `N=1024, B=64` 为 `1024+1+64 = 1089` 个 worker 线程）；外加固定 `P_prod = 4` 个外部通知 producer OS 线程（执行并发 register/cancel），**对齐峰值进程总线程 `T_total = N + 1 + B + 4`**（如 `N=1024, B=64` 时 `T_total = 1093`）。`B=N` 档在 `N=1024` 时对应 `W_threads = 2049`、含 producer `T_total = 2053`，**列入超资源压力预注册子档，必须先通过真实总线程 pilot 方可正式采数，不与主包线小 B 档混池**；安装后由真实 LP-3 push 继续填表形成连续竞争 | `Gate wait / hold`（普通 push CS、安装 CS、notify CS 分层）p50/p95/p99/max、安装 `old_len` 与 `C_new_actual`、register/cancel 尾延迟、`cap_candidate_created`/`cap_reserve_calls`/`cap_retry_insufficient`、Peak RSS；manifest 必记实测 `P_waiters`、对齐点 `W_threads`（核对恒等式）与 `T_total` |
-| **W4** `sustained_stale_b4_contention` | 持续 stale-B4 争用 | **性能层只保留 `W4-free` 自由竞争**：`B ∈ {8, 32}` 个真实 OS worker contender（另按 §3.3.2 恒等式预置表外 owner 与表内 `P_waiters`，写明对齐前后 `W_threads` 与 `P_waiters`）在**无任何周期等待钩子干预**的自然调度下跑固定窗 `T_MEAS = 3.0s` 的持续满表追赶循环（起跑只用一次性 `Barrier` 对齐起点，计量窗内不布防任何 `H_STALE`/`SettleGate` 周期停靠）。**原 `W4-lockstep`（`T_round = 2ms` 固定节奏）从性能层彻底移除**，移至 §4.4.6 的 `rcc_s6_w4_lockstep_diagnostic_stress` 仅作正确性/诊断压测（理由见表下说明） | 仅 `W4-free` 进入性能统计：吞吐、p50/p95/p99 延迟、`cap_candidate_created`（候选创建/重建对象计数）、`cap_reserve_calls`、stale 次数、实测 `capacity()` 与候选聚合字节、Peak RSS；满足非劣门与提升主张表（§3.3.4） |
-| **W5** `notification_heavy_during_growth` | 扩容期间通知密集 | 持续触发 §3.3 W3 中高档扩容的同时，跑满四站点通知（register / cancel / rearm `Every` / reclaim 触发）closed-loop producer `P ∈ {4, 16}`；记录每次 producer 操作的 `generation` 前后差分 | 四站点各自提交与通知完成延迟 p50/p95/p99/max、M-R52-2 wake amplification（期望 ≤2 定向 unpark/事件结构账与实测并列）、M-R52-3 s1/s2/s3 overshoot |
-| **W6** `large_waiter_pop_repeated_growth` | 大 waiter 群与反复扩容 | 包线主档 `P_waiters ∈ {256, 512, 1024}` **全部为真实 OS idle worker 入表形成的 `waiters` 条目**（严禁用无 OS 线程 fixture 冒充），对应稳态基线调度器 worker 线程数分别为 **`257`（1 owner + 256）、`513`（1 + 512）、`1025`（1 + 1024）**（backup 若当选包含在该 N 内不另加）。外部 producer 固定 `P_prod = 4` 线程。**churn 峰值线程上界显式封顶**：每 `10s` 滚动替换 `10%` worker，替换规则为「每小批先 spawn 新补位 worker 再 stop 旧批并 `join` 完毕」，单批同时在途重叠上限 `K_overlap = ceil(0.1·P_waiters)`（三档分别为 26/52/103），故 churn 期间调度器峰值 worker 数 `≤ P_waiters + 1 + K_overlap`（即 `283 / 565 / 1128`），进程峰值总线程 `T_total_peak ≤ W_peak + P_prod`（即 `≤ 287 / 569 / 1132`），实测峰值 `W_threads_peak` 由探针逐秒记录并写入 manifest 核验不超公式上界。**1024 档资源 pilot 必须按真实峰值总线程 `T_total = 1132`（而非只按 1024）起满线程**，实测全部 OS 线程创建成功、虚拟栈地址空间/提交内存、句柄表与 Peak RSS 无异常并归档 manifest 后，才允许开 1024 档正式采数；4096 `P_waiters` 仅作单列超包线压力档（同样按恒等式先过真实总线程 pilot，不进主包线门） | 生命周期摊销指针搬移总量（验证 §3.2 摊销模型）、`C_peak_actual × W_ptr` 序列、`cap_installs`、候选创建/丢弃次数、Peak RSS 与 CPU 时间、每采样点 `W_threads`/`P_waiters`/`timer_owner` 存活核对（验证恒等式） |
-| **W7** `stop_close_latency_during_catchup` | 追赶期 stop/close 延迟 | **采用 W7 自有显式追赶参数档，不再使用 `W_threads ∈ {8, 32}` 或声称「与 W4 相同状态」（审计方选项 1）**。`W_threads` 在本表中严格指**该 `Scheduler` 实例的全部存活 OS worker 线程总数（不是子集）**。定义两个参数档（参数独立自洽，与 W4 的 `B ∈ {8, 32}` 台阶分开命名不混用）：**`P_W7_A`（小规模追赶）**：表外 Phase B contender 数 **`B_W7 = 4`** + 表内等待者 **`P_waiters_W7 = 4`** + 表外 `timer_owner` **1 个** ⇒ 按恒等式总 worker 线程 **`W_threads = B_W7 + P_waiters_W7 + 1 = 4 + 4 + 1 = 9`**；**`P_W7_B`（中规模追赶）**：**`B_W7 = 16`** + **`P_waiters_W7 = 16`** + owner **1 个** ⇒ **`W_threads = 16 + 16 + 1 = 33`**。计量窗口内活跃外部 producer 数 **`P_prod = 0`**（不额外起外部注册线程干扰计量窗，追赶上下文由已对齐的 Phase B contender 自身与既有就绪状态维持；进程总 OS 线程 `T_total = W_threads + P_prod` 与含主控线程口径均写 manifest）。**每个样本（`P_W7_A`/`P_W7_B` × stop/close 四组合各 200 个样本，顺序单实例执行）铁律不变：每样本一个全新 `Scheduler` 实例、每实例终生只执行一次 `close()` 或一次目标 `WorkerHandle` drop stop（目标 handle 新建不重复 drop）**。setup 建立方式（**对 OLD 与 NEW 同样可行**：LP-3 `PrepareCapacity` 入口条件 `!is_owner && !is_backup && slot_of.is_none() && len == capacity` 在 OLD pre-RCC `3400817` 与 NEW 中完全相同，两侧测试构建又编译同一 `#[cfg(test)]` 钩子模块）：新建实例 → 按恒等式 spawn 恰好 `W_threads = B_W7 + P_waiters_W7 + 1` 个真实 OS worker（其中 1 个先成为 `timer_owner` 停在 LP-2 空闲臂/owner 停靠缝，N 个 `P_waiters_W7` 个经真实 LP-3 publish 入表，另有 `B_W7` 个在满表条件下进入 Phase B 并被锁外 `H_PRE_B4` 钩子精准截停在 `prepare_waiter_spare` 体内）；**进 `t0` 前用探针实测并硬断言初始快照**：`g.waiters.len() == P_waiters_W7`、`g.timer_owner.is_some() == true`、`cap_in_phase_b.load() == B_W7`（精确证明恰有 `B_W7` 个 OS worker 正在 `prepare_waiter_spare` 追赶中，0 个多 0 个少）、存活 worker 总数 `== W_threads`。**setup 与 `t0→t1` 计量严格分离**：上述 spawn、入表、Phase B 对齐及快照断言全部在 `t0` 前完成；每样本 manifest 的 `setup` 字段记录并断言实测 `W_threads`、`P_waiters`、`B`（即 `B_W7`）、`owner_present`、`in_phase_b_actual`、`P_prod`、`T_total` 与 setup 耗时/失败原因（不符目标档记 `SETUP_INVALID` 留档后按预注册重补，绝不计入 `t0→t1`）。**钩子与 `unpark` 的区别说明（防测试死锁）**：`SettleGate` 阻塞在 Condvar 上，`stop`/`close` 内部的 `unpark_node`（`thread::unpark`）只设置 `thread::park` 令牌、**不会唤醒 Condvar**，因此必须显式 `release()` 对应钩子释放 Condvar 等待后，contender 才能走到 B4/LP-1 检查 `stop`/`closed_g`。**stop 计时序列统一为**：目标选 `B_W7` 个 Phase B contender 之一（停于其专属 `SettleGate` 槽），`t0` = 紧邻执行「`drop(wh)`（真实 P4′ 置 `stop`+摘槽）并紧接着对该目标槽 `SettleGate::release()`」前的 `Instant`，`t1` = 随后该目标 `JoinHandle` `join()` 返回后的 `Instant`（目标退出前在 B4 首段即见 `stop=true` 返回，不碰其他槽的钩子）；**close 计时序列**：**close** `t0` = 紧邻 `sched.close()` 前，`t1` = `close()` 返回且**全部 `W_threads` 个 worker**（含所有停在 Phase B 的 contender：为保证它们能观察到 `closed_g` 后走 LP-1 退出，统一规定计时流程为——记录 `t0` 后同一主控线程依次执行 `sched.close()`、随后立即对所有 `SettleGate` 钩子调 `release()` 放行停驻 contender，再对全部 `W_threads` 个 worker 的 `JoinHandle` 逐个 `join` 完成后读取 `t1`；因此「固定钩子 release 开销」对称计入 OLD/NEW 的 close `t1−t0` 并在 manifest 注明，绝不把停在钩子内的线程遗留在 join 之外）完成后的 `t1`（G29-D3 回调固定 1ms；stop 子样本若其它 Phase B contender 仍停在钩子上，为保证目标 worker 退出不被无关钩子等影响，stop 计量区间只 `join` 目标 worker（`t1` 在目标 `join` 完成时读取），其余 worker 的钩子 release 与全量 `close`/`join` 清理放在记录 `t1` 之后的 teardown 步骤完成，不计入目标 stop `t1−t0` 但 teardown 成败同样记入 manifest）。**OLD/NEW 配对**：同一配对序号同档使用完全相同的 setup 构造函数、同一预注册种子与逐项相等的实测快照后才开始 `t0→t1` | `t1−t0` 分布 p50/p95/p99/p99.9/max（按 `P_W7_A`/`P_W7_B` 两档独立报告不合并）、close 内部 Gate CS hold、close 后 `g.waiters` 为空与 `check_gate_invariants()` 终值、setup 字段完整率 100% |
+#### 3.3.2 各负载层冻结 Profile 详细规格（与 §4.6.2 总登记表一一对应）
 
-**为什么 `W4-lockstep` 不能拿 `T_round = 2ms` 原始 wall-clock 进性能门**：每轮在 `H_STALE` 强制等待固定 2ms 后，2ms 的人为 Condvar 唤醒与调度延迟进入每轮间隔与吞吐分母，而单次候选保留节省的分配开销远小于 2ms——锁步节拍会把被测差异压在固定节拍下，测到的是「钩子节拍 + 算法」混合量而非实现本身成本。即使 OLD/NEW 都加同样 2ms 等待，节拍对齐误差、唤醒抖动与早醒后等待仍进入配对样本的墙钟分母，**不能仅凭「两侧都等 2ms」等价为由保留它的原始吞吐/p99 指标**。它仅作为正确性/诊断压测 `rcc_s6_w4_lockstep_diagnostic_stress`（§4.4.6）报告 stale 次数、候选创建/重建计数、实测容量与生命周期断言；若未来确需它的性能数据，必须另提方案把钩子等待区间从每次样本计量区间中精确剔除并用探针证明 OLD/NEW 有效执行工作量一致，经单独预注册批准后另行采集（本轮不做）。
+##### W1 `hot_uncontended_no_growth`（无竞争/不扩容热路径非劣门）
+- 冻结 Profile：`W1_P1`（`W_threads=1, P_prod=1, H_harness=1`）、`W1_P2`（`W_threads=4, P_prod=8, H_harness=1`）。预热阶段把 `g.waiters` 实际容量 warm 到 ≥64 后进入计量；闭环 `try_after(60s)` → 立即 `cancel()`（P_prod 个 producer 各自闭环循环）。
+- 计量与有效性：每 Profile ≥12（目标 30）配对 block，每块 warm-up 2s + 计量 3s，吞吐与 register/cancel 延迟 p50/p95/p99（附 p99.9 与 max 观测极值）。有效 block 必须满足计量窗内 **`cap_installs` 增量 == 0**（证明确实未触满表扩容，符合层定义），否则记 `INVALID_WORKLOAD`。
 
+##### W2 `low_worker_count`（单/低 worker 非劣门）
+- 冻结 `(W_threads, P_prod)` 组合显式枚举四档：`W2_a=(1,2)`、`W2_b=(1,8)`、`W2_c=(2,8)`、`W2_d=(4,8)`（`H_harness=1`；W_threads 含 1 个表外 owner）。producer 闭环 `try_after`（`delay ∈ {1ms, 10ms}` 两子档显式分开报）到期执行固定空操作+原子计数回调；SystemClock。
+- 每 `(W,P,delay)` 档 ≥12（目标 30）配对 block；每 block 固定每 producer 完成 `Q_ops = 50,000` 次闭环周期（保证 OLD/NEW 工作量严格相等，`t1−t0` 计量这段固定配额的完成墙钟得吞吐）。报告吞吐、deadline overshoot p50/p95/p99/max、`register-to-park` 与 M-R52-2 unpark 放大率。
 
-#### 3.3.3 指标清单、探针口径（核实过现码实现）与配对统计方法
+##### W3 `many_workers_sync_growth`（同步几何扩容与 Gate hold 证据——**不宣称 stale 证据**）
+- 冻结 `(N, B)` 对显式为：`(4,8)`、`(8,8)`、`(16,16)`、`(64,32)`、`(256,64)`、`(1024,64)`，外加超资源压力子档 `(1024,1024)`（须先过真实总线程 pilot）。`P_prod=4` 外部通知 producer，`H_harness=1`。
+- **线程与初始表核算（全真实 OS worker、零 fixture 节点）**：setup 时顺序每次 spawn 1 个真实 worker 并等其落槽/自任角色稳定（`slot_of` 或 `timer_owner` 可确认），循环直到首次 `g.waiters.len() == g.waiters.capacity()` 且表内非 owner waiter 数达到本档目标 `N`（取先达到满表时的 `N_actual` 若超配容量略大于 N，实测 `N_actual`/`C_init` 记 manifest 并要求配对两侧 `N_actual` 与 `capacity` 一致）；稳态初始 worker 数 `= N + 1`（1 个表外 owner + N 个表内 waiter）。再预 spawn `B` 个额外表外 contender worker（在起跑闩锁等待）并另起 `P_prod=4` producer：对齐起跑瞬间峰值 **`W_threads = N + 1 + B`**（如 `N=1024, B=64` 为 `1089`），`T_load = N + 1 + B + 4`，`T_process_os = N + 1 + B + 4 + 1`。
+- **主张范围收窄（A5）**：W3 验证的是**同步扩容安装、`append` 在 Gate CS 内搬移 `old_len` 个指针的临界区 hold/wait 成本、安装容量与线程生命周期账**。特别写明对 `(1024, 1024)`：首次安装把容量从约 1024 翻倍到约 2048 腾出约 1024 个 spare 槽，而其余 `N−1 = 1023` 个 contender **不足以把所有新 spare 槽填满**（且先到者会陆续入表），因此**该档不保证发生 stale B4**。W3 全层报告实测 `cap_retry_insufficient` 与 `cap_installs` 仅作描述性计数，**不设 stale 地板、不用 W3 支撑任何 stale 争用收益主张**；主非劣指标为安装 Gate hold/wait p99 与寄存/取消尾延迟 p99。
 
-- **延迟与吞吐（性能层必报范围）**：性能层 W1、W2、W3、W4（**仅 `W4-free`**）、W5、W6、W7 必报吞吐（W7 逐样本延迟层可报告每秒完成样本数或注明以延迟分布为主）及上述各延迟的 **p50 / p95 / p99**（附 p99.9 与 max，max 注明观测极值）完整分布；原始逐样本数组全部保留进 JSONL，不只存分位数。`rcc_s6`（原 `W4-lockstep`）只报诊断计数/容量/生命周期指标，不产吞吐或延迟非劣统计。
-- **分配/重建与实际容量账（严格区分已核实的探针作用域）**：
-  - 已核实源码事实：现码 `gate_cs_probe_alloc_event()` / `gate_cs_probe_dealloc_event()` 在 `:1728` / `:1752` 有 **`if !in_gate { return; }`**——即 `GATE_CS_LOAD_ALLOC_BY_TAG` / `GATE_CS_LOAD_DEALLOC_BY_TAG` 与 `GATE_CS_MANUAL_*` **只统计 Gate CS 内的分配/释放**，**不统计 Gate 外的 `candidate` `try_reserve_exact`**。因此：
-    - Gate CS 零分配/零释放红线由 `GATE_CS_LOAD_*_BY_TAG`（按 worker tag 独立分槽）与 `cap_drop_probe_fail` 证明；
-    - **Gate 外候选分配/重建与容量**由下列计数器与实测 `capacity()` 精确记账（不借 Gate 内探针冒充，也不用 `target` 推算）：
-      - 候选 `Vec` 创建次数 `cap_candidate_created`（每次 `prepare_waiter_spare` 进入建 candidate 处 +1）——作为候选对象创建计数；**候选堆 backing 分配/扩容次数**以 `cap_reserve_calls`（实际进入 `try_reserve_outside_gate` 的次数）与测试钩子实测 `capacity()` 变化联合给出（`candidate.capacity() < target` 时必发起一次真实 `try_reserve_exact` 并记录前后 `capacity()`，可直接算出每次 reserve 前后 backing 槽位差 `Δcapacity`）；
-      - 实测 `C_peak_actual`：每次安装前后读 `g.waiters.capacity()` 的最大值（预注册检查点 + 安装钩子在 `swap` 前后原子写 `last_installed_candidate_cap` 汇总取 max），驻留槽位字节精确为 `C_peak_actual × W_ptr`；
-      - 候选瞬时聚合容量：在各 `candidate` 存活期内的预注册采样点（`H_RESERVE_DONE` 写、安装/早退 drop 前清零）用预分配无锁原子数组 `cand_live_cap_by_slot`（每 contender 一个固定原子槽）记录其实测 `candidate.capacity()`，读取者在不持 Gate 状态下扫描全部槽求和 `Σ cap_j_actual × W_ptr` 并同步读取当前非零槽数 `K_live(t)`；明确披露这是**预注册事件/检查点采样值（记录窗口内观测最大值与积分均值）而非连续时间上的数学上确界**，同时给出按事件区间精确积分的候选-槽位·毫秒账（`∑(存活区间长度 × 实测 capacity_j)`，区间边界用测试钩子精确打点，预分配数组写入）。§3.1（A）/（B）分账规则强制保留：未引入 `H(α)` 时不写无条件 `O(P_peak)` / `O(P_peak²)` 上界，Tier 数值只作参考预算。
-- **Peak RSS 与 CPU 时间（零第三方 crate 依赖、进程级精确配对）**：利用每 block 独立子进程隔离，在子进程测量窗首尾/退出前采集：
-  - Windows：`#[link(name = "psapi")]` `extern "system"` 声明 `GetProcessMemoryInfo`（取 `PeakWorkingSetSize`）与 `GetProcessTimes`（核内核+用户 100ns 时钟单位），声明与调用全部限定在 `#[cfg(all(test, windows))]` 测试模块内；
-  - Linux：测量窗结束后读 `/proc/self/status` 的 `VmHWM`（kB 峰值 RSS）与 `/proc/self/stat` 的 `utime+stime`（或 `getrusage`），纯 std 文件读、零 FFI、零 crate；
-  - macOS：最小 `extern "C"` `getrusage(RUSAGE_SELF, ...)`（限 `#[cfg(all(test, target_os = "macos"))]` 测试模块，`ru_maxrss` 单位字节）；
-  - 同时记录子进程全程墙钟（`Instant`）与 OS 报告 CPU 时间。**RSS 是进程观测指标，绝不替代 §3.1 的 Vec 槽位精确账**，两者并列报告。
-- **Worker / Owner / Backup 生命周期结局（每 block 必落盘并硬判）**：记录启动 `spawned` 数、退出并 join 成功数、意外提前退出数、`l3_enter_cnt` 增量（非注入负载必须为 0）、`panic_count()` 增量（必须为 0）、最终 `closed_g` 状态、`check_gate_invariants()` 终值（必须 `true`）、`timer_owner`/`backup` 终态与角色分布。任何非零意外 L3 / panic / 不变量失败 / 未退出线程 ⇒ **该配置直接判 `FAIL`（不记 INCONCLUSIVE）**，原始日志保留。
-- **配对与 log-ratio CI（方向统一：正数恒代表 NEW 开销更大/退化）**：
-  - 每对第 `i` 个配对 block 计算 `M_OLD_i, M_NEW_i` 同指标汇总值（延迟类先取该 block 内对应分位数再求对数比，并辅以逐 block 均值口径并列敏感性检查）：
-    - 越小越好指标（延迟、RSS、驻留/候选字节、候选创建/重建计数、reserve 次数）：`r_i = ln(M_NEW_i / M_OLD_i)`；
-    - 吞吐类指标（ops/s，越大越好）：`r_i = ln(M_OLD_i / M_NEW_i)`。
-  - 汇总统计量：配对 log-ratio 中位数 `median(r)` 与均值 `mean(r)`；95% CI 用**固定随机种子（种子写入预注册 manifest）的 10,000 次 pair-level percentile bootstrap** 对 `(r_1..r_n)` 重采样计算（n 为有效配对 block 数，**最少 12 对**，目标预注册 `N_PAIRS = 30` 对；bootstrap 固定种子保证任何人重跑脚本得同一 CI）。
-  - 漂移与 MAD 前置：每对记录时间戳与 CPU/墙钟比；`G-R52-3` pilot 2 blocks 的 `log-ratio` MAD 必须 `≤ MDE_log/2`（噪声太大说明机器/负载未稳，未修好前不进正式采数，不拿宽 CI 蒙混）。
+##### W4 `multi_epoch_growth_stale_contention`（原 `W4-free` 重构为多全新实例 epoch，含先验事件地板）
+- **设计依据（对数饱和基本律 L1–L3）**：单个实例容量单调且每次倍增 ⇒ 单实例自然安装次数受 `log2` 封顶，一次满表安装腾出 spare 后除非有足够新并发 worker 把 `len` 再填到 `capacity`，否则不再触发 Phase B。为在严格可比的固定工作量下累积足量真实 Phase B 进入、候选重建与 stale 事件，W4 采用**固定 epoch 数的多全新实例阶梯追赶**：
+  - 冻结 Profile **`W4P_std`** 与 **`W4P_wide`**：
+    - `W4P_std`：`B_ep = 64` 个每 epoch 预 spawn 的额外真实 OS worker contender，`E = 20` 个 epoch/block，`P_prod = 4` 个外部 producer，每 producer 每 epoch 固定配额 **`Q_prod = 2000`** 次 `register`/`cancel` 闭环操作（producer 在每 epoch 重新绑定本 epoch 的 `Arc<Scheduler>` 实例，producer OS 线程本身在子进程 setup 阶段一次性 spawn 并在每个 epoch 用计数握手对齐——因此 producer 线程创建在 `t0` 前完成且跨 epoch 复用，计量窗内零 producer 线程 spawn）；`H_harness = 1`。
+    - `W4P_wide`：同上但 `B_ep = 128`、`Q_prod = 2000`、`E = 20`、`P_prod = 4`。
+  - **每 epoch 流程（严格区分 setup 与计时窗）**：
+    1. **setup（`t0` 前，未计量）**：新建本 epoch 专用 `Scheduler`（`SystemClock`）；用 §3.3.2 W3 的顺序真实 worker 入表法建立精确满表初始基线（无 fixture 节点，记录实测 `(len0, capacity0)` 与初始 worker 数 `W_init`），并把 `B_ep` 个新真实 OS worker contender 预 spawn 好、停在计时窗外的预 LP-1 起跑闩锁上；就位 `P_prod = 4` 个复用 producer 的就绪计数器；核对测试相位钩子全部撤防。**配对校验**：本 epoch 配对的 OLD 与 NEW 实例必须实测初始 `(len0, capacity0)` 与 `W_init` **完全相等**，不等则判该次 setup `INVALID_WORKLOAD` 重新建立（消除分配器超配差异导致的起点不对称）。
+    2. **计量窗 `t0 → t1`**：主控记录 `t0` 并一次性释放 `B_ep` 个预 spawn contender 的起跑闩锁，同时放行本 epoch 的 `P_prod` producer 配额；当全部 `B_ep` 个新 worker 均已完成其首次入表/追赶落定（完成标志数组全置位且 `cap_in_phase_b == 0`）**且** `P_prod` 个 producer 各自完成恰好 `Q_prod` 次操作时，主控记录 `t1`。`t1−t0` 为本 epoch 的**固定工作量活跃增长/竞争耗时**（其中不含 OS 线程 spawn、不含任何 `prepare_waiter_spare` 内阻塞测试钩子）。
+    3. **teardown（`t1` 之后，未计量）**：`sched.close()` 并 join 全部本 epoch worker（含初始 `W_init` 个）回收实例，完成后再进入下一 epoch。全程维护事件驱动 `hwm_live_unjoined` 确保单实例 worker 不跨 epoch 叠加，并把每 epoch 峰值 worker 数与 `T_process_os` 估算/实测记入 manifest。
+  - **统计单位**：每 block 固定含 **`E = 20` 个 epoch**（固定工作量配额 ⇒ 每 block 总工作量严格相等）；block 级聚合吞吐 = `E × (每 epoch 固定完成操作总量) / Σ_e(t1_e − t0_e)`，候选计数类（`cap_candidate_created`、`cap_drop_probe_ok`、`cap_reserve_calls`、`cap_retry_insufficient` 等）取 20 个 epoch 的总增量，按 §3.3.3 块级配对 log-ratio CI 计算（30 目标、≥12 底线配对 block）。同时附报逐 epoch 耗时分布作参考（不替代 block 配对主判据）。
+  - **先验事件有效性地板（C2/A3）**：每个 W4 计量 block（无论 OLD 还是 NEW）必须同时满足：**`installs_block ≥ F_inst = 40`**（平均每 epoch ≥2 次安装）、**`stale_block = cap_retry_insufficient 增量 ≥ F_stale = 20`**（平均每 epoch ≥1 次真实 B4 stale）、**Phase B 准备进入数 `cap_prepared_outside` 增量 ≥ `F_pb = 200`**。这三条是**有效性准入门槛而非性能结论**——在正式采数前的预注册 pilot（用 OLD 或基线试跑）必须验证期望计数值至少为地板的 **3 倍**以证明地板有判别余量，并把 pilot 读数附进预注册冻结附件；**正式比较开始后绝不因 OLD/NEW 结果调整地板或 `B_ep`**。任一 block 低于地板（且未破正确性红线）判 `NO-EVENT / INVALID_WORKLOAD`，绝不用于宣称 RCC 候选复用收益。
 
-#### 3.3.4 预注册非劣界限、提升判据与三值裁决表（全部阈值继承冻结 §9.5，零事后发明）
+##### W5 `notification_heavy_during_growth`（四站点配额冻结与独立对账）
+- 冻结 Profile **`W5_std`**：并行小档增长背景（§3.3.2 W3 的 `N=64, B=32` 规模的持续多轮 worker 增员/任务唤醒压力，每块独立实例内由 producer 维持），`P_prod = 16` 个闭环 producer OS 线程（其中角色分配先验固定：10 个负责 register+cancel 配对流，4 个负责周期任务驱动的 cancel/tombstone 流，2 个专责周期回收调用与补 tombstone；`K_every = 32` 个 `try_every(period = 5ms)` 周期任务提供稳定 `Every` 重臂源），`H_harness = 1`。
+- **四站点成功条件与精确配额（先验冻结，每 block）**：
+  - **站点 1（register，`:1089`）**：`Q1 = 8,000` 次**成功** `try_after` 返回 `Ok(_)`。独立计数器 `N1` = 测试 producer 线程每次收到 `Ok(_)` 后原子累加的返回值计数（`Err` 如 `AdmissionError::Full` 不计！）。
+  - **站点 2（cancel 赢家，`:1554`）**：`Q2 = 8,000` 次**赢家取消**。**`N2` 只统计 `handle.cancel()` 返回 `true`（`won == true`）的次数**——`cancel()` 幂等重复调用返回 `false` 不走 `:1554`、不产生 `generation++`（源码已核：`:1547–1555` 仅 `if won` 内调通知）；`TaskHandle::drop` 触发的取消若也为赢家则按同一返回值语义由测试直接显式 `cancel()` 计数，避免隐式析构难归属（本层 W5 中对计入配额的取消一律用显式 `cancel()` 返回值记账，handle 后续重复 drop 的幂等 false 不计）。
+  - **站点 3（reclaim 重建回收 >0，`:1394`）**：`Q3 = 200` 次**真实堆重建**（`reclaim_cancelled()` 走到重建出口并返回 `>0`）。已核实源码 `:1343`/`:1361`：若 `snapshot − scanned_epoch < TOMBSTONE_FLOOR (=16)` 或 `resident < 16` 或 `resident × TOMBSTONE_RATIO (=4) < total` 都会提前 `return 0` 且**不通知**！因此 W5 用专职 producer 按确定性批次供给：每轮先批量注册并取消 **32 个远端墓碑**（保证 `resident ≥ 32 > 16` 且 `cancel_epoch` 差 ≥16，若堆内其它任务导致 `resident*4 < total` 则继续补取消至 `resident*4 ≥ total`），再调用 `reclaim_cancelled()`（同 crate 测试模块内可调）并核对返回 `usize > 0`。`N3` = 现码已有 `rebuild_scans` 探针（`:1379`）的差值增量（每次真实重建恰 +1 且随后 `:1394` 无条件 `notify_four_sites`）。**不拿空扫次数冒充站点 3 覆盖**。
+  - **站点 4（`Every` 重臂 push，`:1198`）**：`Q4 = 8,000` 次重臂通知。由 `:1198` 调用点旁纯 `#[cfg(test)]` 计数器 `every_rearm_notify_cnt` 独立实测（`N4`），**不用减法倒推**。
+- **非恒等式四账独立对账（防假对账）**：`g.generation` 在生产代码中唯一写点为 `:1929` 的 `g.generation += 1`（每个通知站点每次调用 `notify_four_sites` 恰好执行一次）。因此在 block 结束把全部 producer 停止发新请求并 join、worker 到达同步静止点后读取四个**独立来源**计数，必须满足精确恒等式 **`N1 + N2 + N3 + N4 == Δg.generation`**（`gen` 溢出早已按 C1 策略处理，本层正常范围无溢出）——若实现漏通知、多通知或测试漏数其中一站，等式立即破裂。同时交叉核对 `Every` 回调执行次数 `E_cb` 满足在途界 `0 ≤ N4 − E_cb ≤ W_threads`（因 `:1198` 重臂 push/通知在调用 host 订阅回调之前执行）。
+- **配额与有效性**：block 以「四配额 `N1..N4` 全部达标」为完成条件（最大墙钟保护上限 `30s`，超时未齐且未破正确性红线判 `INVALID_WORKLOAD`）。报告每站点事件速率与四站点操作延迟（cancel CAS 段与通知完成段分开）、deadline overshoot 及 `generation` 实增差值。≥12（目标 30）配对 block；**四配额全达标且四账对账成立才允许进 CI**，未达标绝不报告为「四站点覆盖」。
 
-所有阈值与处置规则在采数前**原样继承冻结 `z-canonical.md` §9.5**（`:1341–1350`），**零新增事后自由参数**：
+##### W6A `large_waiter_population_bounded_churn`（留存容量复用与 churn 生命周期；**不支撑重复增长/`M_total`**）
+- 冻结 Profile：`W6A_256`、`W6A_512`、`W6A_1024`（对应目标 `P_waiters ∈ {256, 512, 1024}` 的真实 OS idle worker，无 fixture）。外部 producer `P_prod = 4` 维持基础通知活动，`H_harness = 1`。
+- **精确线程数与零重叠替换规则**：预热至 `P_waiters = N`（稳态无未入表 contender、无回调在途时 `W_threads = N + 1`：1 owner + N waiter；三档为 `257 / 513 / 1025`）。churn 每批替换 `10%`（`K_ch = 26 / 52 / 103`），规则为**「先把本批旧 worker stop 并全部 `join` 完毕（`h_joined_ok` 增加对应数），然后才 spawn 等量新 worker」** ⇒ 存活 worker 数严格在 `[N + 1 − K_ch, N + 1]` 内波动、**峰值绝不超过基线 `N + 1`**（三档峰值 `W_threads_max = 257 / 513 / 1025`）；`T_load_max = W_threads_max + 4 = 261 / 517 / 1029`，`T_process_os_max = T_load_max + H_harness = 262 / 518 / 1030`（pilot 按此核验 **`T_process_os_hwm_observed`** 与 `hwm_live_unjoined`）。
+- **计量与有效性（反饱和诚实披露）**：因 `capacity` 留存不缩且新批并发数不超过已建立的峰值人口，稳态 churn 计量窗内 **`cap_installs` 增量预期严格为 `0`**——**把 `cap_installs` 增量 `== 0` 设为本层有效 block 的身份判据**（若 >0 说明人口波动突破了预热留存容量，记 `INVALID_WORKLOAD` 并附实测数，绝不把它改称「反复扩容证据」）。本层报告 churn 吞吐、worker 生命周期延迟、留存容量 `C_inst_actual` 稳定性、`cap_spare_skips`、Peak RSS 与 CPU，用来证明「有界人口 churn 下 backing 留存复用且不反复扩容」，**不得用于支撑 `M_total` 摊销或重复增长收益主张**。每档 ≥12（目标 30）配对 block。
 
-- `MDE_log = ln(1.05) ≈ 0.04879`（5%）——对延迟、吞吐、RSS/字节类指标**统一作为非劣回归上界预算**（p50/p95/p99 均同此界；特别是 W1 无竞争热路径、W5 通知路径、W7 stop/close 延迟的 p50/p95/p99 非劣上界一律 `MDE_log`，不允许为小档单独放宽）；
-- 有效配对 block 下限 **≥ 12**（默认采满预注册的 `N_PAIRS = 30`；若中途因 OS 干扰作废，只允许整对作废旧块并在相同预注册层重采补足，不得挑好看的 block 剔除）；
-- **`>15%` 回退规则**：任一关键指标（W1/W2 吞吐或延迟、W5 通知路径 p99、W7 stop/close p99）的点估计劣化超过 15% 时，直接触发 `>15%` 强制回退评审（不得用宽 CI 洗掉）；
-- 样本量与多重比较纪律：全指标全层结果**全量列表报告**，只对预注册「主非劣门指标」（W1 吞吐与 register p99、W2 deadline overshoot p99、W5 cancel 通知完成 p99、W7 stop 与 close 延迟 p99、`W4-free` 候选创建计数）给出门禁裁决，其余指标如实报告 CI 供诊断，不把「探索性指标偶然显著」包装成主结论。
+##### W6B `large_waiter_pop_staircase_growth`（确定性单调人口阶梯：结构摊销审计 + 阶段转换耗时）
+- 冻结 Profile **`W6B_1024`**：预注册单调人口阶梯 **`P_stage = [16, 32, 64, 128, 256, 512, 1024]`**（7 个 2 幂目标台阶，`16→1024` 跨越 `log2(1024/16) = 6` 个几何倍增区间）；`P_prod = 0`（纯 worker 阶梯到达，无外部 producer 混杂）、`H_harness = 1`。超包线可选档 `W6B_2048`（到 2048 台阶）仅在单独资源 pilot 通过后另立预注册运行，不进主包线门。
+- **每阶梯 stage 的精确执行（100% 真实 OS worker，上一 stage 完全发布才开下一 stage）**：
+  - 每 block = 一个全新 `Scheduler` 实例顺序跑完整个 7 台阶阶梯（采 `B_PAIRS = 20` 配对 block，每对 OLD/NEW 相邻运行）。
+  - 对 stage `j`（目标表内 `P_waiters = N_j = P_stage[j]`）：在**计时窗外的 setup** 预 spawn 本 stage 需要的增量真实 OS worker，使本实例累计真实 OS worker 数达到 **`N_j + 1`**（1 个表外常驻 `timer_owner` + 最多 `N_j` 个表内 worker 位置；不足 `N_j + 1` 时补 spawn `Δ_spawn_j = (N_j + 1) − 当前存活 W_threads` 个新 OS worker，新 worker 数与最终表内人口对应关系写入 manifest，同时保证至少有 `N_j` 个非 owner worker 可入表：由于 `timer_owner` 恒在表外、若某 worker 在途跑短回调也先等其落定或按实测 `slot_of` 补齐直至 **`g.waiters.len() == N_j` 可达**，统一以**完成态谓词**判定），预 spawn 的新 worker 停在计时窗外起跑锁存器上；释放锁存器并记 `t_{j,0}`，并发跑入 LP-1/Phase B 增长；主线程在不持锁条件下通过预分配完成计数等待 **`g.waiters.len() == N_j` 且 `cap_in_phase_b == 0` 且所有本 stage 参与 worker 均已完成本轮落定**（完成标志数组全部置位）后记 `t_{j,1}`（超时仅判失败保护）。
+  - **严格串行闸**：必须确认上一 stage 已完成上述 `len == N_{j-1}`、`cap_in_phase_b == 0` 与落定标志全置位后，才允许进入下一 stage 的 setup（满足「上一 stage 完全发布后才发新一波」）。阶段间 `N_j` 单调递增，OS 线程不在 stage 间退出，因此每个 stage 都是向更高并发人口的真实爬升。
+- **两类指标严格分账**：
+  - **(a) 结构摊销整数审计（支撑 `M_total` 主张的唯一来源，确定性非统计）**：在每次安装记录 `old_len`（安装前 `g.waiters.len()`，或 `candidate.append` 前读取值）与实际容量对 `(C_old, C_new_actual)`。按 §3.2 定理直接断言：① 每次安装满足 `C_new_actual ≥ 2·C_old`（除 `C_old = 0` 到 `MIN_WAITER_CAPACITY`）；② 整个阶梯累计搬移数 **`M_total_measured = Σ_{k=1}^{m} old_len_k` 严格 `< C_m_measured`**（`C_m` 为最终安装后实测 `g.waiters.capacity()`）！每次阶梯实例都必须通过该整数不等式，违例即判正确性 `FAIL`（不是统计 CI 问题）。在理想精确 2 幂容量下（`C_init = 16 → C_m = 1024`）先验模型预期 `Σ old_len = 16+32+64+128+256+512 = 1008 < 1024`（明确标注为模型公式代入值而非实测读数；实测值以 `M_total_measured` 与 `C_m_measured` 为准）。`M_total` 结论**只由本整数审计给出**。
+  - **(b) 各 stage 活跃转换耗时 `t_{j,1} − t_{j,0}`（辅助预注册指标）**：预 spawn 在线程窗外完成、`t0` 起跑闩锁已一次性释放，测量窗内不布防任何 `prepare_waiter_spare` 内阻塞钩子。每个 stage 下标 `j` 独立做 `20`（≥12 底线）配对 block 的配对 log-ratio CI（同 stage 对同 stage，**不跨不同 `N_j` 合并求分位数**），按 §3.3.4 判据给辅助非劣结论。
+
+##### W7（拆成两个严格分离的工作负载：`W7_hooked_diag` 诊断 vs `W7_unhooked_gate` 唯一产品性能门）
+
+**所有权铁律（对两个 W7 子负载同时适用，源码依据已核）**：
+- `WorkerHandle::drop` 只执行 P4′ `stop_worker_node` 并丢弃其内部 `thread`（`Option<JoinHandle>` 为 `Some` 时丢弃即 detach OS 线程，`:1640–1663`）；公开 **`WorkerHandle::join()` 会调用 `self.sched.close()`（全局关闸！）且只 join 一个 worker（`:1629–1637`）**——因此**测单 worker 停机时严禁调用公开 `join()`**，测全局 close 也禁止通过逐个 `WorkerHandle::join()` 反复调 close 来计时。
+- 统一正确做法（模块内 harness 可直接访问私有字段）：**在 `t0` 之前**用 `let join = wh.thread.take().expect("take raw join handle");` 把原始 `JoinHandle` 取出由 harness 保管：
+  - **stop 样本**：对每个目标只 `let join_target = wh_target.thread.take().expect(...)`；随后计时中执行 `drop(wh_target)`（`wh_target.thread` 已为 `None`，Drop 不会 detach 任何线程，只执行真实 P4′ 停机），harness 手里的 `join_target.join()` 精确等待该 OS 线程终止；其余非目标 worker 包装向量保留到测量之后统一清理。
+  - **close 样本**：在 `t0` 前把所有 worker 的原始句柄收集进 `raw_joins: Vec<JoinHandle<()>>`，同时把 `WorkerHandle` 包装本体保留在 `wrappers: Vec<WorkerHandle>` 中**不 drop**（提前 drop 包装会触发每个 worker 的 P4′ `stop_worker_node`，污染 close 测量！）；调用一次 `sched.close()` 后逐个 `raw_joins.into_iter().map(|j| j.join())` 等待全部 worker 退出；计时记录完成后才统一 `drop(wrappers)`（此时 `closed_g` 已为 true、worker 已 `Exited`，`stop_worker_node` 对已退出节点幂等安全）。**全程不调用任何公开 `WorkerHandle::join()`。**
+
+**A. `W7_hooked_diag`（`SettleGate` 钩子保持的收敛诊断 —— 明确非产品响应性能门）**：
+- 参数档：沿用已核准的 `P_W7_A`（`B_W7 = 4` 表外 Phase B contender + `P_waiters_W7 = 4` 表内 waiter + `1` 表外 owner ⇒ `W_threads = 9`）与 `P_W7_B`（`B_W7 = 16` + `P_waiters_W7 = 16` + `1` owner ⇒ `W_threads = 33`）。`P_prod = 0`，`H_harness = 1`。每组合 `N_diag = 100` 个全新 `Scheduler` 实例顺序执行（同一时刻最多 1 个存活实例）。
+- setup 精确核对（`t0` 前完成，全部满足才放行计量）：对每个目标 contender 使用各自专属 `SettleGate` 槽，主线程对全部 `B_W7` 个目标槽逐一 `wait_entered` 返回 `true`（**逐槽到达证明，不能只靠总计数**），并断言：`h_pre_b4_arrived == B_W7`（在 `H_PRE_B4` 钩子入口、Condvar 等待之前 `fetch_add` 的原子计数）、`cap_in_phase_b == B_W7`、钩子里 `assert_eq!(candidate.len(), 0)` 成立（由测试钩子内的 `#[cfg(test)]` 断言落实）、Gate 内 `P_waiters == P_waiters_W7` 且 **`g.waiters.len() == g.waiters.capacity()`（满表）**、`timer_owner.is_some()` 且 `owner_out_of_table`。
+- **分离时间戳（分开记录不混淆）**：`t0` 前记 `t_api0` → 执行 `drop(wh_target)`（stop）或 `sched.close()`（close）→ 记 `t_api1` 得 **`T_api_stop = t_api1 − t_api0`** / **`T_api_close = t_api1 − t_api0`**（纯 API 调用自身耗时，不含测试闸 release）；随后释放对应测试钩子（stop 释放目标槽，close 释放全部槽）并用保留的原始 `JoinHandle` 完成 `join`，记 **`T_worker_exit_hooked`**（自 `t_api0` 至目标 raw join 完成，含测试闸 release 与 hook 唤醒开销）/ **`T_all_workers_joined_hooked`**（自 `t_api0` 至全部 raw join 完成）。报告标签强制写 **`HOOKED_CONVERGENCE_DIAGNOSTIC`**，只报中位数/四分位/最大范围等描述统计（`N=100` 不报 p99 门），**绝不进入 §3.3.4 非劣门或任何产品响应/性能收益结论**；该用例在正确性层面的退出无新 park/不变量断言同时并入 `rcc_s3` 验证。setup manifest 记录实测 `W_threads`、`P_waiters`、`B`（`B_W7`）、`owner_present`、`h_pre_b4_arrived`、`cap_in_phase_b`、`T_process_os` 参数向量。
+
+**B. `W7_unhooked_gate`（无阻塞钩子、真实 worker 自然执行 —— 唯一供给产品 stop/close 响应性能门的数据源）**：
+- 冻结 Profile **`U_small`**（`W_threads = 9` 个真实 OS worker + `P_prod = 4` 外部 producer + `H_harness = 1` ⇒ `T_load = 13`、`T_process_os` 名义构成 `14`）与 **`U_large`**（`W_threads = 33` + `P_prod = 4` + `H_harness = 1` ⇒ `T_load = 37`、`T_process_os` 名义构成 `38`）。每样本一个全新 `Scheduler` 实例、每实例只测一次动作，顺序执行。
+- **计量路径零阻塞测试钩子**：setup 在 `t0` 前用 `SystemClock` 与真实 worker 建立**自然混合运行负载**（producer 持续以闭环 `try_after(0~2ms)`/短回调执行/取消制造 worker 反复 claim、离开 `waiters` 跑回调、再回 LP-3 publish/park 的真实调度活动），随后撤防全部 `SettleGate`/`cap_prep_barrier`/`pre_lp1_dock` 钩子并断言撤防完成。**如实边界说明**：不承诺或伪造计量窗内固定数量的 Phase B/stale 事件；每样本在 manifest 记录实测 `cap_prepared_outside`/`cap_installs`/`cap_retry_insufficient` 增量与 `P_waiters` 快照，让读者看到真实活动强度。负载本身是真实产品任务调度负载，所有 worker 自由执行、不被测试 Condvar 扣留。
+- **分离产品时间戳（原始 raw join，不碰公开 `join()`，无测试闸 release 混入）**：
+  - **`T_api_stop`**：`t_a0`（紧邻 `drop(wh_target)` 前）→ `t_a1`（`drop` 返回后）＝ `t_a1 − t_a0`（P4′ 停机调用自身墙钟）；**`T_worker_exit`**：`t_before_drop` → `t_after_join`（随后立即对事先 `wh.thread.take()` 出的 `join_target.join()` 完成）＝ `t_after_join − t_before_drop`（无测试闸阻碍的端到端单 worker 退出收敛时间）。
+  - **`T_api_close`**：`t_a0`（紧邻 `sched.close()` 前）→ `t_a1`（`close()` 返回后，含其 State 清堆 retire/析构自身成本）＝ `t_a1 − t_a0`；**`T_all_workers_joined`**：`t_before_close` → `t_all_joined`（`close()` 返回后立即逐个 `join` 全部 `raw_joins` 完成）＝ `t_all_joined − t_before_close`（无钩子阻碍的全局退出收敛时间）。读数记录完毕后 teardown 统一 `drop(wrappers)`。
+- **样本量与尾部观测地板（B1）**：预注册 **`B_PAIRS = 20` 个配对块**，每块采集**恰好 `n_block = 500` 个有效原始样本** ⇒ 每臂（OLD/NEW）每 Profile（`U_small`/`U_large`）每动作（stop/close）共 **`500 × 20 = 10,000` 个原始观测**（满足 p99 所需 ≥10,000 原始观测、预期 p99 上方约 100 个尾部样本；20 对块也满足 ≥12 配对块下限）。setup 不合格样本记 `SETUP_INVALID` 并单独计数/记录原因，**不计入这 10,000 个有效观测**（块内继续补做 setup 直到收满 500 个有效样本；若单块 setup 尝试次数 > `2 × 500 = 1,000` 次仍未收满，判该块 `INVALID_WORKLOAD` 并按 §3.3.1 替换规则处理）。序列执行单实例使总内存/线程不叠加，采集总时长在 pilot 中预估并记录进 manifest。
+- **W7 专用分位数与配对块 bootstrap（禁止块级 p99 再 bootstrap）**：
+  - **门禁统计量仅为 p99**（p50/p95 附报作参考；**W7 不报告也不门禁 p99.9**——10,000 样本对应 p99.9 仅约 10 个期望尾样本，无足够尾部群体；max 仅作描述性附注「观测极值，非数学最坏界限」）。分位数定义统一冻结为 **nearest-rank**：升序数组 `x[0..n]` 的 `Q_p = x[ceil(p·n) − 1]`（OLD、NEW 与所有 bootstrap replicate 用同一定义，避免插值算法歧义）。
+  - **重抽配对块、每次重算池化分位数**：点估计 = 把该侧全部 20 个有效块的 10,000 个原始样本合并成池化样本，计算 `r_point = ln(Q_pooled_99_NEW / Q_pooled_99_OLD)`。95% CI：用固定预注册种子的随机数发生器做 `10,000` 次 replicate，第 `r` 次从 `20` 个配对块中**有放回抽取 `20` 个块索引 `(i_1,…,i_20)`，同一组索引同时选取 OLD 与 NEW 的块**（保持配对块相关性），将选中块的原始样本按抽取次数拼接（每侧拼接后恰为 `20 × 500 = 10,000` 个观测，含重复抽中的整块），**在每次拼接出的池化样本上重新计算 `Q_pooled_99_OLD(r)` 和 `Q_pooled_99_NEW(r)`** 得 `r*(r) = ln(Q_NEW/Q_OLD)`；取 `10,000` 个 `r*` 的 2.5% 与 97.5% 分位数作 95% CI。**严禁**先算每个 500 样本小块的 p99 再对 20 个块级 p99 做 bootstrap（小块 p99 方差极大且重抽块内尾部信息丢失）。
+
+#### 3.3.3 通用指标与统计口径（非 W7 负载的块级配对规则）
+
+- **适用面划分**：本节通用块级配对规则适用于 W1、W2、W3、W4（多块 epoch 聚合块指标）、W5、W6A、W6B 阶段耗时（同 stage 配对）。**W7 不适用本节逐块分位数法**，只按上方 W7 专用规则（`W7_unhooked_gate` 池化 p99 + 重抽配对块重算池化 p99；`W7_hooked_diag` 仅诊断描述统计）。`rcc_s6` 与 `W7_hooked_diag` 一律不产性能非劣/收益统计。
+- **延迟与吞吐**：各性能层报告吞吐（ops/s 或固定配额完成速率）及延迟 p50/p95/p99（非 W7 层可附 p99.9 与 max，max 标观测极值）。原始逐样本或逐 epoch 记录全部保留进 JSONL。
+- **内存与分配账（执行 §3.0 L4 三层分账）**：
+  - 候选 `Vec` 值构造计数 = `cap_candidate_created`（OLD 预期 `≈ PhaseB调用 + stale`，NEW 预期 `= PhaseB调用`；显式注明栈构造非堆 alloc）；
+  - 堆分配侧 = `cap_reserve_calls`（实际 `try_reserve_exact` 次数）、实测前后 `candidate.capacity()` 差与安装容量序列、`C_peak_actual × W_ptr`（驻留精确槽位字节）；
+  - 堆释放侧 = `cap_drop_probe_ok`（锁外释放次数）、`cap_drop_probe_fail`（Gate 内释放次数，红线必须 0）；
+  - 候选瞬时聚合 = `Σ candidate_j.capacity() × W_ptr`（由预分配原子槽 `cand_live_cap_by_slot` 在各存活检查点精确求和并记录观测最大值与区间积分，声明检查点性质非数学连续上确界；个数 `K_live ≤ P_peak`）；§3.1 的无条件精确式 vs `H(α)` 条件估算与参考预算规则强制保留。
+- **Peak RSS 与 CPU 时间**（进程观测指标，不替代 Vec 槽位精确账）：Windows `psapi!GetProcessMemoryInfo` 的 `PeakWorkingSetSize` 与 `GetProcessTimes`；Linux `/proc/self/status` `VmHWM` 与 `/proc/self/stat` `utime+stime`；macOS `getrusage` `ru_maxrss`——全部只在测试 harness 模块（零三方 crate、零 `std-ext` 依赖变更），独立子进程每 block 隔离测量。
+- **非 W7 配对 log-ratio 与 CI**：方向统一「`r` 正数 = NEW 更差/开销更大」：越小越好指标 `r_i = ln(M_NEW_i / M_OLD_i)`，吞吐 `r_i = ln(M_OLD_i / M_NEW_i)`。块汇总指标 `M_i` 取 block 内汇总值（W4 为 20 epoch 聚合吞吐/总计数、W5 为达标块的各站点延迟分布对应分位数——**仅 W5/W1 等每块样本量足够大（每站点每块 ≥8,000 操作）时，块级 p50/p95/p99 本身有充足尾部样本，可对块级指标 `r_i` 做配对 bootstrap；明确披露这与 W7 的区别**：W5 每块单站点已有 ≥8,000 样本故块级 p99 尾部群体充足，而 W7 小块只有 500 故必须池化重算）。CI 用固定种子 `10,000` 次 pair-level percentile bootstrap（目标 `N_PAIRS = 30`，最少 12 对有效块），报 `median(r)` 与 CI。
+
+#### 3.3.4 预注册非劣界限、提升判据与三值裁决表（继承冻结 §9.5，零事后阈值）
+
+阈值与参数全部原样继承冻结 `z-canonical.md` §9.5（`:1341–1350`）：`MDE_log = ln(1.05) ≈ 0.04879`（5%）、有效配对 block **≥12**（默认目标 30，W7 为 20 对块 × 500 = 10,000 原始观测）、**`>15%` 回退规则**（关键主指标点估计劣化 >15% 直接触发强制回退评审）、`G-R52-3` pilot MAD 前置。
+
+**预注册主非劣门指标清单（只有下列指标进入非劣 PASS 裁决；其余探索指标全量如实报告 CI 但不作 PASS 依据）**：
+1. **W1** 热路径吞吐（`W1_P1`/`W1_P2`）与 register 提交 p99（须计量窗 `cap_installs == 0` 有效块）；
+2. **W2** 各 `(W,P,delay)` 档 deadline overshoot p99 与固定配额吞吐；
+3. **W3** 各冻结 `(N,B)` 档安装 Gate hold p99（`O(n)` 安装临界区）与 register p99（**只判同步增长负载表现，不判 stale 收益**；`N=1024` 各档单独判门）；
+4. **W4** `W4P_std` 与 `W4P_wide` 的多 epoch 聚合吞吐（及候选堆释放计数 `cap_drop_probe_ok`、reserve 次数 `cap_reserve_calls` 的非劣与提升检验——**仅对满足 `installs/stale/PhaseB` 三事件地板的有效 block 集合计算**）；
+5. **W5** `W5_std` 的四站点通知完成延迟 p99 与 register/cancel 提交 p99（**仅对四配额达标且四账对账成立的有效块计算**）；
+6. **W6A** 有界 churn 吞吐与生命周期 churn 延迟 p99（只判留存容量下的 churn 表现，不作增长摊销结论）；**W6B** 的 `M_total < C_m` 走**每次实例确定性整数硬断言**（不计入统计 CI 表），阶段耗时同 stage 配对 CI 作为辅助预注册非劣门；
+7. **W7** **仅限 `W7_unhooked_gate`** 的 `T_api_stop`/`T_api_close`/`T_worker_exit`/`T_all_workers_joined` 四项 **p99**（10,000 原始样本池化 + 配对块重采样 CI）。**`W7_hooked_diag` 与 `rcc_s6` 被明确排除在任何非劣 PASS 与性能收益宣称之外。**
 
 | 裁决类别 | 判据（`r` 正数 = NEW 更差） | 裁决结果 | 处置规则 |
 |---|---|---|---|
-| **非劣门（回归门）** | 对性能层 W1/W2/W3/**`W4-free`**/W5/W6/W7 主非劣指标 + 各性能层 `C_peak_actual` / 候选聚合字节 / Peak RSS（**不含** `rcc_s6`/lockstep 的任何墙钟或吞吐指标） | `CI_hi(r) ≤ MDE_log` ⇒ **`PASS_NONINFERIOR`** | 只证明「统计与实际意义上非劣于 OLD」 |
-| 非劣门失败 | `CI_lo(r) > MDE_log` 或点估计劣化 `> 15%` 触发回退线 | **`FAIL`**（点估计 `>15%` 者标注 `REVERT_REVIEW`） | 必须优化或回退；**不得以正确性绿、CI 绿或内存别项好为由合并** |
-| 非劣门未定 | CI 跨过 `MDE_log` 上界但未满足失败条件（如 `[0.01, 0.08]`） | **`INCONCLUSIVE`** | **保持 `BLOCKED`、绝不改标 PASS**；只允许按采数前授权的同参数追加配对至预设上限 `N_MAX_PAIRS = 60` 对（一次性封顶，追加本身也写进 manifest 一次性记录），达 60 对仍跨上界 ⇒ 最终维持 **`INCONCLUSIVE`** 并如实上报维护者裁决 |
-| **提升主张（如宣称「RCC 更快/更少重建」）** | 欲宣称某指标改善 | 仅当 `CI_hi(r) < 0` **且** `abs(median(r)) ≥ MDE_log` ⇒ **`PROVEN_IMPROVEMENT`** | 缺任一条件不得写「更快/显著改善」；若 `CI_hi(r) ≤ MDE_log` 且 `CI_lo(r) ≥ 0`（含上界跨 0 但非劣成立）⇒ 只准标 **`NONINFERIOR_NO_PROVEN_GAIN`** |
-| 零膨胀计数格 | 两侧候选创建/stale/计数全为 0 的格 | **`NO-EVENT`**（继承 §9.5） | 不入 CI 分母，单独登记 manifest，不计提升也不计非劣证据 |
-| **硬正确性/生命周期红线（每 block 确定性断言，非统计）** | Gate CS `Δalloc == 0 && Δdealloc == 0`；`cap_drop_probe_fail` 增量 == 0；非注入负载 `l3_enter_cnt` 增量 == 0 且 `panic_count()` 增量 == 0；worker/Owner/Backup 结局符合预期且 `check_gate_invariants() == true`；无 `open-but-zero-workers`；stop/close 后无新入 park | 全部满足 → 进入上述统计判据；任一破 → **立即 `FAIL`** | 一票否决，不记 `INCONCLUSIVE`、不允许重跑洗掉 |
-
-> **与审计方 C 验收规则逐条对齐声明**：① 热路径（W1/W2）与通知路径（W5）必须过非劣门才可 PASS；② 争用下尾延迟与 stop/close 响应（W3/W4/W6/W7）非劣门同上；③ 分配/容量声明全部由 `cap_candidate_created`/`cap_reserve_calls` 与实测 `capacity()` 支撑，不由 `target` 推算；④ RSS 仅作进程观测指标，不替代精确 Vec 槽位账；⑤ **`INCONCLUSIVE` 永远保持 `INCONCLUSIVE`，绝不改标 PASS**。
-
+| **非劣门（回归门）** | 上述各主非劣门指标 + 各性能层 `C_peak_actual` / 候选聚合字节 / Peak RSS（**不含** `rcc_s6` 与 `W7_hooked_diag`） | `CI_hi(r) ≤ MDE_log` ⇒ **`PASS_NONINFERIOR`** | 只证明统计与实际意义上非劣于 OLD |
+| 非劣门失败 / 结构或正确性红线失败 | `CI_lo(r) > MDE_log` 或点估计劣化 `> 15%` 触发回退线；或任何实例破 `M_total < C_m`、硬红线/不变量 | **`FAIL`**（点估计 `>15%` 标注 `REVERT_REVIEW`；结构违例标注 `CORRECTNESS_FAIL`） | 必须优化或回退；不得以 CI 绿、正确性其他项绿或别项内存好为由合并 |
+| 非劣门未定 | CI 跨过 `MDE_log` 上界但未满足失败条件 | **`INCONCLUSIVE`** | 保持 `BLOCKED`、绝不改标 PASS；仅允许按采数前一次性授权的预注册规则追加配对至预设上限 `N_MAX_PAIRS = 60`（W7 则为追加至预设上限块数并同步保证总样本规则一致），仍跨上界 ⇒ 最终维持 **`INCONCLUSIVE`** 上报 |
+| 负载事件地板/配额未达且补采超限 | `INVALID_WORKLOAD` 尝试占比 >25% 或有效配对 <12（或 W7 有效观测未达规定量） | **`INCONCLUSIVE_NO_EVENT`** | **绝不标 PASS 或宣称收益**，归档全部作废块 manifest 与原因 |
+| **提升主张**（如「RCC 更快/更少堆释放」） | 欲宣称某指标改善 | 必须 `CI_hi(r) < 0` **且** `abs(median(r)) ≥ MDE_log`（W7 p99 则用配对块 bootstrap 分布的 `CI_hi(r*) < 0` 且 `abs(r_point) ≥ MDE_log`）⇒ `PROVEN_IMPROVEMENT` | 非劣成立但无显著提升证据 ⇒ 只准标 **`NONINFERIOR_NO_PROVEN_GAIN`**；禁止因算法上少了重建就口头宣称更快 |
+| 零膨胀计数格 | 两侧计数全为 0 的格 | **`NO-EVENT`** | 按 §9.5 不入 CI 分母并登记 manifest |
+| **硬正确性/生命周期红线** | Gate CS `Δalloc/Δdealloc == 0`、`cap_drop_probe_fail == 0`、非注入 `l3`/`panic` 增量 0、invariants 全真、worker 退出符合预期、`W6B` 每实例 `M_total < C_m` | 任一破 ⇒ **立即 `FAIL`** | 一票否决，不记 `INCONCLUSIVE`，不允许重跑洗掉 |
 ---
 
 ## 4. 确定性测试、既有旧测试改写与定向变异计划（仓库集成测试为准）
@@ -441,14 +508,17 @@ fn prepare_waiter_spare(shared: &Arc<Shared>, node: &WorkerNode) {
 
 ### 4.1 裁决稿要求的 9 项 RCC 必测
 
+> **全局防自任 owner 与防空测前置（对 `rcc_1`..`rcc_9` 及 `rcc_s*` 全适用）**：源码 `:2633–2636` 决定 LP-1 中只要 `g.timer_owner.is_none()`，当前 worker 就先摘自身表槽并自任 `timer_owner`（进 LP-2），即便 `len == capacity` 也不会进 LP-3 `PrepareCapacity`。因此：① 凡通过真实 `spawn_worker()`/`worker_loop` 驱动 contender 进入 LP-3 Phase B 的测试（`rcc_3`、`rcc_5`、`rcc_6` 等），**必须在 spawn contender 前预置一个非 contender 自身的 `timer_owner`**（本组统一用预创建的非线程 fixture `timer_owner` 节点：`role = TimerOwner`、`wait_slot = SLOT_NONE` 不在 `waiters`、`owner_armed = true`、`g.backup = None`、`handle` OnceLock 不发布句柄使 `unpark_node` 安全 no-op，强引用由 `keep_owner` 持有——该拓扑满足 `owner_out_of_table` 与 `INV-BACKUP` 的 `None` 分支）；或明确写「裸测试线程直调 `prepare_waiter_spare`」绕过 LP-1 角色分派（`rcc_1`/`rcc_2`/`rcc_4` 用裸线程直调）。② **防空测正向事件断言**：生存/重试类测试必须断言预期的 Phase B 进入与 stale 事件**确实以正数发生**（如 `cap_retry_insufficient` 增量 ≥ 规定轮数、`cap_prepared_outside` ≥ 预期进入数），绝不允许一个「worker 根本没进 Phase B、原地空转」的实现靠「最后还活着」蒙混过关。
+
+
 | ID（拟名） | 验证目标 | 精确构造与判别断言（零 sleep） | 对应可杀变异 |
 |---|---|---|---|
-| `rcc_1_repeated_stale_b4_then_success` | 1. Repeated stale B4 → success | 单测 `prepare_waiter_spare`（或 worker）：用 `cap_prep_barrier`（2 方 Barrier 双 `wait()` 锁步）做 **4 轮**循环：worker 备好候选在锁外汇合 1 处等待 → 竞争者线程在 Gate **外** `try_reserve_exact` 并经 `prepare_waiter_spare` 完成安装（Gate 内只做 `append`+`swap` 零 reserve），再由真实 push 协议把新 spare 槽填满至 `len == capacity`（精确满表序列证明见 §4.4.1，避免 D 安装腾出 spare 后 C 在 B1 提前早退） → 汇合 2 放行；第 5 轮主线程不再推进表直接放行。断言：最终安装成功（`cap_installs` +1、新容量 ≥ 最后 `required_growth`），候选原序与 INV-SLOT 保持，worker 正常返回并存活。 | stale 后错误退出、B4 不查几何门槛 |
-| `rcc_2_no_candidate_churn` | 2. No candidate churn | 在同一 `rcc_1` 锁步过程中记录每次汇合 1 时探针：`cap_candidate_created` 增量**恒为 1**（整次 prepare 只创建一次 candidate）；`cap_reserve_calls` 只在 `candidate.capacity() < target` 时增加；观测到的 candidate `capacity()` 序列单调不减（记录 `last_candidate_cap` 测试字段）；候选 `Drop` 在 stale 窗口内发生 **0 次**（以 `cap_drop_probe_ok` 差值只对应最终安装释放的 1 次旧 backing 验证）。不依赖 allocator 指针地址稳定性（用测试包装计数器证明）。 | stale 分支 drop candidate / 重新 `Vec::new()` |
-| `rcc_3_one_worker_survival_after_stale` | 3. One-worker survival | 创建 `Scheduler` 只 spawn **1 个** worker（确保当前表 `len == capacity` 使其入表准备）。用 `cap_prep_barrier` 让**主线程充当竞争者**在锁外停靠期连续 4 轮推进 `g.waiters` 容量（夹具写测试节点），制造单 worker 多轮 stale B4。第 5 轮不再推进，随后向调度器注册 1 个到期任务并放行。断言：该唯一 worker **从未退出**（线程未结束、`worker_passes()` 持续增长）、`!sched.is_closed()`、该到期任务**由这同一个 worker 线程成功点火执行**（验证线程 id 或执行标记）；不出现 open-but-zero-workers。最后正常清理。 | stale 分支触发退出/panic/`close()`；旧退役逻辑复活 |
+| `rcc_1_repeated_stale_b4_then_success` | 1. Repeated stale B4 → success | 裸测试线程直调 `prepare_waiter_spare`（不经 LP-1 角色分派），用 §4.4.1 的确定性原语 `force_one_stale_round` 做**恰好 4 轮** stale：每轮 C 停在 `H_RESERVE_DONE` 后由竞争者 D 在 Gate **外** reserve 并经 `prepare_waiter_spare` 安装扩容（Gate 内仅 `append`+`swap` 零分配）、再用真实 push 协议把 spare 填满至 `len == capacity`、主线程验算 `C_cand < growth_target_checked(Cap_now, Cap_now).unwrap()` 后放行 C 进 B4 判 stale 并停在锁外 `H_STALE`。第 5 轮停止 D 干预放行。 | **`cap_retry_insufficient` 增量精确 == 4**（正向证明 4 次 stale 真发生，防空测）；随后安装成功（C 侧安装导致 `g.waiters.capacity()` 增大且 ≥ 当时 `required_growth`，`cap_installs` 增加），既有元素按 `Arc::ptr_eq` 前缀原序不变、INV-SLOT 与 `check_gate_invariants()` 全真，`cap_candidate_created` 增量 == 1，C 线程正常返回未退出。 | stale 后错误退出、B4 不查几何门槛 |
+| `rcc_2_no_candidate_churn` | 2. No candidate churn | 与 `rcc_1` 相同的 4 轮 `force_one_stale_round` 锁步（裸线程直调 `prepare_waiter_spare`，所有竞争者线程在静止核对窗口前均已返回/filler 已由主线程同步 push 完，无后台释放干扰 `cap_drop_probe_ok` 全局计数）。 | 全程 `cap_candidate_created`（栈 `Vec` 值构造计数）增量**恒 == 1**（证明一次 prepare 内未因 stale 重建 `Vec` 对象）；`cap_reserve_calls` 每轮增量满足 `== (cand_cap_before < target) as usize` 强等价；实测 `candidate.capacity()` 序列单调不减；每两次 stale 之间的**静止核对窗口**内 `cap_drop_probe_ok` 增量 **== 0**（证明 stale 分支未释放任何候选 backing；堆释放只发生在最终安装换出旧 backing 后的那一次锁外释放），`cap_drop_probe_fail == 0`。 | stale 分支 drop candidate / 重新 `Vec::new()`（对应堆释放数或创建数偏离） |
+| `rcc_3_single_real_contender_survives_repeated_stale`（原名 `rcc_3_one_worker...` 已废弃，见 §4.6.3） | 3. Single real contender survival after repeated stale（**单一真实 contender 在多轮 stale 后存活**——不是「无预置 owner 的单 worker Scheduler」） | **精确角色与线程账**：Scheduler 只有 **1 个真实 OS worker 线程 `W_threads = 1`**（contender C，由真实 `sched.spawn_worker()` 创建、在真实 `worker_loop` 中跑）；但 `g.timer_owner` **预置为一个非线程的 fixture owner 节点**（`role = TimerOwner`、`slot_of = None`、`owner_armed = true`、`handle` 未发布句柄、`g.backup = None`，强引用存 `keep_owner`，**不是 C 自己**）⇒ C 在 LP-1 因 `timer_owner.is_some()` 不自任 owner、`is_owner=false`、`is_backup=false` 走 LP-3。表内预置 `C_init` 个非线程 fixture `WorkWaiter` 填充节点（ID 与 C 及彼此不同、`wait_slot == i`、`keep` 持有强引用）使初始严格 **`len == capacity == C_init`**，启动前布防 C 的 `H_STALE` 锁外钩子后 `spawn_worker`。随后主线程按 §4.4.1 `force_one_stale_round` 为 C 制造 **4 轮**真实 stale（C 在 `H_STALE` 逐轮确认，竞争者 D 在 C 停 `H_STALE` 期间跑完并返回），第 5 轮不再干预。 | ① **正向事件前置**：4 轮后 `cap_retry_insufficient` 增量 **≥ 4**（证明 C 真经历了多次 stale，而不是从未进 Phase B 空转）、`cap_candidate_created` 增量 == 1、`l3_enter_cnt` 与 `panic_count()` 增量为 0；② **同一 OS 线程存活**：C 未提前退出（仍处于 Phase B 循环/随后正常服务而非 `Role::Exited`），`!sched.is_closed()`；③ 第 5 轮放行 C 安装收敛后，注册 1 个即时任务（`try_after(Duration::ZERO, cb)`，回调内记录 `CURRENT_WORKER_ID` 到原子变量并递增执行计数）：断言任务被执行、**回调执行者 `CURRENT_WORKER_ID == Some(C.node.id)`** 且执行次数恰为 **1**（因为 C 是全实例唯一活着的 OS worker 线程，亲自完成点火即证明是同一个 contender OS 线程存活并执行工作）。最后 `close()` 并 join 返回 `Ok`。 | stale 分支触发退出/panic/`close()`；候选未保留；旧退役逻辑复活 |
 | `rcc_4_many_worker_synchronized_burst` | 4. Many-worker synchronized burst | **确定性夹具（完整规格见下方 §4.1.1）**：Scheduler **0 后台 worker**；`g.waiters` 预置为**精确满表 `len == capacity == C_init`**（fixture 强引用保存在主线程 `keep`）；`K` 个 ID 互不重叠、不在表内的 contender 裸线程各持独立节点直调 `prepare_waiter_spare`；在 Phase B **reserve 后、B4 前**用「`mpsc`/`Condvar` 计数到齐闸」保证**收齐 K 个到达信号前任何人不得进入 B4**。主线程 `wait_timeout_while` 等到 `arrived == K` 才统一放行（超时置释放+失败位唤醒全部线程后判失败，绝不作成功判据）。断言：`C_init` 个 fixture 指针经 `Arc::ptr_eq` 验证原序槽位前缀不变、`K` 个 contender 全部无重复入表、总 `len == C_init + K`、INV-SLOT 与 `check_gate_invariants()` 全真、capacity 单调不减、Gate CS `Δalloc == 0 && Δdealloc == 0`；结束后从 Gate `pop` 清空并锁外释放全部 fixture。 | 并发安装竞态、INV-SLOT 破坏、fixture 前缀顺序被改动 |
-| `rcc_5_stop_close_during_retry` | 5. Stop/close during retry | 用 `cap_prep_barrier` 把 worker 停在锁外候选准备窗：对一组设 `node.stop` 场景（或 drop `WorkerHandle` 触发 P4′ stop），对另一组设 `close()` P5′（`closed_g = true`）；随后放行 worker 进入 B4。断言：worker 在 B1/B4 重验证立即观察到 stop/close，**不走 stale 重试循环**（`cap_retry_insufficient` 增量为 0），candidate 在**锁外**释放（`cap_drop_probe_ok` +1、`fail` +0），线程随后走既有 stop/close `StepFlow::ExitNormal` 退出且 `JoinHandle` 为 `Ok`；关闭/停止后 worker 不重新进入 park（`worker_passes()` 封口不再增长）。 | B4 忽略 closed/stop 重验证、锁内 drop |
-| `rcc_6_reserve_failure_distinct_from_stale` | 6. Reserve failure | 使用现有 `reserve_overflow_inject = true`（或测试包装在指定第 N 次 reserve 注入 `Err`）注入真实 `try_reserve_exact` 失败。断言：抛出的静态 `&'static str` payload 精确等于 `panic_waiter_reserve_failed()` 文本（`"scheduler waiter backing try_reserve_exact failed (CapacityOverflow/AllocError)"`），走既有 L3 死前交接与 `resume_unwind`；`cap_retry_insufficient`（stale 计数）**增量为 0**（证明未把 reserve 失败当成 stale 重试），Gate `!is_poisoned()`。若需覆盖非 `CapacityOverflow` 的注入 `Err`，通过项目自有 `#[cfg(test)]` 包装缝注入，不碰 `TryReserveError` 内部。 | reserve Err 被当成 stale 继续循环 / 吞掉 |
+| `rcc_5_stop_close_during_retry` | 5. Stop/close during retry | **预置非线程 fixture `timer_owner`**（同 `rcc_3` 拓扑，避免 worker 自任 owner 进不了 Phase B），真实 `spawn_worker` contender C 在 `cap_prep` 锁外钩子窗内先完成 **≥1 轮**真实 stale（确认 C 处于追赶循环中）；随后对一组执行目标 `WorkerHandle` stop（先 `wh.thread.take()` 保留原始 `JoinHandle` 再 `drop(wh)` 触发真实 P4′），对另一组（**独立新建实例**，因 close 不可逆）执行 `sched.close()`，释放测试钩子后 join。 | **正向前置**：动作前 `cap_retry_insufficient` 增量 ≥ 1；动作后 C 下一次 B1/B4 权威重验证立即见 `stop`/`closed_g` **正常返回 `()`**、动作后 `cap_retry_insufficient` **不再增加**，candidate 在释放 Gate 后锁外释放（`cap_drop_probe_fail == 0`），线程走 `ExitNormal` 经 P6′ 后原始 `JoinHandle::join()` 返回 `Ok(())`（不用公开 `WorkerHandle::join()` 做单 worker stop 测试），动作完成后 `park_entry_count` 增量 == 0（不重新进入 park）。 | B4 忽略 closed/stop 重验证、锁内 drop、stop 后仍入 park |
+| `rcc_6_reserve_failure_distinct_from_stale` | 6. Reserve failure | 使用**真实 `worker_loop` 线程 + 预置非线程 fixture `timer_owner`**（保证 C 走 LP-3 Phase B 而非自任 owner；布防钩子确保注入时无其它并发 reserve 抢一次性令牌）或 `rcc_s4` 同款锁外静止窗口，使用**现码已有** `reserve_overflow_inject = true`（把 target 置 `usize::MAX` 触发真实 `try_reserve_exact` `Err(CapacityOverflow)`，零大内存压力）注入一次失败。非 `CapacityOverflow` 的分配器 `AllocError` 注入包装属可选扩展，未实现前不冒充已覆盖。 | 走既有 L3：C 先 `drop_vec_after_gate_release` 在锁外释放 candidate 再 `panic_waiter_reserve_failed()`，L3 捕获 → `run_p6_prime_safe` → `resume_unwind`；断言 join `Err` 的 `&'static str` payload 精确等于 `"scheduler waiter backing try_reserve_exact failed (CapacityOverflow/AllocError)"`、`l3_enter_cnt` 增量 **恰为 1**、`cap_retry_insufficient` 在注入调用上**增量 == 0**（未把 reserve 失败当 stale 重试）、`cap_drop_probe_fail == 0`、Gate `!is_poisoned()`。 | reserve Err 被当成 stale 继续循环 / 吞掉 / 锁内 drop |
 | `rcc_7_arithmetic_overflow_b1_and_b4` | 7. Arithmetic overflow (B1 & B4) | ① 纯函数 `growth_target_checked`：`usize::MAX` 边界全断言（`usize::MAX` 与 `MAX/2+1` 返回 `None`，`0/0→4`、`4/4→8`、`16/16→32`）。② 协议层 B1 与 B4 两处 `None` 分支分别通过测试 seam（在 B1 后/B4 前测试窗口令目标计算输入溢出或抽纯计算函数调用其溢出路径——实施测试时提供最小 `#[cfg(test)]` 算术边界注入参数，只在测试构建启用）触发：断言溢出 panic 发生在释放 Gate **之后**、Gate `!is_poisoned()`、payload 为固定静态字面量 `"scheduler waiter growth target checked arithmetic overflow"` 或 `"scheduler waiter required growth capacity checked overflow"`（按 B1/B4 分别断言），且绝不经 `saturating` 继续 reserve `usize::MAX`。 | B1/B4 使用 `saturating_mul`/`saturating_add`、持锁 panic |
 | `rcc_8_drop_and_alloc_outside_gate` | 8. Drop/lock probes | 在含多次 stale、最终安装与早退丢弃场景的混合负载中，全程开启按 tag 隔离的 `#[global_allocator]` Gate CS 分配/释放计数器与 `drop_vec_after_gate_release` 的 TLS Gate CS 深度 Drop 探针（含用户捕获物 TaskCell 析构锁外既有断言）。断言：整个窗口内 Gate CS `Δalloc == 0 && Δdealloc == 0`，Drop 探针 `fail == 0`，且 `cap_drop_probe_ok` 精确等于「安装次数 + 未安装早退返回次数」（stale 次数**不计入**释放次数）。 | 把 reserve/alloc/drop 移入 Gate；stale 分支误 drop |
 | `rcc_9_generation_and_workerid_boundaries` | 9. Generation / WorkerId boundary | 见 `z-337-design-closure-supplement.md` C1.4 与 C2.5：`z_gen_1_boundary_normal_increment`（`u64::MAX-1 → u64::MAX` 正常递增不误杀）与 `z_gen_2_real_abort_subprocess`（子进程实测 `register` 与 `TaskHandle::drop` 等调用上下文下溢出均在释放 Gate 后执行 `std::process::abort()` 终止、不回绕）与 `z_wid_1`（最后一个可分配 ID `u32::MAX - 1` 正常发放、下一次起 `try_spawn_worker` 返回 `ErrorKind::Other` 且消息为 `"scheduler internal worker id space exhausted"`、计数停在哨兵不回绕、Scheduler 继续服务）。 | `generation` 或 `WorkerId` 静默 wrap / 哨兵复用 |
@@ -507,7 +577,7 @@ fn prepare_waiter_spare(shared: &Arc<Shared>, node: &WorkerNode) {
 |---|---|---|
 | M-R1 | stale B4 分支调用 `drop`/`drop_vec_after_gate_release` 释放 candidate | `rcc_2`（候选创建数与释放计数断言）、`rcc_8` |
 | M-R2 | stale B4 分支重新 `candidate = Vec::new()` 重建候选 | `rcc_2`（`cap_candidate_created` 变成 `1 + stale数` 红） |
-| M-R3 | stale B4 分支返回退出信号 / 调 `close()` / `panic!`（退役或关闸路径） | `rcc_3`（单 worker 存活与执行断言）、`rcc_1` |
+| M-R3 | stale B4 分支返回退出信号 / 调 `close()` / `panic!`（退役或关闸路径） | `rcc_3`（`rcc_3_single_real_contender_survives_repeated_stale`：真实 contender 4 轮 stale 后仍存活且亲自点火回调）、`rcc_1` |
 | M-R3b | stale 分支以局部重试计数阈值（如 `stale_b4_count >= 3`）作为退出/退役/关闸判据 | `rcc_s5`（`m = 8` 轮 stale 后 contender 仍存活并安装/服务） |
 | M-R4 | B4 只检查 `candidate.capacity() >= len + 1` 而不检查 `required_growth` | `z_cap_10` / `rcc_1`（`cap=20 < required_growth=32` 被误装 → 重试计数为 0 红） |
 | M-R5 | B1/B4 使用 `saturating_mul`/`saturating_add` 代替 `checked_*` | `rcc_7`（纯函数边界断言 `None` 红） |
@@ -677,58 +747,99 @@ fn prepare_waiter_spare(shared: &Arc<Shared>, node: &WorkerNode) {
 
 ---
 
-### 4.6 测试函数、内部实例与变异映射唯一登记表（`z-s12`、PR #338 索引与 `z-337` 共用同一口径）
+### 4.6 跨文档唯一测试与工作负载总登记表（Master Registry）与取代/状态对照表
 
-> 为解决「标题曾写两个复合规格而 PR 索引只列一个」的一致性问题，统一规定如下**唯一事实源**（PR #338 描述索引表逐项照抄本表名称与计数，`z-337` 引用本表范围）：
->
-> - **B 组合矩阵测试 ID 严格为 `wrc_1`..`wrc_9`，共 9 个测试 ID（仅这 9 个编号）**。其中 `wrc_9_combined_four_way_schedule` 是**1 个测试函数（单个 `#[test]`）**，函数内部顺序新建两个独立 `Scheduler` 实例执行两个固定标签的内部变体：`wrc_9_variant_stop_close` 与 `wrc_9_variant_close`。**「B 矩阵测试函数数 = 9」与「B 矩阵独立 `Scheduler` 实例执行数 = 15」**两个数字分开表述，绝不混用。
-> - **A 持续争用测试 ID 严格为 `rcc_s1`..`rcc_s5`（5 个 A.1–A.5 验收测试函数）加 1 个诊断压测函数 `rcc_s6_w4_lockstep_diagnostic_stress`（原 `W4-lockstep` 从性能层迁入，不属性能层）**，即 A/诊断侧共 **6 个测试函数**（其中直接对应 07:43 补充 A.1–A.5 的是前 5 个）。
+> **唯一事实源声明**：本节是本轮及后续实施前 `z-s12`、`z-337`、PR #338 description 与 #337 回复中**测试清单、负载档位、样本规则与变异映射的唯一正典**。`z-337` 与 PR 描述只引用或同源复制本节，禁止另起不一致的子清单。若本节与上文较早段落中的负载名称摘要出现差异，**以本节冻结的 Profile 定义与 §3.3 对应行全文为准**（取代关系见本节末尾表）。
 
-| 组 | 测试函数 ID（完整函数名） | 对应条款 | 内部子相位/变体数与标签（各子相位均用全新独立 `Scheduler` 实例，顺序在同一测试函数内执行） | 独立实例执行数 | 定向变异映射（与 §4.3 及下方 M-W 表一致） |
+#### 4.6.1 计划测试函数与实例唯一登记表
+
+| 组 | 测试函数完整 ID / 名称 | 对应条款 | 内部子相位/实例说明 | 独立实例数 | 定向变异映射 |
 |---|---|---|---|---|---|
-| A | `rcc_s1_repeated_stale_retains_one_candidate` | A.1 | 1 个单实例流程 | 1 | `M-R1`/`M-R2`/`M-R4`/`M-R11`/`M-R14` |
-| A | `rcc_s2_worker_population_preserved_across_stale` | A.2 | 1 个单实例流程（含 stale-only 与放行两阶段于同一实例） | 1 | `M-R3`/`M-R11` |
-| A | `rcc_s3_stop_close_at_b1_reserve_and_pre_b4` | A.3 | 6 个子用例：`H_B1_DONE`/`H_RESERVE_DONE`/`H_PRE_B4` × `stop`/`close`（每子用例独立新实例） | 6 | `M-R12`、`M-R7` |
-| A | `rcc_s4_reserve_error_during_catchup_fails_visible_once` | A.4 | 1 个单实例流程（先 ≥2 stale 再注 Err） | 1 | `M-R6`/`M-R13`/`M-R7` |
-| A | `rcc_s5_converges_when_growth_quiesces_and_counter_not_limit` | A.5 | 1 个单实例流程（`m = 8` 轮 stale） | 1 | `M-R3`/`M-R3b` |
-| 诊断 | `rcc_s6_w4_lockstep_diagnostic_stress` | 原 `W4-lockstep`（性能外诊断压测） | 1 个单实例流程（`B = 8`，`m = 64` 轮锁步） | 1 | `M-R1`/`M-R2`/`M-R3`（诊断压测下计数与存活断言） |
-| B | `wrc_1_notify_after_b1_before_b4` | B 第 1 行 | 1 个单实例流程 | 1 | `M-R12`、`M-W1` |
-| B | `wrc_2_notify_at_reserve_boundaries` | B 第 2 行（边界夹逼 + §4.5.2.1 等价证明） | 2 个边界子相位：`H_B1_DONE`、`H_RESERVE_DONE` | 2 | `M-W1`、`M-R12` |
-| B | `wrc_3_owner_handoff_during_stale_retry` | B 第 3 行 | 1 个单实例流程 | 1 | `M-R11`、`M-W3` |
-| B | `wrc_4_backup_activation_while_candidate_retained` | B 第 4 行 | 1 个单实例流程 | 1 | `M-R8`、`M-W4` |
-| B | `wrc_5_stop_during_reserve_or_before_b4` | B 第 5 行 | 3 个停靠点子相位：`H_B1_DONE`、`H_RESERVE_DONE`、`H_PRE_B4` | 3 | `M-R12`、`M-R7` |
-| B | `wrc_6_close_during_reserve_or_before_b4` | B 第 6 行 | 3 个停靠点子相位：`H_B1_DONE`、`H_RESERVE_DONE`、`H_PRE_B4` | 3 | `M-W2`、`M-R7` |
-| B | `wrc_7_spurious_wake_during_growth` | B 第 7 行 | 1 个单实例流程 | 1 | `M-W5`、`M-R3` |
-| B | `wrc_8_cancel_reclaim_concurrent_with_growth` | B 第 8 行 | 1 个单实例流程 | 1 | `M-W6`、`M-W7`、`M-R12` |
-| B | `wrc_9_combined_four_way_schedule` | B 复合调度要求 | 2 个内部实例变体：固定标签 `wrc_9_variant_stop_close`、`wrc_9_variant_close` | 2 | `M-R11`、`M-R12`、`M-W1`、`M-W3` |
-| **合计** | **A 5 个 + 诊断 1 个 + B 9 个 = 15 个测试函数**（B 矩阵内为 **9 个测试函数 `wrc_1`..`wrc_9`**） | — | A/诊断实例数 `1+1+6+1+1+1 = 11`；B 实例数 `1+2+1+1+3+3+1+1+2 = 15` | **全部 26 个独立实例**（A+诊断 11 + B 15） | — |
+| RCC 基础 | `rcc_1_repeated_stale_b4_then_success` | RCC 9 必测 1 | 裸线程直调 prepare_waiter_spare + §4.4.1 force_one_stale_round 4 轮后收敛，单实例 | 1 | M-R3 / M-R4 / M-R11 |
+| RCC 基础 | `rcc_2_no_candidate_churn` | RCC 9 必测 2 | 同 rcc_1 四轮确定性 stale；静止窗口 drop 探针与 cap_candidate_created 对账，单实例 | 1 | M-R1 / M-R2 / M-R14 |
+| RCC 基础 | `rcc_3_single_real_contender_survives_repeated_stale` | RCC 9 必测 3（已改名） | 1 真实 OS worker contender C + 非线程 fixture timer_owner + C_init 个 fixture WorkWaiter 满表；4 轮 stale 后同一 C 线程亲自执行回调 | 1 | M-R3 / M-R3b / M-R11 |
+| RCC 基础 | `rcc_4_many_worker_synchronized_burst` | RCC 9 必测 4（§4.1.1） | 0 后台 worker + 精确满表 fixture + K=32 Condvar 到齐闸，单实例 | 1 | M-R8 等（§4.1 行） |
+| RCC 基础 | `rcc_5_stop_close_during_retry` | RCC 9 必测 5 | 预置 fixture timer_owner + 先完成 ≥1 stale 证实处于追赶后再 stop 或 close；2 子用例（stop/close）各用全新实例 | 2 | M-R12 / M-R7 |
+| RCC 基础 | `rcc_6_reserve_failure_distinct_from_stale` | RCC 9 必测 6 | 真实 worker_loop + 预置 fixture timer_owner 进入 Phase B；复用 reserve_overflow_inject 注 Err，断言 L3 恰 1 次 | 1 | M-R6 / M-R13 |
+| RCC 基础 | `rcc_7_arithmetic_overflow_b1_and_b4` | RCC 9 必测 7 | 纯函数边界 + B1/B4 两处 None 分支子相位（各用全新实例，释放 Gate 后 panic 不毒化锁） | 2 | M-R5 |
+| RCC 基础 | `rcc_8_drop_and_alloc_outside_gate` | RCC 9 必测 8 | 混合 stale/安装/早退负载全程开启 Gate CS 分配探针与 TLS drop 探针，单实例 | 1 | M-R7 |
+| RCC 基础 | `rcc_9_generation_and_workerid_boundaries` | RCC 9 必测 9（交叉映射条目） | 交叉映射条目：实际执行实例计入下方 C1/C2 行，此处实例数记 0 不重复计数 | 0 | M-R10 |
+| A 持续争用 | `rcc_s1_repeated_stale_retains_one_candidate` | 07:43 A.1 | 单实例 4 轮连续 stale + B2 逐轮强等价断言 | 1 | M-R1/M-R2/M-R4/M-R11/M-R14 |
+| A 持续争用 | `rcc_s2_worker_population_preserved_across_stale` | 07:43 A.2 | 单实例 stale-only 静止窗口 + 放行收敛阶段 | 1 | M-R3 / M-R11 |
+| A 持续争用 | `rcc_s3_stop_close_at_b1_reserve_and_pre_b4` | 07:43 A.3 | 6 子用例（3 锁外钩子点 × stop/close），各用全新实例 | 6 | M-R12 / M-R7 |
+| A 持续争用 | `rcc_s4_reserve_error_during_catchup_fails_visible_once` | 07:43 A.4 | 单实例先 ≥2 stale 再注 reserve Err（真实 worker_loop L3） | 1 | M-R6 / M-R13 / M-R7 |
+| A 持续争用 | `rcc_s5_converges_when_growth_quiesces_and_counter_not_limit` | 07:43 A.5 | 单实例 m=8 轮几何 stale（4→1024 槽）后竞争静止收敛 | 1 | M-R3 / M-R3b |
+| 诊断压测（非性能层） | `rcc_s6_w4_lockstep_diagnostic_stress` | 原 W4-lockstep 归口 | 单实例 B=8、m=64 轮锁步（无 2ms 节拍睡眠），只报非时间计数/容量/生命周期 | 1 | M-R1 / M-R2 / M-R3 |
+| B 组合交错 | `wrc_1_notify_after_b1_before_b4` | B 第 1 行 | 单实例；LP-1 State④ + sticky unpark 真实机制断言 | 1 | M-R12 / M-W1 |
+| B 组合交错 | `wrc_2_notify_at_reserve_boundaries` | B 第 2 行（边界夹逼） | 2 子相位 H_B1_DONE / H_RESERVE_DONE 各用全新实例 + §4.5.2.1 等价证明 | 2 | M-W1 / M-R12 |
+| B 组合交错 | `wrc_3_owner_handoff_during_stale_retry` | B 第 3 行 | 单实例；外部真实 owner LP-2 pop 交接 | 1 | M-R11 / M-W3 |
+| B 组合交错 | `wrc_4_backup_activation_while_candidate_retained` | B 第 4 行 | 单实例；真实 reconcile_backup 选举 | 1 | M-R8 / M-W4 |
+| B 组合交错 | `wrc_5_stop_during_reserve_or_before_b4` | B 第 5 行 | 3 停靠点子相位（H_B1_DONE/H_RESERVE_DONE/H_PRE_B4）各用全新实例 | 3 | M-R12 / M-R7 |
+| B 组合交错 | `wrc_6_close_during_reserve_or_before_b4` | B 第 6 行 | 3 停靠点子相位（H_B1_DONE/H_RESERVE_DONE/H_PRE_B4）各用全新实例 | 3 | M-W2 / M-R7 |
+| B 组合交错 | `wrc_7_spurious_wake_during_growth` | B 第 7 行 | 单实例；park_fault 真实虚假唤醒 + pre_lp1_dock 与并发增长 | 1 | M-W5 / M-R3 |
+| B 组合交错 | `wrc_8_cancel_reclaim_concurrent_with_growth` | B 第 8 行 | 单实例；真实 cancel CAS + reclaim 重建锁步 | 1 | M-W6 / M-W7 / M-R12 |
+| B 组合交错 | `wrc_9_combined_four_way_schedule` | B 复合调度要求 | 1 个测试函数内含 2 个全新实例变体：wrc_9_variant_stop_close、wrc_9_variant_close（各 8 轮五步 S1a..S1e） | 2 | M-R11 / M-R12 / M-W1 / M-W3 |
+| **合计（不含下方交叉引用组）** | **RCC 基础 9（其中 rcc_9 为映射条目计 0 实例）+ A/诊断 6 + B 9 = 24 个测试函数/条目**（B 矩阵为 9 个 `wrc_1`..`wrc_9`） | — | RCC 基础实例 10 + A/诊断实例 11 + B 实例 15 | **36 个实例**（不含 `rcc_9` 重复计） | — |
 
-**上表引用的专属 `M-W*` 变异定义（其余 `M-R*` 定义见 §4.3，编号互不重复）**：
+**交叉引用的其它组（独立维护在 `z-337` 正典章节，不混入上方 `24 条目 / 36 实例` 合计以免重复计数）**：
 
-| 变异 ID | 注入改动（预期改坏后由右列测试杀死） | 杀死它的测试 |
+| 组 | 测试函数与计数口径 | 规范出处 | 当前状态 |
+|---|---|---|---|
+| C1 generation 溢出 | `z_gen_1_boundary_normal_increment`（1 函数/1 实例）、`z_gen_2_real_abort_subprocess`（1 父测试函数，子进程数 = `z-337` C1.4 上下文矩阵行数）、`z_gen_abort_child_entry`（1 子进程入口测试函数，由父进程 `--exact` 拉起） | 见 `z-337` C1.4 | PENDING / UNVERIFIED |
+| C2 WorkerId 耗尽 | `z_wid_1`（1 测试函数 / 1 实例） | 见 `z-337` C2.5 | PENDING / UNVERIFIED |
+| Wake Gate 既有必测 | 沿用 `z-canonical` 第 8 章与 `z-337` C4 对照表所列既有测试与变异（非本轮新增，不重复计入下表新增测试函数总数） | 见 `z-337` C4 与 `z-s12` §4.3 M-R9 | 既有测试已存在；本轮未改 |
+
+- **计数与命名硬约束**：① B 组合矩阵严格为 **`wrc_1`..`wrc_9` 共 9 个测试函数、15 个独立实例**（`wrc_9` 内含 `wrc_9_variant_stop_close` 与 `wrc_9_variant_close` 两个内部实例变体，全文不存在其它 `wrc` 编号）；② A 组 `rcc_s1`..`rcc_s5` 为对应 A.1–A.5 的 **5 个验收测试函数**，外加性能外的诊断压测 `rcc_s6_w4_lockstep_diagnostic_stress` 共 **6 个函数 / 11 实例**；③ `rcc_1`..`rcc_9` 共 9 个编号，其中 `rcc_3` 已改名为 **`rcc_3_single_real_contender_survives_repeated_stale`**，`rcc_9` 作为映射条目实例计 0。④ 所有上述新增测试（含 `rcc_3` 与全部 `rcc_s*`/`wrc_*`）均 **`PENDING / UNVERIFIED`（未实现、未验收）**，在获批后的测试 commit 落地并通过前不得宣称任何正确性或可用性验收通过。
+
+#### 4.6.2 预注册负载与工作负载唯一登记表（全部未实现、未采数、采数 `BLOCKED-BY-AUTH`）
+
+| 负载层 / 子负载 | 冻结 Profile ID 与参数 | 关键参数与线程核算摘要 | 证据角色（性能门 vs 诊断/结构审计） | 样本量与统计口径 | 有效性地板 / 机器可读作废规则 |
+|---|---|---|---|---|---|
+| W1 `hot_uncontended_no_growth` | `W1_P1` (`W_threads=1, P_prod=1`)；`W1_P2` (`W_threads=4, P_prod=8`) | 预热容量 ≥64 保持 len<capacity；H_harness=1 | 性能非劣门（无增长热路径） | ≥12（目标 30）配对 block × 3s 计量窗；块级配对 log-ratio CI | Gate CS Δalloc/Δdealloc=0 硬红线；计量窗 cap_installs 增量==0 方为本层有效 block |
+| W2 `low_worker_count` | `W2_a` (`W=1,P_prod=2`)、`W2_b` (`W=1,P_prod=8`)、`W2_c` (`W=2,P_prod=8`)、`W2_d` (`W=4,P_prod=8`) | W_threads 为全实例 worker 总数（1 owner 在表外）；SystemClock + 真实 OS worker；H_harness=1 | 性能非劣门（低 worker 负载） | 每档 ≥12（目标 30）配对 block，每 producer 固定 Q_ops 工作量；块级配对 CI | 完成规定 Q_ops 且 deadline overshoot/吞吐统计完整；红线失败即 FAIL |
+| W3 `many_workers_sync_growth` | `(N,B)` 冻结对：`(4,8),(8,8),(16,16),(64,32),(256,64),(1024,64)`；另列超包线纯增长档 `(1024,1024)` | P_waiters=N（真实 OS worker 顺序填满建立 len==capacity，无 fixture）；B 个额外预 spawn OS contender；P_prod=4、H_harness=1；峰值 W_threads=N+1+B；T_process_os=N+1+B+P_prod+H_harness | **仅同步几何扩容、Gate hold/wait 与线程核算证据**（**不宣称 stale-B4 争用证据**，N=1024,B=N 首装腾出 N 个 spare 而剩余 N−1 人填不满） | 每档 ≥12（目标 30）配对 block；报告 Gate hold/wait、安装 old_len 与描述性 stale/install 计数 | 初始满表 len==capacity 核对；stale 计数仅描述不设门、不作收益证据 |
+| W4 `multi_epoch_growth_stale_contention`（原 W4-free 重构） | `W4P_std` (B_ep=64, E=20 epochs/block, P_prod=4, Q_prod=2000 ops/producer/epoch)；`W4P_wide` (B_ep=128, 其余同 std) | 每 epoch 全新 Scheduler + setup 顺序真实填满初始表（配对要求 OLD/NEW 初始实测 capacity0 相等）；B_ep 个预 spawn worker 在 t0 前经起跑锁存器对齐、t0 一次放行；**计量窗 t0→t1 内零测试钩子、零线程 spawn**；P_prod 完成固定 Q_prod 配额为 epoch 终点；H_harness=1 | 多 epoch 满表增长竞争下候选复用/分配释放计数与 epoch 吞吐非劣门（受**对数饱和基本律**约束，采用多全新实例 epoch 而非声称单实例持续无限几何扩容） | 30 目标（≥12 底线）配对 block（每块固定 E=20 epochs 总工作量）；块级汇总计数/epoch 耗时配对 log-ratio CI | 先验每块事件地板：installs_block≥40、stale_block(cap_retry_insufficient)≥20、Phase B 进入数≥200（pilot 须验证期望≥3×地板且采数后绝不调参）；低于地板且无红线=NO-EVENT/INVALID_WORKLOAD |
+| W5 `notification_heavy_during_growth` | `W5_std` (P_prod=16 闭环 producer；K_every=32 个 period=5ms 周期任务；并行小档增长压力 N=64,B=32) | 每块四站点配额先验冻结：Q1=8000 次成功 register（Ok 返回）；Q2=8000 次**赢家的 cancel**（`cancel()==true` 才计，幂等重复取消不计！）；Q3=200 次真重建回收（每次先喂 ≥32 个墓碑满足 TOMBSTONE_FLOOR=16 且 resident×4≥total，`rebuild_scans` 增量核账）；Q4=8000 次 Every 重臂（由 `:1198` 调用点旁纯 `#[cfg(test)]` 计数器 `every_rearm_notify_cnt` 独立实测，不改生产函数签名；N4 不由减法倒推） | 性能非劣门（四站点通知混合负载，禁止把未触发的站点算作覆盖） | 每块跑至四配额齐或 30s 失败保护上限；≥12（目标 30）配对 block；块级配对 CI | 四配额 N1≥Q1,N2≥Q2,N3≥Q3,N4≥Q4 全满足且 N1+N2+N3+N4==Δg.generation（四路独立计数对总 generation 差做非恒等式对账） 才为有效 block；任一未达且无红线=INVALID_WORKLOAD |
+| W6A `large_waiter_population_bounded_churn`（原 W6 一比一替换改名拆分） | `W6A_256`、`W6A_512`、`W6A_1024`（P_waiters 目标 256/512/1024） | P_waiters 全为真实 OS idle worker；**先 stop+join 旧批再 spawn 新批 ⇒ 存活 W_threads 恒为 P_waiters+1**（257/513/1025，零重叠）；P_prod=4、H_harness=1 ⇒ T_load=261/517/1029，T_process_os=262/518/1030（pilot 核 OS 线程 HWM） | 性能非劣门：**留存容量复用、churn 生命周期与零重复安装**（**不支撑 `M_total` 或重复增长主张**） | 每档 ≥12（目标 30）配对 block 固定 churn 批次数；块级配对 CI + 事件驱动存活高水位 | 稳态 churn 计量窗内 cap_installs 增量==0（证明容量被留存复用而非重新扩容）且线程高水位不超上界 |
+| W6B `large_waiter_pop_staircase_growth`（新增单调人口阶梯） | `W6B_1024`（stage 目标序列 P_stage = 16,32,64,128,256,512,1024 共 7 个 2 幂台阶）；超包线可选 `W6B_2048` 须另过 pilot | 每 stage 目标表内 P_waiters=N_j（全真实 OS worker，无 fixture），总 worker=N_j+1；本 stage 新增 worker 在 setup（计时窗外）预 spawn 并在起跑锁存器等待，**上一 stage 完全发布（Gate 核实 len==N_j 且 cap_in_phase_b==0 且新增 worker 步进标志全置位）后才开始下一 stage**；P_prod=0、H_harness=1 | **(a) 结构摊销整数审计（支撑 `M_total` 主张的唯一来源）+ (b) 各 stage 活跃转换耗时参考** | 20 配对 block（每 block = 1 个全新实例完整 7 阶梯；≥12 底线）；结构审计用精确整数不用墙钟；stage 耗时按 stage 下标配对 CI | 每 stage 达到目标 `len==N_j` 且全程硬断言 **`M_total_measured = Σ old_len < C_m_measured`**（§3.2 定理，违例直接 FAIL） |
+| W7a `W7_hooked_diag`（原 Condvar 钩子保持 W7） | `P_W7_A` (B_W7=4, P_waiters=4, owner=1 ⇒ W_threads=9)；`P_W7_B` (B_W7=16, P_waiters=16, owner=1 ⇒ W_threads=33) | 每样本全新 Scheduler；setup 在 H_PRE_B4 按槽 SettleGate 停住 B_W7 个 contender；P_prod=0、H_harness=1；先 `wh.thread.take()` 取原始 JoinHandle（close 时保留 wrapper 不 drop 防 P4′ 污染），**禁止用公开 `WorkerHandle::join()`**（它会触发全局 close） | **钩子保持收敛 / 正确性诊断（非产品响应性能门）**：输出带 hooked 标签，不进性能非劣或收益结论 | 每组合 N_diag=100 个新实例顺序执行；只报描述性统计（中位数/范围，不报 p99 门） | setup 逐槽 wait_entered 全真且 `h_pre_b4_arrived==B_W7`、`cap_in_phase_b==B_W7`、钩子内 `candidate.len()==0`、精确 `P_waiters`、owner 在场、`len==capacity` 全满；并分别记 `T_api_stop`/`T_api_close` 与 `T_*_hooked` |
+| W7b `W7_unhooked_gate`（新增无钩子产品响应门） | `U_small`（W_threads=9 真实 worker + P_prod=4 + H_harness=1 ⇒ T_load=13, T_process_os=14）；`U_large`（W_threads=33 + P_prod=4 + H_harness=1 ⇒ T_load=37, T_process_os=38） | **计量路径零阻塞测试钩子**（cap_prep_barrier=None、所有 phase dock 撤防、pre_lp1_dock 撤防）；t0 前预热建立真实 register/cancel/短回调自然混合负载（manifest 如实记实测 Phase B 活动计数不夸称固定 stale 强度）；同样 `wh.thread.take()` 保留原始 JoinHandle | **产品 stop/close 响应唯一性能非劣门**：主门指标为 `T_api_stop`/`T_api_close` 与无钩子端到端 `T_worker_exit`/`T_all_workers_joined` 的 **p99** | 20 配对块（≥12 底线）× 每块 500 个有效原始样本 = **每臂/档/动作 10,000 原始观测**（SETUP_INVALID 不计入这 10,000 且单独计数留档）；**门禁仅 p99**（不报告/门禁 p99.9，max 纯描述）；nearest-rank Q_p + **重抽配对块下标并每次重算池化 p99 的 10,000 次 bootstrap 95% CI** | 原始有效样本数必须恰达 10,000/臂/档/动作（块有效样本不足补足、setup 尝试 >2× 预算判该块无效）；有效块配对 CI_hi≤ln(1.05) 非劣门 |
+
+#### 4.6.3 跨文档取代与状态对照表（旧表述一律作废，以此表新口径为准）
+
+| 旧 ID / 旧口径（已被取代） | 新权威 ID / 新口径（以此为准） | 取代理由 | 生效文档版本 | 当前状态 |
+|---|---|---|---|---|
+| `rcc_3_one_worker_survival_after_stale`（「只 spawn 1 个 worker」） | `rcc_3_single_real_contender_survives_repeated_stale`（1 真实 contender + 预置非线程 fixture `timer_owner` + fixture 满表项） | 单 worker 在 LP-1 必自任 `timer_owner`（`:2633–2636`）永不进 `PrepareCapacity` | 8f6003c 之后本轮合并修订 | 已修订文档，测试未实现（PENDING） |
+| W7 Condvar 钩子保持样本直接当产品 stop/close 延迟 | `W7a W7_hooked_diag`（仅诊断）与 `W7b W7_unhooked_gate`（无阻塞钩子，唯一产品响应性能门）分离 | `SettleGate` 用 Condvar，`unpark` 唤不醒它；钩子 release 时间混入墙钟 | 本轮合并修订 | 已修订文档，基准未实现 |
+| W7 每臂 200 样本报 p99/p99.9 并对块级 p99 bootstrap | 每臂/档/动作 10,000 原始样本（20 块×500），只门 p99，nearest-rank + 重抽配对块重算池化 p99 的 bootstrap | 200 样本估 p99 只有约 2 个尾部样本，p99.9 无有效尾部群体 | 本轮合并修订 | 已修订文档 |
+| `T_total = W_threads + P_prod` 称为「进程总线程数」及每秒 1 次采样峰值 | `T_load`、`T_process_os`（含 `H_harness`）+ 事件驱动 `spawned−joined` 原子高水位与 OS 进程线程 HWM 交叉核验 | 漏了主控 harness 线程；1s 轮询会漏瞬时重叠峰 | 本轮合并修订 | 已修订文档（旧符号 `T_total` 废弃） |
+| W4-free 单实例 3s 连续几何扩容/stale；W6 一比一 churn 称重复增长；W3 `B=N` 当 stale 证据 | 对数饱和基本律（`m≤log2(C_m/C_init)` 与自然 stale 前置条件）；W4 多 epoch 新实例+事件地板；W6A 留存 churn / W6B 单调阶梯；W3 只作增长证据 | `capacity` 只增不减且每次安装至少翻倍；一比一替换不超过已留存容量 | 本轮合并修订 | 已修订文档 |
+| W5「跑四个通知站点」不设站点配额与计数口径 | 四站点精确配额 + `cancel()==true`/`rebuild_scans`/`N4=Δgen−N1−N2−N3` 恒等式 + manifest 机器可读作废规则 | 幂等重复 cancel 不通知、未达阈值 reclaim 返回 0 不通知 | 本轮合并修订 | 已修订文档 |
+| PR 索引只列 `wrc_s`/`wrc` 部分表、与 `z-s12` 标题曾出现的多余 `wrc` 编号不一致 | 唯一 §4.6 Master Registry（含全部 rcc/rcc_s/wrc 与 C1/C2/Wake Gate 索引及 W1–W7 全负载档）+ PR 索引同源生成逐项一致 | 消除多处各自维护清单的漂移 | 本轮合并修订 | 已修订并脚本核对一致 |
+| 旧 Gate 本地测试证据标「最新 head `8680112`」 | 已改标为「采集时代码 commit `8680112` 历史本地记录」并区分 `3400817` 三平台 CI 与当前文档 head | `8680112` 非当前 head，旧 CI/旧实现 ≠ RCC 证据 | 8f6003c 已修 | 持续保留 |
+
+> 上述 `M-W1`..`M-W7` 变异定义（与 §4.3 `M-R*` 编号互不重复）：
+
+| 变异 ID | 注入改动 | 杀死它的测试 |
 |---|---|---|
-| `M-W1` | `notify_four_sites` 删除 `g.generation += 1`（只做定向 unpark，代数不前进） | `wrc_1` / `wrc_2`（Gate 内 `gen_after > g0` 断言红）及既有 H3 代数测试 |
-| `M-W2` | B4 首段删除 `g.closed_g` 检查，使 `close()` 清空 `waiters` 后 contender 仍 `append` 重装元素 | `wrc_6`（`close()` 返回后 `g.waiters.is_empty()` 恒真断言红） |
-| `M-W3` | LP-2 Owner handoff 时未把旧 owner 槽位/角色从继任身份清干净，造成 Owner 与表槽双身份或 `waiters` 含旧 owner `id` | `wrc_3` / `wrc_9`（`owner_out_of_table` 与 `check_gate_invariants` 红） |
-| `M-W4` | `reconcile_backup`/`p6_e3_safe` 选中 `wait_slot == SLOT_NONE` 的失效 `Arc` 作为 `backup`（或漏 `owner_busy` 仍挂 backup） | `wrc_4`（`INV-BACKUP` 与 `Arc::ptr_eq` 槽内指针断言红） |
-| `M-W5` | `park_tracked`/`gate_park` 虚假唤醒返回后走旁路重复执行上一次 `push` 而非重新进 LP-1 判定 | `wrc_7`（`g.waiters` 中同一 `id` 出现 ≥2 次或 INV-SLOT 破红） |
-| `M-W6` | 在持 `shared.state` 锁内嵌套取 `shared.gate` 锁（反转 `Gate ⊃ State` 锁序） | `wrc_8`（锁序测试探针/有界 `join` 死锁守卫判红，且不以超时作成功判据） |
-| `M-W7` | `remove_waiter_at`（`swap_remove`）移动末位元素后漏更新其 `wait_slot` 为新下标 `i` | `wrc_8`（INV-SLOT `slot_of(w) == Some(i)` 断言红） |
-
-（注：§4.3 的 `M-R7` 覆盖 candidate drop 移入 Gate CS；`M-R6` 与 `M-R13` 对应同一类 reserve Err 错误处理缺陷：`M-R6` 为通用「Err 被当 stale」变异，由 `rcc_6` 与 `rcc_s4` 共杀，`M-R13` 特指「追赶中途第 ≥1 次 stale 之后」注入该错并同时伴随释放位置异常的变体，映射与本表一致。）
-
----
+| `M-W1` | `notify_four_sites` 删除 `g.generation += 1` | `wrc_1`/`wrc_2`（`gen_after > g0` 断言红）及既有 H3 代数测试 |
+| `M-W2` | B4 首段删除 `g.closed_g` 检查，使 `close()` 后 contender 重装 `waiters` | `wrc_6`（`close()` 后 `waiters.is_empty()` 恒真红） |
+| `M-W3` | LP-2 Owner handoff 未清干净旧 owner 槽位/角色导致双身份 | `wrc_3`/`wrc_9`（`owner_out_of_table` 与 `check_gate_invariants` 红） |
+| `M-W4` | `reconcile_backup`/`p6_e3_safe` 选入 `wait_slot == SLOT_NONE` 陈旧 `Arc` 或漏 `owner_busy` | `wrc_4`（`INV-BACKUP` 与 `Arc::ptr_eq` 红） |
+| `M-W5` | 虚假唤醒返回后走旁路重复执行上一次 `push` 而不重进 LP-1 | `wrc_7`（同 `id` 重复入表或 INV-SLOT 破红） |
+| `M-W6` | 持 `shared.state` 锁内嵌套取 `shared.gate` 反转 `Gate ⊃ State` | `wrc_8`（锁序探针/有界 join 死锁守卫判红，超时只作失败） |
+| `M-W7` | `remove_waiter_at`（`swap_remove`）漏改被移末位 `wait_slot` | `wrc_8`（INV-SLOT 断言红） |
 
 ## 5. 门禁与验收状态矩阵（严格独立，含 Availability 门）
 
 | Gate | 完成定义 | 当前状态（commit `fcc2bfb`） |
 |---|---|---|
-| **Design** | 三方案比较 + RCC 算法（含调用形状、诊断边界）+ C1/C2 + CD 独立决策 + 持续争用/组合交错/OLD↔NEW 计划（§3.3/§4.4/§4.5）+ 文档交叉引用一致 | `PROPOSED`（本修订已并入 07:43 补充 A–C，并含 4 处按真实代码机制精修说明；待维护者复核裁决） |
+| **Design** | 三方案比较 + RCC 算法 + C1/C2 + CD 独立决策 + 对数饱和律约束下的负载与事件地板计划（§3.0/§3.3）+ 测试/组合矩阵 + 唯一 Master Registry 与取代表（§4.6） | `PROPOSED`（本轮已按 08:59 合并复核一次性收敛全部 A/B/C 项；待维护者一次性独立复核） |
 | **Implementation** | RCC/C1/C2 实际进入生产代码，`prepare_waiter_spare(...) -> ()` 与 LP-3 调用者合同未变 | **`PENDING`**（当前分支仍是旧实现，尚未获批改生产代码） |
-| **Correctness/Test** | 仓库集成确定性测试、全 scheduler tests、定向 mutation、MSRV 1.87 全过 | **`PENDING`**（旧实现 CI 与独立 snippet 验证均不计入 RCC 验收） |
+| **Correctness/Test** | 按 **§4.6.1 唯一登记表**（`rcc_1`..`rcc_9` 含新名 `rcc_3_single_real_contender_survives_repeated_stale`、`rcc_s1`..`rcc_s6`、`wrc_1`..`wrc_9` 及 C1/C2 对应项）实施并通过，配 §4.3/§4.6 定向变异全杀与 MSRV 1.87 绿 | **`PENDING`**（全部新测试尚未实现、未验收；旧 CI 与代码块验证均不计入） |
 | **Availability** | 单 worker 与同步 burst 不发生 stale 引起的 worker 退役/零 worker；stop/close 正确；无 open-but-zero-workers | **`PENDING RCC 集成证据`** |
-| **Performance** | 授权后按预注册 ≥12 配对采样，尾延迟/吞吐/RSS 结论完整 | **`BLOCKED-BY-AUTH / UNVERIFIED`**（本轮零采数） |
-| **Contract** | `#52/#109` 与 CD-1..CD-4 有维护者明确逐项批准记录 | **`PROPOSED`（未批准）** |
+| **Performance** | 授权后按 **§3.3 / §4.6.2** 冻结 Profile 采样：W1–W6 块级配对 CI 及事件/配额地板门禁、W6B 逐实例 `M_total < C_m` 整数审计、**W7 仅 `W7_unhooked_gate` p99（10,000 原始样本池化+配对块 bootstrap）**；`W7_hooked_diag` 与 `rcc_s6` 仅诊断不作性能证据 | **`BLOCKED-BY-AUTH / UNVERIFIED`**（基准未实现、本轮零采数） |
+| **Contract** | `#52/#109` 与 **CD-1..CD-4 硬门**：Wake Gate 使 `cancel` 由 zero-lock 变为 CAS/`retire` 原子 + Gate `Mutex` 同步 + `generation`（C1 checked 溢出 fail-stop）+ ≤2 定向 unpark（**不再是 lock-free/zero-lock**，最坏竞争受互斥锁等待约束）；CD-1..CD-4 必须显式逐项批准 cancel/Drop/close/锁序/最坏争用下的公开 rustdoc 精确措辞 | **`PROPOSED`（未批准——RCC 文档或 CI 通过绝不隐含批准该合同变更）** |
 | **Security** | 仅声明变更面及审计范围 | 未新增第三方依赖/FFI/公开 API 攻击面，但**未进行独立安全审计，不标安全通过** |
 
 ---
@@ -738,9 +849,9 @@ fn prepare_waiter_spare(shared: &Arc<Shared>, node: &WorkerNode) {
 1. **本轮（文档-only）**：仅同步本文件、`z-337-design-closure-supplement.md`、相关交叉引用与非冻结 `SHA256SUMS-gate-supplement`；不碰生产代码与测试代码、不碰冻结 canonical 与历史 SUMS、`#52/#109` 原票正文。所有提案维持 `PROPOSED`。
 2. **设计复核门**：维护者审阅文档一致性与合同边界（含 CD-1..CD-4 是否单独批准——未单独批准前即使其它实现获批也不默认改 `cancel` 合同）。
 3. **生产实现 commit（获批后，单独一个 commit）**：只实现 RCC 与 C1/C2 生产代码改动（保持 `prepare_waiter_spare(...) -> ()` 和 LP-3 调用者原形，不新增公开 API/依赖），不与设计文档或测试改动混在同一 commit。
-4. **测试与变异 commit（紧随其后的另一个单独 commit）**：按 **§4.6 唯一登记表**实施全部计划测试（`rcc_1`..`rcc_9`；A 测试 `rcc_s1`..`rcc_s5` 与诊断压测 `rcc_s6_w4_lockstep_diagnostic_stress`；B 矩阵 9 个测试函数 `wrc_1`..`wrc_9` 及其内部子相位/`wrc_9_variant_stop_close`/`wrc_9_variant_close` 双实例变体——**完整函数名、子例实例数与变异映射与 PR #338 索引逐项一致**），按 §4.2 改写既有冲突断言、加入 §4.3 的 `M-R*` 与 §4.6 的 `M-W*` 定向变异用例；以上测试与基准 harness（§3.3.1 `z_prereg_old_new_bench`）在合入并通过前一律 **`PENDING / UNVERIFIED`（未实现、未验收）**，正式性能采数未获授权前不得运行。
+4. **测试与变异 commit（紧随其后的另一个单独 commit）**：严格按 **§4.6.1 唯一 Master Registry** 实施全部测试函数与内部子实例（含 `rcc_1`..`rcc_9`、A `rcc_s1`..`rcc_s5` 与诊断 `rcc_s6`、B `wrc_1`..`wrc_9` 及 C1/C2 对应项），按 §4.2 改写既有冲突断言、加入 §4.3 `M-R*` 与 §4.6 `M-W*` 定向变异；全部新测试在合入并通过前保持 **`PENDING / UNVERIFIED`**。性能 harness（`z_prereg_old_new_bench` 按 §4.6.2 全部冻结 Profile）也仅在获批后的测试 commit 落地，采数仍需 `BLOCKED-BY-AUTH` 单独解锁。
 5. **仓库门禁验证**：`cargo +1.87.0 check -p udf-std-ext --lib`、定向测试、`cargo +1.87.0 test -p udf-std-ext --lib scheduler`、fmt、clippy/doc `-D warnings`、全部 scheduler 测试、三平台 CI（含 feature isolation 与 MSRV job）及定向 mutation 全杀后，方可把 Correctness/Test 与 Availability 标 PASS（须维护者确认）。独立安全审计不在本计划中，Security 只按实际审计范围陈述。
-6. **性能与合并**：正式性能采数单独等待 `BLOCKED-BY-AUTH` 解锁与预注册采样；PR #338 在所有适用门禁通过且获维护者**明确合并授权**前始终保持 **Draft / open**。
+6. **性能与合并**：正式性能采数单独等待 `BLOCKED-BY-AUTH` 解锁与 §3.3/§4.6.2 预注册授权，解析器必须强制执行 §3.3.1 机器可读 manifest 作废规则（`FAIL_CORRECTNESS` 不可洗白、`INVALID_WORKLOAD` 超 25% 判 `INCONCLUSIVE_NO_EVENT`）。PR #338 在所有适用门禁通过、CD-1..CD-4 合同显式获批且获维护者**明确合并授权**前始终保持 **Draft / open**。
 
 ---
 
