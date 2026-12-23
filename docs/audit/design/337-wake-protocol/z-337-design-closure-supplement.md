@@ -319,7 +319,7 @@ rustdoc 增补（`try_spawn_worker` `# Errors` 段与 `spawn_worker` 说明段�
 
 #### 最终推荐排序（供维护者拍板）
 
-1. **首选：方案 2（Wake Gate + generation，候选 Z）** —— 推荐条件性合并路径：维护者批准本组独立补充规范（A1 B4 谓词与 checked 算术、A2 内存精确求和式与条件 `H(α)` 估算/参考预算规则、A3 预注册计划含 `z-s12` §3.3.1–3.3.4 OLD↔NEW 七层计划，以及 07:43 补充 A 持续争用测试 `rcc_s1`..`rcc_s5`（`z-s12` §4.4）与 B 组合交错矩阵 `wrc_1`..`wrc_9`（`z-s12` §4.5））与 `generation`/`WorkerId` 溢出策略（C1/C2），批准独立合同决策 **CD-1 / CD-2 / CD-3**（各自独立，不打包），然后在获批后单独落地 §2.2 补丁与 C1/C2 补丁及其判别测试 + §3.3/§4.4/§4.5 交错测试（新增测试与基准均**尚未实现、尚未验收**），门禁全绿后合入 PR #338；正式性能采数仍维持 **`BLOCKED-BY-AUTH`** 直至 D-Z2/M-R52 与 `M-CAP-*` 预注册被明确解锁并跑绿。
+1. **首选：方案 2（Wake Gate + generation，候选 Z）** —— 推荐条件性合并路径：维护者批准本组独立补充规范（A1 B4 谓词与 checked 算术、A2 内存精确求和式与条件 `H(α)` 估算/参考预算规则、A3 预注册计划含 `z-s12` §3.3.1–3.3.4 OLD↔NEW 七层计划，以及 07:43 补充 A 持续争用测试 `rcc_s1`..`rcc_s5`（`z-s12` §4.4，另含性能外诊断压测 `rcc_s6_w4_lockstep_diagnostic_stress`）与 B 组合交错矩阵 `wrc_1`..`wrc_9` 共 9 个测试函数（`z-s12` §4.5，含 `wrc_9` 内部 `wrc_9_variant_stop_close`/`wrc_9_variant_close` 双实例变体；精确函数名、子例数与变异映射以 `z-s12` §4.6 唯一登记表为准，与 PR #338 索引一致；W4-lockstep 已移出性能计量））与 `generation`/`WorkerId` 溢出策略（C1/C2），批准独立合同决策 **CD-1 / CD-2 / CD-3**（各自独立，不打包），然后在获批后单独落地 §2.2 补丁与 C1/C2 补丁及其判别测试 + §3.3/§4.4/§4.5 交错测试（新增测试与基准均**尚未实现、尚未验收**），门禁全绿后合入 PR #338；正式性能采数仍维持 **`BLOCKED-BY-AUTH`** 直至 D-Z2/M-R52 与 `M-CAP-*` 预注册被明确解锁并跑绿。
 2. **次位（重开条件保留，不作当前实施路径）：方案 1** —— 若未来 Rust stable MSRV 提供稳定的 `Atomic*::wait/notify` API，或维护者愿意另立 ADR 修改零依赖约束以引入成熟跨平台原语 crate，可重新开启原语层尽调（它的核心优势是保留 `zero-lock cancel` 合同）。
 3. **末位（明确淘汰）：方案 3** —— 公开硬墙钟延迟上界在非实时 OS 不成立，参数上界 `T_cap` 与空堆零周期醒形成不可调和的线性反比（`λ_idle ≤ W/T_cap`），且完全无通知版本违反 `#52` 唤醒条款；明确淘汰，不留作备选。
 
@@ -340,11 +340,11 @@ rustdoc 增补（`try_spawn_worker` `# Errors` 段与 `spawn_worker` 说明段�
 1. **本轮（文档-only，当前步骤）**：仅同步 `z-s12-gate-capacity-supplement.md`（RCC 主体）、本文件（C1/C2/矩阵/Wake Gate/方案对照交叉引用）、必要的交叉引用状态字面值与非冻结 `SHA256SUMS-gate-supplement`。**不修改生产代码/测试代码、不修改冻结 canonical、`INDEX.md`、`MANIFEST.md`、历史 SUMS 或 `#52/#109` 原票正文**；所有提案维持 `PROPOSED`。
 2. **设计复核门**：维护者审阅文档一致性与合同边界。CD-1 / CD-2 / CD-3 / CD-4 作为独立合同决策记录**不得因 RCC 或 Wake Gate 实现获批而默认批准**；未单独批准 CD-1/CD-2 前，代码和文档不得把 `cancel` 变更写成生效合同。
 3. **生产实现 commit（设计获批后，单独一个 commit）**：只提交 RCC 与 C1/C2 的**生产代码**实现（保持 `prepare_waiter_spare(...) -> ()` 与 LP-3 调用者原形、不新增公开 API 或依赖）。不与设计文档修订混在同一 commit。
-4. **测试与变异 commit（再单独一个 commit）**：只提交仓库确定性测试与 mutation cases——新增 `z-s12` §4.1 的 `rcc_1`..`rcc_9`、**§4.4 的 `rcc_s1`..`rcc_s5`（07:43 补充 A，尚未实现/未验收）**、**§4.5 的 `wrc_1`..`wrc_9`（07:43 补充 B 组合矩阵与复合调度，尚未实现/未验收）**、C1 的 `z_gen_1_boundary_normal_increment`/`z_gen_2_real_abort_subprocess`（含子进程模式 `z_gen_abort_child_entry`）、C2 的 `z_wid_1` 及 Wake Gate 缺口测试，按 `z-s12` §4.2 改写 `z_cap_3`、`z_cap_5` 恒等式与 `z_cap_9` 的 `S_exact` 临界值；`z-s12` §3.3.1 的 OLD↔NEW 基准 harness（07:43 补充 C，尚未实现/未验收）同样仅在获批后落入测试代码，采数仍需 `BLOCKED-BY-AUTH` 单独解锁；若正典 §9 段需按已批合同同步更新 rustdoc，仅在对应获批范围内执行并单独审 diff。
+4. **测试与变异 commit（再单独一个 commit）**：只提交仓库确定性测试与 mutation cases——新增 `z-s12` §4.1 的 `rcc_1`..`rcc_9`、**§4.4 的 `rcc_s1`..`rcc_s5` 及诊断压测 `rcc_s6_w4_lockstep_diagnostic_stress`（07:43 补充 A 与诊断归口，尚未实现/未验收）**、**§4.5 的 `wrc_1`..`wrc_9` 共 9 个测试函数（含 `wrc_9` 双内部变体，完整名称与子例实例数以 §4.6 登记表为准，尚未实现/未验收）**、C1 的 `z_gen_1_boundary_normal_increment`/`z_gen_2_real_abort_subprocess`（含子进程模式 `z_gen_abort_child_entry`）、C2 的 `z_wid_1` 及 Wake Gate 缺口测试，按 `z-s12` §4.2 改写 `z_cap_3`、`z_cap_5` 恒等式与 `z_cap_9` 的 `S_exact` 临界值；`z-s12` §3.3.1 的 OLD↔NEW 基准 harness（07:43 补充 C，尚未实现/未验收）同样仅在获批后落入测试代码，采数仍需 `BLOCKED-BY-AUTH` 单独解锁；若正典 §9 段需按已批合同同步更新 rustdoc，仅在对应获批范围内执行并单独审 diff。
 5. **仓库门禁验证（全绿后才可更新 Correctness/Test 与 Availability 状态）**：
    - MSRV 1.87：`cargo +1.87.0 check -p udf-std-ext --lib`、`cargo +1.87.0 test -p udf-std-ext --lib scheduler`（及指定测试目标）；
    - `cargo +1.96.0 fmt --check`、`clippy`（`-D warnings`）、`cargo doc`（`RUSTDOCFLAGS="-D warnings"`，覆盖 default、`--all-features` 与触碰的单 feature 面）；
    - 全部 scheduler 测试与项目 CI（Linux/macOS/Windows、feature isolation、MSRV 1.87 job）；
-   - 定向 mutation（`z-s12` §4.3 M-R1..M-R14 及 M-R3b 定向变异 + C1/C2/Wake Gate 变异）全部按预期杀死；必要时 `cargo-mutants` 复核。
+   - 定向 mutation（`z-s12` §4.3 M-R* 与 §4.6 M-W* 定向变异（映射与 `z-s12` §4.6 登记表一致）+ C1/C2/Wake Gate 变异）全部按预期杀死；必要时 `cargo-mutants` 复核。
    - **Availability 验收**：单 worker（`N=1`）、2 worker 与常规池规模及同步 burst 均证明 stale contention 不减少 worker 数、不出现 open-but-zero-workers，stop/close 正常；同时如实披露不提供任意 OS 不公平调度下的有限完成时间保证。
 6. **性能与合并独立**：正式性能采数仍维持 `BLOCKED-BY-AUTH`，须单独授权与预注册后运行，不得以独立 benchmark snippet 或旧实现数据替代。PR #338 在所有适用门禁通过且获得维护者**明确合并授权**前始终保持 **Draft / open**。Security 门仅陈述未新增攻击面/未进行独立安全审计的范围事实，不标「安全通过」。
