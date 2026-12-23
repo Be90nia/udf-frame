@@ -128,7 +128,7 @@ def render_mr_inner(data):
 
 {mw_md}
 
-#### 4.6.4 最终合并复核闭环对照表（7 项逐项落点与证明摘要；与 `z-337` 同源）
+#### 4.6.4 最新合并复核闭环对照表（R10 三项：W4 P2 人口预算、W6B/W3 资源护栏与清理、macOS CI 豁免；R9 七项已获复核接受归档）
 
 {cl_md}
 """
@@ -136,8 +136,8 @@ def render_mr_inner(data):
 
 def render_closure_block_inner(data):
     return (
-        "## 附 R9：合并复核 7 项闭环对照表（与 `z-s12` §4.6.4 同源渲染）\n\n"
-        "> 本表与 `z-s12` §4.6.4 同出自 `registry/canonical_registry.json` 的 `closure_rows`，由 `render_registry.py` 确定性渲染；全部设计项当前状态为 `PROPOSED`（待维护者独立复核），性能 `BLOCKED-BY-AUTH`，CD-1..CD-4 未批准未生效。\n\n"
+        "## 附 R10：最新合并复核闭环对照表（W4 P2 人口预算、W6B/W3 资源护栏与部分 spawn 清理、macOS CI 豁免）\n\n"
+        "> 本表与 `z-s12` §4.6.4 同出自 `registry/canonical_registry.json` 的 `closure_rows`，由 `render_registry.py` 确定性渲染。上一轮 R9 的 7 项已在审计方对 `c787f88` 的复核中明确接受（归档不重复展开）；本表仅覆盖其后提出的 2 项新设计修正与维护者 macOS CI 豁免策略。全部新修订设计项状态为 `PROPOSED`（待短 closure re-review），RCC 实现/测试 `PENDING`，性能 `BLOCKED-BY-AUTH`，CD-1..CD-4 未批准未生效；macOS CI 按豁免记 `WAIVED_NOT_RUN_RESOURCE_LIMITATION`。\n\n"
         + render_closure_table_md(data)
         + "\n"
     )
@@ -208,6 +208,12 @@ def run_checks(live_pr=False):
     assert "T_process_os_hwm_observed" not in z12_outside_mr, "Deprecated field T_process_os_hwm_observed outside supersession"
     assert "T_total" not in z12_outside_mr.replace("取代旧 `T_total`", ""), "Legacy T_total outside supersession"
     assert "wrc_10" not in z12_outside_mr and "wrc_10" not in z337, "wrc_10 found"
+    assert "依靠预注册 16 波 latch 持续释放新 worker 提供 refill" not in z12_outside_mr, "Deprecated W4 latch wave population claim still present"
+    assert "只能靠后续 latch 波次的新释放人口接力完成" not in z12_outside_mr, "Deprecated W4 P2 wave replenishment clause still present"
+    for blob_name, blob in (("z-s12", z12), ("z-337", z337), ("pr338-mirror", pr_mirror)):
+        assert "WAIVED_NOT_RUN_RESOURCE_LIMITATION" in blob, f"{blob_name} missing macOS waiver classification"
+    for token in ("INCONCLUSIVE_RESOURCE_LIMIT", "PROFILE_INVALID_RESOURCE_BUDGET", "C_STAGE_MAX", "stale_event_ledger", "stale_eligible_sum", "outstanding_unjoined_after_cleanup"):
+        assert token in z12, f"z-s12 missing R10 token {token}"
     assert "rcc_3_one_worker_survival_after_stale" not in z12_outside_mr and "rcc_3_one_worker_survival_after_stale" not in z337, "old rcc_3 full name outside supersession"
 
     mr_sha = hashlib.sha256(expected_mr.encode("utf-8")).hexdigest()
