@@ -1691,7 +1691,27 @@ static GATE_CS_MANUAL_DEALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 static NEXT_GATE_PROBE_TAG: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(test)]
-fn gate_cs_probe_alloc_event() {
+thread_local! {
+    static IN_PROBE_BACKTRACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 临时诊断（#337 macOS Δalloc=1 定位）：首笔 load alloc/dealloc 打印符号栈，带 TLS 防重入。
+#[cfg(test)]
+fn emit_probe_first_event_backtrace(kind: &str, tag: u64, size: usize) {
+    let already = IN_PROBE_BACKTRACE.try_with(|c| c.get()).unwrap_or(true);
+    if already {
+        return;
+    }
+    let _ = IN_PROBE_BACKTRACE.try_with(|c| c.set(true));
+    let bt = std::backtrace::Backtrace::force_capture();
+    eprintln!(
+        "[gate-probe-first-{kind}] tag={tag} layout_size={size}\n{bt}\n[end-gate-probe-first-{kind}]"
+    );
+    let _ = IN_PROBE_BACKTRACE.try_with(|c| c.set(false));
+}
+
+#[cfg(test)]
+fn gate_cs_probe_alloc_event(size: usize) {
     let in_gate = IN_GATE_CS_DEPTH.try_with(|c| c.get()).unwrap_or(0) > 0;
     if !in_gate {
         return;
@@ -1702,7 +1722,10 @@ fn gate_cs_probe_alloc_event() {
     {
         let tag = GATE_WORKER_PROBE_TAG.try_with(|c| c.get()).unwrap_or(0);
         if tag > 0 && (tag as usize) < GATE_PROBE_TAG_SLOTS {
-            GATE_CS_LOAD_ALLOC_BY_TAG[tag as usize].fetch_add(1, AtomicOrd::Relaxed);
+            let prev = GATE_CS_LOAD_ALLOC_BY_TAG[tag as usize].fetch_add(1, AtomicOrd::Relaxed);
+            if prev == 0 {
+                emit_probe_first_event_backtrace("alloc", tag, size);
+            }
         }
     }
     if GATE_MANUAL_PROBE_ARMED
@@ -1725,7 +1748,10 @@ fn gate_cs_probe_dealloc_event() {
     {
         let tag = GATE_WORKER_PROBE_TAG.try_with(|c| c.get()).unwrap_or(0);
         if tag > 0 && (tag as usize) < GATE_PROBE_TAG_SLOTS {
-            GATE_CS_LOAD_DEALLOC_BY_TAG[tag as usize].fetch_add(1, AtomicOrd::Relaxed);
+            let prev = GATE_CS_LOAD_DEALLOC_BY_TAG[tag as usize].fetch_add(1, AtomicOrd::Relaxed);
+            if prev == 0 {
+                emit_probe_first_event_backtrace("dealloc", tag, 0);
+            }
         }
     }
     if GATE_MANUAL_PROBE_ARMED
@@ -1742,25 +1768,26 @@ struct GateCsAllocProbe;
 #[cfg(test)]
 unsafe impl std::alloc::GlobalAlloc for GateCsAllocProbe {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        gate_cs_probe_alloc_event();
+        gate_cs_probe_alloc_event(layout.size());
         // SAFETY: layout 由调用方按 GlobalAlloc 契约给出；严格原样转发 System。
         unsafe { std::alloc::System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
-        gate_cs_probe_alloc_event();
+        gate_cs_probe_alloc_event(layout.size());
         // SAFETY: 同上，严格原样转发 System。
         unsafe { std::alloc::System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
         // realloc 按 PM 约定归入 alloc 类计数（不另计 dealloc，且显式重写防默认实现走 alloc+dealloc）。
-        gate_cs_probe_alloc_event();
+        gate_cs_probe_alloc_event(new_size);
         // SAFETY: ptr/layout/new_size 由调用方按 GlobalAlloc 契约给出；原样转发 System.realloc。
         unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        let _ = layout;
         gate_cs_probe_dealloc_event();
         // SAFETY: ptr/layout 由调用方按 GlobalAlloc 契约给出；原样转发 System.dealloc。
         unsafe { std::alloc::System.dealloc(ptr, layout) }
