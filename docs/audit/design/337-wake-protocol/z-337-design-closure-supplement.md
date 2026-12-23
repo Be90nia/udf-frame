@@ -1,56 +1,90 @@
 # 独立规范补充提案：`#337` 设计边界闭合（`generation`/`WorkerId` 溢出、统一终态矩阵与三方案对照）
 
 - **文档状态**：`PROPOSED`（三方案排序为维护者决策建议，非最终选型裁决）
-- **修订依据**：维护者 03:57–06:21Z 历次审查及 **2026-12-23 06:29:20Z《Wake Protocol — 完整设计裁决稿（RCC + Wake Gate）》（[#337 issuecomment-7982283815](https://github.com/Be90nia/udf-frame/issues/337#issuecomment-7982283815)，唯一后续基线）**。本版同步 RCC 容量追赶算法、`generation` 锁外静态 panic 走既有 L3 策略、`WorkerId` `ErrorKind::Other` 边界与 Availability 验收门；全部维持 `PROPOSED`。
+- **修订依据**：维护者 03:57–06:21Z 历次审查及 **2026-12-23 06:29:20Z《Wake Protocol — 完整设计裁决稿（RCC + Wake Gate）》（[#337 issuecomment-7982283815](https://github.com/Be90nia/udf-frame/issues/337#issuecomment-7982283815)，唯一后续基线）**。本版同步 RCC 容量追赶算法与 `WorkerId` `ErrorKind::Other` 边界；并按 06:51 复核（`issuecomment-7982866996`）修订 C1 为全调用上下文一致的「解锁 Gate 后 `abort()` fail-stop」与 D.2 Linux futex `CLOCK_MONOTONIC` 默认超时钟勘误；全部维持 `PROPOSED`。
 - **与冻结文件关系**：本文件与 `z-s12-gate-capacity-supplement.md`、`z-s9-contract-review-52-109.md` 共同构成对 `#337` 裁决的**独立补充提案集**。`z-canonical.md`、`INDEX.md`、`MANIFEST.md` 及全部历史 `SHA256SUMS*` **零字节改动**；获批后的生效版本见各文件末尾回填栏。
 - **源码基准**：commit `3400817`（`543963e` 在其上仅新增提案文档，生产代码完全一致）。下文未另标文件路径的 `:行号` 均指 `std-ext/src/scheduler.rs`；测试文件显式写出路径。所有测试名与行号均已对照源码核实存在。
 - **本轮边界声明**：严格遵从维护者「不要只改文字把状态标成 APPROVED，也不要在同一轮擅自改产品代码或冻结正典」——**本轮未修改任何产品代码，未实施新测试，未跑正式性能采数（`BLOCKED-BY-AUTH`）**。所有拟改代码均给出精确补丁文本并标 `PENDING DESIGN APPROVAL`；未跑的新测试一律标 `UNVERIFIED` 或 `PENDING`。
 
 ---
 
-## C1. `generation` 溢出语义闭合
+## C1. `generation` 溢出语义闭合（v5 修订：覆盖全部调用上下文的一致 fail-stop）
 
-### C1.1 现状与缺陷核实（真实代码缺陷）
+### C1.1 现状与缺陷核实 + 全部调用上下文核查（06:51 复核 Blocker 1 核实成立）
 
-- **唯一递增点**：`notify_four_sites`（`:1926–1940`）在 Gate 锁内执行 `g.generation += 1`（`scheduler.rs:1929`）。Gate `generation` 的其它写入仅初始值 `0`（`GateState::new`），其余 LP-2/H3 等处只读比较。
-- **后果**：debug 构建下 `u64` 加法溢出会**在持有 Gate `Mutex` 时 panic**，unwind 释放 `g` 导致 Gate **被毒化（poison）**；release 构建下 `generation` 从 `u64::MAX` **静默回绕为 0**，破坏单调性并可能造成 H3 `generation == g0` 比较的 ABA。debug/release 行为分裂且当前无近溢出测试。
+- **现状代码缺陷**：`notify_four_sites`（`:1926–1940`）在 Gate 锁内执行 `g.generation += 1`（`scheduler.rs:1929`）：debug 构建下 `u64` 溢出会**持 Gate 锁 panic 毒化 Mutex**；release 构建下 `generation` **静默回绕为 0** 破坏单调版本并造成 H3 代际比较 ABA。
+- **v4 方案的上下文错误（本轮承认并纠正）**：v4 假设该处 panic 会「被 worker loop 外层 L3 `catch_unwind` 捕获」。实查 `notify_four_sites` 的**全部 4 个生产调用点**（`:1089`、`:1198`、`:1394`、`:1554`）及其上游线程归属后，发现 `panic!` 会产生**至少 5 种互相矛盾的行为**：
 
-### C1.2 拟采用的统一策略（对齐 06:29 裁决稿 §3 C1：checked + 解锁后既有 L3 静态字面量路径）
+| # | 调用路径（精确行号） | 执行线程与外层 catch | 若 `generation` 溢出时 `panic!` 的真实结局（均不符合「统一 L3 交接」） |
+|---|---|---|---|
+| **1** | `Scheduler::register`（`try_after`/`try_every` 等公共注册）：`:1089`（State guard 已于 `:1086` 释放，Gate 在函数内自取） | **宿主调用 `register` 的任意线程**，外层无 L1/L2/L3 `catch_unwind` | **直接 unwind 到宿主公开 API 调用方**：`try_after`/`try_every` 公开签名返回 `Result<TaskHandle, AdmissionError>`，未声明内部版本溢出 panic；不执行 P6′ 交接 |
+| **2** | `tick()` 驱动回收：公共 `pub fn tick()`（`:1101` → `:1104` `reclaim_cancelled`）→ `:1394` | **宿主调用 `tick()` 的线程**，外层无 L1/L2/L3 | **直接 unwind 到宿主 `tick` 调用方**（`tick` 签名 `-> usize`），无 P6′ 交接 |
+| **3** | `cancel` 显式路径：`TaskHandle::cancel`（`:1533` → `:1534` `cancel_inner`）→ `:1554` | **宿主显式调用 `cancel` 的线程**（普通宿主栈） | **直接 unwind 到宿主 `cancel` 调用方**（签名 `-> bool`） |
+| **4** | `fire` 内 `Every` 周期重臂：`fire`（`:1126` → `:1198`） | **worker 线程**，但处于 `run_one_loop_step` 包裹 `fire` 的 **L2 `catch_unwind`（`:2788`）** 内（在 L3 内层） | **被 L2 当框架重臂 panic 吞掉，不进 L3、不重抛**：走 `StepFlow::ExitL2Panic`（`:2853–2862`），`panics`（`panic_count`）+1，P6′ 后 worker 以 `Ok(())` 正常退出 |
+| **5a** | **用户回调内调 `cancel`** → `cancel_inner` → `:1554` | worker 线程，但处于 `fire` 包裹用户回调的 **L1 `catch_unwind`**（`Once` `:1141`、`Every` `:1165`）内 | **被 L1 伪装成用户回调 panic 静默吞掉**：`panics` +1、任务按回调 panic 退役（`Once` 标 `DONE` / `Every` 摘除不再臂）、发 `reason="panic"` 告警——**把内部计数器溢出嫁祸给用户代码** |
+| **5b** | **析构隐式取消**：`impl Drop for TaskHandle`（`:1584` → `:1589` `cancel_inner(false)`）→ `:1554` | 任意执行 `TaskHandle` drop 的线程（析构栈） | 普通栈上 unwind 进宿主；**若宿主此时本就在 panic unwind 栈中，析构内二次 panic 触发 Rust 非受控 `abort()`**（时机取决于栈状态，不可预期） |
+| 6（worker 内非 fire 步） | worker 循环 `run_one_loop_step` pre-LP1 回收（`:2609` → `:1394`）等 worker 内部点 | worker 线程，在 L3 `catch_unwind`（`:2842`）内、不在 `fire` L2 内 | 仅此上下文会走 L3 `run_p6_prime_safe` → `resume_unwind`（即 v4 唯一考虑到的情况） |
 
-**规范条款候选**：
-> 1. `g.generation` **严格单调递增、永不回绕**；所有递增使用 `checked_add(1)`，禁止 `saturating_add`（饱和复用同样破坏版本区分）与 `wrapping_add`/`+=`。
-> 2. 正常递增后在同一 Gate CS 内继续执行既有 ≤2 定向 unpark 协议序，协议顺序不变。
-> 3. 若 `checked_add(1)` 返回 `None`：**在 Gate CS 内绝不 panic**，先显式 `drop(g)` 释放 Gate guard（确保 Gate 不被毒化、handler 进入时本线程 0 锁），随后在锁外触发**固定静态字面量 panic** `panic!("scheduler gate generation overflow (checked_add failed; zero wrap)")`。
-> 4. 该锁外静态 panic 由 worker 循环外层既有 L3 `catch_unwind`（`:2842`）捕获，走**项目既有、可审计的 L3 fail-stop 路径**：先 `run_p6_prime_safe`（`p6_prime_l3_safe` 死前交接与自洽验证），再 `resume_unwind` **原静态 `&'static str` payload**（`:2870–2881`）。**debug 与 release 行为完全一致**（不用 cfg 分裂成 `abort`/`panic`），溢出后 Scheduler 与继任 worker 的行为完全落在既有 L3 合同内可解释、可测试（与 `generation` 相关的 ABA 回绕被彻底禁止）。
+### C1.2 拟采用的统一策略：释放 Gate 后全局 fail-stop（`std::process::abort()`）
 
-### C1.3 精确补丁文本（`PENDING DESIGN APPROVAL`；已在 `rustc +1.87.0 -D warnings` 验证）
+**规范条款候选（所有上述 6 类调用上下文 100% 一致，零公开 API 变更）**：
+> 1. `g.generation` 严格单调递增、**永不回绕、永不饱和复用**；递增用 `checked_add(1)`（禁 `wrapping`/`saturating`/`+=`）。
+> 2. 正常情况：在同一 Gate CS 内写入 `next_gen` 后继续既有 owner/backup ≤2 定向 unpark 段，协议顺序不变。
+> 3. 当 `checked_add(1)` 为 `None`（到达 `u64::MAX` 后再递增）：**先显式 `drop(g)` 释放 Gate guard**，再在**完全不持任何锁**的位置调用 `#[cold] fn generation_fail_stop() -> ! { std::process::abort(); }`。
+>
+> **为什么选 `abort()` 而非 `panic!`（逐条对应上面的上下文矩阵）**：
+> - **物理不可达的内部不变量越界性质**：`u64` 需 `2^64 ≈ 1.845×10^19` 次递增才耗尽；即便每秒递增 10 亿次不间断也需约 **584 年**。合法运行中物理不可达，一旦发生意味着不可恢复的计数/状态完整性被破坏，fail-stop 终止进程是标准且诚实的保护策略（既不允许 wrap 产生 ABA，也不允许 `saturating` 冻结版本号）。
+> - **统一覆盖所有调用者且不毒化 Gate**：先 `drop(g)` 保证进入 fail-stop 前本线程不持有 Gate（Gate 不被 poison，临终状态自洽），随后 `abort()` **直接终止进程、不 unwind**——因此 worker、宿主 `register`、宿主 `tick`、宿主 `cancel`、回调内 `cancel` 与 `TaskHandle::drop` 析构中的行为**完全相同**：
+>   - 不向宿主公开 API 抛出未在签名/合同中声明的 panic（`AdmissionError`/`usize`/`bool` 返回契约不被破坏）；
+>   - 绝不落入 L2（`fire`）或 L1（回调）`catch_unwind` 把计数器溢出伪装成普通任务 panic 或 `panic_count` 指标；
+>   - 在析构路径上杜绝「不可预期的栈展开中途二次 panic」，替换为确定性立即终止；
+>   - 不存在「部分线程做 P6′ 交接、部分线程不交接」的上下文分裂：进程立即终止后 OS 回收全部线程与资源，没有存活线程能观察到任何半更新状态（且 `drop(g)` 前 `g.generation` 未写入任何回绕值）。
+> - **debug 与 release 行为完全一致**（`checked_add` 显式判断，不依赖溢出检查开关）。
 
-将 `notify_four_sites` 中 `:1927–1929` 的 `let self_id = current_worker_id(); let mut g = lock_gate(...); g.generation += 1;` 三行替换为（保留 `:1926` 函数头、`let self_id = current_worker_id();` 与 `:1930–1939` 后续 owner/backup unpark 段不动；下面代码块为替换 `let mut g ...` 起的语句片段，已嵌入完整 `notify_four_sites` 函数壳在 MSRV 1.87 实编并跑测试通过）：
+### C1.3 精确补丁文本（`PENDING DESIGN APPROVAL`；代码块与 MSRV 1.87 实测程序逐字节一致）
+
+新增私有冷路径终止函数（放在 `notify_four_sites` 附近的私有 helper 区）：
+
+```rust
+#[cold]
+fn generation_fail_stop() -> ! {
+    std::process::abort();
+}
+```
+
+`notify_four_sites` 内（保留 `:1926` 函数签名 `fn notify_four_sites(shared: &Shared)` 与 `:1927` `let self_id = current_worker_id();` 不变）替换原 `let mut g ...; g.generation += 1;` 两行（后续 `:1930–1939` owner/backup ≤2 定向 unpark 段保持不变）：
 
 ```rust
 let mut g = lock_gate(&shared.gate);
-    let Some(next_gen) = g.generation.checked_add(1) else {
-        drop(g); // 先释放 Gate guard，绝不持锁 panic 毒化 Mutex
-        panic!("scheduler gate generation overflow (checked_add failed; zero wrap)");
-    };
-    g.generation = next_gen;
+let Some(next_gen) = g.generation.checked_add(1) else {
+    drop(g); // 先释放 Gate guard：不毒化锁、不持锁进入 fail-stop
+    generation_fail_stop(); // 所有调用上下文（worker / 宿主 register / tick / cancel / Drop）一致的全局 fail-stop
+};
+g.generation = next_gen;
 ```
 
-模块头 rustdoc 补充一句：`generation` 用 `checked_add` 严格单调递增不回绕；计数耗尽时先释放 Gate 再 panic 静态字面量，走既有 L3 死前交接并原样传播（debug/release 一致）。
+模块头 rustdoc 增补一句：`generation` 使用 `checked_add` 严格单调递增；计数空间耗尽时在释放 Gate guard 后执行全局 `abort()` fail-stop（所有调用线程上下文行为一致，不回绕、不毒化锁）。
 
-### C1.4 确定性测试与变异设计（`PENDING`，仓库集成测试未实施前标 `UNVERIFIED`）
+### C1.4 确定性测试与变异设计（`PENDING`；补丁代码块已在 MSRV 1.87 验证程序实编并跑通子进程测试）
 
-1. **`z_gen_1_overflow_unlocks_gate_no_wrap_static_payload`**（无 worker 单测直调）：
-   - 在测试线程用 `lock_gate` 把 `g.generation` 预置为 `u64::MAX` 后 `drop(g)`；
-   - `catch_unwind(AssertUnwindSafe(|| notify_four_sites(&sched.shared)))` 捕获；
-   - 断言：① payload 为 `&'static str` 且精确等于 `"scheduler gate generation overflow (checked_add failed; zero wrap)"`；② `!sched.shared.gate.is_poisoned()`（`Mutex::is_poisoned()` 直接验证未持锁 unwind）且随后 `lock_gate` 立即成功；③ `g.generation` 仍为 `u64::MAX`（未写回绕值）；④ 设为 `u64::MAX - 2` 后正常调一次 `notify_four_sites` 恰好增至 `u64::MAX - 1`。
-2. **`z_gen_2_l3_handoff_on_generation_overflow_keeps_scheduler_serviceable`**（验证真实 L3 路径闭环，响应裁决稿「验证 handler 入口无锁、Scheduler 状态按现有 L3 合同可解释」）：
-   - 预置 Scheduler 与至少 2 个 worker，把 Gate `generation` 置为 `u64::MAX` 后，通过注册触发站点调用 `notify_four_sites`（或 worker 内部触发站点）使其溢出；
-   - 断言：触发 worker 经 L3 完成 P6′ 死前交接（`z_test.p6_exit_handoff_total` 计数增加、`l3_enter_cnt` +1），底层 `JoinHandle` 结果 `Err(payload)` 且 payload 为上述固定静态 `&'static str`；Gate `!is_poisoned()`；存活继任 worker 接管后仍可正常点火后续注册的到期任务，Scheduler 未被关闸（`!is_closed()`，不调用公开 `join()` 以免触发用户主动 `close` 语义，测试用底层句柄 join 校验）。
+**测试策略关键**：不在当前测试进程内直接触发 `abort()`（会杀掉测试 runner），而是用 **`std::process::Command` 启动测试二进制自身的子进程** 运行指定子用例，让子进程执行**真实的、无 `cfg(test)` 分叉的生产 `std::process::abort()` 代码**，父进程检查子进程退出方式。生产代码块里**没有任何测试专用 hook/分支**。
+
+1. **`z_gen_1_boundary_normal_increment`**（普通进程内单测，无子进程，测正常边界不误杀）：
+   - 预置 `g.generation = u64::MAX - 2`（测试模块访问私有字段），调用递增逻辑两次：断言依次精确变为 `u64::MAX - 1` 和 `u64::MAX`（最后合法值正常递增成功，不误触发 fail-stop）。
+2. **`z_gen_2_real_abort_subprocess`**（父测试拉起子进程实测真实 `std::process::abort()`，覆盖不同调用上下文）：
+   - 子用例 `z_gen_abort_child_entry` 检查环境变量 `SCHED_TEST_GEN_ABORT_CHILD=1`：未设置时（父测试进程正常跑全量测试时）直接 `return` 通过；设置时按环境变量 `SCHED_TEST_GEN_ABORT_CTX` 选择一种上下文执行真实 `notify_four_sites`：
+     - **`ctx = "register"`（宿主公开 API 上下文）**：子进程创建无 worker 的 `Scheduler`，预置 `generation = u64::MAX`，调用 `sched.try_after(Duration::ZERO, || {})`（经 `register` → `:1089` → `notify_four_sites`）；
+     - **`ctx = "drop_handle"`（`TaskHandle` 析构上下文）**：子进程先预置 `generation` 正常注册一个任务拿到 `TaskHandle`，再把 `generation` 设为 `u64::MAX` 后显式 `drop(handle)`（经 `Drop` → `cancel_inner(false)` → `:1554` → `notify_four_sites`）；
+     - 若未触发 `abort()` 而正常返回（例如被变异成 `wrapping_add` 静默回绕后成功注册/取消），子测试末尾显式执行 **`std::process::exit(0)`**（返回退出码 `0`），保证父进程必判红。
+   - 父测试对每个 `ctx`（`"register"`、`"drop_handle"`）分别用 `Command::new(std::env::current_exe())` 传参 `["--exact", "<子用例全名>", "--nocapture"]` 并 `.env("SCHED_TEST_GEN_ABORT_CHILD", "1").env("SCHED_TEST_GEN_ABORT_CTX", ctx)` 启动子进程，断言：
+     - `assert!(!status.success())`（子进程绝不能正常成功退出）；
+     - **Unix（`#[cfg(unix)]`）**：`use std::os::unix::process::ExitStatusExt; assert_eq!(status.signal(), Some(6));`（纯 std 扩展 trait，无 `libc` 依赖——精确要求 `SIGABRT` 信号 6；若变异成持锁 `panic!` 则以退出码 `101` 结束、`signal()` 为 `None` 立即红）；
+     - **Windows（`#[cfg(windows)]`）**：`match status.code() { Some(c) => assert!(c != 0 && c != 101, "..."), None => panic!("...") }`（`101` 是 Rust 测试 panic 的标准退出码，排除 panic 只认 fail-stop 终止；本机 MSVC 工具链实测 `std::process::abort()` 产生 fast-fail 退出码 **`0xC0000409` = 无符号 `3221226505`**，故不断言死某个 CRT 专有值而只排除 `0` 与 `101`，兼顾不同 Windows CRT 稳定性）。
 3. **定向变异（`PENDING`）**：
-   - `M-GEN-WRAP`：把 `checked_add(1)` 改为 `wrapping_add(1)` 或恢复原 `g.generation += 1` ⇒ 溢出后写成 0 且不 panic ⇒ 断言 ①③ 同时红；
-   - `M-GEN-SATURATE`：改为 `g.generation = g.generation.saturating_add(1)` ⇒ 不 panic 且下次递增仍卡在 `u64::MAX`（饱和后版本不再前进）⇒ `z_gen_1` payload 断言与单调性断言红；
-   - `M-GEN-LOCKED-PANIC`：删除 `drop(g)` 直接 `panic!` ⇒ 持锁 unwind 毒化 Gate ⇒ `assert!(!sched.shared.gate.is_poisoned())` 必红。
+   - `M-GEN-WRAP`（`wrapping_add(1)` 或 debug/release 溢出行径）：子进程未 abort 而是走到末尾 `exit(0)` ⇒ `!status.success()` 断言红（debug 下 `+=` 抛 panic 则 Unix `signal()==None` / Windows `code()==101` 红）；
+   - `M-GEN-SATURATE`（改 `saturating_add(1)`）：不 panic 不终止 ⇒ 子进程走到 `exit(0)` ⇒ `!status.success()` 红；
+   - `M-GEN-LOCKED-OR-PANIC`（删掉 `drop(g)` 顺序或在 fail-stop 前改成锁内 `panic!`）：子进程以 Rust panic 结束而非 `SIGABRT` ⇒ Unix `signal() == Some(6)` 断言红、Windows `code() != 101` 断言红；
+   - 代码块与上述子进程测试骨架已在 `rustc +1.87.0 --edition 2021 -D warnings`（`--test` 3/3 通过 + 非测试 lib 编译）及 `1.96.0` 实跑通过（Windows 实测子进程退出码确为 `0xC0000409` 非 0 非 101）。
 
 ---
 
@@ -199,12 +233,14 @@ rustdoc 增补（`try_spawn_worker` `# Errors` 段与 `spawn_worker` 说明段�
 |---|---|---|---|---|---|---|---|
 | **`std` `AtomicU32::wait`/`notify_all` 与 `AtomicU64::wait`/`notify_all`** | 全平台（linux-gnu/musl、macos、windows 同一 std API 门控，gnu 与 musl 无差异） | 设计上有（库内 futex/event 原子检查+入队） | 设计上有 `notify_all` | 是（纯 std） | **NO**：`#[unstable(feature = "std_atomic_wait")]`，在 MSRV 1.87 与 pinned 1.96.0 均编译失败（E0599，`#337` 原票已记录 `AtomicU64::wait/notify_all` 探针 `E0599×3`；`std_atomic_wait` 为全 target 统一的 `unstable` 特性门） | 接口本身是 `&self` 无锁等待且带超时版本；但 stable 工具链不可得 | **不可行（工具链未稳定，非 ABI 问题）**。解锁条件：MSRV 升级至该 API stable 之后 |
 | **第三方 `atomic-wait` / `event-listener` 等 crate** | 依 crate 支持面 | 依 crate（多数提供原子等待） | `atomic-wait` 主要为单值 futex 语义，`notify_all` 语义或多 worker 完全等价需逐 crate 证明（原票已指出 `AtomicU32` 限定 + 多 worker `notify_all` 未证明） | **NO**（引入第三方 crate，违反 `std-ext` 零依赖 ADR 0007；替换 ADR 属跨团队决策） | 各 crate 自身 MSRV 不一 | 同样未与 `std::thread::unpark` 统一 | **不可行（破 ADR 0007 零依赖硬约束；`#337` 已认定，本轮复核一致）** |
-| **Linux raw `SYS_futex`（手写 `syscall` FFI 或 `SYS_futex` extern 声明）** | `linux-gnu`（x86_64/aarch64）与 `linux-musl`（x86_64/aarch64；直接 syscall ABI 不依赖 libc 实现细节，但 syscall 号随 CPU 架构变化，需按 `target_arch` 写常量表） | **YES**（内核对 32 位字 `u32` 做值比较与进入等待队列原子完成；`FUTEX_WAIT` 传 `expected_val` 不匹配立即返回） | **YES**（`FUTEX_WAKE` 的 `val` 参数指定唤醒个数，`INT_MAX` 即广播全部等待者） | **YES（crate 层面）**：手写 `unsafe extern "C" { fn syscall(...); }` 或 `#[link(name="c")] syscall` 声明，零第三方 crate（MSRV 1.87 支持 `unsafe extern`，Edition 2024/2021 均可）；但需引入 `unsafe` FFI 与 syscall 常量表（当前 `std-ext` 纯安全 Rust） | **YES**（syscall FFI 自 Rust 早期即稳定，1.87 可用） | **重大不兼容与限制**：① `FUTEX_WAIT` 经典接口操作对象为 **32 位 `u32`、4 字节对齐**（不能直接用 `AtomicU64`；u64 generation 编码需截断或拆低 32 位并用差值模运算）；② 经典 `FUTEX_WAIT` 的 `timespec` 超时使用 **`CLOCK_REALTIME`** 墙钟（NTP 回拨/跳变会影响锚；`FUTEX_WAIT_BITSET` 虽支持 `FUTEX_CLOCK_REALTIME` 标志选择是否 REALTIME，默认反而常用 MONOTONIC 的用法与 bitset 参数细节复杂；较新的单调钟通用接口 `futex_waitv` 需内核 ≥ 5.16）；③ **`Thread::unpark`/`park` 与 futex 是两套独立睡眠机制，不能混用**：worker 若在 `park_timeout` 睡而 producer 只 wake futex 地址则叫不醒，反之亦然 ⇒ 必须整体重写 worker 睡眠栈，放弃 std `Thread` unparker 的跨平台抽象 | **不可作为全平台统一合同**（Linux 专属，破 `park` 模型、引入 unsafe FFI 与经典 futex 超时钟约束）。若未来做平台专用后端需独立立项 |
+| **Linux raw `SYS_futex`（手写 `syscall` FFI 或 `SYS_futex` extern 声明）** | `linux-gnu`（x86_64/aarch64）与 `linux-musl`（x86_64/aarch64；直接 syscall ABI 不依赖 libc 实现细节，但 syscall 号随 CPU 架构变化，需按 `target_arch` 写常量表） | **YES**（内核对 32 位字 `u32` 做值比较与进入等待队列原子完成；`FUTEX_WAIT` 传 `expected_val` 不匹配立即返回） | **YES**（`FUTEX_WAKE` 的 `val` 参数指定唤醒个数，`INT_MAX` 即广播全部等待者） | **YES（crate 层面）**：手写 `unsafe extern "C" { fn syscall(...); }` 或 `#[link(name="c")] syscall` 声明，零第三方 crate（MSRV 1.87 支持 `unsafe extern`，Edition 2024/2021 均可）；但需引入 `unsafe` FFI 与 syscall 常量表（当前 `std-ext` 纯安全 Rust） | **YES**（syscall FFI 自 Rust 早期即稳定，1.87 可用） | **重大不兼容与限制**：① `FUTEX_WAIT` 经典接口操作对象为 **32 位 `u32`、4 字节对齐**（不能直接用 `AtomicU64`；u64 generation 编码需截断或拆低 32 位并用差值模运算）；② **超时钟与时长语义（已按 man7 勘误）**：Linux futex 在未设 `FUTEX_CLOCK_REALTIME` 标志时**默认使用 `CLOCK_MONOTONIC` 单调钟**（不受 NTP/墙钟回拨影响）；`FUTEX_WAIT` 的 `timeout` 解释为**相对时长**，且 `FUTEX_WAIT` 自 **Linux 4.5** 起也支持 `FUTEX_CLOCK_REALTIME` 标志切换至 `CLOCK_REALTIME`（man7 `futex.2` 与 `futex_wait.2const`）。（补充对照：`FUTEX_WAIT_BITSET` 自 Linux 2.6.25 提供，其 `timeout` 为所选钟上的**绝对时刻**、需非空 `bitset` 掩码参数如 `FUTEX_BITSET_MATCH_ANY`——这是与 `FUTEX_WAIT` 的相对时长接口形状差异，不是单调钟与墙钟的差异）。因此真实工程负担在于：相对超时遇信号中断/spurious wake 需自己用单调钟重算剩余时长循环；更根本的是 syscall 号随架构变化（`SYS_futex` 常量表）与 32 位 `u32` 对齐宽度限制；③ **`Thread::unpark`/`park` 与 futex 是两套独立睡眠机制，不能混用**：worker 若在 `park_timeout` 睡而 producer 只 wake futex 地址则叫不醒，反之亦然 ⇒ 必须整体重写 worker 睡眠栈，放弃 std `Thread` unparker 的跨平台抽象 | **不可作为全平台统一合同**（Linux 专属，破 `park` 模型、引入 unsafe FFI 与 32 位字宽/syscall 常量表限制）。若未来做平台专用后端需独立立项 |
 | **macOS `__ulock_wait` / `__ulock_wake`** | `macos`（arm64/x86_64） | 内核支持类 futex | 内核支持 | 虽无 crate，但属 **Apple 私有 SPI（非公开 SDK 合同 API）** | FFI 可链到系统 libSystem，但私有符号不保证 App Store/系统更新兼容 | 私有接口风险不可接受 | **不可行（非公开 ABI）** |
 | **macOS `kqueue` + `EVFILT_USER`（`NOTE_TRIGGER`）**（公开 POSIX/BSD 接口，手写 FFI） | `macos`（及 BSD） | `EVFILT_USER` 带 `NOTE_TRIGGER` 会在 kqueue fd 上记录触发状态（用户态未取走时下次 `kevent` 可读）⇒ 在 fd 维度具有粘性事件记录 | **有条件成立，非一次 `notify_all` 直等**：`kevent` 多线程并发阻塞读取同一 kqueue 时，触发的一个 `EVFILT_USER` 事件只会被其中一次 `kevent` 调用取走消费（内核事件队列消费语义，不自动复制给所有并发读者）⇒ 要实现「定向 owner/backup 两路」需**每个 worker 使用独立 `ident` 或独立 kqueue fd** 分别 trigger，或每次 register 用多个 `kevent` 变更批量 trigger 多个 `ident` | 是（无 crate，但需手写 `kqueue`/`kevent` FFI 与 `struct kevent` 的 C 布局绑定） | FFI 稳定 | 需为每 `Scheduler` 创建并管理 kqueue fd 生命周期；`close(fd)` 与另一线程正在阻塞的 `kevent` 调用之间存在 OS 级关闭竞态；同样**绕过 `std::thread::park`/`Thread::unpark`**，需自建睡眠与超时（`kevent` timeout 用相对 timespec 单调语义） | **不可作为统一跨平台合同**（macOS 专属 + fd 生命周期/消费语义复杂化 + 放弃 std park） |
 | **Windows `WaitOnAddress` / `WakeByAddressSingle` / `WakeByAddressAll`**（`kernel32.dll` 公开 Win32 API，手写 FFI） | `windows`（Win8+；CI `windows-latest` Win10/Server 2022+ 支持） | **YES**（内核原子比较指定地址的值与调用方传入的 `compare_address` 值，不相等立即返回；相等才原子进入该地址等待列表后挂起） | **YES**（`WakeByAddressAll` 唤醒注册在该地址上的全部等待线程；注意按**值字节宽度**参数区分组：size 1/2/4/8 字节各自匹配，`size` 参数须与等待方传入一致） | 是（无 crate，`#[link(name = "kernel32")] unsafe extern "system"`；MSRV 1.87 支持） | **YES**（Win32 `system` ABI 稳定；Windows 10 SDK 在 Windows 构建可用） | 限制：① `dwMilliseconds` 为 **`DWORD`（u32 毫秒）**，最大值 `0xFFFFFFFF`（`INFINITE`）之前最大有限等待约 49.7 天，且精度为毫秒级（亚毫秒 deadline 需向上取整或自旋余量处理），须处理时间分片；② 同样**与 `std::thread::park` 不互通**，需在 Windows 单独替换睡眠实现为 `WaitOnAddress` 并维护值代际变化触发 | **不可作为统一跨平台合同**（Windows 专属）。作为单平台 zero-lock 替代在技术上成立（与 Linux futex 同属「若自研三套 OS 睡眠栈才可用」） |
 
 **方案 1 矩阵综合结论（回应「不得以 AtomicU64 不可用就代替全部候选结论」）**：
+> **勘误来源（06:51 review Blocker 2）**：Linux man-pages `futex(2)`（https://man7.org/linux/man-pages/man2/futex.2.html）明写「If this option (`FUTEX_CLOCK_REALTIME`) is not set, the kernel measures the timeout against the `CLOCK_MONOTONIC` clock」且 `FUTEX_CLOCK_REALTIME` 适用操作包含 `(since Linux 4.5) FUTEX_WAIT`；`futex_wait(2const)`（https://man7.org/linux/man-pages/man2/futex_wait.2const.html）明写 `FUTEX_WAIT` 的 `timeout` 为相对值；`futex_wait_bitset(2const)` 明写 `FUTEX_WAIT_BITSET` 为绝对时刻且起始版本 Linux 2.6.25。已同步复核 **D.5 对照表**：D.5 未引用上述错误时钟前提（D.5 对方案 1 的平台/尾延迟归因仅为「跨三 OS 自研栈实测尾延迟未知」与原生原语协调成本），故方案 1 的淘汰结论与排序不变，其成立依据严格限定为：纯 std `Atomic*::wait` 未 stable（MSRV 1.87 E0599）、第三方 crate 破 ADR 0007 零依赖、32 位 futex 字宽与 syscall 常量表/`unsafe` FFI、macOS 私有 `__ulock` 不可用于生产与公开 `kqueue` 单消费者语义/fd 管理成本、Windows `WaitOnAddress` 的 `DWORD` 毫秒有限等待上限与精度限制、三平台原生栈与 `std::thread::park`/`unpark` 互不互通需整体重写三套睡眠栈。
+
 - 逐平台原生 OS 原语中，**Linux 的 futex** 和 **Windows 的 `WaitOnAddress`** 确实**各自在单平台上**满足「内核粘性检查+睡眠 + 多 worker 唤醒 + 无第三方 crate + MSRV 1.87 可用」三条件（这点诚实承认，不夸大说原生原语都不行）；
 - 但在 **macOS** 上：公开 ABI 没有等价于 futex/`WaitOnAddress` 的简单地址值等待系统调用（`__ulock_wait` 为私有 SPI），最接近的公开 `kqueue` `EVFILT_USER` 在多 worker 共享队列唤醒上有「单消费者取走」语义、需按 `ident` 设计广播并管理 kqueue fd 生命周期；
 - 更重要的是，**即便 Linux 和 Windows 各自可用，三者（futex / WaitOnAddress / kqueue）是三个互不兼容、全部绕过 `std::thread::park` 的 `unsafe` 原生睡眠栈**：要支持方案 1 跨平台合同，就必须在纯安全 std crate `std-ext` 中引入三套平台专属 `unsafe` FFI 等待循环、各自独立的超时/时钟/精度处理与测试矩阵，并放弃现有 `std::thread::unpark` 的 token 机制。
@@ -304,7 +340,7 @@ rustdoc 增补（`try_spawn_worker` `# Errors` 段与 `spawn_worker` 说明段�
 1. **本轮（文档-only，当前步骤）**：仅同步 `z-s12-gate-capacity-supplement.md`（RCC 主体）、本文件（C1/C2/矩阵/Wake Gate/方案对照交叉引用）、必要的交叉引用状态字面值与非冻结 `SHA256SUMS-gate-supplement`。**不修改生产代码/测试代码、不修改冻结 canonical、`INDEX.md`、`MANIFEST.md`、历史 SUMS 或 `#52/#109` 原票正文**；所有提案维持 `PROPOSED`。
 2. **设计复核门**：维护者审阅文档一致性与合同边界。CD-1 / CD-2 / CD-3 / CD-4 作为独立合同决策记录**不得因 RCC 或 Wake Gate 实现获批而默认批准**；未单独批准 CD-1/CD-2 前，代码和文档不得把 `cancel` 变更写成生效合同。
 3. **生产实现 commit（设计获批后，单独一个 commit）**：只提交 RCC 与 C1/C2 的**生产代码**实现（保持 `prepare_waiter_spare(...) -> ()` 与 LP-3 调用者原形、不新增公开 API 或依赖）。不与设计文档修订混在同一 commit。
-4. **测试与变异 commit（再单独一个 commit）**：只提交仓库确定性测试与 mutation cases——新增 `z-s12` §4.1 的 `rcc_1`..`rcc_9`、C1 的 `z_gen_1`/`z_gen_2`、C2 的 `z_wid_1` 及 Wake Gate 缺口测试，按 `z-s12` §4.2 改写 `z_cap_3`、`z_cap_5` 恒等式与 `z_cap_9` 的 `S_exact` 临界值；若正典 §9 段需按已批合同同步更新 rustdoc，仅在对应获批范围内执行并单独审 diff。
+4. **测试与变异 commit（再单独一个 commit）**：只提交仓库确定性测试与 mutation cases——新增 `z-s12` §4.1 的 `rcc_1`..`rcc_9`、C1 的 `z_gen_1_boundary_normal_increment`/`z_gen_2_real_abort_subprocess`（含子进程模式 `z_gen_abort_child_entry`）、C2 的 `z_wid_1` 及 Wake Gate 缺口测试，按 `z-s12` §4.2 改写 `z_cap_3`、`z_cap_5` 恒等式与 `z_cap_9` 的 `S_exact` 临界值；若正典 §9 段需按已批合同同步更新 rustdoc，仅在对应获批范围内执行并单独审 diff。
 5. **仓库门禁验证（全绿后才可更新 Correctness/Test 与 Availability 状态）**：
    - MSRV 1.87：`cargo +1.87.0 check -p udf-std-ext --lib`、`cargo +1.87.0 test -p udf-std-ext --lib scheduler`（及指定测试目标）；
    - `cargo +1.96.0 fmt --check`、`clippy`（`-D warnings`）、`cargo doc`（`RUSTDOCFLAGS="-D warnings"`，覆盖 default、`--all-features` 与触碰的单 feature 面）；
