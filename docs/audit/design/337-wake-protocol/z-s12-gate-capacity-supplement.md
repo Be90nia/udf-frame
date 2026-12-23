@@ -265,36 +265,48 @@ fn prepare_waiter_spare(shared: &Arc<Shared>, node: &WorkerNode) {
 
 ## 3. 内存上界、复杂度证明与预注册
 
-### 3.1 驻留内存与瞬时 candidate 内存严格分账（含 RCC 存活时长披露）
+### 3.1 驻留内存与瞬时 candidate 内存：无条件精确式 vs 条件性 `α` 估算（对齐 Vec 公开契约）
 
-定义：
-- `P_peak` = **峰值并发存活 worker 数**（同一时刻已成功 `spawn` 且 OS 线程未终止的全部 worker 数），**与任务 `set_capacity` 完全无关**。
-- `C_peak` = 运行历史中 `g.waiters.capacity()` 的最大值；几何倍增与满表安装门槛下 `C_peak = O(P_peak)`（`C_peak ≤ max(MIN_WAITER_CAPACITY, 2·P_peak)` 量级）。
-- `W_ptr = size_of::<Arc<WorkerNode>>()`（64 位为 8 字节/槽，下表按 8 字节列示）。
+定义与契约前提（明确区分「std 契约保证」与「额外假设」）：
+- `P_peak` = **峰值并发存活 worker 数**（同一时刻已成功 `spawn` 且 OS 线程未终止的全部 worker 数），与任务 `set_capacity` 无关。
+- `C_inst_actual(t)` = 时刻 `t` 已安装 backing `g.waiters.capacity()` 的**实际**容量；`C_peak_actual = max_t C_inst_actual(t)` 为运行期观测到的最大实际容量（探针可测）。
+- `W_ptr = size_of::<Arc<WorkerNode>>()`（64 位目标为 8 字节/槽，以下公式中的 `× W_ptr` 即槽位字节）。
+- **Rust `Vec` 公开契约边界**：[`Vec::try_reserve_exact`](https://doc.rust-lang.org/std/vec/struct.Vec.html) 只保证成功后 `capacity() ≥ len + additional`（下限），官方文档明确分配器**可能提供超出请求量的空间**（capacity 不必等于精确最小请求量），且标准库契约**没有给出最大超配比例的常数上界**。因此，**仅凭标准库契约，不能把实际 `capacity()` 硬折算成只依赖 `P_peak` 的上界**。
 
-| 账目 | 精确定义与最坏上界 | 复杂度量级 | 释放时机（RCC） |
-|---|---|---|---|
-| **A. 驻留 installed backing（`g.waiters`）** | `g.waiters.capacity() × W_ptr ≤ C_peak × W_ptr` | **`O(C_peak)` = `O(P_peak)` 字节** | 被下一次安装 swap 替换或 `Shared` drop 时在锁外释放 |
-| **B. 安装交接窗口新旧并存** | 安装 swap 完成到锁外释放旧 backing 之间：`C_new + C_old ≤ 1.5 × C_new`（因 `C_new ≥ 2·C_old`） | **`O(P_peak)` 字节** | 释放 Gate 后立即锁外释放旧 backing |
-| **C. 并发阶段 B 持有 candidate 的聚合瞬时内存** | 设同时处于阶段 B 的线程数为 `K`（`K ≤ P_peak`），每个线程至多持有 1 个 `len=0` 的 candidate，实际占用 `cap_j × W_ptr`；同步 burst 最坏聚合 `Σ cap_j` 可达 **`O(P_peak²)` 槽位字节**（64 位约 `16·P_peak²` 字节量级）。**RCC 特有性质**：stale 竞争期间该 candidate 不被提前释放，因此其 backing 内存的**存活时长**可能持续多轮 stale 直到安装成功或 B1/B4 早退，但总量上界仍受 `K ≤ P_peak` 个在途候选约束、**不会随 stale 重试次数累积增长**（复用同一 Vec） | **`O(P_peak²)` 字节（最坏）** | stale 重试期间**保留不释放**；安装成功（此时装的是旧 backing）或早退返回时在锁外一次性释放 |
+#### （A）不引入任何分配器超配假设时，严格可证明/可测的表达
 
-> **关键口径（对齐裁决稿 §6 内存）**：
-> - RCC **减少** stale retry 的分配/释放 churn（每轮不再 drop+新建），但**可能延长**大容量 candidate 的存活时间；两者必须在同步 burst 压测里同时测量峰值 RSS 与实际存活字节，不能只报 churn 减少。
-> - **`try_reserve_exact` 请求值不是物理内存硬上限**：分配器元数据开销与超额分配会让真实块更大；实际观测以 Vec `capacity()` 与探针字节计数为准。
-> - 下表 `P_peak ≤ 1024`（Tier L）若继续使用，**只能标为待验证的 workload envelope（待证负载包线），不能写成已证明约束**。
+1. **驻留 installed backing**：字节数**精确等于 `g.waiters.capacity() × W_ptr = C_inst_actual(t) × W_ptr`**，运行期最大值为 **`C_peak_actual × W_ptr`**。这是精确恒等式（实测 `C_peak_actual` 即得精确峰值驻留槽位字节），**不写成无条件 `O(P_peak)` 硬上界**。
+2. **安装交接瞬间新旧并存**：swap 后、锁外释放旧 backing 前，旧 backing 字节数为 `C_old_actual × W_ptr`、新 backing 为 `C_new_actual × W_ptr`。由 B4 安装下限保证 `C_new_actual ≥ required_growth ≥ 2·C_old_actual`（契约下限，恒成立）⇒ 该极短窗口总字节 `= (C_new_actual + C_old_actual) × W_ptr ≤ 1.5 · C_new_actual × W_ptr`（相对新实际容量的比例界成立；绝对字节仍以实测 `C_new_actual` 为准）。
+3. **并发阶段 B 候选聚合瞬时内存**：同一时刻处于阶段 B、持有未安装候选 `candidate` 的并发线程数记为 `K_live`。由 Rust 所有权与局部变量语义**可无条件证明 `K_live ≤ P_active_phaseB ≤ P_peak`**（`candidate` 是每个 OS 线程栈上非 `Clone` 的单一局部变量，一个线程同一时刻至多持有一个 candidate）。聚合瞬时候选字节**精确等于**：
+   **`Σ_{j=1}^{K_live} (candidate_j.capacity() × W_ptr)`**（即「**不超过 `P_peak` 个实际 `capacity()` 项之和**」）。
+   - 其中**候选个数上界 `K_live ≤ P_peak`** 是无条件可证的；
+   - **但每项 `candidate_j.capacity()` 的实际字节不能仅凭 std 契约进一步收敛成只依赖 `P_peak` 的函数**（分配器超配无契约上限）⇒ 故**不引入前提时，不写无条件 `O(P_peak²)` 硬上界**。
 
-| 包线档位（全部 `PROPOSED` 待证负载包线） | 包线条件 | 驻留 backing 上界估算（64 位） | 同步 burst 最坏**请求字节**候选预算（`target ≈ 2C` 估算） | 定位 |
+#### （B）附加显式分配器有界超配前提 `H(α)` 时的条件性复杂度估算（条件估算，非契约保证）
+
+- **前提 `H(α)`**：给定负载与分配器环境中，每次对空候选（`len = 0`）调用 `try_reserve_exact(target)` 实际得到的容量满足 **`target ≤ candidate.capacity() ≤ α · target`**（常数 `α ≥ 1`）。`α` **不是标准库契约值**，而是需要由测试/基准探针实测 `candidate.capacity() / target` 分布验证的经验工作负载前提。
+- 在 `H(α)` 成立的前提下（生产场景 `waiters` 内均为真实 worker 节点，满表时 `len = C_old_actual ≤ P_active ≤ P_peak`）：
+  - B4 请求目标 `target = max(len+1, 2·len, 4)`，满足 `target ≤ max(2·P_peak, 4) ≤ 4·P_peak`；
+  - **installed backing 为条件性 `O(P_peak)`**：安装后实际容量 `C_new_actual ≤ α · target ≤ α · max(2·P_peak, 4)`，即槽位数 `≤ α·max(2·P_peak, 4)`（`α` 视为常数时 `O(P_peak)`，64 位下槽位字节数条件性不超过 `α·max(2·P_peak,4)·8`）；
+  - **并发候选聚合为条件性 `O(P_peak²)`**：在 `H(α)` 下每个在途候选 `candidate_j.capacity() ≤ α·max(2·P_peak, 4)`，且 `K_live ≤ P_peak` ⇒ 聚合瞬时槽位字节满足精确条件上界式 **`Σ candidate_j.capacity() × W_ptr ≤ K_live · α·max(2·P_peak,4) · W_ptr`**（`α` 为常数时为 `O(P_peak²)`）。
+- **回退关系**：一旦实测发现 `capacity()` 超配超出所设 `α`，`H(α)` 失效，结论自动退回（A）的精确求和式与实测值，不得继续用条件估算当验收硬上界。**§3.2 的摊销指针搬移证明不受 `H(α)` 影响**（§3.2 只使用 `C_new_actual ≥ 2·C_old_actual` 的**下限**事实，而 `capacity() ≥ 请求 target` 的下限由 Vec 契约无条件保证）。
+
+#### （C）请求容量模型 / 参考预算（**不是实际驻留内存或 RSS 上界**）
+
+> 以下表格全部是**「请求容量模型 / 参考预算」**：以假设的请求规模 `C_req` 和请求目标 `target_req` 代入公式算出参考字节数，用于规划测试宿主内存余量与压力测试档位，**绝不称为实际驻留 backing 上界、也不称为实际内存硬上限**。实际 `Vec::capacity()`、实际候选字节、分配/释放次数与峰值 RSS **一律以探针实测为准**（未测前均标 `UNVERIFIED`）；分配器超额分配与元数据/页对齐开销都会使实际占用高于模型请求字节。
+
+| 参考档位（均为参考模型，非硬上界） | 参考并发规模参数 `P_ref`（待验证 workload envelope） | 驻留请求容量模型对应字节估算（按 `C_ref ≈ 2·P_ref` 模型代入 `C_ref × W_ptr`） | 同步 burst 候选**请求**字节参考模型（`P_ref` 个 contender 各请求 `target_req ≈ 2C_req` 代入 `P_ref × target_req × W_ptr`） | 用途说明 |
 |---|---|---|---|---|
-| **Tier S** | `P_peak ≤ 64` | `≤ 1 KiB` | `64 × 128 × 8 = 64 KiB` | 待验证小并发负载档 |
-| **Tier M** | `P_peak ≤ 256` | `≤ 4 KiB` | `256 × 512 × 8 = 1 MiB` | 待验证中并发负载档 |
-| **Tier L** | `P_peak ≤ 1024` | `≤ 16 KiB` | `1024 × 2048 × 8 = 16 MiB` | **待验证常规候选负载包线（未证明）** |
-| **Tier XL** | `P_peak ≤ 4096` | `≤ 64 KiB` | `4096 × 8192 × 8 = 256 MiB` | 仅压力探针档（须预留足够宿主内存/commit，不预先承诺非劣） |
+| **Ref S** | `P_ref = 64` | `128 × 8 = 1,024 B`（模型请求值，非实际驻留上限） | `64 × 128 × 8 = 65,536 B`（**64 KiB 模型请求字节**，非实际分配硬上界） | 小并发请求模型参考 |
+| **Ref M** | `P_ref = 256` | `512 × 8 = 4 KiB`（模型请求值） | `256 × 512 × 8 = 1 MiB`（模型请求字节） | 中并发请求模型参考 |
+| **Ref L** | `P_ref = 1024` | `2048 × 8 = 16 KiB`（模型请求值） | `1024 × 2048 × 8 = 16 MiB`（模型请求字节） | **待验证 workload envelope 的参考预算点**（`P_peak ≤ 1024` 不是已证明约束） |
+| **Ref XL（压力探针档）** | `P_ref = 4096` | `8192 × 8 = 64 KiB`（模型请求值） | `4096 × 8192 × 8 = 256 MiB`（模型请求字节） | 仅压力边界测试参考；宿主必须另留超配/RSS 余量，不单凭此模型申请物理内存 |
 
-> **reserve `Err` 的溢出环境披露**：在 Windows pagefile commit 限额或严格 overcommit 系统上，Tier XL 同步齐射可能使部分 worker 的 `try_reserve_exact` 真实返回 `Err`——此时走第 4 款既有 L3 静态 fail-visible 路径退出该失败 worker，Scheduler 与其余 worker 保持开放（终态矩阵第 1 行）。这与 **stale B4（不退出、保留候选）** 完全不同。本轮不加全局扩容锁，也不设隐藏 worker 上限。
+> **超包线 reserve `Err` 的披露**：在 Windows pagefile commit 限额或严格 overcommit 系统上，高并发 burst 可能使部分 `try_reserve_exact` 真实返回 `Err` —— 按 §1 第 4 款走既有锁外静态字面量 L3 fail-visible 路径退出该失败 worker，Scheduler 其余 worker 保持开放（与 **stale B4 不退出**严格区分）。本轮不引入全局增长锁，也不设隐藏 worker 上限。
 
 #### 3.1.2 同步 burst 测试与插桩指标（`#[cfg(test)]` 探针，随实施测试 commit 落地）
 
-- **正确性 burst 测试**：`rcc_4_many_worker_synchronized_burst`（见 §4 测试表）。断言无重复/丢失 waiter、INV-SLOT、capacity 单调、Gate 内 `Δalloc == 0 && Δdealloc == 0`、stale 期无 candidate drop。
+- **正确性 burst 测试**：`rcc_4_many_worker_synchronized_burst`（确定性初始满表夹具、K 人到齐前禁入 B4 的 Condvar 到齐闸、前置到齐证明与清理方式详见 §4.1 表行与 §4.1.1 展开规格）。
 - **测试面资源度量指标（仅测试探针，非运维公开 API）**：记录各轮实际 `target` 请求字节、`candidate.capacity() × W_ptr` 实际容量字节、stale 次数（`cap_retry_insufficient`）、实际 reserve 调用次数（`cap_reserve_calls`）、丢弃候选字节与已安装搬移指针数（`Σ old_len`）。
 - **peak RSS 测量（仅获授权后的预注册/压测脚本，统一换算 MiB 并标采集 API）**：Linux `ru_maxrss`（KiB）与 `VmHWM`（kB）；macOS `ru_maxrss`（bytes）；Windows `PeakWorkingSetSize`（bytes）。当前这些指标**均未实测（`UNVERIFIED`）**。
 
@@ -311,7 +323,7 @@ fn prepare_waiter_spare(shared: &Arc<Shared>, node: &WorkerNode) {
 - 区间内普通入表 `push` 次数 `N_push(I_k) ≥ (C_{k-1} - C_{k-2}) ≥ C_{k-1}/2`（`swap_remove` 摘除越多需要的补偿 `push` 越多）；
 - 区间末端安装搬移 `moves_k = C_{k-1}` 个指针 ⇒ **`moves_k / N_push(I_k) ≤ 2`**。初始 `C_0 = 0` 首次安装搬移 0 个指针，尾部区间安装后不再搬移。
 
-**推论（生命周期总搬移上界）**：由几何级数 `M_total = Σ C_{k-1} ≤ C_m · Σ 2^-j < C_m` ⇒ **全生命周期 Gate CS 内累计指针搬移数严格小于最终 backing 容量 `C_m`（`O(P_peak)`）**。**RCC 的 stale 重试在 Gate CS 内既不安装也不 drop candidate，对 `M_total` 的贡献严格为 0**；stale 轮数多少只影响锁外 `yield_now` 与追赶时间，不破坏上述摊销结论。
+**推论（生命周期总搬移上界）**：由几何级数 `M_total = Σ C_{k-1} ≤ C_m · Σ 2^-j < C_m` ⇒ **全生命周期 Gate CS 内累计指针搬移数严格小于最终 backing 容量 `C_m`（`C_m` 为实测最终实际容量，严格式写作 `M_total < C_m`；仅在满足 §3.1（B）的 `H(α)` 条件下才折算为 `O(P_peak)`）**。**RCC 的 stale 重试在 Gate CS 内既不安装也不 drop candidate，对 `M_total` 的贡献严格为 0**；stale 轮数多少只影响锁外 `yield_now` 与追赶时间，不破坏上述摊销结论。
 
 **结论**：单次安装 CS 瞬时 `O(当前 waiter 数)`（不吹 O(1)）；摊销到每次成功入表的 Gate CS 指针搬移 `≤ 2`（O(1)）；摊销结论**不构成**单次 CS 时长上界，尾延迟由 §3.3 判据承担。
 
@@ -343,12 +355,45 @@ fn prepare_waiter_spare(shared: &Arc<Shared>, node: &WorkerNode) {
 | `rcc_1_repeated_stale_b4_then_success` | 1. Repeated stale B4 → success | 单测 `prepare_waiter_spare`（或 worker）：用 `cap_prep_barrier`（2 方 Barrier 双 `wait()` 锁步）做 **4 轮**循环：worker 备好候选在锁外汇合 1 处等待 → 主线程在 Gate 锁内把 `waiters` 扩到容量 ≥ 候选 target 的更大值并填满 `len == capacity` → 汇合 2 放行；第 5 轮主线程不再推进表直接放行。断言：最终安装成功（`cap_installs` +1、新容量 ≥ 最后 `required_growth`），候选原序与 INV-SLOT 保持，worker 正常返回并存活。 | stale 后错误退出、B4 不查几何门槛 |
 | `rcc_2_no_candidate_churn` | 2. No candidate churn | 在同一 `rcc_1` 锁步过程中记录每次汇合 1 时探针：`cap_candidate_created` 增量**恒为 1**（整次 prepare 只创建一次 candidate）；`cap_reserve_calls` 只在 `candidate.capacity() < target` 时增加；观测到的 candidate `capacity()` 序列单调不减（记录 `last_candidate_cap` 测试字段）；候选 `Drop` 在 stale 窗口内发生 **0 次**（以 `cap_drop_probe_ok` 差值只对应最终安装释放的 1 次旧 backing 验证）。不依赖 allocator 指针地址稳定性（用测试包装计数器证明）。 | stale 分支 drop candidate / 重新 `Vec::new()` |
 | `rcc_3_one_worker_survival_after_stale` | 3. One-worker survival | 创建 `Scheduler` 只 spawn **1 个** worker（确保当前表 `len == capacity` 使其入表准备）。用 `cap_prep_barrier` 让**主线程充当竞争者**在锁外停靠期连续 4 轮推进 `g.waiters` 容量（夹具写测试节点），制造单 worker 多轮 stale B4。第 5 轮不再推进，随后向调度器注册 1 个到期任务并放行。断言：该唯一 worker **从未退出**（线程未结束、`worker_passes()` 持续增长）、`!sched.is_closed()`、该到期任务**由这同一个 worker 线程成功点火执行**（验证线程 id 或执行标记）；不出现 open-but-zero-workers。最后正常清理。 | stale 分支触发退出/panic/`close()`；旧退役逻辑复活 |
-| `rcc_4_many_worker_synchronized_burst` | 4. Many-worker synchronized burst | `K = 64`（或包线档）个 worker 在锁外 `Barrier(K+1)` 对齐于阶段 B `try_reserve_exact` 后、B4 前，主线程确认全部就绪后一次性放行集中重入 Gate。断言：每个节点恰入表一次、`ids` 无重复无丢失、INV-SLOT 全成立、`len` 符合预期、每次安装 `capacity` 单调不减、`check_gate_invariants()` 为真、按 tag 的 Gate CS 分配探针 `Δalloc == 0 && Δdealloc == 0`。 | 并发安装竞态、INV-SLOT 破坏 |
+| `rcc_4_many_worker_synchronized_burst` | 4. Many-worker synchronized burst | **确定性夹具（完整规格见下方 §4.1.1）**：Scheduler **0 后台 worker**；`g.waiters` 预置为**精确满表 `len == capacity == C_init`**（fixture 强引用保存在主线程 `keep`）；`K` 个 ID 互不重叠、不在表内的 contender 裸线程各持独立节点直调 `prepare_waiter_spare`；在 Phase B **reserve 后、B4 前**用「`mpsc`/`Condvar` 计数到齐闸」保证**收齐 K 个到达信号前任何人不得进入 B4**。主线程 `wait_timeout_while` 等到 `arrived == K` 才统一放行（超时置释放+失败位唤醒全部线程后判失败，绝不作成功判据）。断言：`C_init` 个 fixture 指针经 `Arc::ptr_eq` 验证原序槽位前缀不变、`K` 个 contender 全部无重复入表、总 `len == C_init + K`、INV-SLOT 与 `check_gate_invariants()` 全真、capacity 单调不减、Gate CS `Δalloc == 0 && Δdealloc == 0`；结束后从 Gate `pop` 清空并锁外释放全部 fixture。 | 并发安装竞态、INV-SLOT 破坏、fixture 前缀顺序被改动 |
 | `rcc_5_stop_close_during_retry` | 5. Stop/close during retry | 用 `cap_prep_barrier` 把 worker 停在锁外候选准备窗：对一组设 `node.stop` 场景（或 drop `WorkerHandle` 触发 P4′ stop），对另一组设 `close()` P5′（`closed_g = true`）；随后放行 worker 进入 B4。断言：worker 在 B1/B4 重验证立即观察到 stop/close，**不走 stale 重试循环**（`cap_retry_insufficient` 增量为 0），candidate 在**锁外**释放（`cap_drop_probe_ok` +1、`fail` +0），线程随后走既有 stop/close `StepFlow::ExitNormal` 退出且 `JoinHandle` 为 `Ok`；关闭/停止后 worker 不重新进入 park（`worker_passes()` 封口不再增长）。 | B4 忽略 closed/stop 重验证、锁内 drop |
 | `rcc_6_reserve_failure_distinct_from_stale` | 6. Reserve failure | 使用现有 `reserve_overflow_inject = true`（或测试包装在指定第 N 次 reserve 注入 `Err`）注入真实 `try_reserve_exact` 失败。断言：抛出的静态 `&'static str` payload 精确等于 `panic_waiter_reserve_failed()` 文本（`"scheduler waiter backing try_reserve_exact failed (CapacityOverflow/AllocError)"`），走既有 L3 死前交接与 `resume_unwind`；`cap_retry_insufficient`（stale 计数）**增量为 0**（证明未把 reserve 失败当成 stale 重试），Gate `!is_poisoned()`。若需覆盖非 `CapacityOverflow` 的注入 `Err`，通过项目自有 `#[cfg(test)]` 包装缝注入，不碰 `TryReserveError` 内部。 | reserve Err 被当成 stale 继续循环 / 吞掉 |
 | `rcc_7_arithmetic_overflow_b1_and_b4` | 7. Arithmetic overflow (B1 & B4) | ① 纯函数 `growth_target_checked`：`usize::MAX` 边界全断言（`usize::MAX` 与 `MAX/2+1` 返回 `None`，`0/0→4`、`4/4→8`、`16/16→32`）。② 协议层 B1 与 B4 两处 `None` 分支分别通过测试 seam（在 B1 后/B4 前测试窗口令目标计算输入溢出或抽纯计算函数调用其溢出路径——实施测试时提供最小 `#[cfg(test)]` 算术边界注入参数，只在测试构建启用）触发：断言溢出 panic 发生在释放 Gate **之后**、Gate `!is_poisoned()`、payload 为固定静态字面量 `"scheduler waiter growth target checked arithmetic overflow"` 或 `"scheduler waiter required growth capacity checked overflow"`（按 B1/B4 分别断言），且绝不经 `saturating` 继续 reserve `usize::MAX`。 | B1/B4 使用 `saturating_mul`/`saturating_add`、持锁 panic |
 | `rcc_8_drop_and_alloc_outside_gate` | 8. Drop/lock probes | 在含多次 stale、最终安装与早退丢弃场景的混合负载中，全程开启按 tag 隔离的 `#[global_allocator]` Gate CS 分配/释放计数器与 `drop_vec_after_gate_release` 的 TLS Gate CS 深度 Drop 探针（含用户捕获物 TaskCell 析构锁外既有断言）。断言：整个窗口内 Gate CS `Δalloc == 0 && Δdealloc == 0`，Drop 探针 `fail == 0`，且 `cap_drop_probe_ok` 精确等于「安装次数 + 未安装早退返回次数」（stale 次数**不计入**释放次数）。 | 把 reserve/alloc/drop 移入 Gate；stale 分支误 drop |
 | `rcc_9_generation_and_workerid_boundaries` | 9. Generation / WorkerId boundary | 见 `z-337-design-closure-supplement.md` C1.4 与 C2.5：`z_gen_1_boundary_normal_increment`（`u64::MAX-1 → u64::MAX` 正常递增不误杀）与 `z_gen_2_real_abort_subprocess`（子进程实测 `register` 与 `TaskHandle::drop` 等调用上下文下溢出均在释放 Gate 后执行 `std::process::abort()` 终止、不回绕）与 `z_wid_1`（最后一个可分配 ID `u32::MAX - 1` 正常发放、下一次起 `try_spawn_worker` 返回 `ErrorKind::Other` 且消息为 `"scheduler internal worker id space exhausted"`、计数停在哨兵不回绕、Scheduler 继续服务）。 | `generation` 或 `WorkerId` 静默 wrap / 哨兵复用 |
+
+#### 4.1.1 `rcc_4_many_worker_synchronized_burst` 确定性夹具与「全员到齐前禁入 B4」规格
+
+针对 07:00 复核指出的「有空闲容量时 B1 早退、或先安装者腾出空位导致后续参与者永远到不了 Barrier」两点，采用以下可证明必到齐的夹具（裸线程直调 `prepare_waiter_spare` 与现码 `z_cap_9` 的 S5/S6 裸线程测试同构，隔离 LP-1 中 owner/backup 自任命导致进入 LP-3 人数不固定的因素）：
+
+1. **零后台 worker 前提**：创建 `Arc<Scheduler>`，**全程不调用 `spawn_worker()`**（没有任何后台驱动线程运行 `worker_loop`）。由此在准备阶段**没有任何并发线程会执行 `remove_waiter_node_safe`、`swap_remove`、claim 或 `close`**，`g.waiters` 的长度只可能被 contender 自身的安装/发布动作改变。
+2. **初始精确满表（`len == capacity == C_init`）与 fixture 身份设置**：
+   - 主线程在**完全不持 Gate/State 锁**处执行 `let mut fv: Vec<Arc<WorkerNode>> = Vec::with_capacity(C_target);`（`C_target = 64`），读取其实际容量 `C_init = fv.capacity()`；
+   - 在锁外向 `fv` push 恰好 `C_init` 个独立节点（push 第 `i` 个元素前 `i < C_init`，故 `len < capacity` 恒成立，push 过程**绝不触发扩容** ⇒ 最终严格满足 `fv.len() == fv.capacity() == C_init`）。每个 fixture 节点用 `WorkerNode::new(shared.next_worker_id.fetch_add(1, AtomicOrd::Relaxed))` 分配互不相同 ID，设 `role.store(Role::WorkWaiter as u8, Relaxed)`、`pending_role.store(Role::WorkWaiter as u8, Relaxed)`（**不是 `Role::Running`**）、`wait_slot.store(i, Relaxed)`、`stop` 保持 `false`（不进入任何 park，因为裸节点没有线程句柄 `handle` 为 `None`，`unpark_node` 对空 `handle` 安全无操作，`:1890` 已核实）；
+   - 主线程持有一份强引用备份 `keep: Vec<Arc<WorkerNode>>`（`keep[i]` 与 `fv[i]` 为同一 `Arc`，保证测试全程强引用存活）；
+   - 在 `lock_gate` 内执行 `let old = std::mem::replace(&mut g.waiters, fv);`（`fv` 已在锁外分配完毕，Gate 内纯指针交换**零分配**），释放 Gate 后在锁外 `drop(old)`（旧初始空 Vec 容量为 0）；
+   - **前置断言**：读 Gate 断言 `g.waiters.len() == g.waiters.capacity() == C_init`、`g.timer_owner.is_none()`、`g.backup.is_none()`，且 `sched.check_gate_invariants()` 返回 `true`（`slot_ok`：每个槽 `wait_slot == Some(i)` 且 ID 唯一；`no_running_in_table`；`owner_out_of_table` 均满足，`:2029–2050` 已核对）。
+3. **K 个 contender 节点与裸线程**：`K = 32` 个 contender，各自持有新建的独立 `Arc<WorkerNode>`（ID 从同一 `next_worker_id` 单调递增取得，与 fixture 及彼此全不重叠；`wait_slot` 初始 `SLOT_NONE` ⇒ `slot_of(node_i) == None`；`stop = false`）。每个 contender 在一条专门的裸 `std::thread` 线程上执行 `prepare_waiter_spare(&shared, &node_i)`。
+4. **锁外 Phase B 到齐闸（Condvar 计数 + 放行位；替代无超时的裸 `Barrier`）**：
+   - 在 `ZTestInfra` 增设测试专属字段 `phase_b_gate: std::sync::Mutex<Option<Arc<PhaseBRendezvous>>>`（默认 `None` 不影响任何其它测试；`PhaseBRendezvous { st: std::sync::Mutex<(usize, bool, bool)>, cv: std::sync::Condvar }`，元组字段为 `(arrived, released, abort_flag)`）；
+   - 在 `prepare_waiter_spare` 的 Phase B（candidate 备好/复用之后、**重取 Gate 进 B4 之前**，此处不持任何锁）加测试钩子：若 `phase_b_gate` 为 `Some(gate)`，锁 `gate.st` 使 `arrived += 1`、`cv.notify_all()`，然后 `while !released && !abort_flag { st = cv.wait(st) }`（Condvar 阻塞，零自旋）；
+   - 主线程在 spawn 完全部 `K` 个 contender 后，对 `gate.st` 调 **`wait_timeout_while(总预算 5s, |(arrived,_,_)| *arrived < K)`** 等待到齐：
+     - **若正常返回且 `arrived == K`**：先短暂读 Gate 复核 `len == capacity == C_init`（确认无人抢先安装腾出空位），随后在 `gate.st` 锁内将 `released = true` 并 `cv.notify_all()` **一次性放行全部 K 个 contender 进入 B4**；
+     - **若超时（`arrived < K`）**：立即在 `gate.st` 锁内同时置 `abort_flag = true` 与 `released = true` 并 `cv.notify_all()`（把所有停在闸内的 contender 全部唤醒退出钩子以便线程能 `join` 回收，绝不留下挂死线程），随后 `panic!` 判测试失败——**超时只用于失败保护与清理，绝不作为成功判据**。
+5. **「K 个 contender 必全部进入 Phase B、无一人 B1 早退」的证明**：
+   - 主线程置 `released = true` 之前，没有任何 contender 能越过第 4 步的 Phase B 到齐闸 ⇒ **没有任何 contender 能执行 B4**（既不安装 backing 也不 push）；
+   - 由第 1 条零后台 worker ⇒ 也没有任何其它线程能摘槽改变 `g.waiters` ⇒ 在到齐窗口内 `g.waiters.len()` 与 `g.waiters.capacity()` **始终等于初始 `(C_init, C_init)`**（`len < capacity` 对所有人恒为 false）；
+   - 每个 contender 的 `node_i` 尚未入表（`wait_slot == SLOT_NONE` ⇒ `slot_of(node_i) == None`）、`stop == false`、`g.closed_g == false` ⇒ B1 的四个早退条件（`slot_of.is_some()` / `closed_g` / `node.stop` / `len < capacity`）**对每个 contender 都同时恒为 false**。
+   - 因此**在任意 OS 调度交错下，K 个 contender 都必然全部通过 B1 进入阶段 B 并到达汇合点**；超时发生当且仅当代码/谓词本身存在缺陷（如 B1 条件被变异写错），触发即失败。
+6. **放行后的协议行为、断言与清理**：
+   - 放行后 K 个 contender 并发进入 B4（发生安装、stale 追赶或看到 spare 早退）。每个 contender 线程在 `prepare_waiter_spare` 返回后，执行与 LP-3 plain publish 等价的测试入表小段（`loop`：持 Gate 若 `slot_of(node)` 已为 `Some` 则退出循环；若 `len < capacity` 则写 `wait_slot = len`、`g.waiters.push(Arc::clone(&node))` 后退出循环；否则释放 Gate 再调一次 `prepare_waiter_spare`）使自己的节点入表后返回线程结束。
+   - 主线程 `join` 全部 K 条线程（`join()` 结果均为 `Ok(())`，无 panic），断言：
+     - 表中 `g.waiters.len() == C_init + K`（或扣除明确的 closed/stop 分支——本测试无 stop/close，故精确为 `C_init + K`）；
+     - 全表 `id` 互不相同（`C_init + K` 个唯一 `id`，`keep` 的 fixture 与 contender 无丢失无重复），`sched.check_gate_invariants()` 为 `true`（INV-SLOT、槽位角色互斥等全满足）；
+     - **原序与零 clone 搬移证据**：对全部 `i ∈ 0..C_init` 断言 `Arc::ptr_eq(&g.waiters[i], &keep[i])`（`keep[i]` 是初始 fixture 第 `i` 个原节点 ⇒ 证明多次 `append`+`swap` 保持 fixture 槽位原序前缀不变、没有把 waiter 克隆重排）；同时对 contender 的相对顺序记录最终槽位（contender 之间按并发 push 线性顺序排列，INV-SLOT 逐槽成立）；
+     - `g.waiters.capacity()` 单调不减（安装序列容量记录断言相邻容量均不下降，最终 `capacity() ≥ C_init`）；
+     - Gate CS 零分配/零释放：为 K 个 contender 各从测试专属全局 `NEXT_PROBE_TAG_BLOCK: AtomicUsize` 原子预留一段**互不重叠的 tag**（要求 `base + K <= GATE_PROBE_TAG_SLOTS`（常量 `128`）以避免并行测试互踩 tag），每条 contender 裸线程在入口**同时设置 `GATE_WORKER_PROBE_TAG` 为该线程 tag 且 `GATE_ALLOC_PROBE_ARMED` 为 `true`**（与现码 `worker_loop` `:2837–2839` 设置完全一致；只设 tag 不设 ARM 会导致裸线程探针不计数而空测！），在线程**返回前**先清 `GATE_ALLOC_PROBE_ARMED = false` 封口测量窗口，主线程在全部 join 完成后读取全部 tag 槽断言 Gate CS `alloc`/`dealloc` 增量之和 **`Δalloc == 0 && Δdealloc == 0`**；同时 Drop 探针 `cap_drop_probe_fail` 增量为 `0`（锁外释放）。
+   - **fixture 清理方式（零泄漏、锁外析构）**：全部断言完成后，主线程在 `lock_gate` 内把 `g.waiters` 中元素逐一 `pop()` 到**锁外已预先 `reserve` 好容量**的 `drained: Vec<Arc<WorkerNode>>` 中（`Vec::pop` 纯指针出栈不分配，不触发扩容）后 `drop(g)` 释放 Gate；随后在**锁外**循环把 `drained` 中各节点 `wait_slot` 置回 `SLOT_NONE` 并 `drop(drained)`、`drop(keep)`（fixture `WorkerNode` 不含用户任务闭包，强引用归零后正常释放内存）；最后调用 `sched.close()`（因 0 后台 worker，立即幂等返回），测试无残留节点、无遗留线程。
 
 ### 4.2 必须同步改写/移除的既有测试清单（实读当前测试代码确认，实施测试 commit 逐项处理）
 
