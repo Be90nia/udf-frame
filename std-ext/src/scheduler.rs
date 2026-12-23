@@ -434,6 +434,9 @@ struct GateState {
     timer_owner: Option<Arc<WorkerNode>>,
     owner_armed: bool,
     backup: Option<Arc<WorkerNode>>,
+    /// waiter 表：backing capacity 按历史峰值保留至 `GateState` drop（内存 O(peak
+    /// 并发在册 worker 数)），不在 Gate 内 shrink（锁内 dealloc 违白名单）；
+    /// 任何 push 前均在同 Gate CS 证明 `len < capacity`（扩容只在 Gate 外备好后装入）。
     waiters: Vec<Arc<WorkerNode>>,
     closed_g: bool,
 }
@@ -498,6 +501,27 @@ struct ZTestInfra {
     tombstone_scans: AtomicUsize,
     /// 实际进入并执行堆重建的次数（扫描后是否走到重建探针）。
     rebuild_scans: AtomicUsize,
+    // ── waiter backing 锁外容量准备测试缝与命中计数（仅 cfg(test)）──
+    /// 阶段 B candidate 备妥后、重取 Gate 前停靠（此处不持任何锁，防死锁可安全布防）。
+    cap_prep_dock: SettleGate,
+    /// 一次性 `try_reserve_exact` CapacityOverflow 注入（swap 消费）：置 target=usize::MAX。
+    reserve_overflow_inject: AtomicBool,
+    /// 一次性 candidate target 覆盖（0=正常几何公式；>0 强制用该值做 try_reserve_exact）。
+    cap_target_override: AtomicUsize,
+    cap_prepared_outside: AtomicUsize,
+    cap_installs: AtomicUsize,
+    cap_retry_insufficient: AtomicUsize,
+    cap_spare_skips: AtomicUsize,
+    /// 锁外 Vec Drop 探针账：ok = 锁外释放次数（线程本地 Gate CS 深度==0），fail = Gate CS 内释放次数（深度>0）。
+    cap_drop_probe_ok: Arc<AtomicUsize>,
+    cap_drop_probe_fail: Arc<AtomicUsize>,
+    /// 一次性阶段 B 停靠闸令牌（true → swap(false) 后布防 cap_prep_dock 一次，防其它并发 worker 误停）。
+    cap_prep_once: AtomicBool,
+    last_candidate_cap: AtomicUsize,
+    /// 最近一次安装进 `g.waiters` 的 candidate.capacity()（swap 前记录）。
+    last_installed_candidate_cap: AtomicUsize,
+    /// 本 Scheduler 的分配探针 tag（0=不计负载探针；z_cap 测试建实例后、起 worker 前赋值）。
+    gate_probe_tag: AtomicU64,
 }
 
 #[cfg(test)]
@@ -542,6 +566,19 @@ impl ZTestInfra {
             handoff_done_before_unwind: AtomicBool::new(false),
             tombstone_scans: AtomicUsize::new(0),
             rebuild_scans: AtomicUsize::new(0),
+            cap_prep_dock: SettleGate::new(),
+            reserve_overflow_inject: AtomicBool::new(false),
+            cap_target_override: AtomicUsize::new(0),
+            cap_prepared_outside: AtomicUsize::new(0),
+            cap_installs: AtomicUsize::new(0),
+            cap_retry_insufficient: AtomicUsize::new(0),
+            cap_spare_skips: AtomicUsize::new(0),
+            cap_drop_probe_ok: Arc::new(AtomicUsize::new(0)),
+            cap_drop_probe_fail: Arc::new(AtomicUsize::new(0)),
+            cap_prep_once: AtomicBool::new(false),
+            last_candidate_cap: AtomicUsize::new(0),
+            last_installed_candidate_cap: AtomicUsize::new(0),
+            gate_probe_tag: AtomicU64::new(0),
         }
     }
 
@@ -1604,9 +1641,201 @@ fn current_worker_id() -> Option<WorkerId> {
     CURRENT_WORKER_ID.with(std::cell::Cell::get)
 }
 
+// 测试面线程本地「当前线程持有 Gate guard 深度」计数（仅 cfg(test)，生产零成本零代码）。
+// 供 try_reserve_outside_gate 边界断言与 Gate CS 零分配核验（线程本地 ⇒ 零跨线程误报）。
+#[cfg(test)]
+thread_local! {
+    static IN_GATE_CS_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn in_gate_cs_depth() -> usize {
+    IN_GATE_CS_DEPTH.with(|c| c.get())
+}
+
+// ── #[cfg(test)] 专属 Gate CS 全局分配/释放计数器（生产构建零残留）──────────────
+// 双物理隔离计数面：
+// ① 负载面 `GATE_CS_LOAD_ALLOC_BY_TAG` / `GATE_CS_LOAD_DEALLOC_BY_TAG`：只统计同时满足
+//    `GATE_ALLOC_PROBE_ARMED`（worker_loop 入口自动布防）且 `tag = GATE_WORKER_PROBE_TAG > 0`
+//    的 worker 线程，按测试专属 tag 分槽累加 ⇒ 并行测试/主线程夹具互不污染。
+// ② 手验面 `GATE_CS_MANUAL_*`：只统计测试主线程显式经 RAII helper 布防的手动窗口，
+//    绝不触碰负载面数组。
+// 钩子内纪律：只读 `const { Cell::new(..) }` TLS 且一律 `.try_with(...).unwrap_or(..)`（禁 `.with()` 防
+// TLS 惰性初始化递归分配），只调 `fetch_add(Relaxed)` 静态原子，绝不分配、不加锁、不 panic。
+
+#[cfg(test)]
+thread_local! {
+    static GATE_ALLOC_PROBE_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static GATE_WORKER_PROBE_TAG: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static GATE_MANUAL_PROBE_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+const GATE_PROBE_TAG_SLOTS: usize = 128;
+
+#[cfg(test)]
+static GATE_CS_LOAD_ALLOC_BY_TAG: [AtomicUsize; GATE_PROBE_TAG_SLOTS] =
+    [const { AtomicUsize::new(0) }; GATE_PROBE_TAG_SLOTS];
+
+#[cfg(test)]
+static GATE_CS_LOAD_DEALLOC_BY_TAG: [AtomicUsize; GATE_PROBE_TAG_SLOTS] =
+    [const { AtomicUsize::new(0) }; GATE_PROBE_TAG_SLOTS];
+
+#[cfg(test)]
+static GATE_CS_MANUAL_ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+static GATE_CS_MANUAL_DEALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+static NEXT_GATE_PROBE_TAG: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+fn gate_cs_probe_alloc_event() {
+    let in_gate = IN_GATE_CS_DEPTH.try_with(|c| c.get()).unwrap_or(0) > 0;
+    if !in_gate {
+        return;
+    }
+    if GATE_ALLOC_PROBE_ARMED
+        .try_with(|c| c.get())
+        .unwrap_or(false)
+    {
+        let tag = GATE_WORKER_PROBE_TAG.try_with(|c| c.get()).unwrap_or(0);
+        if tag > 0 && (tag as usize) < GATE_PROBE_TAG_SLOTS {
+            GATE_CS_LOAD_ALLOC_BY_TAG[tag as usize].fetch_add(1, AtomicOrd::Relaxed);
+        }
+    }
+    if GATE_MANUAL_PROBE_ARMED
+        .try_with(|c| c.get())
+        .unwrap_or(false)
+    {
+        GATE_CS_MANUAL_ALLOC_COUNT.fetch_add(1, AtomicOrd::Relaxed);
+    }
+}
+
+#[cfg(test)]
+fn gate_cs_probe_dealloc_event() {
+    let in_gate = IN_GATE_CS_DEPTH.try_with(|c| c.get()).unwrap_or(0) > 0;
+    if !in_gate {
+        return;
+    }
+    if GATE_ALLOC_PROBE_ARMED
+        .try_with(|c| c.get())
+        .unwrap_or(false)
+    {
+        let tag = GATE_WORKER_PROBE_TAG.try_with(|c| c.get()).unwrap_or(0);
+        if tag > 0 && (tag as usize) < GATE_PROBE_TAG_SLOTS {
+            GATE_CS_LOAD_DEALLOC_BY_TAG[tag as usize].fetch_add(1, AtomicOrd::Relaxed);
+        }
+    }
+    if GATE_MANUAL_PROBE_ARMED
+        .try_with(|c| c.get())
+        .unwrap_or(false)
+    {
+        GATE_CS_MANUAL_DEALLOC_COUNT.fetch_add(1, AtomicOrd::Relaxed);
+    }
+}
+
+#[cfg(test)]
+struct GateCsAllocProbe;
+
+#[cfg(test)]
+unsafe impl std::alloc::GlobalAlloc for GateCsAllocProbe {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        gate_cs_probe_alloc_event();
+        // SAFETY: layout 由调用方按 GlobalAlloc 契约给出；严格原样转发 System。
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        gate_cs_probe_alloc_event();
+        // SAFETY: 同上，严格原样转发 System。
+        unsafe { std::alloc::System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        // realloc 按 PM 约定归入 alloc 类计数（不另计 dealloc，且显式重写防默认实现走 alloc+dealloc）。
+        gate_cs_probe_alloc_event();
+        // SAFETY: ptr/layout/new_size 由调用方按 GlobalAlloc 契约给出；原样转发 System.realloc。
+        unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        gate_cs_probe_dealloc_event();
+        // SAFETY: ptr/layout 由调用方按 GlobalAlloc 契约给出；原样转发 System.dealloc。
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+}
+
+#[cfg(test)]
+#[global_allocator]
+static GATE_CS_ALLOCATOR_PROBE: GateCsAllocProbe = GateCsAllocProbe;
+
+#[cfg(test)]
+struct ManualGateProbeGuard(bool);
+
+#[cfg(test)]
+impl Drop for ManualGateProbeGuard {
+    fn drop(&mut self) {
+        let prev = self.0;
+        GATE_MANUAL_PROBE_ARMED.with(|c| c.set(prev));
+    }
+}
+
+/// 当前测试线程布防手动 Gate CS 分配自证探针的 RAII helper（返回 f 的结果并恢复原布防值）。
+#[cfg(test)]
+fn with_gate_alloc_probe_armed_for_current_thread<R>(f: impl FnOnce() -> R) -> R {
+    let prev = GATE_MANUAL_PROBE_ARMED.with(|c| {
+        let p = c.get();
+        c.set(true);
+        p
+    });
+    let _guard = ManualGateProbeGuard(prev);
+    f()
+}
+
+#[cfg(not(test))]
+type GateGuard<'a> = MutexGuard<'a, GateState>;
+
+#[cfg(test)]
+struct GateGuard<'a> {
+    inner: MutexGuard<'a, GateState>,
+}
+
+#[cfg(test)]
+impl std::ops::Deref for GateGuard<'_> {
+    type Target = GateState;
+    fn deref(&self) -> &GateState {
+        &self.inner
+    }
+}
+
+#[cfg(test)]
+impl std::ops::DerefMut for GateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut GateState {
+        &mut self.inner
+    }
+}
+
+#[cfg(test)]
+impl Drop for GateGuard<'_> {
+    fn drop(&mut self) {
+        IN_GATE_CS_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
 /// Wake Gate 锁：中毒恢复 `into_inner`（禁 `.unwrap()`，§7.7.1）。
-fn lock_gate(gate: &Mutex<GateState>) -> MutexGuard<'_, GateState> {
-    gate.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock_gate(gate: &Mutex<GateState>) -> GateGuard<'_> {
+    let g = gate.lock().unwrap_or_else(PoisonError::into_inner);
+    #[cfg(test)]
+    {
+        IN_GATE_CS_DEPTH.with(|c| c.set(c.get().saturating_add(1)));
+        GateGuard { inner: g }
+    }
+    #[cfg(not(test))]
+    {
+        g
+    }
 }
 
 fn slot_of(node: &WorkerNode) -> Option<usize> {
@@ -2101,8 +2330,204 @@ enum StepFlow {
     ExitL2Panic,
 }
 
+const MIN_WAITER_CAPACITY: usize = 4;
+
+#[cfg(test)]
+fn in_gate_cs_for_reserve_check() -> bool {
+    in_gate_cs_depth() != 0
+}
+
+/// 唯一 `try_reserve_exact` 调用点：函数级断言证明执行时**不持有 Gate guard**
+/// （测试面线程本地 `IN_GATE_CS_DEPTH` 判据 ⇒ 零跨线程误报；非测试构建零检查零代码）。
+fn try_reserve_outside_gate(
+    candidate: &mut Vec<Arc<WorkerNode>>,
+    target: usize,
+) -> Result<(), std::collections::TryReserveError> {
+    #[cfg(test)]
+    assert!(
+        !in_gate_cs_for_reserve_check(),
+        "Gate CS 内禁止 reserve/分配 backing（§1.2 白名单）"
+    );
+    candidate.try_reserve_exact(target)
+}
+
+/// 容量准备失败出口：调用点保证 Gate/State guard 均已释放 ⇒ 静态字面量 panic（零格式化、
+/// 零动态分配）→ 由外层 L3 `catch_unwind` → `p6_prime_l3_safe` → `resume_unwind` 原 payload。
+fn panic_waiter_reserve_failed() -> ! {
+    panic!("scheduler waiter backing try_reserve_exact failed (CapacityOverflow/AllocError)")
+}
+
+fn drop_vec_after_gate_release(_shared: &Arc<Shared>, v: Vec<Arc<WorkerNode>>) {
+    #[cfg(test)]
+    {
+        // Drop 探针：线程本地 Gate CS 深度（`lock_gate`/`GateGuard::drop` 精确配对）判定当前线程
+        // 是否持有任何 Gate guard——不受他线程并发占锁影响（`try_lock` WouldBlock 会被他线程干扰误报）。
+        // 若变异把本释放移到 Gate CS 内（drop(g) 之前），深度 ≥1 ⇒ fail +1 且 ok 不增 ⇒ 测试红。
+        if in_gate_cs_depth() == 0 {
+            _shared
+                .z_test
+                .cap_drop_probe_ok
+                .fetch_add(1, AtomicOrd::Relaxed);
+        } else {
+            _shared
+                .z_test
+                .cap_drop_probe_fail
+                .fetch_add(1, AtomicOrd::Relaxed);
+        }
+    }
+    drop(v);
+}
+
+/// 阶段 B（Gate/State 全不持锁入口）：为 LP-3 plain worker 准备 `waiters` spare capacity。
+///
+/// 严格照审计给定阶段 B 控制流：锁外读快照 → 锁外建空 candidate + `try_reserve_exact` →
+/// 重取 Gate 重读槽位/长度/容量 → 不需安装（已有槽或他人已扩出 spare）则放 Gate 后再 drop
+/// candidate 并返回；仍满且 candidate 不足则放 Gate → 锁外 drop candidate → 循环重试（禁锁内
+/// 扩容补救）；容量足够则把既有元素按原序 append（Arc 指针转移，零 clone 零分配）进 candidate
+/// 后 `swap` 换入新 backing（元素下标不变 ⇒ INV-SLOT `wait_slot` 天然保持），**先 `drop(g)` 释放 Gate、
+/// 再锁外 drop 换出的旧 backing** 返回。
+/// 返回条件保证「已有槽 / closed / stop / `len < capacity`」之一成立 ⇒ 回阶段 A 不会满容量空转。
+fn prepare_waiter_spare(shared: &Arc<Shared>, node: &WorkerNode) {
+    loop {
+        // 1) 锁内短读快照（无分配），块结束即释放 Gate guard。
+        let (snap_len, snap_cap) = {
+            let g = lock_gate(&shared.gate);
+            if slot_of(node).is_some()
+                || g.closed_g
+                || node.stop.load(AtomicOrd::SeqCst)
+                || g.waiters.len() < g.waiters.capacity()
+            {
+                return;
+            }
+            (g.waiters.len(), g.waiters.capacity())
+        };
+
+        // 2) 完全不持 Gate/State：创建空 candidate 并 try_reserve_exact（checked/saturating 几何 target）。
+        let required = match snap_len.checked_add(1) {
+            Some(r) => r,
+            None => panic_waiter_reserve_failed(), // 纯算术溢出前未建 candidate，Gate/State 均无锁
+        };
+        let base_target = required
+            .max(snap_cap.saturating_mul(2))
+            .max(MIN_WAITER_CAPACITY);
+        #[cfg(not(test))]
+        let target = base_target;
+        #[cfg(test)]
+        let target = {
+            let mut t = base_target;
+            let ov = shared
+                .z_test
+                .cap_target_override
+                .swap(0, AtomicOrd::Relaxed);
+            if ov != 0 {
+                t = ov;
+            }
+            if shared
+                .z_test
+                .reserve_overflow_inject
+                .swap(false, AtomicOrd::Relaxed)
+            {
+                // 真实触发 try_reserve_exact 的 CapacityOverflow（容量*元素大小溢出 isize::MAX），
+                // 零真实内存分配压力。
+                t = usize::MAX;
+            }
+            t
+        };
+        let mut candidate: Vec<Arc<WorkerNode>> = Vec::new();
+        if try_reserve_outside_gate(&mut candidate, target).is_err() {
+            drop(candidate); // Gate/State 双锁外释放（失败时 candidate 仍为空/无有效元素）
+            panic_waiter_reserve_failed(); // Gate 外静态字面量 panic → L3
+        }
+
+        #[cfg(test)]
+        {
+            // try_reserve_exact 契约后置断言：Ok 时 capacity ≥ target。生产构建零残留；
+            // 测试面可把「谎报 Ok 却未分配容量」类变异在锁外立即判红（而非退化成无界 retry 超时）。
+            assert!(
+                candidate.capacity() >= target,
+                "try_reserve_exact 返回 Ok 后 candidate.capacity() 必须 ≥ target"
+            );
+            shared
+                .z_test
+                .cap_prepared_outside
+                .fetch_add(1, AtomicOrd::Relaxed);
+            shared
+                .z_test
+                .last_candidate_cap
+                .store(candidate.capacity(), AtomicOrd::Relaxed);
+            // 阶段 B 测试停靠缝：candidate 已备妥、重取 Gate 之前（此处无锁，可安全等待）。
+            // cap_prep_once 一次性模式避免拦截其它并发 worker 的阶段 B。
+            if shared.z_test.cap_prep_once.swap(false, AtomicOrd::Relaxed) {
+                shared.z_test.cap_prep_dock.arm();
+                shared.z_test.cap_prep_dock.park();
+            }
+        }
+
+        // 3) 重取 Gate 重验证（绝不沿用阶段 A 或快照的旧观察）+ 安装/延后 drop。
+        {
+            let mut g = lock_gate(&shared.gate);
+            if slot_of(node).is_some()
+                || g.closed_g
+                || node.stop.load(AtomicOrd::SeqCst)
+                || g.waiters.len() < g.waiters.capacity()
+            {
+                #[cfg(test)]
+                shared
+                    .z_test
+                    .cap_spare_skips
+                    .fetch_add(1, AtomicOrd::Relaxed);
+                drop(g); // 先释放 Gate guard
+                drop_vec_after_gate_release(shared, candidate); // 未采用 candidate 在锁外 drop
+                return; // 回 LP-1 走当前最新角色分支（不重用过期 StateStep）
+            }
+            let needed = match g.waiters.len().checked_add(1) {
+                Some(n) => n,
+                None => {
+                    drop(g);
+                    panic_waiter_reserve_failed();
+                }
+            };
+            if candidate.capacity() < needed {
+                #[cfg(test)]
+                shared
+                    .z_test
+                    .cap_retry_insufficient
+                    .fetch_add(1, AtomicOrd::Relaxed);
+                drop(g); // 先释放 Gate guard
+                drop_vec_after_gate_release(shared, candidate); // candidate 在锁外 drop 后才重试
+                continue;
+            }
+            // 候选容量足够 ⇒ 既有元素按原序 move 进 candidate（Arc 指针转移，非 clone、零分配；
+            // candidate.capacity() ≥ old_len 已由 needed 校验保证），再 swap backing。
+            // 旧元素下标逐个不变 ⇒ INV-SLOT 既有 wait_slot 天然保持；candidate 换回旧 backing（已空）。
+            let old_len = g.waiters.len();
+            candidate.append(&mut g.waiters);
+            debug_assert_eq!(candidate.len(), old_len);
+            #[cfg(test)]
+            shared
+                .z_test
+                .last_installed_candidate_cap
+                .store(candidate.capacity(), AtomicOrd::Relaxed);
+            std::mem::swap(&mut g.waiters, &mut candidate);
+            debug_assert_eq!(g.waiters.len(), old_len);
+            debug_assert!(candidate.is_empty());
+            debug_assert!(
+                g.waiters.len() < g.waiters.capacity(),
+                "安装后 spare capacity 已证"
+            );
+            #[cfg(test)]
+            shared.z_test.cap_installs.fetch_add(1, AtomicOrd::Relaxed);
+            drop(g); // 先释放 Gate guard ⇒ 旧 backing Vec 释放绝不发生在 Gate 内
+            drop_vec_after_gate_release(shared, candidate); // candidate 现为换出的旧空 backing
+            return;
+        }
+    }
+}
+
 enum LoopAction {
     Exit,
+    /// LP-3 阶段 A 预检：node 未入表且 `waiters.len() == capacity` ⇒ 退出持锁块走阶段 B。
+    PrepareCapacity,
     Run {
         entry: Entry,
         handed_off: bool,
@@ -2158,189 +2583,204 @@ fn run_one_loop_step(sched: &Arc<Scheduler>, node: &Arc<WorkerNode>) -> StepFlow
 
     #[cfg(test)]
     shared.z_test.fault_check(2, 0, "L3_FAULT_CLOCK");
-    // LP-1 判定样本在 State/Gate 锁外取样（issue#101 / C-12：Clock 禁入锁内）。
-    let now = shared.clock.now_instant();
+    'lp1: loop {
+        // LP-1 判定样本在 State/Gate 锁外取样（issue#101 / C-12：Clock 禁入锁内）。
+        // 每次阶段 B 后重入均重取新鲜 now（不携带过期 StateStep/时间样本）。
+        let now = shared.clock.now_instant();
 
-    let action = {
-        // ① Gate CS（LP-1）：closed/stop 最优先 → owner → backup → 在表/plain。
-        let mut g = lock_gate(&shared.gate);
-        #[cfg(test)]
-        shared.z_test.fault_check(4, 1, "L3_FAULT_GATE"); // Gate CS 持锁注入（测 Gate poison）
-
-        if g.closed_g || node.stop.load(AtomicOrd::SeqCst) {
-            LoopAction::Exit
-        } else {
-            // P2′③ timer_owner 空缺 ⇒ 当前 idle worker 自任 owner（若自身尚在
-            // waiters 表先摘槽，保持 owner 不同时在表内）。
-            if g.timer_owner.is_none() {
-                remove_waiter_node_safe(&mut g, node);
-                g.timer_owner = Some(Arc::clone(node));
-                g.owner_armed = false;
-                node.pending_role
-                    .store(Role::TimerOwner as u8, AtomicOrd::Relaxed);
-                node.role.store(Role::TimerOwner as u8, AtomicOrd::Relaxed);
-            }
-            let is_owner = g.timer_owner.as_ref().is_some_and(|o| o.id == node.id);
-            let is_backup = is_backup_node(&g, node.id);
-
-            if is_owner {
-                // LP-2 owner 路径（P2′④ + P3′ 先交接再执行 + ⑥′ 定稿）。
-                let step = {
-                    let mut s = lock(&shared.state); // Gate ⊃ State：仅无分配 peek/pop
-                    step_state_locked(&mut s, now)
-                };
-                if let StateStep::Tombstone(t) = step {
-                    // 窗口内新落的墓碑：不在表内变动身份、不按墓碑锚入睡，直接锁外析构后重查。
-                    LoopAction::PruneOne(t)
-                } else if let StateStep::Claim(entry) = step {
-                    // ④ 有 ready work：绝不带工作入睡。交接规则（先交接再执行）：
-                    // waiters 非空 ⇒ pop 末位移交 owner（D2 若 pop 到 backup）后
-                    // 本 worker 以普通身份跑回调；表空 ⇒ E2 owner 转 Busy 自跑。
-                    let mut handed_off = false;
-                    if let Some(v) = g.waiters.pop() {
-                        v.wait_slot.store(SLOT_NONE, AtomicOrd::Relaxed);
-                        if is_backup_node(&g, v.id) {
-                            g.backup = None; // D2：backup 接管为 owner-transitioning
-                        }
-                        g.timer_owner = Some(Arc::clone(&v));
-                        g.owner_armed = false;
-                        v.pending_role
-                            .store(Role::TimerOwner as u8, AtomicOrd::Relaxed);
-                        v.role.store(Role::TimerOwner as u8, AtomicOrd::Relaxed);
-                        unpark_node(&v);
-                        shared.reconcile_backup(&mut g);
-                        handed_off = true;
-                    } else {
-                        // E2：owner 转 Busy（表空 ⇒ 无 backup 义务）。
-                        g.owner_armed = false;
-                        g.backup = None;
-                    }
-                    node.pending_role
-                        .store(Role::WorkWaiter as u8, AtomicOrd::Relaxed);
-                    node.role.store(Role::Running as u8, AtomicOrd::Relaxed);
-                    LoopAction::Run { entry, handed_off }
-                } else if let StateStep::Idle(d) = step {
-                    // ⑥′ owner 臂定稿（D1）：owner_armed=true 同 CS 清 backup（懒降级不 unpark）。
-                    g.owner_armed = true;
-                    g.backup = None;
-                    node.role.store(Role::TimerOwner as u8, AtomicOrd::Relaxed);
-                    LoopAction::OwnerPark(d)
-                } else {
-                    LoopAction::PlainPark // 不可达（上方 Tombstone 已截获）
-                }
-            } else if is_backup {
-                // LP-4 backup 醒后/进入路径（P2b④）：④ State 重检 ready ⇒
-                // backup=None + 自清表槽 + E3 重选 + claim，以普通 worker 身份执行；
-                // 非 ready ⇒ H1–H5 重臂。
-                let step = {
-                    let mut s = lock(&shared.state); // Gate ⊃ State：仅无分配 peek/pop
-                    step_state_locked(&mut s, now)
-                };
-                if let StateStep::Tombstone(t) = step {
-                    LoopAction::PruneOne(t)
-                } else if let StateStep::Claim(entry) = step {
-                    remove_waiter_node_safe(&mut g, node);
-                    g.backup = None;
-                    shared.reconcile_backup(&mut g);
-                    node.pending_role
-                        .store(Role::WorkWaiter as u8, AtomicOrd::Relaxed);
-                    node.role.store(Role::Running as u8, AtomicOrd::Relaxed);
-                    LoopAction::Run {
-                        entry,
-                        handed_off: false,
-                    }
-                } else {
-                    LoopAction::BackupArm(None)
-                }
-            } else {
-                // LP-3 plain / 在表重决路径：④ 重检后 ready 则领取（不 publish），
-                // 否则 ⑥″ publish 入表并按 E1 决定是否当选 backup。
-                let step = {
-                    let mut s = lock(&shared.state); // Gate ⊃ State（INV-PUBLISH 前置 ④；无分配）
-                    step_state_locked(&mut s, now)
-                };
-                if let StateStep::Tombstone(t) = step {
-                    LoopAction::PruneOne(t)
-                } else if let StateStep::Claim(entry) = step {
-                    // P1-1：在表 plain worker 经 LP-3 领取后也必须摘表槽——否则回调
-                    // 在途期间会被 E3/reconcile 从 waiters 误选为 backup（Running 占槽）。
-                    remove_waiter_node_safe(&mut g, node);
-                    node.pending_role
-                        .store(Role::WorkWaiter as u8, AtomicOrd::Relaxed);
-                    node.role.store(Role::Running as u8, AtomicOrd::Relaxed);
-                    LoopAction::Run {
-                        entry,
-                        handed_off: false,
-                    }
-                } else {
-                    if slot_of(node).is_none() {
-                        node.wait_slot.store(g.waiters.len(), AtomicOrd::Relaxed);
-                        g.waiters.push(Arc::clone(node));
-                    }
-                    node.pending_role
-                        .store(Role::WorkWaiter as u8, AtomicOrd::Relaxed);
-                    node.role.store(Role::WorkWaiter as u8, AtomicOrd::Relaxed);
-                    if !g.owner_armed && g.backup.is_none() {
-                        // E1：publish 与选举同 Gate CS（INV-PUBLISH 已由上方 ④ 检查）。
-                        g.backup = Some(Arc::clone(node));
-                        #[cfg(test)]
-                        shared.z_test.backup_elect_dock.park();
-                        // 初选快径：本选举 CS 兼作 H1（直接带 g0 进 H2–H5）。
-                        LoopAction::BackupArm(Some(g.generation))
-                    } else {
-                        // plain waiter：无观察臂，纯 park() 等 handoff/stop/close 唤醒。
-                        LoopAction::PlainPark
-                    }
-                }
-            }
-        }
-    };
-
-    match action {
-        LoopAction::Exit => StepFlow::ExitNormal,
-        LoopAction::PruneOne(entry) => {
-            // 断言锚：此处 Gate 与 State 锁均已释放（action 块已结束）⇒ 用户捕获物
-            // Drop 不在 Gate CS 内运行；堆分配在上方 Gate CS 内全程零发生。
-            drop(entry);
-            StepFlow::Continue
-        }
-        LoopAction::Run { entry, handed_off } => {
-            #[cfg(not(test))]
-            let _ = handed_off;
+        let action = {
+            // ① Gate CS（LP-1）：closed/stop 最优先 → owner → backup → 在表/plain。
+            let mut g = lock_gate(&shared.gate);
             #[cfg(test)]
-            if handed_off {
-                shared.z_test.transfer_dock.park();
-            }
-            // L2：只包 fire 点火驱动段（含 fire 内重臂 Clock 采样/框架 bug）；
-            // 用户 callback panic 已由 L1 摘除。L2 命中后消费 panic（不 rethrow）
-            // ⇒ 外层 L3 永远收不到 L2 panic（层间零重叠，§7.7.2）。
-            let r = catch_unwind(AssertUnwindSafe(|| {
-                sched.fire(entry, now);
-            }));
-            if r.is_err() {
-                StepFlow::ExitL2Panic
+            shared.z_test.fault_check(4, 1, "L3_FAULT_GATE"); // Gate CS 持锁注入（测 Gate poison）
+
+            if g.closed_g || node.stop.load(AtomicOrd::SeqCst) {
+                LoopAction::Exit
             } else {
+                // P2′③ timer_owner 空缺 ⇒ 当前 idle worker 自任 owner（若自身尚在
+                // waiters 表先摘槽，保持 owner 不同时在表内）。
+                if g.timer_owner.is_none() {
+                    remove_waiter_node_safe(&mut g, node);
+                    g.timer_owner = Some(Arc::clone(node));
+                    g.owner_armed = false;
+                    node.pending_role
+                        .store(Role::TimerOwner as u8, AtomicOrd::Relaxed);
+                    node.role.store(Role::TimerOwner as u8, AtomicOrd::Relaxed);
+                }
+                let is_owner = g.timer_owner.as_ref().is_some_and(|o| o.id == node.id);
+                let is_backup = is_backup_node(&g, node.id);
+
+                if is_owner {
+                    // LP-2 owner 路径（P2′④ + P3′ 先交接再执行 + ⑥′ 定稿）。
+                    let step = {
+                        let mut s = lock(&shared.state); // Gate ⊃ State：仅无分配 peek/pop
+                        step_state_locked(&mut s, now)
+                    };
+                    if let StateStep::Tombstone(t) = step {
+                        // 窗口内新落的墓碑：不在表内变动身份、不按墓碑锚入睡，直接锁外析构后重查。
+                        LoopAction::PruneOne(t)
+                    } else if let StateStep::Claim(entry) = step {
+                        // ④ 有 ready work：绝不带工作入睡。交接规则（先交接再执行）：
+                        // waiters 非空 ⇒ pop 末位移交 owner（D2 若 pop 到 backup）后
+                        // 本 worker 以普通身份跑回调；表空 ⇒ E2 owner 转 Busy 自跑。
+                        let mut handed_off = false;
+                        if let Some(v) = g.waiters.pop() {
+                            v.wait_slot.store(SLOT_NONE, AtomicOrd::Relaxed);
+                            if is_backup_node(&g, v.id) {
+                                g.backup = None; // D2：backup 接管为 owner-transitioning
+                            }
+                            g.timer_owner = Some(Arc::clone(&v));
+                            g.owner_armed = false;
+                            v.pending_role
+                                .store(Role::TimerOwner as u8, AtomicOrd::Relaxed);
+                            v.role.store(Role::TimerOwner as u8, AtomicOrd::Relaxed);
+                            unpark_node(&v);
+                            shared.reconcile_backup(&mut g);
+                            handed_off = true;
+                        } else {
+                            // E2：owner 转 Busy（表空 ⇒ 无 backup 义务）。
+                            g.owner_armed = false;
+                            g.backup = None;
+                        }
+                        node.pending_role
+                            .store(Role::WorkWaiter as u8, AtomicOrd::Relaxed);
+                        node.role.store(Role::Running as u8, AtomicOrd::Relaxed);
+                        LoopAction::Run { entry, handed_off }
+                    } else if let StateStep::Idle(d) = step {
+                        // ⑥′ owner 臂定稿（D1）：owner_armed=true 同 CS 清 backup（懒降级不 unpark）。
+                        g.owner_armed = true;
+                        g.backup = None;
+                        node.role.store(Role::TimerOwner as u8, AtomicOrd::Relaxed);
+                        LoopAction::OwnerPark(d)
+                    } else {
+                        LoopAction::PlainPark // 不可达（上方 Tombstone 已截获）
+                    }
+                } else if is_backup {
+                    // LP-4 backup 醒后/进入路径（P2b④）：④ State 重检 ready ⇒
+                    // backup=None + 自清表槽 + E3 重选 + claim，以普通 worker 身份执行；
+                    // 非 ready ⇒ H1–H5 重臂。
+                    let step = {
+                        let mut s = lock(&shared.state); // Gate ⊃ State：仅无分配 peek/pop
+                        step_state_locked(&mut s, now)
+                    };
+                    if let StateStep::Tombstone(t) = step {
+                        LoopAction::PruneOne(t)
+                    } else if let StateStep::Claim(entry) = step {
+                        remove_waiter_node_safe(&mut g, node);
+                        g.backup = None;
+                        shared.reconcile_backup(&mut g);
+                        node.pending_role
+                            .store(Role::WorkWaiter as u8, AtomicOrd::Relaxed);
+                        node.role.store(Role::Running as u8, AtomicOrd::Relaxed);
+                        LoopAction::Run {
+                            entry,
+                            handed_off: false,
+                        }
+                    } else {
+                        LoopAction::BackupArm(None)
+                    }
+                } else if slot_of(node).is_none() && g.waiters.len() == g.waiters.capacity() {
+                    // 阶段 A 容量预检（Gate 内、不取 State 锁）：node 未入表且满 ⇒
+                    // 不读 State、不生成 StateStep，直接退出持锁块做阶段 B。
+                    LoopAction::PrepareCapacity
+                } else {
+                    // LP-3 plain / 在表重决路径：④ 重检后 ready 则领取（不 publish），
+                    // 否则 ⑥″ publish 入表并按 E1 决定是否当选 backup。
+                    let step = {
+                        let mut s = lock(&shared.state); // Gate ⊃ State（INV-PUBLISH 前置 ④；无分配）
+                        step_state_locked(&mut s, now)
+                    };
+                    if let StateStep::Tombstone(t) = step {
+                        LoopAction::PruneOne(t)
+                    } else if let StateStep::Claim(entry) = step {
+                        // P1-1：在表 plain worker 经 LP-3 领取后也必须摘表槽——否则回调
+                        // 在途期间会被 E3/reconcile 从 waiters 误选为 backup（Running 占槽）。
+                        remove_waiter_node_safe(&mut g, node);
+                        node.pending_role
+                            .store(Role::WorkWaiter as u8, AtomicOrd::Relaxed);
+                        node.role.store(Role::Running as u8, AtomicOrd::Relaxed);
+                        LoopAction::Run {
+                            entry,
+                            handed_off: false,
+                        }
+                    } else {
+                        if slot_of(node).is_none() {
+                            // 每次 push 前在同 Gate CS 证明 spare capacity；proof 与 push 间不放 Gate。
+                            debug_assert!(g.waiters.len() < g.waiters.capacity());
+                            node.wait_slot.store(g.waiters.len(), AtomicOrd::Relaxed);
+                            g.waiters.push(Arc::clone(node));
+                        }
+                        node.pending_role
+                            .store(Role::WorkWaiter as u8, AtomicOrd::Relaxed);
+                        node.role.store(Role::WorkWaiter as u8, AtomicOrd::Relaxed);
+                        if !g.owner_armed && g.backup.is_none() {
+                            // E1：publish 与选举同 Gate CS（INV-PUBLISH 已由上方 ④ 检查）。
+                            g.backup = Some(Arc::clone(node));
+                            #[cfg(test)]
+                            shared.z_test.backup_elect_dock.park();
+                            // 初选快径：本选举 CS 兼作 H1（直接带 g0 进 H2–H5）。
+                            LoopAction::BackupArm(Some(g.generation))
+                        } else {
+                            // plain waiter：无观察臂，纯 park() 等 handoff/stop/close 唤醒。
+                            LoopAction::PlainPark
+                        }
+                    }
+                }
+            }
+        };
+
+        return match action {
+            LoopAction::PrepareCapacity => {
+                // `action` 块已结束 ⇒ `g`（Gate guard）已 drop、无 State guard、无 StateStep 存活。
+                // 阶段 B 在完全无锁区间做 try_reserve_exact + 重验证 + 安装/重试后回阶段 A 重入 LP-1。
+                prepare_waiter_spare(shared, node);
+                continue 'lp1;
+            }
+            LoopAction::Exit => return StepFlow::ExitNormal,
+            LoopAction::PruneOne(entry) => {
+                // 断言锚：此处 Gate 与 State 锁均已释放（action 块已结束）⇒ 用户捕获物
+                // Drop 不在 Gate CS 内运行；堆分配在上方 Gate CS 内全程零发生。
+                drop(entry);
                 StepFlow::Continue
             }
-        }
-        LoopAction::OwnerPark(d) => {
-            // ⑦ 已释放 Gate（action 块结束即 drop(g)）→ ⑧ owner_arm_hook 与 park；
-            // Clock 双锁外取样 M-R52-4，醒后回 LP-1 重采样。
-            #[cfg(test)]
-            shared.z_test.owner_arm_hook.park();
-            let now_s = shared.clock.now_instant();
-            let timeout = d.map(|d| d.saturating_duration_since(now_s));
-            park_tracked(shared, node, timeout);
-            StepFlow::Continue
-        }
-        LoopAction::PlainPark => {
-            park_tracked(shared, node, None);
-            StepFlow::Continue
-        }
-        LoopAction::BackupArm(h1_g0) => {
-            run_backup_h1_to_h5(sched, node, h1_g0);
-            StepFlow::Continue
-        }
+            LoopAction::Run { entry, handed_off } => {
+                #[cfg(not(test))]
+                let _ = handed_off;
+                #[cfg(test)]
+                if handed_off {
+                    shared.z_test.transfer_dock.park();
+                }
+                // L2：只包 fire 点火驱动段（含 fire 内重臂 Clock 采样/框架 bug）；
+                // 用户 callback panic 已由 L1 摘除。L2 命中后消费 panic（不 rethrow）
+                // ⇒ 外层 L3 永远收不到 L2 panic（层间零重叠，§7.7.2）。
+                let r = catch_unwind(AssertUnwindSafe(|| {
+                    sched.fire(entry, now);
+                }));
+                if r.is_err() {
+                    StepFlow::ExitL2Panic
+                } else {
+                    StepFlow::Continue
+                }
+            }
+            LoopAction::OwnerPark(d) => {
+                // ⑦ 已释放 Gate（action 块结束即 drop(g)）→ ⑧ owner_arm_hook 与 park；
+                // Clock 双锁外取样 M-R52-4，醒后回 LP-1 重采样。
+                #[cfg(test)]
+                shared.z_test.owner_arm_hook.park();
+                let now_s = shared.clock.now_instant();
+                let timeout = d.map(|d| d.saturating_duration_since(now_s));
+                park_tracked(shared, node, timeout);
+                StepFlow::Continue
+            }
+            LoopAction::PlainPark => {
+                park_tracked(shared, node, None);
+                StepFlow::Continue
+            }
+            LoopAction::BackupArm(h1_g0) => {
+                run_backup_h1_to_h5(sched, node, h1_g0);
+                StepFlow::Continue
+            }
+        };
     }
 }
 
@@ -2360,6 +2800,12 @@ fn worker_loop(sched: Arc<Scheduler>, node: Arc<WorkerNode>) {
     // INV-HANDLE：线程体首指令发布句柄，先于任何入表/owner 任命动作。
     let _ = node.handle.set(Arc::new(thread::current()));
     CURRENT_WORKER_ID.with(|c| c.set(Some(node.id)));
+    #[cfg(test)]
+    {
+        let tag = sched.shared.z_test.gate_probe_tag.load(AtomicOrd::Relaxed);
+        GATE_WORKER_PROBE_TAG.with(|c| c.set(tag));
+        GATE_ALLOC_PROBE_ARMED.with(|c| c.set(true));
+    }
     loop {
         match catch_unwind(AssertUnwindSafe(|| run_one_loop_step(&sched, &node))) {
             Ok(StepFlow::Continue) => continue,
@@ -2367,6 +2813,8 @@ fn worker_loop(sched: Arc<Scheduler>, node: Arc<WorkerNode>) {
                 run_p6_prime_safe(&sched.shared, &node);
                 #[cfg(test)]
                 sched.shared.z_test.exit_dock.park();
+                #[cfg(test)]
+                GATE_ALLOC_PROBE_ARMED.with(|c| c.set(false));
                 CURRENT_WORKER_ID.with(|c| c.set(None));
                 return;
             }
@@ -2375,6 +2823,8 @@ fn worker_loop(sched: Arc<Scheduler>, node: Arc<WorkerNode>) {
                 run_p6_prime_safe(&sched.shared, &node);
                 #[cfg(test)]
                 sched.shared.z_test.exit_dock.park();
+                #[cfg(test)]
+                GATE_ALLOC_PROBE_ARMED.with(|c| c.set(false));
                 CURRENT_WORKER_ID.with(|c| c.set(None));
                 return;
             }
@@ -2394,6 +2844,7 @@ fn worker_loop(sched: Arc<Scheduler>, node: Arc<WorkerNode>) {
                         .z_test
                         .handoff_done_before_unwind
                         .store(true, AtomicOrd::Relaxed);
+                    GATE_ALLOC_PROBE_ARMED.with(|c| c.set(false));
                 }
                 std::panic::resume_unwind(payload);
             }
@@ -6697,6 +7148,1184 @@ mod tests {
                     (36, 24, 24),
                     "三源格账 36+24+24"
                 );
+            }
+        }
+
+        /// waiter backing Gate 外容量准备（审计 Gate CS 零分配裁决）7 项判别测试。
+        /// 全部经 SettleGate/Condvar 回调门/原子簿记有界等待构造，禁 sleep 猜竞态。
+        mod z_cap_spec {
+            use super::*;
+
+            fn new_probe_tagged_scheduler() -> (Arc<Scheduler>, usize) {
+                let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+                let tag = NEXT_GATE_PROBE_TAG.fetch_add(1, AtomicOrd::Relaxed);
+                assert!((tag as usize) < GATE_PROBE_TAG_SLOTS, "探针 tag 槽位充足");
+                sched
+                    .shared
+                    .z_test
+                    .gate_probe_tag
+                    .store(tag, AtomicOrd::Relaxed);
+                (sched, tag as usize)
+            }
+
+            fn tag_counts(tag: usize) -> (usize, usize) {
+                (
+                    GATE_CS_LOAD_ALLOC_BY_TAG[tag].load(AtomicOrd::Relaxed),
+                    GATE_CS_LOAD_DEALLOC_BY_TAG[tag].load(AtomicOrd::Relaxed),
+                )
+            }
+
+            fn assert_zero_tag_alloc(tag: usize, before: (usize, usize), label: &str) {
+                let after = tag_counts(tag);
+                assert_eq!(
+                    after,
+                    before,
+                    "{label}: 负载 worker Gate CS 分配/释放计数增量必须为 0（实 Δalloc={}, Δdealloc={}）",
+                    after.0.wrapping_sub(before.0),
+                    after.1.wrapping_sub(before.1)
+                );
+            }
+
+            fn spawn_owner_busy_on(
+                sched: &Arc<Scheduler>,
+                hold: &Arc<(Mutex<bool>, Condvar)>,
+            ) -> WorkerHandle {
+                let entered = Arc::new(AtomicBool::new(false));
+                let (e2, hg) = (Arc::clone(&entered), Arc::clone(hold));
+                sched
+                    .after(Duration::ZERO, move || {
+                        e2.store(true, AtomicOrd::SeqCst);
+                        block_on_gate(&hg);
+                    })
+                    .unwrap()
+                    .detach();
+                let w = sched.spawn_worker();
+                wait_until_z("owner 已入回调门持住", || {
+                    entered.load(AtomicOrd::SeqCst) && sched.shared.gate_owner_id().is_some()
+                });
+                w
+            }
+
+            fn gate_len_cap(shared: &Shared) -> (usize, usize) {
+                let g = lock_gate(&shared.gate);
+                (g.waiters.len(), g.waiters.capacity())
+            }
+
+            /// 生成 1 个 worker 并等其确实落进 `waiters`（用于确定性填满容量）。
+            fn spawn_and_wait_published(
+                sched: &Arc<Scheduler>,
+                pool: &mut Vec<WorkerHandle>,
+            ) -> WorkerId {
+                let before = sched.shared.gate_waiter_len();
+                let h = sched.spawn_worker();
+                let id = h.node.id;
+                pool.push(h);
+                {
+                    let dl = Instant::now() + Duration::from_secs(3);
+                    loop {
+                        let ok = {
+                            let g = lock_gate(&sched.shared.gate);
+                            g.waiters.len() > before && g.waiters.iter().any(|n| n.id == id)
+                        };
+                        if ok {
+                            break;
+                        }
+                        if Instant::now() >= dl {
+                            let h = pool.last().unwrap();
+                            let (wl, wc, own, own_arm, bak, w_ids) = {
+                                let g = lock_gate(&sched.shared.gate);
+                                (
+                                    g.waiters.len(),
+                                    g.waiters.capacity(),
+                                    g.timer_owner.as_ref().map(|o| o.id),
+                                    g.owner_armed,
+                                    g.backup.as_ref().map(|b| b.id),
+                                    g.waiters.iter().map(|n| n.id).collect::<Vec<_>>(),
+                                )
+                            };
+                            panic!(
+                                "新 worker 已发布进 waiters 超时: id={} before={} len={} cap={} owner={:?} owner_armed={} backup={:?} waiters={:?} w_role={:?} w_slot={:?} w_park={}",
+                                id,
+                                before,
+                                wl,
+                                wc,
+                                own,
+                                own_arm,
+                                bak,
+                                w_ids,
+                                h.node.role(),
+                                slot_of(&h.node),
+                                h.node.park_state.load(AtomicOrd::Relaxed)
+                            );
+                        }
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                id
+            }
+
+            fn fill_to_full_capacity(
+                sched: &Arc<Scheduler>,
+                pool: &mut Vec<WorkerHandle>,
+            ) -> (usize, usize) {
+                loop {
+                    let (len, cap) = gate_len_cap(&sched.shared);
+                    if len == cap && cap > 0 {
+                        return (len, cap);
+                    }
+                    spawn_and_wait_published(sched, pool);
+                }
+            }
+
+            /// 测试 1：从 capacity=0 发布首个 waiter（分配准备发生在 Gate 外）。
+            #[test]
+            fn z_cap_1_first_waiter_from_zero_capacity() {
+                let (sched, tag) = new_probe_tagged_scheduler();
+                let alloc0 = tag_counts(tag);
+                let hold = cond_gate();
+                let hold_guard = OpenOnDrop(Arc::clone(&hold));
+                let w_owner = spawn_owner_busy_on(&sched, &hold);
+                let (l0, c0) = gate_len_cap(&sched.shared);
+                assert_eq!((l0, c0), (0, 0), "前置：初始 waiters 容量恰为 0");
+                let installs0 = sched.shared.z_test.cap_installs.load(AtomicOrd::Relaxed);
+                let prep0 = sched
+                    .shared
+                    .z_test
+                    .cap_prepared_outside
+                    .load(AtomicOrd::Relaxed);
+
+                let wb = sched.spawn_worker();
+                let b_id = wb.node.id;
+                // owner 忙 ⇒ B 在 E1 当选 backup 前必须先经阶段 B 装好 backing 才能 push。
+                wait_until_z("首个 waiter 发布且当选 E1 backup", || {
+                    sched.shared.gate_backup_id() == Some(b_id)
+                        && sched.shared.gate_waiter_len() == 1
+                });
+                assert_eq!(slot_of(&wb.node), Some(0));
+                assert!(
+                    sched.shared.z_test.cap_installs.load(AtomicOrd::Relaxed) > installs0,
+                    "非空命中：从 capacity=0 确实发生了阶段 B 锁外 backing 安装"
+                );
+                assert!(
+                    sched
+                        .shared
+                        .z_test
+                        .cap_prepared_outside
+                        .load(AtomicOrd::Relaxed)
+                        > prep0
+                );
+                assert!(sched.shared.check_gate_invariants());
+                assert_eq!(sched.shared.gate_owner_id(), Some(w_owner.node.id));
+
+                // 第二个 waiter：已有 backup ⇒ 走 plain park 规则（角色规则保持）。
+                let wc = sched.spawn_worker();
+                let c_id = wc.node.id;
+                wait_until_z("第二 waiter 按 plain 在表", || {
+                    sched.shared.gate_waiter_len() == 2
+                        && sched.shared.gate_snapshot_for_test().2.contains(&c_id)
+                });
+                assert_eq!(sched.shared.gate_backup_id(), Some(b_id));
+                assert!(sched.shared.check_gate_invariants());
+
+                open_gate(&hold);
+                drop(hold_guard);
+                assert_zero_tag_alloc(tag, alloc0, "z_cap_1 场景运行窗");
+                let mut all = vec![w_owner, wb, wc];
+                close_and_join_bounded(&mut all, &sched);
+                assert_zero_tag_alloc(tag, alloc0, "z_cap_1 含退出交接后");
+            }
+
+            /// 测试 2：填满当前容量后再发布一个 ⇒ 强制 growth 路径，旧顺序/槽位/owner/backup 不变。
+            #[test]
+            fn z_cap_2_growth_boundary_preserves_order_slots_owner_backup() {
+                let (sched, tag) = new_probe_tagged_scheduler();
+                let alloc0 = tag_counts(tag);
+                let hold = cond_gate();
+                let hold_guard = OpenOnDrop(Arc::clone(&hold));
+                let w_owner = spawn_owner_busy_on(&sched, &hold);
+                let mut pool = vec![w_owner];
+                let (len_full, cap_full) = fill_to_full_capacity(&sched, &mut pool);
+                assert_eq!(len_full, cap_full, "前置：表恰满容量");
+                assert!(cap_full >= 1);
+
+                let (old_ids, owner0, backup0) = {
+                    let g = lock_gate(&sched.shared.gate);
+                    (
+                        g.waiters.iter().map(|n| n.id).collect::<Vec<_>>(),
+                        g.timer_owner.as_ref().map(|o| o.id),
+                        g.backup.as_ref().map(|b| b.id),
+                    )
+                };
+                let installs0 = sched.shared.z_test.cap_installs.load(AtomicOrd::Relaxed);
+
+                let id_new = spawn_and_wait_published(&sched, &mut pool);
+                assert!(
+                    sched.shared.z_test.cap_installs.load(AtomicOrd::Relaxed) > installs0,
+                    "非空命中：满容量后新增触发了 backing growth 安装"
+                );
+                {
+                    let g = lock_gate(&sched.shared.gate);
+                    assert!(g.waiters.capacity() > cap_full, "capacity 严格增长");
+                    assert_eq!(g.waiters.len(), len_full + 1);
+                    let now_ids: Vec<_> = g.waiters.iter().map(|n| n.id).collect();
+                    assert_eq!(
+                        &now_ids[..old_ids.len()],
+                        &old_ids[..],
+                        "既有节点顺序与身份原样保持"
+                    );
+                    assert_eq!(now_ids.last().copied(), Some(id_new));
+                    for (i, n) in g.waiters.iter().enumerate() {
+                        assert_eq!(slot_of(n), Some(i), "INV-SLOT 槽位一致");
+                    }
+                    assert_eq!(g.timer_owner.as_ref().map(|o| o.id), owner0, "owner 不变");
+                    assert_eq!(g.backup.as_ref().map(|b| b.id), backup0, "backup 不变");
+                }
+                assert!(sched.shared.check_gate_invariants());
+                assert_eq!(in_gate_cs_depth(), 0, "测试线程 Gate guard 深度归零");
+
+                assert_zero_tag_alloc(tag, alloc0, "z_cap_2 场景运行窗");
+                open_gate(&hold);
+                drop(hold_guard);
+                close_and_join_bounded(&mut pool, &sched);
+                assert_zero_tag_alloc(tag, alloc0, "z_cap_2 含退出交接后");
+            }
+
+            /// 测试 3：并发准备竞争——P1 candidate 已备好停在闸外时，其它 publisher 扩容并再次填满；
+            /// P1 重取 Gate 后必命中「candidate 不足 → unlock → drop → retry」分支并带计数断言。
+            #[test]
+            fn z_cap_3_concurrent_candidate_insufficient_retries() {
+                let (sched, tag) = new_probe_tagged_scheduler();
+                let alloc0 = tag_counts(tag);
+                let prep_all0 = sched
+                    .shared
+                    .z_test
+                    .cap_prepared_outside
+                    .load(AtomicOrd::Relaxed);
+                let retry_all0 = sched
+                    .shared
+                    .z_test
+                    .cap_retry_insufficient
+                    .load(AtomicOrd::Relaxed);
+                let hold = cond_gate();
+                let hold_guard = OpenOnDrop(Arc::clone(&hold));
+                let w_owner = spawn_owner_busy_on(&sched, &hold);
+                let mut pool = vec![w_owner];
+                let (_, cap_full) = fill_to_full_capacity(&sched, &mut pool);
+
+                let zt = &sched.shared.z_test;
+                let retry0 = zt.cap_retry_insufficient.load(AtomicOrd::Relaxed);
+                // P1 candidate 目标小容量 cap_full+1，且一次性停在阶段 B 重取 Gate 之前。
+                zt.cap_target_override
+                    .store(cap_full + 1, AtomicOrd::SeqCst);
+                zt.cap_prep_once.store(true, AtomicOrd::SeqCst);
+                pool.push(sched.spawn_worker()); // P1 将成为首个进阶段 B 的 worker 并被一次性闸停住
+                let p1_node = Arc::clone(&pool.last().unwrap().node);
+                assert!(
+                    zt.cap_prep_dock.wait_entered(Duration::from_secs(3)),
+                    "P1 停在阶段 B 闸外"
+                );
+                let cand_cap = zt.last_candidate_cap.load(AtomicOrd::Relaxed);
+                assert!(cand_cap > 0);
+
+                // P1 闸外等待期间（不持 Gate 锁）：让其它 publisher 增长容量并再次填满，
+                // 直到 len == capacity 且 capacity >= cand_cap ⇒ P1 candidate 必然不足。
+                let mut spawned_extra = 0usize;
+                loop {
+                    let (len, cap) = gate_len_cap(&sched.shared);
+                    if len == cap && cap >= cand_cap {
+                        break;
+                    }
+                    assert!(
+                        spawned_extra < 128,
+                        "确定性构造应在有界步数内再次填满更大容量"
+                    );
+                    spawn_and_wait_published(&sched, &mut pool);
+                    spawned_extra += 1;
+                }
+                let (len2, cap2) = gate_len_cap(&sched.shared);
+                assert_eq!(len2, cap2);
+                assert!(
+                    cap2 >= cand_cap && cap2 > cap_full,
+                    "他人已扩到 ≥ candidate 的新满容量"
+                );
+
+                let prep_rel = zt.cap_prepared_outside.load(AtomicOrd::Relaxed);
+                let retry_rel = zt.cap_retry_insufficient.load(AtomicOrd::Relaxed);
+                let inst_rel = zt.cap_installs.load(AtomicOrd::Relaxed);
+                zt.cap_prep_dock.release(); // 先放行 P1
+                // 等待谓词只等「P1 落槽入表」这一物理事实；重试/重新制备/容量正确性全部由下方独立强断言裁决，
+                // 避免把计数器条件混进等待谓词而把「漏计数但误安装」变体掩盖成 3s 泛超时。
+                wait_until_z("P1 完成容量处理后成功入表", || {
+                    slot_of(&p1_node).is_some()
+                        && sched
+                            .shared
+                            .gate_snapshot_for_test()
+                            .2
+                            .contains(&p1_node.id)
+                });
+                // 优先判 Gate CS 内真实分配计数器（若不足 candidate 落入安装，append 在 Gate CS 内隐式扩容立即命中）。
+                assert_zero_tag_alloc(tag, alloc0, "z_cap_3 P1 入表后 Gate CS 零分配");
+                assert!(
+                    zt.cap_retry_insufficient.load(AtomicOrd::Relaxed) > retry0,
+                    "非空命中：candidate 不足 unlock→drop→retry 分支命中计数 >0（实增 {}）",
+                    zt.cap_retry_insufficient.load(AtomicOrd::Relaxed) - retry0
+                );
+                assert_eq!(
+                    zt.cap_drop_probe_fail.load(AtomicOrd::Relaxed),
+                    0,
+                    "被丢弃的旧/candidate Vec 全部在 Gate 锁外析构"
+                );
+                assert_eq!(
+                    sched
+                        .shared
+                        .gate_snapshot_for_test()
+                        .2
+                        .iter()
+                        .filter(|&&id| id == p1_node.id)
+                        .count(),
+                    1,
+                    "P1 在 waiters 中恰一槽（无重复）"
+                );
+                // 加固 REQ2 判别：除计数器外，证明「不足 candidate 未装入 + 解锁丢弃后重新分配新 candidate」。
+                let d_retry = zt
+                    .cap_retry_insufficient
+                    .load(AtomicOrd::Relaxed)
+                    .wrapping_sub(retry_rel);
+                let d_prep = zt
+                    .cap_prepared_outside
+                    .load(AtomicOrd::Relaxed)
+                    .wrapping_sub(prep_rel);
+                let d_inst = zt
+                    .cap_installs
+                    .load(AtomicOrd::Relaxed)
+                    .wrapping_sub(inst_rel);
+                assert!(d_retry >= 1, "非空命中：本窗口确实发生 ≥1 次不足重试");
+                assert!(
+                    d_inst >= 1,
+                    "非空命中：重试后确有新 candidate 成功安装（Δinst={}）",
+                    d_inst
+                );
+                // 放行后窗口：每次 retry 都必须重新 loop 执行一次真实 try_reserve_exact（首个 candidate 已在放行前备好计入 prep_rel）。
+                assert!(
+                    d_prep >= d_retry,
+                    "放行后每次不足 retry 都必须重新备新 candidate：Δprepared_outside({}) ≥ Δretry({})",
+                    d_prep,
+                    d_retry
+                );
+                // 完整窗口（含首个 candidate 制备，起点在 P1 制备前）：总制备数 ≥ 总重试数 + 1（首候选 + 每次 retry 各 1 次新制备）。
+                let all_prep = zt
+                    .cap_prepared_outside
+                    .load(AtomicOrd::Relaxed)
+                    .wrapping_sub(prep_all0);
+                let all_retry = zt
+                    .cap_retry_insufficient
+                    .load(AtomicOrd::Relaxed)
+                    .wrapping_sub(retry_all0);
+                assert!(
+                    all_prep > all_retry,
+                    "完整制备→不足丢弃→重新制备周期：Δprepared_outside({}) 必须 ≥ Δretry({}) + 1",
+                    all_prep,
+                    all_retry
+                );
+                let last_inst_cap = zt.last_installed_candidate_cap.load(AtomicOrd::Relaxed);
+                assert_ne!(
+                    last_inst_cap, cand_cap,
+                    "被强制的不充分小容量 candidate（cap={}）绝不得出现在安装结果里",
+                    cand_cap
+                );
+                assert!(
+                    last_inst_cap > cap2,
+                    "装入 backing 容量必须 ≥ 重验证时 needed = len+1（实 {} vs needed {}）",
+                    last_inst_cap,
+                    cap2 + 1
+                );
+                assert_eq!(sched.shared.gate_owner_id(), Some(pool[0].node.id));
+                assert!(sched.shared.check_gate_invariants());
+                assert_eq!(in_gate_cs_depth(), 0);
+                assert_zero_tag_alloc(tag, alloc0, "z_cap_3 场景运行窗");
+
+                open_gate(&hold);
+                drop(hold_guard);
+                close_and_join_bounded(&mut pool, &sched);
+                assert_zero_tag_alloc(tag, alloc0, "z_cap_3 含退出交接后");
+            }
+
+            /// 测试 4：candidate 准备期间并发 stop 与 close ⇒ 重入 Gate 后按当前身份退出交接，
+            /// 不沿用旧 StateStep/角色、不对已退出/关闸后的 worker 发布（未采用 candidate 锁外 drop）。
+            #[test]
+            fn z_cap_4_revalidation_stop_and_close_during_prep() {
+                // 子场景 A：candidate 停靠期间对目标 worker 做 stop
+                {
+                    let (sched, tag) = new_probe_tagged_scheduler();
+                    let alloc0 = tag_counts(tag);
+                    let hold = cond_gate();
+                    let hold_guard = OpenOnDrop(Arc::clone(&hold));
+                    let w_owner = spawn_owner_busy_on(&sched, &hold);
+                    let mut pool = vec![w_owner];
+                    fill_to_full_capacity(&sched, &mut pool);
+                    let zt = &sched.shared.z_test;
+                    let skips0 = zt.cap_spare_skips.load(AtomicOrd::Relaxed);
+
+                    zt.cap_prep_once.store(true, AtomicOrd::SeqCst);
+                    let wt = sched.spawn_worker();
+                    let target_node = Arc::clone(&wt.node);
+                    pool.push(wt);
+                    assert!(
+                        zt.cap_prep_dock.wait_entered(Duration::from_secs(3)),
+                        "停在 candidate 备妥后"
+                    );
+                    // W 持 candidate 在 SettleGate 上（无 Gate 锁）⇒ 主线程可安全执行 stop。
+                    stop_worker_node(&sched.shared, &target_node);
+                    zt.cap_prep_dock.release(); // 先放行
+
+                    let jh = pool.last_mut().unwrap().thread.take().unwrap();
+                    join_bounded(jh, Duration::from_secs(4), "stop 重验证后 worker 正常退出");
+                    assert_eq!(
+                        target_node.role(),
+                        Role::Exited,
+                        "重入走退出交接而非 publish"
+                    );
+                    assert!(
+                        !sched
+                            .shared
+                            .gate_snapshot_for_test()
+                            .2
+                            .contains(&target_node.id),
+                        "未对退出者发布"
+                    );
+                    assert!(
+                        zt.cap_spare_skips.load(AtomicOrd::Relaxed) > skips0,
+                        "非空命中：阶段 B 未采用 candidate 分支"
+                    );
+                    assert_eq!(zt.cap_drop_probe_fail.load(AtomicOrd::Relaxed), 0);
+                    assert!(sched.shared.check_gate_invariants());
+                    assert_zero_tag_alloc(tag, alloc0, "z_cap_4A 场景运行窗");
+                    open_gate(&hold);
+                    drop(hold_guard);
+                    close_and_join_bounded(&mut pool, &sched);
+                    assert_zero_tag_alloc(tag, alloc0, "z_cap_4A 含退出交接后");
+                }
+
+                // 子场景 B：candidate 停靠期间 close（closed_g 先发布 ⇒ 重入后走退出而非发布）
+                {
+                    let (sched, tag) = new_probe_tagged_scheduler();
+                    let alloc0 = tag_counts(tag);
+                    let hold = cond_gate();
+                    let hold_guard = OpenOnDrop(Arc::clone(&hold));
+                    let w_owner = spawn_owner_busy_on(&sched, &hold);
+                    let mut pool = vec![w_owner];
+                    fill_to_full_capacity(&sched, &mut pool);
+                    let zt = &sched.shared.z_test;
+                    let skips0 = zt.cap_spare_skips.load(AtomicOrd::Relaxed);
+
+                    zt.cap_prep_once.store(true, AtomicOrd::SeqCst);
+                    let wt = sched.spawn_worker();
+                    let target_node = Arc::clone(&wt.node);
+                    pool.push(wt);
+                    assert!(
+                        zt.cap_prep_dock.wait_entered(Duration::from_secs(3)),
+                        "停在 candidate 备妥后"
+                    );
+                    sched.close(); // close 不取被停 worker 的锁（worker 在 cap_prep_dock 上无 Gate 锁）
+                    zt.cap_prep_dock.release();
+
+                    let jh = pool.last_mut().unwrap().thread.take().unwrap();
+                    join_bounded(jh, Duration::from_secs(4), "close 重验证后 worker 正常退出");
+                    assert_eq!(target_node.role(), Role::Exited, "close 后重入走退出交接");
+                    assert!(
+                        zt.cap_spare_skips.load(AtomicOrd::Relaxed) > skips0,
+                        "非空命中：close 下 candidate 未采用且锁外释放"
+                    );
+                    assert_eq!(zt.cap_drop_probe_fail.load(AtomicOrd::Relaxed), 0);
+                    assert_zero_tag_alloc(tag, alloc0, "z_cap_4B 场景运行窗");
+                    open_gate(&hold);
+                    drop(hold_guard);
+                    close_and_join_bounded(&mut pool, &sched);
+                    assert_zero_tag_alloc(tag, alloc0, "z_cap_4B 含退出交接后");
+                }
+            }
+
+            /// 测试 5：锁外释放 —— 交换出的旧 backing Vec、未采用 candidate、不足重试 candidate
+            /// 全部经 Drop 探针（Drop 内 `gate.try_lock()` 非阻塞检测）确认在 Gate 锁外析构。
+            #[test]
+            fn z_cap_5_old_and_candidate_drops_happen_outside_gate() {
+                let (sched, tag) = new_probe_tagged_scheduler();
+                let alloc0 = tag_counts(tag);
+                let hold = cond_gate();
+                let hold_guard = OpenOnDrop(Arc::clone(&hold));
+                let w_owner = spawn_owner_busy_on(&sched, &hold);
+                let mut pool = vec![w_owner];
+                let zt = &sched.shared.z_test;
+
+                let (ok0, fail0, ins0, sk0, rt0) = (
+                    zt.cap_drop_probe_ok.load(AtomicOrd::Relaxed),
+                    zt.cap_drop_probe_fail.load(AtomicOrd::Relaxed),
+                    zt.cap_installs.load(AtomicOrd::Relaxed),
+                    zt.cap_spare_skips.load(AtomicOrd::Relaxed),
+                    zt.cap_retry_insufficient.load(AtomicOrd::Relaxed),
+                );
+
+                // 多轮填满→增长，积累至少 3 次旧 Vec 交换释放。
+                for _ in 0..3 {
+                    fill_to_full_capacity(&sched, &mut pool);
+                    spawn_and_wait_published(&sched, &mut pool);
+                }
+
+                // 构造一次「candidate 已备好但他人已扩出 spare ⇒ 未采用 candidate 锁外释放」：
+                fill_to_full_capacity(&sched, &mut pool);
+                zt.cap_prep_once.store(true, AtomicOrd::SeqCst);
+                pool.push(sched.spawn_worker());
+                assert!(zt.cap_prep_dock.wait_entered(Duration::from_secs(3)));
+                // 在 P1 闸外停靠时让另一个 worker 完成新一轮更大 backing 安装并留出 spare 槽：
+                // 直接经正常 spawn 一个新 worker（它会走自己的阶段 B 扩容并在装入后占 1 槽，
+                // 其新 backing 容量 > 装入前 len+1 ⇒ 安装后仍有 spare 槽）。
+                spawn_and_wait_published(&sched, &mut pool);
+                let (l_now, c_now) = gate_len_cap(&sched.shared);
+                assert!(
+                    l_now < c_now,
+                    "另一 worker 安装后已有 spare 槽供 P1 跳过安装"
+                );
+                zt.cap_prep_dock.release();
+                wait_until_z("P1 观察到他人 spare 后按正常流程入表", || {
+                    let ids = sched.shared.gate_snapshot_for_test().2;
+                    ids.len() == sched.shared.gate_waiter_len()
+                });
+                // 等待 P1 的未采用分支计数落账（P1 可能走 spare_skips 或不足 retry，两者都经锁外 drop）。
+                wait_until_z("P1 完成自身入表", || {
+                    sched.shared.gate_snapshot_for_test().2.len() == pool.len() - 1
+                });
+
+                let (ok1, fail1, ins1, sk1, rt1) = (
+                    zt.cap_drop_probe_ok.load(AtomicOrd::Relaxed),
+                    zt.cap_drop_probe_fail.load(AtomicOrd::Relaxed),
+                    zt.cap_installs.load(AtomicOrd::Relaxed),
+                    zt.cap_spare_skips.load(AtomicOrd::Relaxed),
+                    zt.cap_retry_insufficient.load(AtomicOrd::Relaxed),
+                );
+                assert!(
+                    ins1 - ins0 >= 3,
+                    "非空命中：至少 3 次 backing 交换安装（实 {}）",
+                    ins1 - ins0
+                );
+                assert_eq!(fail1, fail0, "锁内 drop（try_lock WouldBlock）次数必须为 0");
+                assert_eq!(
+                    ok1 - ok0,
+                    (ins1 - ins0) + (sk1 - sk0) + (rt1 - rt0),
+                    "每次旧 Vec 交换或每次未采用/重试 candidate 都恰在 Gate 锁外经 Drop 探针释放一次"
+                );
+                assert!(
+                    ok1 - ok0 >= 4,
+                    "Drop 探针非空命中总数 ≥4（实 {}）",
+                    ok1 - ok0
+                );
+                assert!(sched.shared.check_gate_invariants());
+                assert_zero_tag_alloc(tag, alloc0, "z_cap_5 场景运行窗");
+
+                open_gate(&hold);
+                drop(hold_guard);
+                close_and_join_bounded(&mut pool, &sched);
+                assert_zero_tag_alloc(tag, alloc0, "z_cap_5 含退出交接后");
+            }
+
+            /// 测试 6：容量不变量 —— 顺序跨 ≥4 次几何倍增边界 + 并发多 worker 竞争发布，
+            /// 全程 `wait_slot` / INV-SLOT / `len ≤ capacity` / 无重复槽，命中计数非空。
+            #[test]
+            fn z_cap_6_capacity_invariant_multi_growth_and_concurrent_retry() {
+                let (sched, tag) = new_probe_tagged_scheduler();
+                let alloc0 = tag_counts(tag);
+                let hold = cond_gate();
+                let hold_guard = OpenOnDrop(Arc::clone(&hold));
+                let w_owner = spawn_owner_busy_on(&sched, &hold);
+                let mut pool = vec![w_owner];
+                let mut caps_seen = Vec::new();
+                caps_seen.push(0usize);
+                let mut jumps = 0usize;
+
+                // 顺序逐 worker 发布并记录 capacity 跃迁：直到跨越 ≥4 次倍增边界。
+                for _ in 0..64 {
+                    let prev_cap = *caps_seen.last().unwrap();
+                    let prev_len = sched.shared.gate_waiter_len();
+                    let h = sched.spawn_worker();
+                    pool.push(h);
+                    wait_until_z(
+                        "新 worker 落表（在表或执行即完成发布）",
+                        || sched.shared.gate_waiter_len() > prev_len,
+                    );
+                    let (_, now_cap) = gate_len_cap(&sched.shared);
+                    if now_cap > prev_cap {
+                        caps_seen.push(now_cap);
+                        jumps += 1;
+                    }
+                    if jumps >= 4 {
+                        break;
+                    }
+                }
+                assert!(
+                    jumps >= 4,
+                    "非空命中：跨 ≥4 次 capacity 倍增边界（实 {} 次，序列 {:?}）",
+                    jumps,
+                    caps_seen
+                );
+                let seq_workers = pool.len() - 1;
+
+                // 并发波：2 个外部线程并发 spawn 24 个 worker，同时触发阶段 B 竞争准备/安装。
+                let next_n = Arc::new(AtomicUsize::new(0));
+                let handles = Arc::new(std::sync::Mutex::new(Vec::<WorkerHandle>::new()));
+                let mut ts = Vec::new();
+                for _ in 0..2 {
+                    let sc = Arc::clone(&sched);
+                    let nn = Arc::clone(&next_n);
+                    let hp = Arc::clone(&handles);
+                    ts.push(thread::spawn(move || {
+                        loop {
+                            let k = nn.fetch_add(1, AtomicOrd::SeqCst);
+                            if k >= 24 {
+                                break;
+                            }
+                            let w = sc.spawn_worker();
+                            hp.lock().unwrap_or_else(PoisonError::into_inner).push(w);
+                        }
+                    }));
+                }
+                for t in ts {
+                    t.join().unwrap();
+                }
+                let mut extra = Arc::try_unwrap(handles)
+                    .unwrap_or_else(|_| panic!("handles Arc 应唯一持有"))
+                    .into_inner()
+                    .unwrap();
+                pool.append(&mut extra);
+
+                let expected_idle = seq_workers + 24;
+                // 堆中无任务且 A 始终持回调门：全部非 owner worker 稳态都在 waiters 表内（恰 pool.len()-1 个）。
+                wait_until_z("全部并发 worker 稳态落入 waiters 表", || {
+                    sched.shared.gate_waiter_len() == expected_idle
+                });
+                assert_eq!(
+                    sched.shared.gate_owner_id(),
+                    Some(pool[0].node.id),
+                    "唯一 owner 保持 A"
+                );
+                assert!(sched.shared.check_gate_invariants());
+                assert_eq!(in_gate_cs_depth(), 0);
+                assert_zero_tag_alloc(tag, alloc0, "z_cap_6 场景运行窗");
+
+                open_gate(&hold);
+                drop(hold_guard);
+                close_and_join_bounded(&mut pool, &sched);
+                assert_zero_tag_alloc(tag, alloc0, "z_cap_6 含退出交接后");
+            }
+
+            /// 测试 7：注入真实 `try_reserve_exact` CapacityOverflow（target=usize::MAX）⇒
+            /// Gate 外静态字面量 panic → L3 → P6′ 交接 → `resume_unwind` 原 payload 可经 join 观察。
+            #[test]
+            fn z_cap_7_reserve_capacity_overflow_l3_handoff_original_payload() {
+                // 直测真实 try_reserve_exact 在极端 target 下的 Err（不耗尽真实内存）。
+                assert!(
+                    Vec::<Arc<WorkerNode>>::new()
+                        .try_reserve_exact(usize::MAX)
+                        .is_err()
+                );
+
+                let (sched, tag) = new_probe_tagged_scheduler();
+                let alloc0 = tag_counts(tag);
+                sched
+                    .after(Duration::from_secs(60), || {})
+                    .unwrap()
+                    .detach();
+                // 先确定性落位 timer_owner（owner 不在 waiters 表内；否则冷启动并发首个线程可能自任 owner 导致 fill 假设失效）。
+                let mut ws = vec![sched.spawn_worker()];
+                wait_until_z("timer_owner 已确定落位", || {
+                    sched.shared.gate_owner_id().is_some()
+                });
+                ws.push(sched.spawn_worker());
+                fill_to_full_capacity(&sched, &mut ws);
+                let zt = &sched.shared.z_test;
+                let p6_0 = zt.p6_exit_handoff_total.load(AtomicOrd::Relaxed);
+                let l3_0 = zt.l3_enter_cnt.load(AtomicOrd::Relaxed);
+                let panics0 = sched.panic_count();
+
+                zt.reserve_overflow_inject.store(true, AtomicOrd::SeqCst);
+                let wf = sched.spawn_worker();
+                let fail_id = wf.node.id;
+                let node_ref = Arc::clone(&wf.node);
+                ws.push(wf);
+                let jh = ws.last_mut().unwrap().thread.take().unwrap();
+                let (tx, rx) = mpsc::channel();
+                thread::spawn(move || {
+                    let _ = tx.send(jh.join());
+                });
+                let joined = match rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(j) => j,
+                    Err(e) => {
+                        let g = lock_gate(&sched.shared.gate);
+                        panic!(
+                            "容量溢出 worker 超时 {:?}: l3_cnt={} p6_cnt={} hdone={} wf_role={:?} timer_owner={:?} backup={:?} waiters_len={} cap={} gen={}",
+                            e,
+                            zt.l3_enter_cnt.load(AtomicOrd::Relaxed),
+                            zt.p6_exit_handoff_total.load(AtomicOrd::Relaxed),
+                            zt.handoff_done_before_unwind.load(AtomicOrd::Relaxed),
+                            node_ref.role(),
+                            g.timer_owner.as_ref().map(|o| o.id),
+                            g.backup.as_ref().map(|b| b.id),
+                            g.waiters.len(),
+                            g.waiters.capacity(),
+                            g.generation
+                        );
+                    }
+                };
+                let payload = joined.expect_err("失败必须经 L3 resume_unwind 以 Err 传出");
+                let msg = payload
+                    .downcast_ref::<&'static str>()
+                    .map(|s| (*s).to_owned())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .expect("payload 为静态字面量/字符串");
+
+                assert_eq!(
+                    msg,
+                    "scheduler waiter backing try_reserve_exact failed (CapacityOverflow/AllocError)",
+                    "原失败 payload 原样传出（禁替换）"
+                );
+                assert_eq!(
+                    zt.p6_exit_handoff_total.load(AtomicOrd::Relaxed),
+                    p6_0 + 1,
+                    "死前 P6′ 交接已完成"
+                );
+                assert_eq!(
+                    zt.l3_enter_cnt.load(AtomicOrd::Relaxed),
+                    l3_0 + 1,
+                    "走 L3 捕获路径"
+                );
+                assert_eq!(sched.panic_count(), panics0, "L3 不增 panic_count");
+                assert!(zt.handoff_done_before_unwind.load(AtomicOrd::Relaxed));
+                let (o, b, wids, ok, _) = sched.shared.gate_snapshot_for_test();
+                assert_ne!(o, Some(fail_id));
+                assert_ne!(b, Some(fail_id));
+                assert!(
+                    !wids.contains(&fail_id) && ok && slot_of(&node_ref).is_none(),
+                    "名册/槽位无残留"
+                );
+                assert!(sched.shared.check_gate_invariants());
+                assert!(
+                    !zt.reserve_overflow_inject.load(AtomicOrd::SeqCst),
+                    "一次性注入已被消费"
+                );
+                assert_zero_tag_alloc(tag, alloc0, "z_cap_7 场景运行窗");
+
+                close_and_join_bounded(&mut ws, &sched);
+            }
+
+            /// 测试 8：Gate CS 全局分配/释放探针——①手验灵敏度自证（独立手动计数器）；
+            /// ②真实协议混合负载（多次倍增 + 取消墓碑 + reclaim + 到期执行 + close 退出交接）
+            /// 下 worker Gate CS 的 `alloc`/`realloc`/`dealloc` 增量严格为 0。
+            #[test]
+            fn z_cap_8_gate_cs_zero_alloc_dealloc_probe() {
+                let (sched, tag) = new_probe_tagged_scheduler();
+
+                // ① 灵敏度自证（主线程手动计数器，物理隔离负载计数面）：
+                // armed 后主线程手动 lock_gate 并在持锁内创建+析构 128 字节 Vec ⇒ manual alloc/dealloc 严格增。
+                let (ma0, md0) = (
+                    GATE_CS_MANUAL_ALLOC_COUNT.load(AtomicOrd::Relaxed),
+                    GATE_CS_MANUAL_DEALLOC_COUNT.load(AtomicOrd::Relaxed),
+                );
+                with_gate_alloc_probe_armed_for_current_thread(|| {
+                    let g = lock_gate(&sched.shared.gate);
+                    {
+                        let v = Vec::<u8>::with_capacity(128);
+                        assert!(v.capacity() >= 128);
+                    } // v 在 g 仍持有时 drop ⇒ dealloc 也在 Gate CS 内发生
+                    drop(g);
+                });
+                let (ma1, md1) = (
+                    GATE_CS_MANUAL_ALLOC_COUNT.load(AtomicOrd::Relaxed),
+                    GATE_CS_MANUAL_DEALLOC_COUNT.load(AtomicOrd::Relaxed),
+                );
+                assert!(
+                    ma1 > ma0,
+                    "手动自证：armed 时 Gate CS 内 alloc 计数严格增（Δ={}）",
+                    ma1 - ma0
+                );
+                assert!(
+                    md1 > md0,
+                    "手动自证：armed 时 Gate CS 内 dealloc 计数严格增（Δ={}）",
+                    md1 - md0
+                );
+
+                // 未 armed 同操作计数严格不增（主线程独占 manual 计数器 ⇒ 精确 == 0，并行不误报）。
+                with_gate_alloc_probe_armed_for_current_thread(|| {});
+                let (ma2, md2) = (
+                    GATE_CS_MANUAL_ALLOC_COUNT.load(AtomicOrd::Relaxed),
+                    GATE_CS_MANUAL_DEALLOC_COUNT.load(AtomicOrd::Relaxed),
+                );
+                {
+                    let g = lock_gate(&sched.shared.gate);
+                    {
+                        let v = Vec::<u8>::with_capacity(256);
+                        assert!(v.capacity() >= 256);
+                    }
+                    drop(g);
+                }
+                assert_eq!(
+                    (
+                        GATE_CS_MANUAL_ALLOC_COUNT.load(AtomicOrd::Relaxed),
+                        GATE_CS_MANUAL_DEALLOC_COUNT.load(AtomicOrd::Relaxed)
+                    ),
+                    (ma2, md2),
+                    "未 armed 时锁内分配/释放绝不计入 manual 计数器"
+                );
+
+                // ② 真实协议混合负载零分配核验（tag 专属负载计数面）：
+                let mut pool = Vec::new();
+                for _ in 0..6 {
+                    pool.push(sched.spawn_worker());
+                }
+                // 负载窗：跨多次容量倍增（18 个即刻到期任务触发 owner handoff / 重 publish），
+                // 外加 40 个远未来 timer 取消一半制造墓碑 → reclaim 扫描回收，再两轮短 timer 到期执行。
+                let load_alloc0 = GATE_CS_LOAD_ALLOC_BY_TAG[tag].load(AtomicOrd::Relaxed);
+                let load_dealloc0 = GATE_CS_LOAD_DEALLOC_BY_TAG[tag].load(AtomicOrd::Relaxed);
+                let fired = Arc::new(AtomicUsize::new(0));
+                for _ in 0..18 {
+                    let f = Arc::clone(&fired);
+                    sched
+                        .after(Duration::ZERO, move || {
+                            f.fetch_add(1, AtomicOrd::SeqCst);
+                        })
+                        .unwrap()
+                        .detach();
+                }
+                wait_until_z("首批 18 任务全部被 worker 执行", || {
+                    fired.load(AtomicOrd::SeqCst) == 18
+                });
+
+                let mut far_handles = Vec::new();
+                for _ in 0..40 {
+                    far_handles.push(sched.try_after(Duration::from_secs(120), || {}).unwrap());
+                }
+                let mut cancelled_count = 0usize;
+                for (i, h) in far_handles.into_iter().enumerate() {
+                    if i % 2 == 0 {
+                        h.cancel();
+                        cancelled_count += 1;
+                    } else {
+                        h.detach();
+                    }
+                }
+                assert_eq!(cancelled_count, 20);
+                // 触发后续到期事件让 worker 唤醒推进 reclaim/扫描；有界轮询簿记进度（禁裸 sleep）。
+                for _round in 0..2 {
+                    let base = fired.load(AtomicOrd::SeqCst);
+                    for _ in 0..8 {
+                        let extra = Arc::clone(&fired);
+                        sched
+                            .try_after(Duration::from_millis(15), move || {
+                                extra.fetch_add(1, AtomicOrd::SeqCst);
+                            })
+                            .unwrap()
+                            .detach();
+                    }
+                    let expect_fired = base + 8;
+                    wait_until_z("短周期 timer 批次完成点火", || {
+                        fired.load(AtomicOrd::SeqCst) >= expect_fired
+                    });
+                }
+                let cap_before_close = gate_len_cap(&sched.shared).1;
+                assert!(
+                    cap_before_close > 0,
+                    "非空命中：负载过程 waiters 容量经历过阶段 B 分配"
+                );
+
+                sched.close();
+                let mut handles: Vec<_> = pool
+                    .into_iter()
+                    .map(|mut w| w.thread.take().unwrap())
+                    .collect();
+                for (i, jh) in handles.drain(..).enumerate() {
+                    join_bounded(
+                        jh,
+                        Duration::from_secs(4),
+                        format!("worker {i} close 退出").as_str(),
+                    );
+                }
+                assert_eq!(
+                    GATE_CS_LOAD_ALLOC_BY_TAG[tag].load(AtomicOrd::Relaxed),
+                    load_alloc0,
+                    "混合负载 + 退出交接全程 worker Gate CS alloc/realloc 计数必须零增量"
+                );
+                assert_eq!(
+                    GATE_CS_LOAD_DEALLOC_BY_TAG[tag].load(AtomicOrd::Relaxed),
+                    load_dealloc0,
+                    "混合负载 + 退出交接全程 worker Gate CS dealloc 计数必须零增量"
+                );
+            }
+
+            /// 测试 9：针对 cargo-mutants 首轮报告的 `prepare_waiter_spare` 7 个布尔/比较边界 missed
+            /// 逐一给出确定性判别（快照四支 OR 独立真值、阶段 B 重入的「已占槽」支与 `<`/`<=` 临界支）。
+            #[test]
+            fn z_cap_9_stage_b_guard_clauses_exact() {
+                // 主线程手工夹具：按真实 push 填满自然容量返回 keeper 强引用（无后台 worker 线程参与夹具写表）。
+                fn push_fixture_nodes(shared: &Shared, n: usize, keep: &mut Vec<Arc<WorkerNode>>) {
+                    let mut g = lock_gate(&shared.gate);
+                    for _ in 0..n {
+                        let id = shared.next_worker_id.fetch_add(1, AtomicOrd::Relaxed);
+                        let node = Arc::new(WorkerNode::new(id));
+                        node.wait_slot.store(g.waiters.len(), AtomicOrd::Relaxed);
+                        g.waiters.push(Arc::clone(&node));
+                        keep.push(node);
+                    }
+                }
+
+                // S1 (2396 `||`→`&&`)：快照时「node 已在表」(A 真) 且 closed_g=false(B 假)、stop=false(C 假)、满表(D 假)。
+                // 原码第一支即 return（不制备 candidate）；变异要求 A&&B 同时真才不返回 ⇒ 多制备一次。
+                {
+                    let (sched, _) = new_probe_tagged_scheduler();
+                    let mut keep = Vec::new();
+                    push_fixture_nodes(&sched.shared, 4, &mut keep);
+                    assert_eq!(gate_len_cap(&sched.shared).0, gate_len_cap(&sched.shared).1);
+                    let target = Arc::clone(&keep[0]); // 已在表 slot 0
+                    let prep0 = sched
+                        .shared
+                        .z_test
+                        .cap_prepared_outside
+                        .load(AtomicOrd::Relaxed);
+                    let inst0 = sched.shared.z_test.cap_installs.load(AtomicOrd::Relaxed);
+                    prepare_waiter_spare(&sched.shared, &target);
+                    assert_eq!(
+                        sched
+                            .shared
+                            .z_test
+                            .cap_prepared_outside
+                            .load(AtomicOrd::Relaxed),
+                        prep0,
+                        "S1: node 已在表快照必须立即返回，不做 candidate 制备"
+                    );
+                    assert_eq!(
+                        sched.shared.z_test.cap_installs.load(AtomicOrd::Relaxed),
+                        inst0
+                    );
+                }
+
+                // S2 (2397 `||`→`&&`)：快照时 closed_g=true(B 真) 且 stop=false(C 假)、node 不在表(A 假)、满表(D 假)。
+                {
+                    let (sched, _) = new_probe_tagged_scheduler();
+                    let mut keep = Vec::new();
+                    push_fixture_nodes(&sched.shared, 4, &mut keep);
+                    let target = Arc::new(WorkerNode::new(90001));
+                    {
+                        let mut g = lock_gate(&sched.shared.gate);
+                        g.closed_g = true;
+                    }
+                    let prep0 = sched
+                        .shared
+                        .z_test
+                        .cap_prepared_outside
+                        .load(AtomicOrd::Relaxed);
+                    prepare_waiter_spare(&sched.shared, &target);
+                    assert_eq!(
+                        sched
+                            .shared
+                            .z_test
+                            .cap_prepared_outside
+                            .load(AtomicOrd::Relaxed),
+                        prep0,
+                        "S2: closed_g=true 快照必须立即返回，不做 candidate 制备"
+                    );
+                }
+
+                // S3 (2398:17 `||`→`&&`)：快照时 node.stop=true(C 真) 且满表(D 假)、node 不在表(A 假)、closed=false(B 假)。
+                {
+                    let (sched, _) = new_probe_tagged_scheduler();
+                    let mut keep = Vec::new();
+                    push_fixture_nodes(&sched.shared, 4, &mut keep);
+                    let target = Arc::new(WorkerNode::new(90002));
+                    target.stop.store(true, AtomicOrd::SeqCst);
+                    let prep0 = sched
+                        .shared
+                        .z_test
+                        .cap_prepared_outside
+                        .load(AtomicOrd::Relaxed);
+                    prepare_waiter_spare(&sched.shared, &target);
+                    assert_eq!(
+                        sched
+                            .shared
+                            .z_test
+                            .cap_prepared_outside
+                            .load(AtomicOrd::Relaxed),
+                        prep0,
+                        "S3: node.stop=true 快照必须立即返回，不做 candidate 制备"
+                    );
+                }
+
+                // S4 (2398:36 `<`→`>` 快照支)：已有 spare（len < cap）、node 不在表、open、未 stop ⇒ 快照直接返回。
+                {
+                    let (sched, _) = new_probe_tagged_scheduler();
+                    let mut keep = Vec::new();
+                    push_fixture_nodes(&sched.shared, 1, &mut keep); // len=1 < cap=4
+                    let (l, c) = gate_len_cap(&sched.shared);
+                    assert!(l < c);
+                    let target = Arc::new(WorkerNode::new(90003));
+                    let prep0 = sched
+                        .shared
+                        .z_test
+                        .cap_prepared_outside
+                        .load(AtomicOrd::Relaxed);
+                    let sk0 = sched.shared.z_test.cap_spare_skips.load(AtomicOrd::Relaxed);
+                    prepare_waiter_spare(&sched.shared, &target);
+                    assert_eq!(
+                        sched
+                            .shared
+                            .z_test
+                            .cap_prepared_outside
+                            .load(AtomicOrd::Relaxed),
+                        prep0,
+                        "S4: 已有 spare 时快照即应返回，不得多做 candidate 制备/跳过流程"
+                    );
+                    assert_eq!(
+                        sched.shared.z_test.cap_spare_skips.load(AtomicOrd::Relaxed),
+                        sk0
+                    );
+                }
+
+                // S_exact (2484:37 `<`→`<=` 临界支)：candidate.capacity() == needed == len+1 恰好够装 ⇒
+                // 原码当次直接安装（0 次 retry、1 次制备）；变异 `<=` 会把恰好相等误判不足多退一次循环。
+                {
+                    let (sched, _) = new_probe_tagged_scheduler();
+                    let mut keep = Vec::new();
+                    push_fixture_nodes(&sched.shared, 4, &mut keep); // 满表 len=4 == cap=4 ⇒ needed=len+1=5
+                    let (l, c) = gate_len_cap(&sched.shared);
+                    assert_eq!(l, c, "前置：快照满表才进入 candidate 制备");
+                    let needed = l + 1;
+                    sched
+                        .shared
+                        .z_test
+                        .cap_target_override
+                        .store(needed, AtomicOrd::SeqCst);
+                    let target = Arc::new(WorkerNode::new(90004));
+                    let prep0 = sched
+                        .shared
+                        .z_test
+                        .cap_prepared_outside
+                        .load(AtomicOrd::Relaxed);
+                    let rt0 = sched
+                        .shared
+                        .z_test
+                        .cap_retry_insufficient
+                        .load(AtomicOrd::Relaxed);
+                    let inst0 = sched.shared.z_test.cap_installs.load(AtomicOrd::Relaxed);
+                    prepare_waiter_spare(&sched.shared, &target);
+                    assert_eq!(
+                        sched
+                            .shared
+                            .z_test
+                            .cap_retry_insufficient
+                            .load(AtomicOrd::Relaxed),
+                        rt0,
+                        "恰好容量 == needed 不是不足，绝不允许 retry"
+                    );
+                    assert_eq!(
+                        sched
+                            .shared
+                            .z_test
+                            .cap_prepared_outside
+                            .load(AtomicOrd::Relaxed),
+                        prep0 + 1,
+                        "恰好容量候选一次制备即安装，不重做第二次 try_reserve_exact"
+                    );
+                    assert_eq!(
+                        sched.shared.z_test.cap_installs.load(AtomicOrd::Relaxed),
+                        inst0 + 1
+                    );
+                    assert_eq!(
+                        sched
+                            .shared
+                            .z_test
+                            .last_installed_candidate_cap
+                            .load(AtomicOrd::Relaxed),
+                        needed
+                    );
+                }
+
+                // S5 (2464:17 阶段 B 重入 `slot_of` 支 `||`→`&&`)：裸测试线程仅同步执行 `prepare_waiter_spare`（不跑调度循环），
+                // 停靠期间主线程夹具在满表中给该 node 原位换入槽位（纯哑节点，无真实 worker 被挤出 sleep 失 unpark）。
+                {
+                    let (sched, _) = new_probe_tagged_scheduler();
+                    let mut keep = Vec::new();
+                    push_fixture_nodes(&sched.shared, 4, &mut keep); // 满 (4,4) 纯哑节点
+                    let zt = &sched.shared.z_test;
+                    zt.cap_prep_once.store(true, AtomicOrd::SeqCst);
+                    let p1_node = Arc::new(WorkerNode::new(90100));
+                    let (sh2, n2) = (Arc::clone(&sched.shared), Arc::clone(&p1_node));
+                    let th = thread::spawn(move || prepare_waiter_spare(&sh2, &n2));
+                    assert!(zt.cap_prep_dock.wait_entered(Duration::from_secs(3)));
+                    {
+                        let mut g = lock_gate(&sched.shared.gate);
+                        let old0 = std::mem::replace(&mut g.waiters[0], Arc::clone(&p1_node));
+                        old0.wait_slot.store(SLOT_NONE, AtomicOrd::Relaxed);
+                        p1_node.wait_slot.store(0, AtomicOrd::Relaxed);
+                        assert_eq!(g.waiters.len(), g.waiters.capacity());
+                    }
+                    let inst_rel = zt.cap_installs.load(AtomicOrd::Relaxed);
+                    let sk_rel = zt.cap_spare_skips.load(AtomicOrd::Relaxed);
+                    zt.cap_prep_dock.release();
+                    th.join()
+                        .expect("S5 bare thread prepare_waiter_spare 正常返回"); // join 即 happens-after
+                    assert!(
+                        zt.cap_spare_skips.load(AtomicOrd::Relaxed) > sk_rel,
+                        "S5: 重入时已有自身槽位必须走跳过安装分支"
+                    );
+                    assert_eq!(
+                        zt.cap_installs.load(AtomicOrd::Relaxed),
+                        inst_rel,
+                        "S5: 重入时已占槽绝不得再安装新 backing"
+                    );
+                    assert!(sched.shared.check_gate_invariants());
+                }
+
+                // S6 (2466:36 `<`→`>` 阶段 B 重入 spare 支)：P1（裸测试线程直调 prepare_waiter_spare）candidate 停靠期间
+                // 真实 worker W2 扩出 spare 槽 ⇒ P1 重入必须走 spare 跳过（不安装、backing 指针不变）。
+                {
+                    let (sched, _) = new_probe_tagged_scheduler();
+                    let hold = cond_gate();
+                    let hold_guard = OpenOnDrop(Arc::clone(&hold));
+                    let w_owner = spawn_owner_busy_on(&sched, &hold);
+                    let mut pool = vec![w_owner];
+                    fill_to_full_capacity(&sched, &mut pool);
+                    let zt = &sched.shared.z_test;
+                    zt.cap_prep_once.store(true, AtomicOrd::SeqCst);
+                    let p1_node = Arc::new(WorkerNode::new(90101));
+                    let (sh2, n2) = (Arc::clone(&sched.shared), Arc::clone(&p1_node));
+                    let th = thread::spawn(move || prepare_waiter_spare(&sh2, &n2));
+                    assert!(zt.cap_prep_dock.wait_entered(Duration::from_secs(3)));
+                    spawn_and_wait_published(&sched, &mut pool); // 真实 worker W2 扩容并占 1 槽，仍留 spare
+                    let (l_now, c_now) = gate_len_cap(&sched.shared);
+                    assert!(l_now < c_now);
+                    let inst_after_w2 = zt.cap_installs.load(AtomicOrd::Relaxed);
+                    let ptr_after_w2 = {
+                        let g = lock_gate(&sched.shared.gate);
+                        g.waiters.as_ptr() as usize
+                    };
+                    let sk_before_rel = zt.cap_spare_skips.load(AtomicOrd::Relaxed);
+                    zt.cap_prep_dock.release();
+                    th.join()
+                        .expect("S6 bare thread prepare_waiter_spare 正常返回"); // join 即 happens-after
+                    assert!(
+                        zt.cap_spare_skips.load(AtomicOrd::Relaxed) > sk_before_rel,
+                        "S6: P1 观察到他人 spare 必须计 spare_skips"
+                    );
+                    assert_eq!(
+                        zt.cap_installs.load(AtomicOrd::Relaxed),
+                        inst_after_w2,
+                        "S6: 已有 spare 时 P1 不得再安装候选 backing"
+                    );
+                    let ptr_now = {
+                        let g = lock_gate(&sched.shared.gate);
+                        g.waiters.as_ptr() as usize
+                    };
+                    assert_eq!(ptr_now, ptr_after_w2, "S6: 已有 spare 时 backing 指针不变");
+                    assert!(sched.shared.check_gate_invariants());
+                    open_gate(&hold);
+                    drop(hold_guard);
+                    close_and_join_bounded(&mut pool, &sched);
+                }
             }
         }
     }

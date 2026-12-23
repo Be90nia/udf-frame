@@ -1456,6 +1456,8 @@ assert_eq!(t, SystemTime::UNIX_EPOCH + Duration::new(851_042_397, 0));
 
 **feature**：常驻，零 feature 门。**依赖面**：纯 std。双层形态：**确定性内核**（最小堆按注入钟单调面排程，`tick` 调用线程同步点火）+ **驱动线程**（生产外挂，#337 候选 Z **Owner + Backup 双观察者 Wake Protocol**：专用 Wake Gate `Mutex` 管角色与唤醒槽位（`timer_owner`/`backup`/`waiters`），非 Condvar；`thread::park` / `thread::park_timeout` 零自旋，空堆无限 `park()` 不周期轮询，注册/取消/重臂/回收四站点 `generation++` + ≤2 定向 `unpark`；规范正典见 `docs/audit/design/337-wake-protocol/z-canonical.md`）。
 
+- **Gate CS 白名单与 `waiters` backing 容量所有权（§1.2 补充）**：Gate 临界区内**禁止任何 Vec backing 分配/释放**——`waiters.push` 仅在同一 Gate CS 内已证明 `waiters.len() < waiters.capacity()` 时执行；worker 无固定上限，容量不足走两阶段 Gate 外 `try_reserve_exact` 备候选 Vec → 重取 Gate 重验证后 `append`+`swap` 安装，旧 backing 与未采用候选一律在释放 Gate 后释放（不加 Gate 内 shrink）。`waiters` backing 按**历史峰值**保留至 Scheduler drop，内存占用为 **O(峰值并发在册 worker 数)** 而非当前 waiter 数；`set_capacity` 只管任务注册数、不是 worker 上限。
+
 ```rust
 #[derive(Clone)]
 pub struct Scheduler { /* Arc 内脏 */ }
