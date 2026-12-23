@@ -1,87 +1,174 @@
-# #52 / #109 合同逐条审阅对照与基准澄清（供维护者逐条审）
+# 独立规范补充提案 v2：`#52/#109` 合同差异逐条审阅与独立决策记录（对应 §9.1–§9.4）
 
-- **状态**：`PROPOSED / 供维护者逐条合同审阅`（本文件只提供审阅对照，不修改 GitHub issue 正文、不修改 rustdoc、不改 `z-canonical.md`）
-- **关联票**：#337 / PR #338（对应维护者 03:30Z 复核 §4.1 门「#52/#109 对 cancel、通知与 Scheduler wake 合同的 rustdoc 差异，必须逐条完成合同审阅」）
-- **代码与 rustdoc 行号基线**：`feature/337-z-wake` @ `340081724a740a44963bf7fe688ee53246f56c38`（`std-ext/src/scheduler.rs`，下文简称 `scheduler.rs`）
+- **文档状态**：`PROPOSED v2（待维护者逐条批准生效）` —— 本文件是对差异的**对照与决策提案**，本身**不构成任何合同变更的批准**（采纳维护者 03:57 / 04:00 裁决第 4 节）。
+- **修订依据**：维护者 2026-12-23 03:57Z #337 长评 B 节、03:59Z 英文修订稿 §4–§6 及 PR #338 review（04:00:47Z）第 4–5 项。
+- **硬边界**：不改动已关闭 issue `#52`、`#109` 的正文；不修改 `z-canonical.md` 或任何冻结 `SHA256SUMS*`。获批后的合同 delta 记录于**独立补充规范文件**并附显式生效版本号（本文第 2 节 `生效版本` 字段，批准前保持 `未指定`）。
+- **五道门禁分离**：见第 5 节。既有 CI / mutation 全绿仅为当前实现的正确性证据，不代表合同修订获批或性能非劣成立。
 
 ---
 
-## 1. 审阅基准声明（避免拿已作废草案误判现行 rustdoc）
+## 1. 合同审阅基准（维护者 03:57 B 节与英文修订稿已认可此方向）
 
-### 1.1 唯一审阅基准（三者并用）
+### 1.1 审阅基准三元组（防拿已作废草案误审）
 
-1. **现行设计正典**：`docs/audit/design/337-wake-protocol/z-canonical.md`（r5.4.1）**第 9 章**（§9.1 修订 1-1 / 1-2 / 1-4、§9.2 修订 2-1 与账本独立性硬约束、§9.3 rustdoc 义务清单 3-1..3-7、§9.4 #87 边界）与 **§7.7**（L1/L2/L3 panic 合同）；
-2. **外部历史合同原文**：GitHub issue **#52**（CLOSED）正文的 `Proposed design` 与 **#109**（CLOSED）正文的 `Required design` / `Non-goals`（原始承诺，本次需维护者明确批准窄修订或确认保持的部分）；
-3. **PR #338 的 rustdoc 实际文本**：`scheduler.rs` 模块头（`:12–72` 与 `:109–127` 等段）及公开方法 rustdoc（下文逐处列精确行号）。
+1. **现行冻结正典 `z-canonical.md` 第 9 章（§9.1–§9.4，`:1266–1389`）与 §7.7（L1/L2/L3 panic 分层）**；
+2. **原票正本**：GitHub issue `#52` `Proposed design` 与 `#109` `Required design` / `Non-goals` **原票正文**（本审阅期间不修改其正文）；
+3. **PR #338 当前 rustdoc**：commit `3400817`（`543963e` 生产代码与 `3400817` 完全相同，以下行号均对应该代码状态）。
 
-### 1.2 明确不得作为活性审阅依据的文件与作废条款（防误审清单）
+### 1.2 明确排除作审阅基准的历史草案（`INDEX.md` 标 `SUPERSEDED`，正典第 4 行亦声明全部 `z-r5*`/`z-r54-*` 增量并入第 9 章后作废）
 
-`INDEX.md` 已把 `z-r52-contract-amendment.md`、`z-r52-prereg-supplement.md` 等 r5.2–r5.4.1 增量文件全部标为 **SUPERSEDED**（合并去向为 `z-canonical.md`）。若拿这些历史草案去逐字比对 PR #338 rustdoc，会在以下 **3 处** 得出错误冲突结论：
+`z-r52-contract-amendment.md`（及 `z-r52-prereg-supplement.md`、`unified-prereg-r4` 之外的旧增补）中以下 3 类旧条款已被现行 `z-canonical.md` 明文取代，**不得**用来要求 rustdoc 恢复它们：
 
-| 历史草案旧表述（已作废） | 出处 | 现行 canonical 的取代条款（已核实） | PR #338 rustdoc 状态 |
+1. **`BACKUP_ARM_CAP` 空堆周期哨兵**：`z-canonical.md` `:1297` 明写「不含任何空堆周期常量或墙钟上界公式」，`:1378` 与第 3 章 R2（空堆无限 `park()`，零周期醒）废除旧周期臂；对应指标 M-R52-1 (`:1327`) 判据已改为「空堆零周期醒密度，>0 即红」。
+2. **`B_duo` / `B_obs` 墙钟硬上界公式**：`:1388` 明写「原 B_duo 墙钟公式与空堆周期常量条目删除」，由 §9.1 修订 1-2 的**四句式结构合同 + 实测 SLO**（非公式硬墙钟上界）取代。
+3. **孤立简写「Timer Owner（恒武装）」**：`:1278` 完整合同句为「恒武装或处于有界转换」；owner 执行 callback 时 `owner_armed = false`（Busy 态，由 backup 承接观察臂）。PR rustdoc `:29–31` 按「Busy 时由 backup 承接」表述属精确对应正典。
+
+---
+
+## 2. 四项独立决策记录（CD-1～CD-4：拆清边界，不打包批准）
+
+> **批准规则**：CD-1 与 CD-2 是**两项独立的实质合同变更**，须分别单独批准或拒绝；CD-3 需独立源码+测试核验通过；CD-4 为审阅基准与留痕规则确认。维护者必须逐项给出 `APPROVE / REJECT / MODIFY` 结论后，各决策才生效。
+
+### 2.1 决策 CD-1：`cancel` 锁面变更（zero-lock / lock-free → CAS/epoch 锁外 + 1 次 Wake Gate mutex）
+
+- **决策 ID / 状态**：`CD-1` —— **`PROPOSED / 未批准`（独立审批）**
+- **生效版本**：`未指定`（批准时由维护者填入对应 crate 生效版本号/tag；回填后状态改为 `APPROVED` 并记录批准评论链接）
+
+| 审阅要素 | 内容 |
+|---|---|
+| **旧承诺（原票正文逐字锚点）** | #52 `Proposed design`：取消在锁外 CAS 提交，「O(1)（lock-free 原子操作）……不扫堆，也不获取调度器的 State 锁」，评审理由强调防热路径锁串行化变体。`canonical` §9.1 修订 1-1（`:1272–1274`）与 #109 `Non-goals` 写明原承诺 zero-lock / lock-free cancel（仅排除「为多减墓碑加锁取堆」等非目标，不许可新增热路径锁串行化）。 |
+| **新承诺（拟修订文本）** | `TaskHandle::cancel` 的**任务退役线性化**仍为 O(1) 锁外原子操作（不取 `State` 锁、不扫堆、不摘堆节点）；但 CAS 获胜后，在通知阶段额外获取**至多 1 次 Wake Gate `Mutex`**（在锁内仅做 `generation` checked 递增与 ≤2 次定向 `thread::unpark`，Gate 内零分配、零用户捕获 `Drop`、不执行回调、不取 State 锁）。因此 **`cancel` 整体不再 lock-free，也不再 zero-lock**。 |
+| **线性化点 vs 通知完成点** | - **任务取消线性化点**：`cancel_inner`（`:1539`）中 `shared.retire(&self.cell, CANCELLED)` 内部对 `cell.state` 的 CAS `PENDING → CANCELLED`（`:1547` 调 `:796–801`）成功时刻。**自此刻起，该任务在逻辑上已取消**（后续 `fire` 锁内可见 `CANCELLED` 即跳过执行，重复 `cancel` 的 CAS 失败）。<br>- **通知完成点**：`notify_four_sites(&shared)`（`:1554` 调用，函数体 `:1926–1940`）正常返回、Gate guard `g` 已析构释放之时。<br>- **先后关系与返回语义**：`cancel_epoch.fetch_add(1, SeqCst)`（`:1552`）与 `notify_four_sites` 均严格在 CAS 之后发生。`cancel()` 返回 `true` 表示「CAS 线性化成功 **且** 通知已派发（Gate 已退出、unpark 已发出）」，**绝不表示**目标 worker 已完成唤醒重检或已退出回调。若 CAS 失败（`won == false`，含重复取消、已到期/已点火、close 已退役）则跳过 `:1552` 与 `:1554`，不推进 `cancel_epoch`、不取 Gate、不发 unpark（幂等无放大）。`Weak<Scheduler>` 升级失败分支（`:1558–1564`）说明 `Scheduler` 及其所有 worker（worker 闭包持 `Arc<Scheduler>`，`:1474`）均已释放，无任何 worker 可通知，直接只做 CAS。 |
+| **兼容影响** | - **行为正确性兼容**：原「取消已触发且未开始执行的任务 ⇒ 回调不执行」语义不变（线性化点仍是锁外 CAS）。<br>- **进度保证兼容（实质变化）**：调用方若依赖「其他线程持锁或停摆时 `cancel` 仍保证无锁完成（lock-free 系统级进度）」会受影响——新实现会在 Gate 竞争时短暂阻塞在 OS mutex 上。<br>- **有界性**：正常路径 Gate CS 内无分配、无用户代码，临界区极短（`generation++` + ≤2 unpark）；但在容量增长安装并发时，cancel 线程**获取 Gate 前的排队等待**可能叠加一次 `append` 的 `O(当前 waiter 数)` 安装临界区（见 `z-s12-gate-capacity-supplement.md` §3.3 预注册尾延迟判据）。 |
+| **新增锁/唤醒成本（结构账，非实测数字）** | 每次成功取消新增：1 次 `Mutex` lock + 1 次 unlock（无竞争时为原子 CAS 快路径，有竞争时为 OS 阻塞/唤醒）；Gate 内 1 次普通字段递增；≤2 次 `Thread::unpark` 调用（在存在非 self owner/backup 时触发底层唤醒系统调用；`unpark` 在未睡眠目标上只写 token 不触发系统调用，具体取决于 OS 与 worker 当前 park 状态）。对比基线（旧 Condvar `notify_all` 广播唤醒），Z 为 ≤2 定向唤醒、至多 2 个目标被唤醒（不做全员唤醒）。正式延迟增量由 `M-R52-4`（`:1330`）按 D-Z2 非劣门验证（未测）。 |
+| **回退/拒绝后果** | 若维护者拒绝 CD-1，候选 Z 无法在不引入其它唤醒原语的情况下同时满足「不持 State 锁 + 单锁协调 owner/backup 唤醒」。#337 三方案对照（`z-337-design-closure-supplement.md` D 节）已给出替代方案 1/3 的可行性结论供维护者整体裁决。 |
+
+### 2.2 决策 CD-2：通知触发超集（仅最早 deadline 取消才醒 → 每次成功取消都通知）
+
+- **决策 ID / 状态**：`CD-2` —— **`PROPOSED / 未批准`（独立审批，不与 CD-1 捆绑）**
+- **生效版本**：`未指定`（批准时回填）
+
+| 审阅要素 | 内容 |
+|---|---|
+| **旧承诺** | `#52` 原票 `Proposed design` 明文条件：「If cancellation removes the current earliest deadline, wake the worker」（仅当取消移除当前最早 deadline 时唤醒 worker）。 |
+| **新承诺** | 按 `canonical` §9.1 修订 1-1（`:1272`）的四站点同构通知规则，**任何一次 CAS 赢家取消**（不限于被取消任务是否为堆顶最早 deadline）都执行 `notify_four_sites`：Gate 内 `generation++` + ≤2 定向 `unpark`（带 self-exclusion）。 |
+| **触发点与完成点** | 线性化点同 CD-1（`:1547` CAS）；通知完成点同 CD-1（`:1554` 返回且 Gate guard 释放）。超集通知不会取消后续承诺，只增加一次无害的观察臂重检：收到非必要的 wake/token 后 worker 走协议统一出口——返回值为三源之一，协议相位恒置 `discharged`，强制回 H2 重新锁内读 State 锚（不携旧锚再入睡）。 |
+| **兼容影响** | - 对外可观察的回调点火语义不变化（不会被多醒触发额外回调，callback 只在 deadline 到期且 State 重验证后执行一次）。<br>- 可观测副作用扩大：对非最早 deadline 的取消（例如取消一个远在未来 1 小时的周期任务），`worker_passes` 或观察线程唤醒计数可能出现 **+1**（若该 worker 正处于 `park` 且被定向 unpark 命中），属于一次良性虚假唤醒。**已有行为合同审查点**：如果外部测试用「非最早任务取消 ⇒ parked worker 醒次数必须严格不变」作断言，将与新超集冲突——rustdoc 必须写明「取消成功可唤醒观察臂重检（不保证无虚假唤醒）」。 |
+| **额外唤醒与锁竞争成本（结构量化）** | 设一次非最早取消原本不必唤醒（因为被取消的不是最早 deadline 时，worker 当前睡眠时间依然 ≤ 原最早 deadline）：在新规则下它仍会产生：<br>① 取消线程侧：1 次 Gate 互斥锁获取与释放（若 worker 正在 H2/H3 锁内重检，可能与它发生一次锁竞争）；<br>② 至多 2 次 `Thread::unpark`（owner 与 backup 两路受 self-exclusion 影响，外部取消时 `self_id = None` ⇒ 当前在场的 owner/backup 若处于可 unpark 态均可各收到 1 次 unpark）；<br>③ 被唤醒 worker 侧：每多醒 1 次，执行 1 次 LP-1 状态读取（Gate 内或锁外原子读，视分派点）+ 1 次 H2 State 锁重读堆顶（O(1) 检查）+ 1 次重新计算锚并进入 park。即使不计系统调用时间，结构成本上限为 **每次成功取消至多 2 次额外 worker 循环重检**（M-R52-2 结构账 ≤2 unpark/事件）。真实延迟/吞吐增量未测（`UNVERIFIED`，纳入 §3.3 与 `M-R52-4` 预注册）。 |
+| **与 CD-1 的独立性说明（工程后果诚实披露）** | 两者在决策上独立：理论上「保留 Gate 锁通知（CD-1），但仅在取消的恰是当前最早 deadline 时通知（拒绝 CD-2）」是可实现的代码形态——但那需要在 CAS 赢后判断「该取消任务是否为取消前堆顶最早 deadline」：CAS 赢后该任务已是 `CANCELLED` 墓碑，若要精确知道它是否为当前锚，需在通知时读一次堆顶（取 State 锁）或对比原锚缓存（引入新的竞态窗口：并发取消两个任务时谁负责唤醒）。Z 采用「取消成功恒通知」正是为避免为判断「是否最早」而引入额外堆锁/读序（正典 §9.1 修订 1-1 设计动机）。此说明供维护者在拒绝 CD-2 时知悉将触发的实现调整成本。 |
+
+### 2.3 决策 CD-3：`#52`/`panic_count` L3 panic 合同 rustdoc 从「过渡态」改「实现态」
+
+- **决策 ID / 状态**：`CD-3` —— **`ACCEPTABLE-PENDING-INDEPENDENT-VERIFICATION`（维护者 03:57 B.3 裁决：在源码与独立测试证据核验后可接受；文档同步本身不当作 L3 正确性证明）**
+- **生效版本**：`未指定`
+
+| 审阅要素 | 内容 |
+|---|---|
+| **过渡态 vs 实现态** | `z-canonical.md` §9.3 表 3-7 写于 L3 编码前，原文要求「声明 L3 未实现前 loop-step panic 裸 unwind 现状」；本 PR 已完整实现 L3（worker 循环步外层 `catch_unwind` 覆盖 LP-1..H5 全框架段，排除 `fire` 回调 L1 段与 L2 已兜底的 `fire` 段以免重复计数），故 rustdoc 描述最终实现态：命中 L3 → 不增 `panic_count` → 先经 `p6_prime_l3_safe`（在锁毒化 `into_inner` 恢复 + 禁 assert 纯布尔自洽校验下清 self 槽位、owner 退位 pop 继任并置 `owner_armed=false`、E3 重选）死前交接 → `resume_unwind` 原 payload（`WorkerHandle::join` 原样重抛）；若交接 handler 内部二次 panic 或自洽校验返回 false，则 `run_p6_prime_safe`（`:2130–2140`）显式 `std::process::abort()` fail-stop。 |
+| **L1/L2/L3 零重叠边界源码锚点** | L1：回调内部 `catch_unwind` 捕获并计入 `panic_count`；L2：`fire` 驱动段 `catch_unwind`（`:2788–2792` 邻域，重臂 Clock 等 `fire` 内部框架 panic）命中后 `panic_count` +1、执行 P6′ 交接后该 worker 正常 `return`（`join` 为 `Ok`）；L3：包住除 `fire` 外其余 loop-step 步骤的外层 `catch_unwind`（如 reclaim 清扫、堆顶锚计算、H5 等），不增 `panic_count`，交接后 `resume_unwind`。 |
+| **独立测试证据（既有已实现并通过 CI 的测试，非文档自证）** | 1. `t_z8b_l2_fire_panic_counted_and_p6_handoff`（`:5665`）：L2 重臂 Clock panic → `panic_count` +1、P6′ 交接、`join` 为 `Ok`、继任继续服务。<br>2. `t_z8b_l3_six_grid_and_gate_poison`（`:5748–5756`）：L3 三故障站点（`1` reclaim、`2` clock、`3` anchor）× 2 毒化模式（`0` 无锁毒化、`1` 锁毒化）共 6 格 + 第 4 格（site 4 = Gate CS 故障毒化）共 7 个 `run_l3_fault_case` 子用例全量执行。<br>3. 独立命名 L3 用例：`z_l3_reclaim_lock_free_fault_handoffs_and_rethrows`（`:4571`）、`z_l3_reclaim_lock_held_state_poison_recovers_and_handoffs`（`:4576`）、`z_l3_next_pending_deadline_backup_fault_e3_recovers`（`:4581`）、`z_l3_gate_cs_fault_gate_poison_into_inner_recovers`（`:4586`）；另容量新路径 L3 用例 `z_cap_7_reserve_capacity_overflow_l3_handoff_original_payload`（`:7854`）验证 Gate 外静态字面量 panic 经 L3 交接后原 payload 重抛。<br>4. 直调自洽单测 `t_p6_prime_synchronous_successor_invariants`（`:6024`）。 |
+| **诚实边界（未验证项）** | `run_p6_prime_safe` 中「handler 二次 panic 或 `ok == false` ⇒ `std::process::abort()`」的进程终止分支**无法在本进程单测中断言**（abort 直接终止测试进程）；该分支目前只有代码路径审查，无独立子进程（subprocess）断言测试 ⇒ 在终态矩阵中标 **`UNVERIFIED`（可补 OS 子进程测试：spawn 子进程注入故障，父进程断言退出码为异常终止信号/非零码）**，绝不写成已测 PASS。 |
+
+### 2.4 决策 CD-4：审阅基准为 canonical 第 9 章；不改历史 issue 正文；生效版本可追踪
+
+- **决策 ID / 状态**：`CD-4` —— **方向获维护者认可，随本提案整体批准而生效**
+- **规则**：
+  1. 以现行 `z-canonical.md` 第 9 章（§9.1–9.4）与 §7.7 为合同正本；`SUPERSEDED` 的 `z-r52-contract-amendment.md` 等历史草案不作现行依据（见 §1.2）。
+  2. `#52`、`#109` GitHub 历史 issue 正文**永不静默改写**；获批的合同 delta 以本独立补充文件（及其中记录的生效版本号）为唯一追踪载体。
+  3. 维护者批准记录（评论 URL / ID + 批准结论）与生效版本号回填到本文件第 6 节，并生成**单独的已批准快照哈希清单**（不覆盖历史冻结 `SHA256SUMS*`）。
+
+---
+
+## 3. `cancel` 与 `close` / `stop` / `worker exit` / `owner-backup` 转换的交错矩阵（补 B 节末尾要求）
+
+### 3.1 代码级安全事实（所有结论基于源码核实，附行号）
+
+1. **取消提交与 Gate 通知解耦**：`cancel_inner`（`:1539–1566`）在 State 锁外完成 CAS（`:1547`）、`cancel_epoch` 递增（`:1552`）、再进入 `notify_four_sites`（`:1554`）。CAS 与通知之间**不持有任何锁**。
+2. **Gate 槽位在锁内一致维护（无悬空 `&WorkerNode`、无已退出观察者在槽）**：
+   - `notify_four_sites`（`:1926–1940`）在 `g` 存活期间读 `g.timer_owner` 与 `g.backup` 并立即调用 `unpark_node`（`:1930–1939`）。槽位读取与 `unpark` 之间不会释放 Gate 锁，因此另一线程不可能在「读完槽位、还没 unpark」之间清掉该角色或让节点析构（局部变量 `owner: &Arc<WorkerNode>` / `b: &Arc<WorkerNode>` 在 `g` 作用域内借用，Gate 互斥保证该 `Arc` 不被并发 drop）。
+   - `unpark_node`（`:1886–1893`）：仅做 `node.unpark_count.fetch_add`（测试面）+ `if let Some(h) = node.handle.get() { h.unpark(); }`，其中 `node.handle` 为 `OnceLock<Thread>`（线程启动后发布，`:1890` `get()` 未发布或已终止均安全），**不 clone `Arc`、不分配内存、不取任何锁、不执行用户代码**。
+   - `thread::Thread::unpark()`（std 公开契约）：对已经终止的线程调用同样安全（只更新该 `Thread` 内部的 unparker 状态或内核唤醒字，绝不解引用已回收的线程栈），因此即便被 unpark 的线程在极窄窗口已退出，也无内存安全风险（且若它已从 Gate 槽摘除，连这次冗余 unpark 都不会发给它）。
+3. **关闭（P5′）后槽位已清空**：`close()` 第一段在 Gate CS（`:1279–1292`）内执行 `g.closed_g = true`、`g.timer_owner.take()`（使 `timer_owner = None`）、`while let Some(w) = g.waiters.pop()` 清空全部 waiter 并置 `wait_slot = SLOT_NONE`、`g.backup = None`、`g.owner_armed = false`。因此**在 P5′ Gate 段完成之后进入 `notify_four_sites` 的 cancel 一定看到 `timer_owner == None && backup == None`** ⇒ 只递增 `generation`（若 C1 政策落地则 checked），**不 unpark 任何已退出/已关闸的观察者**。注意 `close()` 第二段（State 清堆，`:1293–1315`）在 Gate 释放后执行，窗口见矩阵第 2 行。
+4. **P4′ `stop` 与 E3 同锁内完成**：`stop_worker_node` 在单个 Gate CS 内置停信标、摘 `waiters` 槽、若移除对象是 owner 或 backup 则同锁重算/重选并 unpark 目标节点（rustdoc `:1641–1649`，实现 `:1944–1955` 邻域）。`notify_four_sites` 与 P4′ 互斥，因此 cancel 读到的 `g.timer_owner`/`g.backup` 总是**某一互斥时刻的合法角色持有者**，绝不会读到已被 P4′ 摘除却仍留在槽里的旧节点引用。
+
+### 3.2 交错矩阵（CAS 前 / 后，Gate 获取前 / 后 × close / stop / worker exit / owner-backup 转换）
+
+状态标记口径（严格对应维护者「不得把未覆盖格标 PASS」要求）：
+- **`CODE-VERIFIED`（代码不变量已推演核实，既有测试部分覆盖，已注明覆盖度）**：源码机制确定成立，但矩阵格子未必有「100% 用停靠闸精确卡在 CAS 与 Gate 之间」的专用判别测试——**未配专用确定性测试的格子单独在「测试映射」列标 `UNVERIFIED`（待补确定性测试）**，绝不混同。
+- 测试名后 `(既有)` = 源码中存在且当前 CI 已绿；`(拟补)` = 本轮提出精确步骤但尚未实施（故该具体交错路径为 `UNVERIFIED`）。
+
+| # | 交错场景（事件时序） | 协议后果与安全性分析（逐格代码推演） | 既有测试覆盖与未验证格诚实标注 |
 |---|---|---|---|
-| **「堆空哨兵节拍 = `BACKUP_ARM_CAP`（常量，默认值 ⧗FP-R52-1）」** | `z-r52-contract-amendment.md` §1 修订 1-3 | **已废除**：`z-canonical.md:1297` 明写「**不含任何空堆周期常量或墙钟上界公式**」；`:1378` 与 §3 R2（`:222`）规定「空堆无限 `park()`，不周期醒检」 | 模块头（`:47–49`）明确写「空堆观察者无限 `park()`，不做周期轮询（R2）」，**正确** |
-| **「overshoot 上界 = `B_obs` / `B_duo` 墙钟公式」** | `z-r52-contract-amendment.md` 修订 1-2 / 1-3 | **已删除**：`z-canonical.md:1388` 明写「**原 B_duo 墙钟公式与空堆周期常量条目删除**」；§9.1 修订 1-2（`:1278`）改为「四句式 + `observed_wall_clock_overshoot` 实测 SLO，不承诺墙钟上界」 | 模块头四句式（`:54–63`）逐字采用 §9.1 修订 1-2 现行口径，**正确** |
-| **孤立的「Timer Owner（恒武装）」**（省略「或处于有界转换 / 忙态」） | 旧草案简写 | canonical §9.1 修订 1-2 正文（`:1278`）写的是「Timer Owner（主观察者，**恒武装或处于有界转换**）」，且 §1.1/O3 规定 owner 执行 callback 时 `owner_armed=false`（Busy 非武装） | 模块头（`:29–31`）写明「`owner_armed=true` 时为武装观察者；`owner_armed=false` 表示执行 callback 的 Busy 态」，**正确且更精确** |
+| 1 | **CAS 赢之前** `close()` 已完成 State 段（`s.closed = true` 且堆已 drain 标 CANCELLED） | CAS 失败（`won = false`）：任务已被 close 的 `retire`（`:1312`）标为 `CANCELLED`。`cancel_inner` 直接返回 `false`（`cancelled=false`），不增 `cancel_epoch`、不进 `notify_four_sites`、零 unpark。无遗留引用、无唤醒副作用。 | 既有：`t_z9_close_broadcast_with_inflight_callback`（`:5139`，验证 close 后全部未到期句柄为 CANCELLED）覆盖 close 后取消语义；`z_cap_4_revalidation_stop_and_close_during_prep`（`:7588`）覆盖 closed_g 后重验证。**无专门卡 CAS 前微秒窗的测试**（靠 CAS 原子互斥保证，无需特殊窗口测试即可证明：原子状态机性质）。 |
+| 2 | **CAS 赢之后、`notify_four_sites` 获取 Gate 之前**，插入 `close()` P5′ 完整两段（Gate 段 + State 段） | `close` 的 CAS `retire`（`:1312`）对该任务 CAS 失败（因已被 cancel 先赢），`live` 只减一次（#58 恰好一次额度，`retire` `:797–803` 保护）。cancel 随后进入 `notify_four_sites`：Gate 内 `closed_g == true` 且 `timer_owner == None`、`backup == None` ⇒ `g` 正常锁入/解锁，**0 次 unpark**（不打扰已 close 退出的 worker，不遗留引用），`cancel()` 返回 `true`。该任务 `TaskCell.state` 已是 `CANCELLED`（cancel 先 CAS 赢），close 不会改写它为其它值，无回调会被触发。 | 既有：`z_cancel_epoch_and_gate_generation_independent`（`:4401`）验证 epoch 与 generation 独立推进。**精确的「CAS 赢后 → notify Gate 前」窗口由无停靠点的几行顺序代码隔开，当前无在该精确两点之间停靠的专用测试 ⇒ 该精确窗口路径标记 `UNVERIFIED`（拟补确定性测试 `z_cancel_win_then_close_before_gate_test` 见 §3.3）**。注：`close()` 后 Scheduler 共享的 `Arc<Shared>` 仍由 `TaskHandle` 与调用栈持有，生命周期无 UAF。 |
+| 3 | **CAS 赢之后、`notify_four_sites` Gate 获取前**，插入 `close()` 的 **Gate 段已完成**但 **State 段尚未执行**（`closed_g = true`、`s.closed = false`） | cancel 的 `notify_four_sites` 与 `close` 的 Gate 段互斥：若 `close` Gate 段先完成，则 cancel 进入时 owner/backup 槽已清空 ⇒ 0 unpark。随后 `close` 进入 State 段把该任务一并 drain 标 `CANCELLED`（`retire` 第二次 CAS 失败、不重复减 `live`）。`cancel` 返回 `true` 且任务未点火。 | 既有 `t_z9` 只验证整体 close 收敛，未在 P5′ Gate 段与 State 段之间精确注入 cancel（`close` 两段之间当前无测试停靠闸）⇒ **该精确两锁间路径标记 `UNVERIFIED`（代码推演 `CODE-VERIFIED`）**。 |
+| 4 | `cancel` CAS 赢 + `cancel_epoch++` 之后，`notify_four_sites` 获取 Gate **期间**，目标 `owner` 线程正在执行 `WorkerHandle` drop（P4′ `stop`）或正常退出（P6′ 退位） | 互斥锁串行化两种线性顺序：<br>(a) P4′/P6′ 先拿 Gate：节点从 `timer_owner`（P4′）或完成继任移交（P6′）后释放 Gate；cancel 后拿 Gate 读到的是**新的合法 `timer_owner`**（或 `None`），对当前合法持有者 unpark，已退位的旧 owner 不会被 cancel 唤醒去守新任务。<br>(b) cancel 先拿 Gate：cancel 对当前旧 owner 发一次无害 `unpark`（旧 owner 醒来读到自己的 `stop`/`owner` 状态后按 P4′/P6′ 正常走退出交接）；随后 P4′/P6′ 再完成摘除/交接。 | 既有：`t_z8_owner_exit_race_register_and_close`（`:5069`）覆盖 owner exit 与并发注册/close 竞态；`z_e1_unique_backup_and_e3_reelects_on_stop`（`:4006`）覆盖 P4′ stop 后角色唯一。**针对「cancel CAS 已完成、卡在 `notify_four_sites` Gate 锁前」与 P4′ 精确对撞的停靠测试未写 ⇒ 精确窗 `UNVERIFIED`（拟补测试见 §3.3）**。 |
+| 5 | cancel 在 **CAS 赢后、通知完成前**，目标 `backup` 正处于 H1–H5 转换窗（例如 H2 已读 State 旧锚 `d_b` 尚未进 H3，或 H5 已睡将醒） | - 若通知发生在 backup H3 之前：`generation` 已递增（`notify_four_sites` 严格先递增 generation 再 unpark），H3 校验 `generation == g0` 失配 ⇒ H3 放弃提交旧 `d_b`、回 H2 重读 State 新锚（被 cancel 的任务已 `CANCELLED` 不再作为新锚提交）。<br>- 若通知发生在 H3 提交之后/H5 入睡前后：定向 unpark 预存 token 或唤醒睡眠，`discharged` 三相恒回 H2 重读（**不携旧锚再入睡**，`canonical` §3/§4 核心不变量）。 | 既有直接证据：`t_zb6_h3_recheck_abandons_stale_db`（`:5761`，覆盖 H3 检测到 `generation` 推进后弃旧 `d_b` 回 H2 读新锚）；`z_force_spurious_discharge_and_h2_recheck_ledger`（`:4241`，覆盖三源统一回 H2）；`t_zb6` 84 格（主套件）覆盖多角色臂生命周期。**cancel 特定的 H1/H2/H3 窗口已由 `T-ZB6` 覆盖一部分，若要求「全部由 cancel 触发而非 register 触发」则非最早锚 cancel 触发的 H3 弃旧格未见专门断言 ⇒ 标 `UNVERIFIED`（拟补测试见 §3.3）**。 |
+| 6 | `cancel` 与 `fire`（已弹堆，尚未过 `:1128` 状态读或已过 `:1128` 进入回调执行） | `Once` 分支的 `fire` 结构（`:1126–1159`）：先从堆弹出，再在 `:1128` 读 `state != PENDING`（已非 PENDING 则静默丢弃返回 `false`），若仍为 PENDING 则 `:1139` 取走 `FnOnce` 并锁外执行回调，**回调完成后才 `:1153` `retire(DONE)`**。由此按原子读写序分三种精确交错：<br>① cancel 的 CAS 在 `:1128` 读之前赢：`state` 变为 `CANCELLED` ⇒ `fire` 在 `:1128` 读到非 PENDING 直接跳过回调、返回 `false`；取消方 `retire` 已释放一次 `live`（`:802`）。<br>② cancel 落在「`:1128` 读之后 → `:1153` `retire(DONE)` 之前」的检查-执行窗：因 `state` 在此期间仍是 `PENDING`，cancel 的 CAS **仍然赢**（返回 `true`、增 `cancel_epoch`、发 Gate 通知、释放一次 `live`），已提交回调按文档化语义**照跑恰好一次（cancel 不是中断）**；随后 `fire` 在 `:1153` 的 `retire(DONE)` CAS 失败，**不会重复释放 `live`**。<br>③ `fire` 的 `retire(DONE)` 先赢：此后 cancel 的 CAS 失败返回 `false`，不推进 epoch、不发 unpark。<br>并发两个 cancel 之间则严格由 `cell.state` CAS（`:799`）单赢家决定：首取消赢者返回 `true` 且仅一次推进 epoch/通知，后续幂等取消返回 `false` 且**不**通知。 | 既有测试精确覆盖：<br>- `tests/g29_worker_concurrency.rs:183` `cancel_in_check_execute_window_returns_true_and_commits_single_callback`（专门卡 ② 窗：回调持闸阻塞时用 `handle.cancel()` 断言返回 `true`、二次 `cancel()` 返回 `false`、放行后回调完成恰 1 次、后续新任务照常点火、`panic_count == 0`）；<br>- `tests/g29_worker_concurrency.rs:112` `two_workers_fire_concurrently_exactly_once`（多 worker 同时抢同一到期任务时恰好执行一次）。<br>①②③ 分支结果由原子 load/CAS 顺序完全决定，② 窗已由上述专用测试覆盖。 |
 
-**审阅结论**：PR #338 的 rustdoc 以 **canonical 第 9 章现行文本** 为准是自洽的；请维护者审 `#52/#109` 合同时直接按本文件第 2–4 节对 canonical §9 与 issue 原文逐项核，无需再比对已 `SUPERSEDED` 的 r5.2 草案。
+### 3.3 拟补的确定性交错测试设计（纯正确性测试、停靠点位于锁外/指定原子点，严禁在 Gate CS 内阻塞等待）
 
----
-
-## 2. Issue #52 原票条款逐条对照
-
-#52 原始承诺（原文 `Proposed design` 英文原句）与当前实现对比如下：
-
-| #52 原票承诺（原文） | PR #338 实现与 rustdoc | 源码位置 | 变化性质与维护者审点 |
-|---|---|---|---|
-| **「Preserve O(1) cancellation and avoid O(n) work on every cancel」** | cancel 仍为 **O(1)（与任务数无关）**：CAS（锁外）+ `cancel_epoch.fetch_add`（锁外）+ Gate CS `generation++` 与 ≤2 定向 `unpark`；不扫堆、不重建、不遍历 `waiters`、Gate 内零分配。rustdoc（`:1527–1530`）已明示 **非 lock-free / 非 zero-lock**。 | `cancel_inner` `:1547–1555`；`notify_four_sites` `:1926–1940`；`cancel` rustdoc `:1517–1532` | **需批准窄修订（唯一实质变更）**：由 lock-free / zero-lock 改为「O(1) 堆工作量 + 有界 Gate mutex 同步（1 次 mutex + ≤2 次 unpark）」。符合 canonical §9.1 修订 1-1（D-Z2 窄修订），**不是 O(n) 退化成扫堆** |
-| **「Track cancelled-but-still-enqueued entries (weak scheduler reference / non-cyclic accounting)」** | 以锁外 `cancel_epoch` 单调代数与 `scanned_epoch` 差值记账（无循环引用，符合非环记账），配合 `State` 内堆内实况扫描重算真实墓碑数 | `cancel_inner` `:1552`；`reclaim_cancelled` 扫描触发 | **保持**（#109 epoch 机制原样） |
-| **「When the tombstone count crosses both an absolute floor and a ratio threshold, compact the heap under the state lock by retaining only PENDING entries and rebuilding the heap」** | 双阈值保留且常量精确为 `TOMBSTONE_FLOOR = 16`、`TOMBSTONE_RATIO = 4`：先判锁内快照 `cancel_epoch - scanned_epoch >= 16` 扫描，再判真实墓碑 `resident >= 16` 且 `resident * 4 >= heap.len()` 才重建；在 State 锁内 `mem::take` 出旧堆、逐个元素分桶到 `kept`/`removed` 后 `BinaryHeap::from(kept)` 装回（`old` 被消费后为空壳 backing），解锁后才 `drop(removed)`。 | 常量 `:273`、`:277`；`reclaim_cancelled` `:1317–1396`（触发 `:1343`、`:1361`，重建 `:1364–1375`，锁外析构 `:1386–1389`） | **保持**（内部阈值不可配，符合原票「start with conservative internal threshold」） |
-| **「If cancellation removes the current earliest deadline, wake the worker so it can recalculate its park deadline and discard/prune the tombstone promptly」** | Z 每次 `cancel` CAS 赢家都做 Gate `generation++` 并 unpark `timer_owner` 与 `backup`（**不限于被取消任务恰为当前最早 deadline 时才发**）；有 deadline 时 worker 醒后回 LP-1 重算锚。 | `:1553–1554`、`:1926–1940`；模块头 `:47–53` | **需知悉的超集披露**：通知触发比 #52 的「最早 deadline 被取消才醒」**更宽**（每次成功取消均双站点通知）。这是 Z 协议为覆盖 owner/backup 双观察者而采用的四站点统一规则（canonical §9.1 修订 1-1 同构口径），保证「取消移走最早 deadline」必被覆盖且更保守。唤醒量上界仍 ≤2 定向 unpark |
-| **「Ensure task callbacks and captured-value destructors are not invoked while holding the heap mutex; move removed entries out and drop them after unlocking」** | 回收：移出条目存入局部 `removed`，释放 State 锁后于 `:1389` `drop(removed)`；堆顶锚跳墓碑：单锁 CS 每次 pop 一个墓碑到局部 `Option<Entry>` 后立即放 State 锁，再在 `:1259` `drop(entry)`（不建临时 Vec、零额外分配）。 | `reclaim_cancelled` `:1386–1389`；`prune_top_tombstones` `:1244–1263` | **保持**（锁内零用户析构；Gate CS 内亦零用户析构——`LoopAction::PruneOne` 也在双锁释放后的 `:2775` drop） |
-| **「Keep tick, periodic re-arm, close, and cancellation linearization semantics unchanged. A cancelled task that has already crossed the documented check/execute window may still run once」** | 取消线性化点仍是 `TaskCell.state` 上的 CAS（`:1547` / `:1562`）；周期重臂与超载退化规则未改；`tick` 内核语义未改；`close` 的外部效果（幂等、清 pending、不 join 不等在途回调、G29-D3）保持，内部广播实现改 P5′ Gate 先行。 | `cancel_inner` `:1547`；`close` rustdoc `:1265–1276`；实现 P5′ | **外部线性化与执行语义保持**；`close` 内部锁序实现已按 canonical 更新并在 rustdoc 披露 |
-
-**#52 需要维护者明确批准的两点汇总**：(a) cancel 由 lock-free 变为 1 次 Gate mutex 同步（canonical §9.1 修订 1-1）；(b) 成功取消的唤醒触发由「最早 deadline 取消才唤醒」扩为「每次取消均通知 owner/backup ≤2 定向 unpark」的超集口径（canonical §9.1 修订 1-1 的四站点同构通知）。其余 #52 承诺逐字保持。
+1. **`z_cancel_win_close_gate_done_before_state_drain`**（覆盖矩阵第 3 行精确窗）：
+   - **零产品代码注入的做法（只用测试内对私有 `shared` 字段的直接访问）**：主线程先持有 `State` 锁（`let _s = lock(&sched.shared.state)`，测试内可直接访问 `shared.state`）→ 线程 T_close 调用 `close()`：它先完成 Gate 段（设 `closed_g=true`、清 owner/backup 槽），随后阻塞在获取 State 锁上（不持任何锁，只等 State）；主线程短锁读 Gate 确认 `closed_g == true && timer_owner.is_none() && backup.is_none()` 后立即释放 Gate → 主线程调用 `h.cancel()`（完整走完 CAS 赢 + `notify_four_sites`）→ 断言 `cancel` 有界返回 `true`、无 deadlock、`TaskCell.state` 已为 `CANCELLED` → 释放主线程的 State 锁 → `join` T_close → 断言所有在册任务均未执行回调、`close` 幂等正常返回。
+   - **优点**：完全不用改产品代码（测试模块本就可直接访问 `shared.state`/`shared.gate` 私有字段），若下一轮获准加测试可独立提交。
+2. **`z_cancel_win_notify_gate_window_with_worker_stop`（覆盖矩阵第 4 行）**：
+   - 利用 `lock_gate` 互斥性：主线程持有 Gate 锁期间，让 T_cancel 完成 CAS 赢并阻塞在 `notify_four_sites` 的 `gate.lock()` 上（主线程可读取任务的 `TaskCell.state == CANCELLED` 证明 CAS 已赢、通知未完成——**直接验证「CAS 线性化点 ≠ 通知完成点」的确定性观测量**！）→ 在另一线程执行 `WorkerHandle::drop`（也会等待 Gate）→ 释放主线程 Gate 锁，T_cancel 与 stop 交错完成 → 断言：任务未执行、cancel 返回 true、所有 worker 正常退出、owner/backup 角色槽合法无残留引用。此测试同样**无需改产品代码**。
+3. **`z_cancel_non_earliest_h3_abandons_via_generation`（覆盖 CD-2 与矩阵第 5 行的 H3 判别）**：
+   - 目标 worker B 为 backup，H2 读到远锚 `d_b` 后停在测试已有的 H3 前停靠点（或利用 `z_force_spurious`/`reconcile` 窗口）→ 外部线程对**非最早 deadline** 的另一条 `60s` 任务执行 `cancel()`（最早任务为 `5s`）→ 放行 B → 断言 B 因 `generation` 变化在 H3 弃用旧读数、回 H2 重读，协议仍正常且无提前误点火最早任务；统计 `worker_passes` / 锚读数证明非最早 cancel 触发了重检（精确兑现 CD-2 的「超集通知」行为证据，供维护者批 CD-2 时参考）。
 
 ---
 
-## 3. Issue #109 原票 5 条 Required design + 2 条 Non-goals 逐条对照
+## 4. `§9.3` rustdoc 映射与 `#52/#109` 原票逐条对账（沿用 v1 已获认可部分，行号复核无误）
 
-| #109 原票要求（原文要点） | PR #338 实现与 rustdoc | 源码位置 | 判定 |
-|---|---|---|---|
-| **1. 「Couple counter reconciliation to the exact set of entries removed from the heap; do not unconditionally overwrite increments…」** | 不以重建后 `tombstones = 0` 覆写账本，使用 `cancel_epoch`（取消侧递增）与 `scanned_epoch`（扫描侧记录）差值核算 | `cancel_inner` `:1552`；`HeapState.scanned_epoch` / `reclaim_cancelled` | **保持** |
-| **2. 「Prefer an exact delta/epoch scheme or a lock-coupled accounting protocol that preserves cancellations arriving during the scan and during out-of-lock destructor execution」** | epoch delta 方案原样保留；扫描期间到达的并发取消只增 `cancel_epoch`，不被 `scanned_epoch` 更新吞掉；锁外析构期间的取消同样保留在 `cancel_epoch - scanned_epoch` 差值内 | 同上 | **保持** |
-| **3. 「Keep task callbacks and captured-value destructors outside the heap mutex」** | `removed` 与堆顶墓碑 `entry` 全部在 State 锁释放后析构（`:1259`、`:1389`、`:2775`） | 同第 2 节第 5 行 | **保持** |
-| **4. 「Preserve O(1) cancellation and avoid turning every cancel into an O(n) heap operation」** | 取消侧 O(1)（CAS + epoch++ + Gate ×1 + ≤2 unpark），**从不执行堆扫描/重建**（reclaim 只在 worker loop 与 `tick` 内执行） | `:1547–1555` | **保持 O(1) 堆复杂度**；锁面按 §9.2 修订 2-1 增加 Gate 而不取 State |
-| **5. 「Keep #52's threshold policy and the public `next_deadline` distinction unless new evidence requires changing them」** | `next_deadline` 公共面零改动，仍是 `lock(state)` 后 `s.heap.peek().map(|Reverse(e)| e.deadline)`（**含墓碑，答「堆顶是什么」**）；内部 `next_pending_deadline` 跳墓碑；阈值 `16 / 4` 不变 | `next_deadline` `:1218–1221`；`next_pending_deadline` `:1228–1238`；`next_deadline` rustdoc `:1212–1217` | **逐字保持** |
-| **Non-goal 1：不在堆锁内调用用户回调或捕获物析构** | 全部满足（见第 3 项） | 同上 | **保持** |
-| **Non-goal 2：不削弱取消 CAS 线性化点** | CAS 仍在锁外第一步执行（`shared.retire` / `compare_exchange`），Gate 通知发生在 **CAS 赢之后**，不影响线性化先后关系 | `:1547`（CAS 在 `:1554` Gate 通知之前） | **保持** |
+### 4.1 `#52` 原票逐条（基于 `scheduler.rs` commit `3400817`）
 
-**#109 唯一锁面补充（canonical §9.2 修订 2-1）**：「#109 锁外取消」的含义由「完全不取任何调度锁（zero-lock）」精确化为 **「不取 State 堆锁；CAS、epoch 递增、额度释放仍在 Gate/State 之外完成」**。账本独立性硬约束保持：`reclaim` 只读 `cancel_epoch - scanned_epoch`，绝不读 Gate `generation`（有 `M-ZC-d` 变异测试专门杀「Gate 内 `gen++` 吞并 `epoch++`」）。
+| 原票承诺 | 当前代码/rustdoc 实证 | 一致性 |
+|---|---|---|
+| 取消 CAS 提交、不取 State 锁、不扫堆、不摘堆 | `cancel_inner` `:1539–1566`：CAS 在 `Shared::retire`（`:799`），锁外执行，只 `cancel_epoch.fetch_add` + `notify_four_sites` | 成立（锁面新增 Gate 部分见 **CD-1**） |
+| 锁-free / zero-lock 原承诺 | 原 `cancel` 为 lock-free；新增 1 次 Gate mutex | **变更项 → CD-1 独立待批** |
+| 若取消移除当前最早 deadline 则唤醒 | 每次 CAS 成功取消均唤醒（超集） | **变更项 → CD-2 独立待批** |
+| 墓碑回收阈值与有界扫描（不随取消次数 O(n) 扫） | `TOMBSTONE_FLOOR = 16`（`:273`）、`TOMBSTONE_RATIO = 4`（`:277`）；`reclaim_cancelled`（`:1334–1400`）：`snapshot.wrapping_sub(s.scanned_epoch) < TOMBSTONE_FLOOR` 直接 `return 0`（`:1343–1345`，O(1) 早退）；扫描纪元在 State 锁内发布 | 阈值与 O(1) 早退保持；注意 `cancel_epoch` 本身用 `wrapping_sub` 做回绕容错（`:1341–1343` 注释已写明回绕只导致多扫一次的安全方向），与 `generation` 无回绕要求的区别见 C1 节 |
+| 回调/捕获环境析构不得在锁内（#52 硬要求） | `close` 把堆 `std::mem::take` 移出后在锁外循环 `retire` 并 drop（`:1301–1313`）；`reclaim_cancelled` 收集 `removed` 后在释放 State 锁后 `drop(removed)`（`:1389` 邻域），再调 `notify_four_sites`（`:1392`） | **完全保持**，并有 `z_pm_f1_prune_one_drops_outside_gate_cs_on_worker`（`:4349`）用 `try_lock` 探针专门断言锁外析构 |
+| 公共 `next_deadline` 语义（#52 公共 API 边界） | `next_deadline`（`:1218–1221`）仍 peek 原堆顶（含墓碑）；内部 `next_pending_deadline`（`:1228`）跳墓碑 | **公共语义零变更**，模块头 `:152–153` 已写明驱动内部跳墓碑差异 |
+
+### 4.2 `#109` 原票逐条与 Non-goals
+
+| 原票条目 | 代码实证 | 一致性 |
+|---|---|---|
+| `cancel_epoch` 在 CAS 赢家路径递增、与 `scanned_epoch` 比较 | `:1552` `cancel_epoch.fetch_add(1, SeqCst)`；`reclaim_cancelled` 锁内取 `snapshot`（`:1340`）与 `scanned_epoch`（`:1343`） | 成立 |
+| 扫描纪元锁内发布不被并发取消归零抹掉 | `:1340` 快照在锁内读；扫描结束后写回 `s.scanned_epoch = snapshot`（仅写回快照值，不写 `cancel_epoch` 最新值）⇒ 快照之后的取消仍比 `snapshot` 新 ⇒ 下次仍扫 | 成立（非 `cancel_epoch.load` 最新值覆盖） |
+| 取消线性化点保持锁外 CAS | `retire` CAS（`:799`）为唯一退役赢家判定 | 成立（通知完成点在 CAS 之后，已在 §2/§3 拆清） |
+| 不改 worker 唤醒为 Condvar 或破坏 `cancel` 幂等 | 重复取消第二次 CAS 失败，返回 `false` 且零通知 | 成立 |
+| Non-goals：不许可 O(n) 摘堆 cancel、不许可破坏热路径串行化/唤醒语义 | 取消本身仍 O(1) 不扫堆；但**「热路径零锁串行化」因 Gate 引入发生窄修订**（CD-1）+ 通知超集（CD-2） | 仅这两项需按 CD-1/CD-2 独立审批，其余 Non-goals 未违反 |
+
+### 4.3 `§9.3` 3-1～3-7 rustdoc 精确映射（行号已逐项对 `3400817` 源码核实）
+
+| 正典项 | 当前 PR rustdoc 精确位置 | 核对结论 |
+|---|---|---|
+| **3-1 模块头**（角色分离 + 四句式 + W 模型 + 空堆无限 park + 四站点 ≤2 unpark；无空堆周期常量/墙钟公式） | `:23–24`（观察者集合）`:29–37`（LP-1 分派序）`:38–44`（H1–H5）`:45–50`（空堆与四站点）`:51–65`（四句式/W 模型段）`:66–70`（冗余醒披露段） | 一致；零 `BACKUP_ARM_CAP`、零 `B_duo` 墙钟公式 |
+| **3-2 循环描述**（三臂 park + 循环顶分派序） | `:29–37` 与 `spawn_worker` rustdoc `:1440` 上方 doc 段（`:1430` 一带） | 一致 |
+| **3-3 `WorkerHandle::drop`**（定向唤醒 + backup 移除即席重选披露） | `WorkerHandle` drop doc `:1641–1649`（`stop` 字段 doc `:1613` 同步） | 逐句一致（Gate 内置信标、O(1) 摘槽、backup 移除 E3 重选 unpark、定向 unpark ×1） |
+| **3-4 `close` 文档**（Gate 广播含 backup 清账；不 join/不等在途回调逐字保持） | `close` rustdoc `:1265–1276` | 一致（保留不等待在途回调、G29-D3、不追踪已出堆条目；明写先放 Gate 再取 State） |
+| **3-5 锚语义句**（观察者集合句 + 公共 `next_deadline` 差异） | 模块头 `:23–37`、`:51–65` 及 `:152–153`；`next_deadline` rustdoc `:1213–1217` 邻域 | 一致（公共 `next_deadline` 含墓碑、内部跳墓碑明确区分） |
+| **3-6 懒降级披露**（每 episode ≤1 冗余醒） | 模块头 `:66–70`（D1 懒降级披露句） | 一致（不清醒旧 backup，每 episode ≤1 冗余醒） |
+| **3-7 `worker_loop`/`panic_count`** | 模块头 `:115–127`（三层 catch 段）与 `panic_count` rustdoc `:1404–1410` | 实现态描述，待 **CD-3** 随源码/测试核验批准 |
+| **`TaskHandle::cancel` rustdoc** | `TaskHandle::cancel` doc 段（`pub fn cancel` 定义于 `:1533` 上方） | 已写明 Gate 有界同步（不取 State 锁、非 lock-free）与每次成功取消通知；获批 CD-1/CD-2 时须与批准措辞逐字一致 |
 
 ---
 
-## 4. PR #338 公开 rustdoc 变更 ↔ canonical §9.3 义务清单对账
+## 5. 五道门禁分离状态表
 
-下表把 PR 相对 `origin/main` 改动的公开 rustdoc 段落逐处映射到 canonical §9.3（行号均为 @ `3400817`）：
-
-| canonical §9.3 义务项 | PR #338 rustdoc 落点 | 实现落点 | 一致性与待确认说明 |
-|---|---|---|---|
-| **3-1 模块头**：角色分离 + 四句式合同 + W 模型 + 空堆无限 park + 四站点 ≤2 unpark；无空堆周期常量/墙钟上界公式 | 模块头 `scheduler.rs:27–72`（观察者集合 `:29`、循环顶分派序 `:33`、H1–H5 `:40`、空堆与四站点 `:47`、四句式合同 `:54`、W 模型 `:64`、冗余醒披露 `:70`） | LP-1..LP-3、H1–H5、`notify_four_sites` `:1926–1940` | **一致**：含四句式、W-obs/W-duo、劳动力可用性披露、D1 每 episode ≤1 冗余醒；零 `BACKUP_ARM_CAP`、零墙钟硬界 |
-| **3-2 循环描述**：三臂 park + 循环顶分派序 | 模块头 `:29–45`（观察者集合与 LP-1 分派序、H1–H5 臂）与 `spawn_worker` rustdoc `:1420–1423` | `worker_loop` / `run_one_loop_step` | **一致**：loop-step 状态机更新 |
-| **3-3 `WorkerHandle::drop`**：定向唤醒 + backup 移除即席重选（E3）披露 | `impl Drop for WorkerHandle` doc `:1641–1658`（P4′ 核心句 `:1645–1649`，`stop` 字段 doc `:1613–1614` 同步） | `stop_worker_node` `:1944–1955`（Gate 内置位、摘槽、`reconcile_backup` E3、`unpark_node`） | **逐句一致**：披露 P4′ 信标在 Gate CS 置位、O(1) 摘槽、target 为 backup 时同 CS E3 重选并 unpark、定向 `unpark ×1`、无关 worker 不唤醒、在途 callback 不中断 |
-| **3-4 `close` 文档**：Gate 广播含 backup 清账；不 join/不等在途回调逐字保持 | `Scheduler::close` rustdoc `:1265–1276` | P5′ 实现 | **一致**：保留「close 返回即完成，不等待在途回调」「G29-D3」「不追踪已出堆条目」，新增 P5′ Gate 段与「释放 Gate 后再取 State」锁序句；另说明「回调内重入合法（幂等）」 |
-| **3-5 锚语义句**：观察者集合句（跳墓碑、超时目标、四句式②③） | 模块头 `:29–31`（观察者集合）、`:47–63`（空堆与四站点 + 四句式①②③④）与 `:152–153` 惰性墓碑段（内部锚跳墓碑） | `next_pending_deadline` `:1228–1238` 与 `prune_top_tombstones` `:1244–1263` | **一致**；同时公共 `next_deadline` rustdoc（`:1212–1217`）保留与内部口径的刻意差异 |
-| **3-6 懒降级披露**：每 episode ≤1 冗余醒 | 模块头 `:70–72`（冗余醒披露段） | D1 懒降级 `reconcile_backup` `:1962–1964`（不清醒旧 backup） | **一致**（修订 1-4 同文） |
-| **3-7 `worker_loop` / `panic_count` panic 合同**：区分 L1/L2/L3 与不重叠边界、P6′ 死前交接、披露 `p6_prime_l3_safe` 失败 `abort()` | 模块头 `:109–127`（三层 catch 边界段，L2 在 `:112`、L3 在 `:115–127`）与 `Scheduler::panic_count` rustdoc `:1404–1410` | L1 `fire` catch、L2 `catch_unwind` `:2788–2792`、L3 外层 loop-step catch 与 `p6_prime_l3_safe` | **一致，需向维护者点明一处文字演进**：§9.3 表 3-7 内「声明 **L3 未实现前** loop-step panic 裸 unwind 现状」是义务清单书写时（r5.4.1 设计定稿早于本 PR 实现）的**过渡态措辞**。本 PR 已把 L3 实现落地，故 rustdoc 写的是**最终实现态**（L3 先 `p6_prime_l3_safe` 死前交接、再 `resume_unwind` 原 payload 不计 `panic_count`，失败才 `abort()`），并与「L2 只包 `fire` 且消费 panic 不 rethrow、层间零重叠」严格对应。请确认接受此「过渡态描述 → 实现态描述」的自然替换 |
-| **`spawn_worker` 与 `WorkerHandle` 模块配对句**（补充对账） | `spawn_worker` rustdoc `:1420–1439`（Z Owner+Backup 描述 `:1420`、「禁止虚拟钟 + 真实 park worker 组合」`:1430` 替换旧「禁止虚拟钟 + Condvar worker 组合」） | Z `park`/`park_timeout` 实现 | 将旧文档里的 `condvar` 实现细节更新为平台无关的「真实 park worker」，契约含义不变 |
-| **`TaskHandle::cancel` rustdoc**（映射 §9.1 修订 1-1 与 §9.2 修订 2-1） | `TaskHandle::cancel` rustdoc `:1517–1532`（Z 同步合同段 `:1527–1530`） | `cancel_inner` `:1547–1555` | 明写「O(1) 提交 + 有界 Wake Gate 同步（不取 State 锁、不扫堆、无分配，非 lock-free / 非 zero-lock）」，与 §9.1/§9.2 草案同口径 |
+| 门禁 | 独立状态 | 证据与缺口 |
+|---|---|---|
+| **Design** | `PROPOSED v2 — 待维护者逐条审批 CD-1..CD-4` | 四项已拆分为独立决策记录；交错矩阵区分代码推演与已测测试。 |
+| **Implementation** | `AS-IS IMPLEMENTED（3400817/543963e）` | 代码实现了 CD-1/CD-2 对应机制与 L3 实现态，但合同批准尚未授予；若 CD-2 被拒需代码调整（见 §2.2）。 |
+| **Correctness / Test** | `EXISTING SUITES PASS` + `特定交错窗 UNVERIFIED` | §4 既有 L3/close/poison 测试在 CI 全绿；§3.2 矩阵中精确「CAS 后 → Gate 前」、P5′ 两锁窗、cancel-vs-fire 精确停靠格尚无专用停靠测试，均如实标 `UNVERIFIED`；§3.3 给出了 **2 个零产品代码改动即可落地的确定性测试**（利用测试内直接持 State/Gate 锁制造窗口）与 1 个验证 CD-2 行为的测试，待批准后补入。abort 分支亦未做子进程断言测试（`UNVERIFIED`）。 |
+| **Performance** | `BLOCKED-BY-AUTH / UNVERIFIED` | `M-R52-4` 与 `z-s12` §3.3 `M-CAP-3` 均未采数；CD-1/CD-2 的延迟增量成本只有结构账，无实测读数。 |
+| **Security** | `UNCHANGED-SURFACE` | 无新增 crate、FFI 或公开权限面；Mutex poison 统一 `into_inner` 恢复已在源码与测试中核验（不扩大新攻击面）。 |
 
 ---
 
-## 5. 需要维护者在本轮合同审阅中拍板的清单（最小决策项）
+## 6. 审批回填记录（维护者批准后方可填写）
 
-1. **批准 #52/#109 锁面窄修订**：`cancel` 由 lock-free / zero-lock 改为「不取 State 锁 + 1 次 Wake Gate mutex（CS 内仅 `generation++` 与 ≤2 定向 unpark）+ 锁外 CAS/epoch」（canonical §9.1 修订 1-1、§9.2 修订 2-1）。本文件第 2–3 节已证明其余 O(1) 堆复杂度、析构锁外、账本独立性、CAS 线性化点与 `next_deadline` 公共口径全部保持。
-2. **批准 §2 第 4 行的唤醒超集披露**：每次成功取消均触发 owner/backup 通知（而不仅限于最早 deadline 被取消时），维持 canonical §9.1 修订 1-1 的四站点同构规则与「≤2 定向 unpark」上界。
-3. **批准 §4 表 3-7 行的过渡态→实现态表述**：L3 已实现，rustdoc 以最终实现合同为准（不含「L3 未实现前裸 unwind」过渡句）。
-4. 以上合同点若需修改 rustdoc 措辞，由 PM 在 PR #338 按批注精确修订；获批前不改动 GitHub issue #52/#109 已关闭正文（维持历史原貌，合同修订记录留在 PR 与本审阅文件中）。
+- 当前全部为 `未指定` / `PROPOSED` 状态。
+- 批准后逐条回填：决策 ID、维护者结论（APPROVE / MODIFY 及最终修改文本哈希）、批准评论链接、**生效版本号**、生效 commit SHA。回填后的批准版单独生成独立哈希清单，**不改写任何历史冻结文件或历史 SUMS**，也**不修改 GitHub `#52/#109` 原 issue 正文**（如维护者要求在 issue 下留存批准记录，应通过**新增 issue 评论**追加可追踪记录，而非编辑历史正文）。
