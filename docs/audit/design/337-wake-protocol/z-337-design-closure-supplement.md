@@ -1,7 +1,7 @@
 # 独立规范补充提案：`#337` 设计边界闭合（`generation`/`WorkerId` 溢出、统一终态矩阵与三方案对照）
 
-- **文档状态**：`PROPOSED（待维护者批准生效；三方案排序为维护者决策建议，非最终选型裁决）`
-- **修订依据**：维护者 2026-12-23 03:57Z #337 长评 C1/C2/C3/D 与 03:59Z 英文修订稿 §5–§7（以及 PR #338 review 04:00:47Z）。
+- **文档状态**：`PROPOSED v3（待维护者批准生效；三方案排序为维护者决策建议，非最终选型裁决）`
+- **修订依据**：维护者 2026-12-23 03:57–04:01Z 裁决（C1/C2/C3/D）及 **05:36:11Z follow-up review（`#337` issuecomment-7980965061）第 2、3、4 项**（C2 `WorkerId` 耗尽改稳定 `ErrorKind::Other`、Option 2 结论措辞收紧；05:36 补丁代码均已在 MSRV 1.87 验证）。
 - **与冻结文件关系**：本文件与 `z-s12-gate-capacity-supplement.md`、`z-s9-contract-review-52-109.md` 共同构成对 `#337` 裁决的**独立补充提案集**。`z-canonical.md`、`INDEX.md`、`MANIFEST.md` 及全部历史 `SHA256SUMS*` **零字节改动**；获批后的生效版本见各文件末尾回填栏。
 - **源码基准**：commit `3400817`（`543963e` 在其上仅新增提案文档，生产代码完全一致）。下文未另标文件路径的 `:行号` 均指 `std-ext/src/scheduler.rs`；测试文件显式写出路径。所有测试名与行号均已对照源码核实存在。
 - **本轮边界声明**：严格遵从维护者「不要只改文字把状态标成 APPROVED，也不要在同一轮擅自改产品代码或冻结正典」——**本轮未修改任何产品代码，未实施新测试，未跑正式性能采数（`BLOCKED-BY-AUTH`）**。所有拟改代码均给出精确补丁文本并标 `PENDING DESIGN APPROVAL`；未跑的新测试一律标 `UNVERIFIED` 或 `PENDING`。
@@ -118,51 +118,51 @@ fn notify_four_sites(shared: &Shared) {
 **规范条款候选**：
 > 1. **ID 域与保留哨兵**：内部路由 `WorkerId` 取值域为 `1..=u32::MAX - 1`（约 42.95 亿个唯一身份）；`0` 为未使用初始值（初始化保持 `next_worker_id = 1` 不变），`u32::MAX` 保留作**耗尽哨兵**，永不发放给任何 worker。
 > 2. **单调烧号不复用**：每个 `WorkerId` 在 `Shared`（`Scheduler`）的整个生命周期内**至多发放一次，永不复用**。这比「不复用仍可能被 Gate/Thread/pending_role/wait_slot 引用的 ID」更强——连早已死透、所有引用都已释放的旧 ID 也绝不重发，因此任何现存或残留的 `WorkerId` 比较、TLS `CURRENT_WORKER_ID`、`pending_role`、历史日志关联都不可能出现跨 worker 身份混淆。
-> 3. **耗尽拒绝面（零 OS 线程创建、零 Gate 进入）**：当 `next_worker_id` 已到 `u32::MAX` 时，分配失败。`try_spawn_worker` 在 `fetch_update` 失败点（位于 `:1470` 位置、创建 `WorkerNode` 与 OS 线程之前）立即返回 **`Err(io::Error::new(io::ErrorKind::ResourceExhausted, "scheduler internal worker id space exhausted"))`**：
+> 3. **耗尽拒绝面（零 OS 线程创建、零 Gate 进入）**：当 `next_worker_id` 已到 `u32::MAX` 时，分配失败。`try_spawn_worker` 在 `fetch_update` 失败点（位于 `:1470` 位置、创建 `WorkerNode` 与 OS 线程之前）立即返回 **`Err(io::Error::new(io::ErrorKind::Other, "scheduler internal worker id space exhausted"))`**：
 >    - 返回 `Err` 时不创建 `WorkerNode`、不执行 `Builder::spawn`、不产生任何 Gate 槽位或角色残留（复用 `#87` 的失败零残留合同）；
->    - `io::ErrorKind::ResourceExhausted` 自 Rust 1.54 起稳定，满足项目 **MSRV 1.87**；
+>    - `io::ErrorKind::Other` 自 Rust 1.0 起即稳定（`fetch_update` 自 Rust 1.53 起稳定），满足项目 **MSRV 1.87**（补丁已在本机 `rustc +1.87.0 --edition 2021 -D warnings` 上实编实跑验证）；`ErrorKind::Other` 采维护者 05:36 建议，**不误分类为 `OutOfMemory`**；
 >    - `Scheduler` 保持开放继续服务：既有 worker 照常运行，`try_after`/`try_every` 照常注册，`tick()` 确定性内核照常点火；
->    - `spawn_worker` 便利入口因签名返回 `WorkerHandle`（不能返回 `Result`），沿用既有 `unwrap_or_else(|err| panic!(...))` 模式带因 panic（含 `ResourceExhausted` kind），在 `try_spawn_worker` 与 `spawn_worker` 的 rustdoc `# Panics` / `# Errors` 中补充该耗尽分支说明。
+>    - `spawn_worker` 便利入口因签名返回 `WorkerHandle`（不能返回 `Result`），沿用既有 `unwrap_or_else(|err| panic!(...))` 模式带因 panic（含 `Other` kind 与固定静态消息），在 `try_spawn_worker` 与 `spawn_worker` 的 rustdoc `# Panics` / `# Errors` 中补充该耗尽分支说明。
 
 ### C2.4 拟议最小代码补丁文本（`PENDING DESIGN APPROVAL`）
 
-替换 `try_spawn_worker` 的 `:1470` 单行 `fetch_add`：
+在模块私有辅助区新增以下已验证函数（与 MSRV 1.87 验证文件 `BLOCK-C2` 逐字节一致）：
 
 ```rust
-// WorkerId 永不回绕、永不复用：保留 0 为初始未用值、u32::MAX 为耗尽哨兵，合法发放域 1..=u32::MAX-1。
-let id = self
-    .shared
-    .next_worker_id
-    .fetch_update(AtomicOrd::Relaxed, AtomicOrd::Relaxed, |cur| {
-        if cur < u32::MAX {
-            Some(cur + 1) // cur ∈ [1, u32::MAX-1] ⇒ cur+1 ∈ [2, u32::MAX] 不溢出
-        } else {
-            None // cur == u32::MAX：已到耗尽哨兵，拒绝更新
-        }
-    })
-    .map_err(|_| {
-        // 此处尚未创建 WorkerNode/闭包/OS 线程，且不持任何锁（允许返回 io::Error 做字符串包装）。
-        io::Error::new(
-            io::ErrorKind::ResourceExhausted,
-            "scheduler internal worker id space exhausted",
-        )
-    })?;
-// 返回值 prev = cur（首次 cur=1 得 id=1；cur=u32::MAX-1 时返回 id=u32::MAX-1 并把计数推到哨兵 u32::MAX）
+/// WorkerId 耗尽时 `try_spawn_worker` 返回的稳定静态消息（`ErrorKind::Other`）。
+const WORKER_ID_EXHAUSTED_MSG: &str = "scheduler internal worker id space exhausted";
+
+/// 在创建 `WorkerNode`、闭包与 OS 线程之前调用（不持任何锁；`fetch_update` 自 Rust 1.53 起稳定）。
+/// 返回值 `Ok(prev)` 为本次分配到的 ID（合法域 `1..=u32::MAX-1`）；`cur == u32::MAX` 时拒绝递增并返回
+/// `Err(io::ErrorKind::Other)`（带固定静态消息），计数器保持 `u32::MAX` 不回绕。
+fn allocate_worker_id_checked(next_worker_id: &AtomicU32) -> io::Result<u32> {
+    next_worker_id
+        .fetch_update(AtomicOrd::Relaxed, AtomicOrd::Relaxed, |cur| {
+            if cur < u32::MAX {
+                Some(cur + 1) // cur ∈ [1, u32::MAX-1] ⇒ cur+1 ∈ [2, u32::MAX]，闭包内零溢出
+            } else {
+                None // cur == u32::MAX：耗尽哨兵，拒绝更新
+            }
+        })
+        .map_err(|_| io::Error::new(io::ErrorKind::Other, WORKER_ID_EXHAUSTED_MSG))
+}
 ```
+
+随后把 `try_spawn_worker` 的 `:1470` 单行 `fetch_add` 替换为 `let id = allocate_worker_id_checked(&self.shared.next_worker_id)?;`（`?` 直接把 `io::Error` 返回给既有签名 `io::Result<WorkerHandle>`；该调用语句也已纳入 MSRV 1.87 验证）。补充 MSRV 门禁命令：实施 commit 必须在本地与 CI 跑 `cargo +1.87.0 check -p udf-std-ext --lib` 以及完整 `MSRV 1.87` CI job（见下方行号验证）。
 注意 `fetch_update` 返回的是**修改前的值 `cur`**：初始 `cur=1` 时返回 `id = 1`、计数器变为 `2`（与旧 `fetch_add` 完全同序）。当 `cur = u32::MAX - 1` 时返回 `id = u32::MAX - 1`、计数器变为 `u32::MAX`；此后所有调用 `cur == u32::MAX` → `fetch_update` 返回 `Err(u32::MAX)`（计数器不变，仍为 `u32::MAX`），永久拒绝发放且绝不回绕。`Relaxed` 内存序与现码一致即可（ID 唯一性由 `fetch_update` 的 RMW 原子性保证，跨线程可见性由 `Arc` 发布与 Gate 锁保证，不依赖 `next_worker_id` 的内存序传递其它数据）。
 
 rustdoc 增补（`try_spawn_worker` `# Errors` 段与 `spawn_worker` 说明段）：
-- `try_spawn_worker`：在 OS 创建失败之外，新增「内部 `WorkerId` 分配空间耗尽（累计发放达 `u32::MAX - 1` 个后）返回 `ErrorKind::ResourceExhausted`」；`#87` 原有的「OS 失败 `kind` 不改写」保持不变（ID 耗尽是框架自身生成的 typed 错误，其 `kind` 本来就是 `ResourceExhausted`）。
-- `spawn_worker`：`# Panics` 段补充「内部 `WorkerId` 空间耗尽（`ResourceExhausted`）时同样 fail-visible panic，绝不回绕复用身份」。
+- `try_spawn_worker`：在 OS 创建失败之外，新增「内部 `WorkerId` 分配空间耗尽（累计发放达 `u32::MAX - 1` 个后）返回 `ErrorKind::Other`」；`#87` 原有的「OS 失败 `kind` 不改写」保持不变（ID 耗尽是框架自身生成的 typed 错误，其分类按维护者建议用 `ErrorKind::Other`，不冒充 `OutOfMemory`；框架自有错误经 `io::Error` 的标准通道携带）。
+- `spawn_worker`：`# Panics` 段补充「内部 `WorkerId` 空间耗尽（`ErrorKind::Other`）时同样 fail-visible panic，绝不回绕复用身份」。
 
 ### C2.5 确定性测试与变异设计（`PENDING`，未实施，状态 `UNVERIFIED`）
 
 1. **`z_wid_1_u32_exhaustion_never_wraps_or_reuses_and_scheduler_stays_open`**
    - 构造：创建 `Arc<Scheduler>`（尚无 worker）。**直接通过测试模块对私有 `shared.next_worker_id.store(u32::MAX - 1, AtomicOrd::Relaxed)` 注入**（单线程预置，无并发写竞争，确定性注入）。
    - 第一次 `try_spawn_worker()`：必须返回 `Ok(h1)`。内部可断言 `h1.node.id == u32::MAX - 1`（或测试内 `assert_eq!(h1.node.id, u32::MAX - 1)`），且 `shared.next_worker_id.load(Relaxed) == u32::MAX`。
-   - 第二次及第三次 `try_spawn_worker()`：必须返回 `Err(e)`，断言 `e.kind() == io::ErrorKind::ResourceExhausted`，且 `next_worker_id` 仍保持 `u32::MAX`（不回绕到 0/1），且 `shared.live`、Gate `waiters.len()` 与调用前相比**零增长**（无节点泄漏入表）。
-   - 首次 `spawn_worker()`（便利 panic 面）：用 `catch_unwind` 调用，断言触发 panic（带因消息含 `ResourceExhausted`）。
-   - **既有 worker 与调度器继续服务**：用 `h1` 对应 worker 正常驱动——注册一个 `Duration::ZERO` 任务并等它在 `h1` 所在线程点火完成（或用显式 `sched.tick()` 验证确定性内核），断言任务被执行、`sched.is_closed() == false`（耗尽不触发关闸）；随后 `h1.join()` 正常清理退出。
+   - 第二次及第三次 `try_spawn_worker()`：必须返回 `Err(e)`，断言 `e.kind() == io::ErrorKind::Other`，且 `next_worker_id` 仍保持 `u32::MAX`（不回绕到 0/1），且 `shared.live`、Gate `waiters.len()` 与调用前相比**零增长**（无节点泄漏入表）。
+   - 首次 `spawn_worker()`（便利 panic 面）：用 `catch_unwind` 调用，断言触发 panic（带因消息含固定静态文本 `WORKER_ID_EXHAUSTED_MSG` `"scheduler internal worker id space exhausted"`）。`err.kind() == ErrorKind::Other` 的断言放在第 1 点 `try_spawn_worker` 返回的 `io::Error` 上验证（panic payload 本身无 `kind()` 方法）。
+   - **既有 worker 与调度器继续服务**：用 `h1` 对应 worker 正常驱动——注册一个 `Duration::ZERO` 任务并等它在 `h1` 所在线程点火完成（或用显式 `sched.tick()` 验证确定性内核），断言任务被执行、`sched.is_closed() == false`（耗尽不触发关闸）；随后 `h1.join()` 清理退出（注：公开 `WorkerHandle::join` 首行会先调用 `self.sched.close()`，故本步必须放在上述 `is_closed() == false` 断言**之后**执行；h1 未 panic，`join` 返回正常）。
 2. **定向变异**：
    - `M-WID-WRAP`：把 `fetch_update(...checked...)` 换回 `fetch_add(1, Relaxed)` ⇒ 第二次 `try_spawn_worker` 返回 `Ok` 且 `id` 回绕为 `0` ⇒ `Err` 断言与 `id != 0` 断言红；
    - `M-WID-ALLOW-MAX`：把 `if cur < u32::MAX` 改成 `if cur <= u32::MAX` ⇒ 在 `cur == u32::MAX - 1` 后下一次调用会发放 `cur == u32::MAX`（若用 `cur+1` 写 closure 则直接 overflow）⇒ 针对「禁止发放 `u32::MAX` 哨兵」再加一个单测断言「倒数第二次发放的合法最大 ID 恰为 `u32::MAX - 1`，下一次即 Err」直接杀红该边界变异。
@@ -179,8 +179,8 @@ rustdoc 增补（`try_spawn_worker` `# Errors` 段与 `spawn_worker` 说明段�
 
 | # | 故障/终态事件 | ① `waiters` 成员资格（事件后） | ② owner/backup 清理 | ③ designated waker 是否保留 | ④ 原错误/panic 传播 | ⑤ Scheduler 继续服务？ | ⑥ 任务是否搁浅 | 判别测试映射与验证状态 |
 |---|---|---|---|---|---|---|---|---|
-| **1** | **candidate `try_reserve_exact` 失败**（B2/B3 阶段，`AllocError` 或 `CapacityOverflow`） | **不变**：失败发生在 Gate 外无锁区，尚未改表；`g.waiters` 内容与所有 `wait_slot` 保持进入阶段 B 前原样（锁外 candidate 是独立临时 Vec，`drop` 不动 `waiters`） | 失败 worker 若持有角色则经 `run_p6_prime_safe`（`:2130`）死前交接清理：owner 退位 pop 继任（`:2087–2098`）或置 `None`（`:2100–2102`）；backup 清除并重选（`:2081–2084`）；同时移除失败 worker 的 `waiters` 槽（`:2079`） | **是**（继任 owner 或其它既有 worker 接管；极端情形若这是唯一 worker 且无其它存活 worker，退化为下方注 1 说明的「无后台 driver 但 `tick()` 可用」边界，而非静默卡死） | Gate 外**静态字面量 panic**（零格式化分配）→ worker 循环外层 L3 `catch_unwind` 捕获 → 先 `run_p6_prime_safe` 死前交接 → **`resume_unwind` 原 `&'static str` payload**。OS `JoinHandle` 结果 `Err(payload)`；若调用公开 `WorkerHandle::join()`（`:1629–1635`），注意 `join` 先 `sched.close()` 再 `resume_unwind`（详见行下注 2） | **是**：死前交接把角色交给继任；注册与 `tick()` 正常；Scheduler 不关闸（除非调用方随后主动调用 `join()` 触发 `close`，属用户 API 语义） | **否**：被交接的任务仍在 State 堆中且 `PENDING`（panic 发生在 `run_one_loop_step` 的 LP-3 入表阶段，尚未弹堆执行用户任务），继任 owner/其它 worker 在 LP-1/H2 重读 State 锚接管点火 | 既有：`z_cap_7_reserve_capacity_overflow_l3_handoff_original_payload`（`:7854`，注入真实 `CapacityOverflow`，断言 L3 死前交接与原 payload 重抛）+ `z_cap_4`（`:7588` 状态变化不发布）。**部分覆盖缺口**：`z_cap_7` 注入的是 `CapacityOverflow`（`target=usize::MAX`）；allocator 真实 `AllocError`（分配器拒绝）在 CI 上不宜真做 OOM ⇒ `AllocError` 分支测试注入可用 `try_reserve` 包装缝（当前包装调用 `(self.try_reserve_exact_fn)`? 现码直接 `candidate.try_reserve_exact`）——若需不依赖真 OOM 测 `AllocError` 映射分支，可抽 `try_reserve_fn` 测试缝或在测试中记录该分支仅由同构 match 代码覆盖 ⇒ **`AllocError` 专属注入格标 `UNVERIFIED`（代码同构审查通过）** |
-| **2** | **容量 checked 算术溢出 / 重试超上限**（§2.2 拟议 v2 新增保护，当前代码尚未实现） | 同第 1 行：错误返回路径全部已释放 Gate，进入死前交接时由 `p6_prime_l3_safe` 移除 self 槽 | 与第 1 行完全相同（`run_p6_prime_safe` 清理 owner/backup） | 同第 1 行 | 无锁区静态字面量 panic → L3 死前交接 → `resume_unwind` 静态 `&'static str` 原 payload | **是** | **否**（原因同行 1） | **全部 `PENDING / UNVERIFIED`**（拟议代码 §2.2 待批；测试 `z_cap_11`、`z_cap_12` 见 `z-s12` §4，均已给出判别步骤与变异，尚未实施）。当前代码在 B1 用 `saturating_*`（`:2435`）故不存在该 panic 出口，对应实测状态按当前代码标 `saturating 行为（与 v2 目标不符）` |
+| **1** | **candidate `try_reserve_exact` 失败**（B2/B3 阶段，`AllocError` 或 `CapacityOverflow`） | **不变**：失败发生在 Gate 外无锁区，尚未改表；`g.waiters` 内容与所有 `wait_slot` 保持进入阶段 B 前原样（锁外 candidate 是独立临时 Vec，`drop` 不动 `waiters`） | 失败 worker 若持有角色则经 `run_p6_prime_safe`（`:2130`）死前交接清理：owner 退位 pop 继任（`:2087–2098`）或置 `None`（`:2100–2102`）；backup 清除并重选（`:2081–2084`）；同时移除失败 worker 的 `waiters` 槽（`:2079`） | **是**（继任 owner 或其它既有 worker 接管；极端情形若这是唯一 worker 且无其它存活 worker，退化为下方注 1 说明的「无后台 driver 但 `tick()` 可用」边界，而非静默卡死） | Gate 外**静态字面量 panic**（零格式化分配）→ worker 循环外层 L3 `catch_unwind` 捕获 → 先 `run_p6_prime_safe` 死前交接 → **`resume_unwind` 原 `&'static str` payload**。OS `JoinHandle` 结果 `Err(payload)`；若调用公开 `WorkerHandle::join()`（`:1629–1635`），注意 `join` 先 `sched.close()` 再 `resume_unwind`（详见行下注 2） | **是**：死前交接把角色交给继任；注册与 `tick()` 正常；Scheduler 不关闸（除非调用方随后主动调用 `join()` 触发 `close`，属用户 API 语义） | **否**：被交接的任务仍在 State 堆中且 `PENDING`（panic 发生在 `run_one_loop_step` 的 LP-3 入表阶段，尚未弹堆执行用户任务），继任 owner/其它 worker 在 LP-1/H2 重读 State 锚接管点火 | 既有：`z_cap_7_reserve_capacity_overflow_l3_handoff_original_payload`（`:7854`，注入真实 `CapacityOverflow`，断言 L3 死前交接与原 payload 重抛）+ `z_cap_4`（`:7588` 状态变化不发布）。**部分覆盖缺口**：`z_cap_7` 注入的是 `CapacityOverflow`（`target=usize::MAX`）；allocator 真实 `AllocError`（分配器拒绝）在 CI 上不宜真做 OOM ⇒ **05:36 review 后已取消 `TryReserveError` 内部分类设计**：现码与 v3 补丁都只有单一 `try_reserve_outside_gate(...).is_err()` 分支，因此 `CapacityOverflow` 与 `AllocError` 在代码上**共用同一条锁外静态字面量 panic 路径**（无单独 `AllocError` 分支可漏测）；`CapacityOverflow` 已有 `z_cap_7` 实测通过，`AllocError`（真分配器拒绝）不在 CI 真做 OOM ⇒ 「真实 OS OOM 注入」仍标 `UNVERIFIED`，但该分支代码路径本身与已测的 `Err` 分支为同一条（无未测独立分支）。 |
+| **2** | **B1/B4 checked 算术溢出 / 重试预算耗尽策略出口**（§2.2 拟议 v3 新增保护，当前代码尚未实现） | 同第 1 行（无论 `R-NORMAL` 还是 `R-L3` 均经 `run_p6_prime_safe` → 内部 `p6_prime_l3_safe` 移除 self 槽） | 与第 1 行完全相同（`run_p6_prime_safe` 清理 owner/backup） | 同第 1 行 | **区分两种出口**：(a) B1/B4 checked 算术溢出 → 无锁区静态字面量 panic → L3 死前交接 → `resume_unwind` 静态 payload（与行 1 同形）；(b) **重试预算耗尽（默认 `R-NORMAL`）→ 非 panic 走 `StepFlow::ExitNormal` 正常 P6′ 交接后干净 `return`**，OS `JoinHandle` 为 `Ok(())`、不重抛、不关闸（若维护者改批 `R-L3` 则与 (a) 同走 L3） | **是** | **否**（原因同行 1） | **全部 `PENDING / UNVERIFIED`**（拟议代码 §2.2 待批；测试 `z_cap_11`、`z_cap_12` 见 `z-s12` §4，均已给出判别步骤与变异，尚未实施）。当前代码 B1 用 `saturating_mul`（`:2443`）、B4 仅 `>= len+1` 且无重试上限（`:2515–2530`），故这些出口均尚未存在于代码中；v3 补丁代码块本身已在 MSRV 1.87 验证程序实测通过（含预算 override=3 的 3 轮真实重试耗尽测试），真实 `Scheduler` 集成测试 `z_cap_11`/`z_cap_12` 保持 `PENDING` 待批 |
 | **3** | **L3 死前交接失败**（`p6_prime_l3_safe` 内部二次 panic，或执行完但自洽校验 `ok == false`） | 进程被 `abort()` 立即终止 ⇒ 全部内存与 OS 线程资源由操作系统内核回收（不再存在有效的进程内后续 `waiters` 状态可供服务使用） | 进程终止，角色状态随地址空间销毁 | 进程终止（全系统停机，非继续服务模式） | **不传播 panic**（`catch_unwind` 已兜住内层二次 panic 或收到 `false`，`:2131–2133` 直接 `std::process::abort()`）⇒ 进程以信号/SIGABRT（Unix）或非零退出码终止 | **否**（fail-stop 设计：宁可终止进程也不让破坏内部不变量的角色状态继续服务） | 进程终止语境下无存活调用方；OS 回收全部资源（宿主持久化状态由调用方自身事务层负责，调度器内存队列随进程终止清空） | **代码路径已审（`run_p6_prime_safe` `:2130–2134`），运行时测试 `UNVERIFIED`**：当前仓库**没有**通过 OS 子进程实测 `abort` 退出码/信号的测试（进程内测试无法捕获 `abort`）。已给出可落地的子进程测试方案（见本节下方注 3），实施前保持 `UNVERIFIED`，绝不标 PASS |
 | **4** | **Gate / State Mutex 中毒（poison）**（锁内发生 panic 导致 `Mutex` 置 poison 位） | 按毒化时刻临界区所处位置：所有锁内操作结构紧凑且核心不变量写在临界区前半段（角色/槽位同 CS 更新）；毒化后下一次 `lock` 通过 `into_inner` **读取并继续操作该 Mutex 内的同一 `GateState`/`HeapState`**（数据未丢失、容器指针未损坏） | Gate 毒化后 `lock_gate`（`:1861` `unwrap_or_else(PoisonError::into_inner)`）立即恢复 guard，后续 `reconcile_backup`/E3 重验证自动修正角色 | **是**（Gate 锁立即可恢复获取，角色重验证继续；State 毒化同理恢复） | `lock_gate`（`:1861`）与 State 锁 `lock`（`:788–790`）统一 `unwrap_or_else(PoisonError::into_inner)`：**从不向外传播 `PoisonError`、绝不因锁中毒二次 panic**；若某次锁内 panic 发生在 worker 循环框架步，外层 L3 捕获（交接时不因锁毒化再 panic）后按该原始 panic 的归属层传播（L3 `resume_unwind`；L2 `fire` 内已消费则 `join Ok` 且 `panic_count+1`） | **是**（State 锁注释 `:785–787` 明确说明锁内零用户代码、毒位只可能来自框架自身路径；恢复后继续服务） | **否**（锁内用户代码为 0：回调、`FnOnce` 取出后执行、捕获物析构均在锁外；State 锁内不执行外部回调 ⇒ 锁内 panic 不会吞掉回调所有权而不入堆/不交接） | 既有强覆盖（全绿）：`z_l3_reclaim_lock_held_state_poison_recovers_and_handoffs`（`:4576`）、`z_l3_gate_cs_fault_gate_poison_into_inner_recovers`（`:4586`）、`t_z8b_l3_six_grid_and_gate_poison`（`:5748–5755`，覆盖 site 1 reclaim/2 clock/3 anchor 各带 mode 1 锁毒化 + site 4 Gate 毒化共 7 个 case）。**本行状态：`TESTED (PASS)`（限已列测试断言范围）** |
 | **5** | **OS 线程启动失败**（`try_spawn_worker` 的 `(self.shared.spawn)(...)` 在 `:1478` 返回 `Err(io::Error)`） | **零成员变化**：新 `WorkerNode` 只存在于未 spawn 成功的闭包捕获中，闭包被 drop 时节点释放，**从未进入 Gate、从未写 `wait_slot`**（`:1467–1469`）；现有 `waiters` 与其它 worker 完全不动 | **不变**（新节点从未担任过 owner/backup；既有 owner/backup 不受影响） | 原有 designated waker **完全保留**（若原本来就有 driver）；若是首次启动且失败 ⇒ 进程内**尚无后台 driver**（显式 `tick()` 仍可驱动） | `try_spawn_worker` 原样返回 `io::Error`（`kind` 不改写、不 panic，`:1451–1452`）；`spawn_worker`（`:1440–1448`）捕获 `Err` 后 panic（消息包含 `err.kind()` 与原始 `io::Error` Display 文本） | **是**（调度器保持 `closed == false`，注册照常受理，显式 `tick()` 正常点火） | **分模式**：若已有其它后台 worker 运行 → 不搁浅；若所有后台 spawn 全部失败且无后台线程 → **后台不会自动点火，必须由调用方显式调用 `tick()` 或重试 spawn**（这是 `#87` rustdoc `:1455–1457` 明文披露的「不假装生产调度已启动」合同，非隐藏搁浅） | 既有（全绿）：`try_spawn_worker_returns_original_io_error_without_residue`（`:3382`）、`failed_spawn_leaves_tick_kernel_intact`（`:3409`）、`spawn_worker_panics_with_io_error_cause_on_failed_os_spawn`（`:3441`）。**本行 OS 启动失败路径：`TESTED (PASS)`** |
@@ -280,7 +280,7 @@ rustdoc 增补（`try_spawn_worker` `# Errors` 段与 `spawn_worker` 说明段�
 
 | 维度 | 方案 2 / 候选 Z 的具体账目与证据状态 |
 |---|---|
-| **正确性与 lost-wakeup 封闭** | Wake Gate 单 `Mutex` 统一保护 `timer_owner`/`backup`/`waiters`/`generation`/`closed_g`：通知侧在同一临界区内完成「角色/槽位选择 + `generation++`」并定向 `unpark`，worker 侧在 H3/H5/LP-2 锁内重核 `generation` 与锚后进入 `park`/`park_timeout` ⇒ 封闭「最后 PENDING 检查 → 入睡」窗口（`#337` 背景要求的缺陷）。Owner + Backup 双观察者模型在 owner 执行回调 Busy 时由 backup 承接新锚；H1–H5 握手 + 三相 `discharged` 恒回 H2 使三源（token/timeout/spurious）不携旧锚再睡。现有 CI 与多轮并发交错测试通过（具体测试见 C3 矩阵）；但 `generation`/`WorkerId` 溢出两条边界当前代码有未闭合缺陷（C1/C2，已给补丁提案待批）。 |
+| **正确性与 lost-wakeup 封闭** | **协议设计消除了丢唤醒窗口，但以所列 C1/C2 溢出补丁与剩余确定性交错测试落地为前提（未全部落地前不宣称 complete correctness closure）**。机制：Wake Gate 单 `Mutex` 统一保护 `timer_owner`/`backup`/`waiters`/`generation`/`closed_g`：通知侧在同一临界区内完成「角色/槽位选择 + `generation++`」并定向 `unpark`，worker 侧在 H3/H5/LP-2 锁内重核 `generation` 与锚后进入 `park`/`park_timeout` ⇒ 封闭「最后 PENDING 检查 → 入睡」窗口（`#337` 背景要求的缺陷）。Owner + Backup 双观察者模型在 owner 执行回调 Busy 时由 backup 承接新锚；H1–H5 握手 + 三相 `discharged` 恒回 H2 使三源（token/timeout/spurious）不携旧锚再睡。现有 CI 与多轮并发交错测试通过（具体测试见 C3 矩阵）；且 `generation`/`WorkerId` 溢出两条边界当前代码有未闭合缺陷（C1/C2，已给补丁提案待批），同时精确 cancel-CAS→Gate 与 close 两阶段的部分确定性交错测试仍标 `UNVERIFIED`（见 `z-s9` §3 矩阵）。在这些补丁与测试完成前，Option 2 的准确表述为：协议设计消除了丢唤醒窗口（subject to the listed overflow patches and remaining deterministic interleaving tests）。 |
 | **合同代价（`#52/#109`）** | 需两项独立合同批准：**CD-1**（`cancel` 由 zero-lock/lock-free 改为 CAS/epoch 锁外 + 1 次 Gate Mutex + ≤2 unpark，不再是 lock-free）与 **CD-2**（通知触发从仅最早 deadline 取消扩大到每次成功取消，产生良性超集唤醒）。另有 rustdoc 更新（CD-3 L3 实现态与 `#52` 唤醒/锁面描述）与 ADR/正典同步。原票正文不改写，独立补充文件记录生效版本。详见 `z-s9-contract-review-52-109.md` §2。 |
 | **同步串行化面（按源码精确列出，不笼统沿用旧文「6 个点」）** | 区分**外部 producer 站点**与**worker 内部站点**，全部共享同一把 `shared.gate`：<br>**外部 producer / 生命周期 Gate CS**：① `register` 站点 1（State 释放后取 Gate，`generation++` + ≤2 unpark，`:1087–1089`）；② `cancel` 站点 2（CAS 后 `notify_four_sites`，`:1554`）；③ `close` P5′（Gate CS 置 `closed_g`、清 owner/backup/waiters 槽并逐个 unpark，`:1279–1292`，随后释放 Gate 再取 State）；④ `WorkerHandle` drop P4′（Gate CS 置信标、摘槽、E3 重选、unpark ×1）。<br>**内部/共享路径 Gate CS**：⑤ `reclaim_cancelled` 回收 >0 后的站点 3（`:1392` `notify_four_sites`）；⑥ 周期 `Every` 重臂站点 4（rearm 后 `notify_four_sites`）；⑦ worker 循环 LP-1 角色分派检查、LP-2 owner 锚采样锁内判据、LP-3 领取发布与 `prepare_waiter_spare`（两阶段）、H3 提交锁内判据、`reconcile_backup`（E3 选举/补选）等。<br>**锁序纪律**：跨锁路径只允许单向 `Gate → State`（`close` 先放 Gate 再取 State）；`unpark` 与 `generation` 更新在 Gate 内，用户回调、计时 `Clock::now`、I/O、drop 捕获环境均不在 Gate CS 内执行。 |
 | **临界区时间成本（含 `O(n)` 扩容）** | 普通 Gate CS（LP-2 判据、`generation++`、≤2 unpark、普通 push/pop）为短常数工作；`swap_remove` 为 O(1)。**唯一 `O(n)` 临界区**是容量增长安装时 `candidate.append` 在 Gate 内搬移当前 `old_len` 个指针（`O(当前 waiter 数)`，瞬时 O(n)、摊销 O(1)，证明见 `z-s12` §3.2）。尾延迟非劣门 `M-R52-4`（`:1330`）与扩容预注册 `M-CAP-*`（`z-s12` §3.3）已立计划，**实测未做（`BLOCKED-BY-AUTH`）**。 |
@@ -291,13 +291,13 @@ rustdoc 增补（`try_spawn_worker` `# Errors` 段与 `spawn_worker` 说明段�
 
 | 对照维度 | 方案 1（zero-lock sticky 原语调查） | 方案 2（Wake Gate + generation / 候选 Z） | 方案 3（有界重检 / park 上限） |
 |---|---|---|---|
-| **1. 正确性与 lost-wakeup 封闭能力** | 理论上 futex / `WaitOnAddress` / `Atomic*::wait` 的原子值检查+睡眠能封闭单点窗口，但要同时协调 **owner/backup 角色身份迁移**仍需跨 worker 共享代际/所有权编码设计，跨三原语实现各自正确性证明成本高 | **完整封闭**（角色与 `generation` 在单一 Gate 内串行化，H3 校验代际 + H2 恒重读 State；L3/L2 死前交接保证 panic 不真空）；仅剩 C1/C2 计数器溢出规则待实施补丁闭合 | **不封闭快速及时性**（只靠 `T_cap` 兜底重检；睡眠参数上界内自愈，期间观察者可长时间持有旧锚） |
+| **1. 正确性与 lost-wakeup 封闭能力** | 理论上 futex / `WaitOnAddress` / `Atomic*::wait` 的原子值检查+睡眠能封闭单点窗口，但要同时协调 **owner/backup 角色身份迁移**仍需跨 worker 共享代际/所有权编码设计，跨三原语实现各自正确性证明成本高 | **协议设计已消除丢唤醒窗口**（角色与 `generation` 在单一 Gate 内串行化，H3 校验代际 + H2 恒重读 State），**但以所列 C1/C2 溢出补丁落地与剩余确定性交错测试（当前 `UNVERIFIED` 格）通过为前提**——不表述为已完成 complete correctness closure | **不封闭快速及时性**（只靠 `T_cap` 兜底重检；睡眠参数上界内自愈，期间观察者可长时间持有旧锚） |
 | **2. 平台可用性与 MSRV 1.87** | 纯 `std` 原语未 stable（全平台 E0599）；原生 syscall 需 3 套不同 `unsafe` FFI 栈，macOS 公开原语（`kqueue`）多 worker 广播语义需额外设计、私有 `ulock` 不可用于生产 | **三平台（Linux/macOS/Windows）统一可用**，CI 三平台已跑绿；MSRV 1.87 兼容（`Thread::park`/`unpark`/`park_timeout` 为早期 stable API） | **三平台统一可用**（`park_timeout` 本身跨平台），无需 FFI |
 | **3. 依赖与 unsafe / ADR 政策** | 纯 std 不可行；纯 crate 零依赖需大量手写 `unsafe extern` FFI 与 OS 布局常量；第三方 crate 破 ADR 0007 零依赖 | **零第三方 crate、零 `unsafe` FFI**，完全符合 `std-ext` 零依赖政策与 ADR 0007 | **零第三方 crate、零 `unsafe` FFI** |
 | **4. 内存上界（驻留 vs 瞬时）** | 若自研 futex/`WaitOnAddress` 代际计数器，无需 `waiters` 动态 backing（但角色注册表/等待槽仍需静态槽位上限或动态存储；若限制 worker 数又与「无固定 worker 上限」冲突） | 驻留 `O(P_peak)` 字节；同步 burst 最坏瞬时 candidate `O(P_peak²)` 字节（已分账披露，支持包线预算见 §3.1） | **无额外 Gate / `waiters` 容量结构内存**（若不用角色队列），内存开销最小 |
 | **5. 尾延迟与 idle 成本（空堆）** | 原语层可实现零空堆周期醒（值变即醒）；但跨三 OS 自研栈的实测尾延迟完全未知（未做） | **空堆已做到零周期醒**（M-R52-1 目标，`0` 次/秒设计值，已有测试验证）；唤醒路径为定向 ≤2 unpark；cancel 尾延迟需按 D-Z2 / M-R52-4 非劣实测 | **空堆必有非零周期醒**（上界 `W/T_cap` 次/s；要控制陈旧延迟参数上界在 1–10ms 则空堆醒密度达数百至数万次/s）；非实时 OS 无硬墙钟延迟上界 |
 | **6. `#52/#109` 合同兼容性** | **无需修改** `#52` zero-lock cancel 合同（这是它唯一最大的合同优势） | **需修订**：CD-1（1 次 Gate mutex）与 CD-2（每次成功取消通知超集）须分别获批，rustdoc 与合同 delta 记录同步更新 | **部分冲突**：若完全不通知则违背 `#52`「取消当前最早 deadline 时唤醒 worker」；若通知 `unpark` 又需身份/角色映射协调（退回类似 Gate/原语问题） |
-| **方案当前结论** | **当前 MSRV/零依赖基线下淘汰**（附可重开条件：MSRV 包含 `Atomic*::wait`，或另立 ADR 引入受控平台原语/抽象 crate） | **推荐首选（唯一满足全平台、零依赖、空堆零周期醒与正确性闭合的方案）**，生效以 CD-1/CD-2/CD-3 合同审批及 C1/C2/A1 补丁落地为前提 | **明确淘汰**（陈旧延迟上界与 idle 零周期醒不可兼得，且无硬墙钟上界；不留作含糊备选） |
+| **方案当前结论** | **当前 MSRV/零依赖基线下淘汰**（附可重开条件：MSRV 包含 `Atomic*::wait`，或另立 ADR 引入受控平台原语/抽象 crate） | **推荐首选方向（在平台可用性、零依赖、空堆零周期醒三个硬约束下唯一候选），其丢唤醒窗口由设计消除，但以 C1/C2 溢出补丁与剩余确定性交错测试完成及 CD-1/CD-2/CD-3 合同批准为生效前提** | **明确淘汰**（陈旧延迟上界与 idle 零周期醒不可兼得，且无硬墙钟上界；不留作含糊备选） |
 
 #### 最终推荐排序（供维护者拍板）
 
@@ -321,8 +321,8 @@ rustdoc 增补（`try_spawn_worker` `# Errors` 段与 `spawn_worker` 说明段�
 
 1. **第一批复（纯设计批准）**：维护者审阅三份独立补充文件（`z-s12`、`z-s9`、`z-337-design-closure`），对 **A1 代码补丁方案、A2 包线/预算表述、C1/C2 补丁方案、CD-1 / CD-2 / CD-3** 逐项给出批准或修改意见。获批前产品代码保持 `3400817` 原样。
 2. **第二批落地（获批后的实施 commit，单独立 commit 便于审 diff 与重跑 mutation）**：
-   - 落地 `z-s12` §2.2 的 B4 `required_growth` 谓词 / `checked_*` 算术 / `MAX_CAPACITY_GROWTH_ATTEMPTS = 32` 有界重试；
-   - 落地 C1 的 `generation` `checked_add(1)` + 解锁后 fail-stop 策略与 C2 的 `WorkerId` `fetch_update` 不回绕分配 + `ResourceExhausted` 返回；
+   - 落地 `z-s12` §2.2 的 B4 `required_growth` 谓词 / `checked_*` 算术 / `MAX_CAPACITY_GROWTH_RETRIES = 64` 重试预算与 `R-NORMAL`/`R-L3` 策略出口（按维护者拍板）；
+   - 落地 C1 的 `generation` `checked_add(1)` + 解锁后 fail-stop 策略与 C2 的 `WorkerId` `fetch_update` 不回绕分配 + `ErrorKind::Other`（带固定静态消息 `WORKER_ID_EXHAUSTED_MSG`）返回；
    - 补充纯测试代码（`#[cfg(test)]` 测试与集成测试文件，不动产品行为）：`z_cap_10..12`、burst 正确性测试 `z_cap_burst_many_publishers_full_table_synchronized`、`z_gen_1`（含 `is_poisoned()` 断言）、`z_wid_1`、`z-s9` §3.3 的三个取消交错测试；
    - 同步更新 `docs/reference.md` 和 `scheduler.rs` 对应 rustdoc 行（按获批 CD 文本逐字写入）与 PR #338 描述。
-3. **第三批验证与审批闭环**：跑 fmt/clippy/doc `-D warnings` 双面、三平台 CI、定向变异与 `cargo-mutants` 验证新增分支；收集新测试证据后请维护者复核 Correctness/Test 与 Implementation 门禁。性能采数（Performance gate）继续在 `BLOCKED-BY-AUTH` 中等待维护者单独解锁指令。所有批准版规范文件在获批后才把状态字段改为维护者指定的状态并生成**新的**独立哈希清单（不覆盖历史 SUMS，不改 `INDEX.md` 冻结行数）。
+3. **第三批验证与审批闭环**：先本地跑 `cargo +1.87.0 check -p udf-std-ext --lib` 与 `cargo +1.87.0 test -p udf-std-ext --lib scheduler`，再跑 fmt/clippy/doc `-D warnings` 双面、三平台 CI（含 MSRV 1.87 job）、定向变异与 `cargo-mutants` 验证新增分支；收集新测试证据后请维护者复核 Correctness/Test 与 Implementation 门禁。性能采数（Performance gate）继续在 `BLOCKED-BY-AUTH` 中等待维护者单独解锁指令。所有批准版规范文件在获批后才把状态字段改为维护者指定的状态并生成**新的**独立哈希清单（不覆盖历史 SUMS，不改 `INDEX.md` 冻结行数）。
