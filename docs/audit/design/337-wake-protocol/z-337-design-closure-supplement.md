@@ -1,7 +1,7 @@
 # 独立规范补充提案：`#337` 设计边界闭合（`generation`/`WorkerId` 溢出、统一终态矩阵与三方案对照）
 
-- **文档状态**：`PROPOSED v3（待维护者批准生效；三方案排序为维护者决策建议，非最终选型裁决）`
-- **修订依据**：维护者 2026-12-23 03:57–04:01Z 裁决（C1/C2/C3/D）及 **05:36:11Z follow-up review（`#337` issuecomment-7980965061）第 2、3、4 项**（C2 `WorkerId` 耗尽改稳定 `ErrorKind::Other`、Option 2 结论措辞收紧；05:36 补丁代码均已在 MSRV 1.87 验证）。
+- **文档状态**：`PROPOSED`（三方案排序为维护者决策建议，非最终选型裁决）
+- **修订依据**：维护者 03:57–06:21Z 历次审查及 **2026-12-23 06:29:20Z《Wake Protocol — 完整设计裁决稿（RCC + Wake Gate）》（[#337 issuecomment-7982283815](https://github.com/Be90nia/udf-frame/issues/337#issuecomment-7982283815)，唯一后续基线）**。本版同步 RCC 容量追赶算法、`generation` 锁外静态 panic 走既有 L3 策略、`WorkerId` `ErrorKind::Other` 边界与 Availability 验收门；全部维持 `PROPOSED`。
 - **与冻结文件关系**：本文件与 `z-s12-gate-capacity-supplement.md`、`z-s9-contract-review-52-109.md` 共同构成对 `#337` 裁决的**独立补充提案集**。`z-canonical.md`、`INDEX.md`、`MANIFEST.md` 及全部历史 `SHA256SUMS*` **零字节改动**；获批后的生效版本见各文件末尾回填栏。
 - **源码基准**：commit `3400817`（`543963e` 在其上仅新增提案文档，生产代码完全一致）。下文未另标文件路径的 `:行号` 均指 `std-ext/src/scheduler.rs`；测试文件显式写出路径。所有测试名与行号均已对照源码核实存在。
 - **本轮边界声明**：严格遵从维护者「不要只改文字把状态标成 APPROVED，也不要在同一轮擅自改产品代码或冻结正典」——**本轮未修改任何产品代码，未实施新测试，未跑正式性能采数（`BLOCKED-BY-AUTH`）**。所有拟改代码均给出精确补丁文本并标 `PENDING DESIGN APPROVAL`；未跑的新测试一律标 `UNVERIFIED` 或 `PENDING`。
@@ -12,81 +12,45 @@
 
 ### C1.1 现状与缺陷核实（真实代码缺陷）
 
-- **唯一递增点**：`notify_four_sites`（`:1926–1940`）在 Gate 锁内执行：
-  ```rust
-  let mut g = lock_gate(&shared.gate);
-  g.generation += 1;   // scheduler.rs:1929
-  ```
-  Gate `generation` 的唯一其它写点是 `GateState::new` 初始化为 `0`（及测试夹具初始化），其余读取点（如 LP-2/H3 比较 `generation == g0`）只读不写（已核对 `:3400` 前非测试代码中仅 `:1929` 一处写递增）。
-- **后果**：
-  - **debug 构建**：u64 加法溢出触发 panic，且该 panic 发生在**持有 Gate `Mutex` 的临界区内**，unwind 释放 `g` 会把 Gate 标记为 **poisoned**（虽然 `lock_gate` `:1861` 用 `into_inner` 恢复毒化，但持锁 panic 本身违反协议清洁性，且若发生在关键分派中间还可能留下半更新的分派状态）；
-  - **release 构建**：整数回绕（wrap）从 `u64::MAX` 变为 `0`，**静默破坏 `generation` 单调性**——若 H3 正在比 `generation == g0`，回绕后极旧代数的 `g0` 可能与回绕后的新值相等（ABA），违背单调代数防旧锚提交的语义前提。
-  - debug 与 release **行为分裂**，且当前无任何近溢出测试。
+- **唯一递增点**：`notify_four_sites`（`:1926–1940`）在 Gate 锁内执行 `g.generation += 1`（`scheduler.rs:1929`）。Gate `generation` 的其它写入仅初始值 `0`（`GateState::new`），其余 LP-2/H3 等处只读比较。
+- **后果**：debug 构建下 `u64` 加法溢出会**在持有 Gate `Mutex` 时 panic**，unwind 释放 `g` 导致 Gate **被毒化（poison）**；release 构建下 `generation` 从 `u64::MAX` **静默回绕为 0**，破坏单调性并可能造成 H3 `generation == g0` 比较的 ABA。debug/release 行为分裂且当前无近溢出测试。
 
-### C1.2 拟采用的统一策略（debug / release 完全一致，永不回绕）
+### C1.2 拟采用的统一策略（对齐 06:29 裁决稿 §3 C1：checked + 解锁后既有 L3 静态字面量路径）
 
-**策略定义（规范条款候选）**：
-> `g.generation` 为严格单调不减的 `u64` 计数器，**不允许回绕**。所有递增必须使用 `checked_add(1)`：
-> - 正常情况：写入新值，继续执行 `generation` 递增先于 ≤2 定向 unpark 的协议序；
-> - `checked_add(1) == None`（达到 `u64::MAX` 且需再次递增）：在 Gate CS 内**不 panic**，先 `drop(g)` 释放 Gate guard（保证 Gate 不被毒化、临界区原子状态未被破坏），随后立即调用 `generation_overflow_fail_stop()` —— **生产构建执行 `std::process::abort()`（fail-stop 终止进程）**。
->
-> 选择 `abort()` 而非锁外 `panic!` 的理由：`generation` 全空间耗尽（即便以每纳秒 1 次递增也要 584 年）在物理上不可能正常到达，属于不可恢复的系统不变量越界；`abort()` 不 unwind、不执行任何析构、不依赖当前 Gate 以外的锁是否被其他暂停线程持有，在任何 release/debug/优化级别下行为完全一致，且从根上消灭 ABA 回绕可能。
->
-> **与 `cancel_epoch` 的边界区分（主动说明避免混淆）**：`cancel_epoch`（`:1552`）用于墓碑清扫计数差，其消费点 `reclaim_cancelled` 明确使用 `snapshot.wrapping_sub(s.scanned_epoch)`（`:1343`）并注释了回绕方向是 fail-safe「多扫一次」（`:1341–1342`）。`generation` 用于 H3 锚版本相等比较（ABA 敏感），**不能套用 `wrapping` 模型**，故采用无回绕 + `abort()` 政策；两者账本严格独立不变（`:1551` 注释与 `z_cancel_epoch_and_gate_generation_independent` 测试 `:4401`）。
+**规范条款候选**：
+> 1. `g.generation` **严格单调递增、永不回绕**；所有递增使用 `checked_add(1)`，禁止 `saturating_add`（饱和复用同样破坏版本区分）与 `wrapping_add`/`+=`。
+> 2. 正常递增后在同一 Gate CS 内继续执行既有 ≤2 定向 unpark 协议序，协议顺序不变。
+> 3. 若 `checked_add(1)` 返回 `None`：**在 Gate CS 内绝不 panic**，先显式 `drop(g)` 释放 Gate guard（确保 Gate 不被毒化、handler 进入时本线程 0 锁），随后在锁外触发**固定静态字面量 panic** `panic!("scheduler gate generation overflow (checked_add failed; zero wrap)")`。
+> 4. 该锁外静态 panic 由 worker 循环外层既有 L3 `catch_unwind`（`:2842`）捕获，走**项目既有、可审计的 L3 fail-stop 路径**：先 `run_p6_prime_safe`（`p6_prime_l3_safe` 死前交接与自洽验证），再 `resume_unwind` **原静态 `&'static str` payload**（`:2870–2881`）。**debug 与 release 行为完全一致**（不用 cfg 分裂成 `abort`/`panic`），溢出后 Scheduler 与继任 worker 的行为完全落在既有 L3 合同内可解释、可测试（与 `generation` 相关的 ABA 回绕被彻底禁止）。
 
-### C1.3 可测试性设计（不把测试进程 abort 掉）与精确补丁文本
+### C1.3 精确补丁文本（`PENDING DESIGN APPROVAL`；已在 `rustc +1.87.0 -D warnings` 验证）
 
-为能在 `cargo test` 中对「溢出时不写回绕值、不持锁触发终止策略」做确定性断言，将 `-> !` 冷终止出口隔离成单一函数并在 `#[cfg(test)]` 下替换为**静态字面量 panic**（在 `drop(g)` 之后执行，因此测试内 unwind **不会毒化 Gate**；测试用 `catch_unwind` 捕获静态 payload 后可直接验证 Gate 立即可锁、generation 保持 `u64::MAX` 未变）。
-
-拟议最小补丁（`PENDING DESIGN APPROVAL`）：
+将 `notify_four_sites` 中 `:1927–1929` 的 `let self_id = current_worker_id(); let mut g = lock_gate(...); g.generation += 1;` 三行替换为（保留 `:1926` 函数头、`let self_id = current_worker_id();` 与 `:1930–1939` 后续 owner/backup unpark 段不动；下面代码块为替换 `let mut g ...` 起的语句片段，已嵌入完整 `notify_four_sites` 函数壳在 MSRV 1.87 实编并跑测试通过）：
 
 ```rust
-/// generation 计数空间耗尽的 fail-stop 出口（调用方必须已释放 Gate guard 且不持任何锁）。
-#[cold]
-fn generation_overflow_fail_stop() -> ! {
-    #[cfg(not(test))]
-    {
-        std::process::abort();
-    }
-    #[cfg(test)]
-    {
-        panic!("scheduler gate generation overflow (checked_add failed; zero wrap)");
-    }
-}
-```
-
-`notify_four_sites` 修改（替换 `:1926–1934` 头部几行，后续 owner/backup unpark 段 `:1930–1939` 保持不变）：
-
-```rust
-fn notify_four_sites(shared: &Shared) {
-    let self_id = current_worker_id();
-    let mut g = lock_gate(&shared.gate);
+let mut g = lock_gate(&shared.gate);
     let Some(next_gen) = g.generation.checked_add(1) else {
-        // 不在持锁 CS 内 unwind：先显式释放 Gate guard 再走 fail-stop。
-        drop(g);
-        generation_overflow_fail_stop();
+        drop(g); // 先释放 Gate guard，绝不持锁 panic 毒化 Mutex
+        panic!("scheduler gate generation overflow (checked_add failed; zero wrap)");
     };
     g.generation = next_gen;
-    // 以下 owner/backup ≤2 定向 unpark 段与现码 :1930–1939 完全一致……
 ```
 
-同时 rustdoc 模块头/`notify_four_sites` 注释补充一句：`generation` 单调不回绕，计数空间耗尽时于释放 Gate 后 fail-stop（生产 `abort`），debug/release 行为一致。
+模块头 rustdoc 补充一句：`generation` 用 `checked_add` 严格单调递增不回绕；计数耗尽时先释放 Gate 再 panic 静态字面量，走既有 L3 死前交接并原样传播（debug/release 一致）。
 
-### C1.4 确定性测试与变异设计（`PENDING`，未实施，状态 `UNVERIFIED`）
+### C1.4 确定性测试与变异设计（`PENDING`，仓库集成测试未实施前标 `UNVERIFIED`）
 
-- **测试 1（纯边界 + 注入点确定性测试）**：`z_gen_1_overflow_does_not_wrap_and_unlocks_gate_before_failstop`
-  - 构造：创建 `Scheduler`（不 spawn 任何 worker），用测试模块访问私有字段，在持有 `lock_gate` 时将 `g.generation` 设为 `u64::MAX` 后 `drop(g)`；
-  - 调用：在当前测试线程用 `catch_unwind(AssertUnwindSafe(|| notify_four_sites(&sched.shared)))` 捕获（注意 `notify_four_sites` 在测试构建是私有 `fn`，测试模块同 crate 内可直接调用）；
-  - 断言：
-    1. 返回 `Err(payload)`，且 `payload.downcast_ref::<&'static str>()` 精确等于 `"scheduler gate generation overflow (checked_add failed; zero wrap)"`（证明原 payload 原样传播、未被格式化破坏）；
-    2. 立即在测试线程再次 `lock_gate(&sched.shared.gate)` **成功且不阻塞**（证明 `drop(g)` 在 panic/终止策略之前完成，Gate 未毒化）；
-    3. 锁内读 `g.generation == u64::MAX`（证明**未回绕、未写 0、未写任何回绕结果**）；
-    4. 将 `g.generation` 改为 `u64::MAX - 2` 后 `drop(g)`，正常调用一次 `notify_four_sites` ⇒ `g.generation` 恰好递增到 `u64::MAX - 1`（证明正常路径递增精确、不误伤次最大值）。
-- **生产 `abort()` 出口子进程级测试（可选独立验证）**：如需连非 `#[cfg(test)]` 分支的 `std::process::abort()` 都实测，写一个 OS 子进程测试（父进程用 `std::process::Command` 启动 `current_exe()` 传特定参数运行一条只含 `notify_four_sites` 近溢出场景的测试路径，父进程断言子进程状态为 `!status.success()` 且 `status.signal() == Some(libc/SIGABRT)`——不引 libc crate，用 `std::os::unix::process::ExitStatusExt::signal()` 断言信号 `6`，Windows 断言退出码非 0）。该子进程用例列为可选增强，未实施前同样标 `UNVERIFIED`。
-- **定向变异（`PENDING`）**：
-  - `M-GEN-WRAP`：把 `checked_add(1)` 改回 `wrapping_add(1)`（或直接 `g.generation += 1`）⇒ 测试 1 中 `g.generation` 变成 `0` 且不触发 `generation_overflow_fail_stop` ⇒ 断言 1 与 3 同时红；
-  - `M-GEN-LOCKED-PANIC`：把 `drop(g)` 去掉直接在 `else` 里 `panic!` ⇒ 测试 1 中 panic 发生在持锁块内 ⇒ Gate 被毒化（可再用「检查 `shared.gate.is_poisoned()` 为 `false`」断言直接抓毒化位！把 `assert!(!sched.shared.gate.is_poisoned())` 加进测试断言，则「漏掉 `drop(g)` 毒化 Gate」与「正常 `drop(g)` 后测试 panic 不毒化 Gate」都能确定区分——`PoisonError::into_inner` 会恢复 `into_inner` 但 `Mutex::is_poisoned()` 位仍为 `true`）⇒ 断言必红。
-  - 说明：加入 `assert!(!sched.shared.gate.is_poisoned())` 是本测试的关键判别力增强（`lock_gate` 的 `into_inner` 恢复会让后续 `lock()` 照常返回 Ok，但 `is_poisoned()` 仍为 true，若不检查它，「持锁 panic 毒化 Gate」的变异反而测不出来）。
+1. **`z_gen_1_overflow_unlocks_gate_no_wrap_static_payload`**（无 worker 单测直调）：
+   - 在测试线程用 `lock_gate` 把 `g.generation` 预置为 `u64::MAX` 后 `drop(g)`；
+   - `catch_unwind(AssertUnwindSafe(|| notify_four_sites(&sched.shared)))` 捕获；
+   - 断言：① payload 为 `&'static str` 且精确等于 `"scheduler gate generation overflow (checked_add failed; zero wrap)"`；② `!sched.shared.gate.is_poisoned()`（`Mutex::is_poisoned()` 直接验证未持锁 unwind）且随后 `lock_gate` 立即成功；③ `g.generation` 仍为 `u64::MAX`（未写回绕值）；④ 设为 `u64::MAX - 2` 后正常调一次 `notify_four_sites` 恰好增至 `u64::MAX - 1`。
+2. **`z_gen_2_l3_handoff_on_generation_overflow_keeps_scheduler_serviceable`**（验证真实 L3 路径闭环，响应裁决稿「验证 handler 入口无锁、Scheduler 状态按现有 L3 合同可解释」）：
+   - 预置 Scheduler 与至少 2 个 worker，把 Gate `generation` 置为 `u64::MAX` 后，通过注册触发站点调用 `notify_four_sites`（或 worker 内部触发站点）使其溢出；
+   - 断言：触发 worker 经 L3 完成 P6′ 死前交接（`z_test.p6_exit_handoff_total` 计数增加、`l3_enter_cnt` +1），底层 `JoinHandle` 结果 `Err(payload)` 且 payload 为上述固定静态 `&'static str`；Gate `!is_poisoned()`；存活继任 worker 接管后仍可正常点火后续注册的到期任务，Scheduler 未被关闸（`!is_closed()`，不调用公开 `join()` 以免触发用户主动 `close` 语义，测试用底层句柄 join 校验）。
+3. **定向变异（`PENDING`）**：
+   - `M-GEN-WRAP`：把 `checked_add(1)` 改为 `wrapping_add(1)` 或恢复原 `g.generation += 1` ⇒ 溢出后写成 0 且不 panic ⇒ 断言 ①③ 同时红；
+   - `M-GEN-SATURATE`：改为 `g.generation = g.generation.saturating_add(1)` ⇒ 不 panic 且下次递增仍卡在 `u64::MAX`（饱和后版本不再前进）⇒ `z_gen_1` payload 断言与单调性断言红；
+   - `M-GEN-LOCKED-PANIC`：删除 `drop(g)` 直接 `panic!` ⇒ 持锁 unwind 毒化 Gate ⇒ `assert!(!sched.shared.gate.is_poisoned())` 必红。
 
 ---
 
@@ -148,6 +112,8 @@ fn allocate_worker_id_checked(next_worker_id: &AtomicU32) -> io::Result<u32> {
 }
 ```
 
+**类型保持说明（对齐裁决稿 §3 C2）**：裁决稿提到「可采用 `AtomicU64::fetch_update`」。本提案**保留现有 `type WorkerId = u32` 与 `next_worker_id: AtomicU32` 字段类型不动**（不扩大内部结构体/字段类型 diff；`AtomicU32::fetch_update` 与 `AtomicU64::fetch_update` 同为 Rust 1.53 稳定 API），仅用 `u32` 保留 `u32::MAX` 作永不发放的耗尽哨兵，合法发放域 `1..=u32::MAX-1`。
+
 随后把 `try_spawn_worker` 的 `:1470` 单行 `fetch_add` 替换为 `let id = allocate_worker_id_checked(&self.shared.next_worker_id)?;`（`?` 直接把 `io::Error` 返回给既有签名 `io::Result<WorkerHandle>`；该调用语句也已纳入 MSRV 1.87 验证）。补充 MSRV 门禁命令：实施 commit 必须在本地与 CI 跑 `cargo +1.87.0 check -p udf-std-ext --lib` 以及完整 `MSRV 1.87` CI job（见下方行号验证）。
 注意 `fetch_update` 返回的是**修改前的值 `cur`**：初始 `cur=1` 时返回 `id = 1`、计数器变为 `2`（与旧 `fetch_add` 完全同序）。当 `cur = u32::MAX - 1` 时返回 `id = u32::MAX - 1`、计数器变为 `u32::MAX`；此后所有调用 `cur == u32::MAX` → `fetch_update` 返回 `Err(u32::MAX)`（计数器不变，仍为 `u32::MAX`），永久拒绝发放且绝不回绕。`Relaxed` 内存序与现码一致即可（ID 唯一性由 `fetch_update` 的 RMW 原子性保证，跨线程可见性由 `Arc` 发布与 Gate 锁保证，不依赖 `next_worker_id` 的内存序传递其它数据）。
 
@@ -180,7 +146,7 @@ rustdoc 增补（`try_spawn_worker` `# Errors` 段与 `spawn_worker` 说明段�
 | # | 故障/终态事件 | ① `waiters` 成员资格（事件后） | ② owner/backup 清理 | ③ designated waker 是否保留 | ④ 原错误/panic 传播 | ⑤ Scheduler 继续服务？ | ⑥ 任务是否搁浅 | 判别测试映射与验证状态 |
 |---|---|---|---|---|---|---|---|---|
 | **1** | **candidate `try_reserve_exact` 失败**（B2/B3 阶段，`AllocError` 或 `CapacityOverflow`） | **不变**：失败发生在 Gate 外无锁区，尚未改表；`g.waiters` 内容与所有 `wait_slot` 保持进入阶段 B 前原样（锁外 candidate 是独立临时 Vec，`drop` 不动 `waiters`） | 失败 worker 若持有角色则经 `run_p6_prime_safe`（`:2130`）死前交接清理：owner 退位 pop 继任（`:2087–2098`）或置 `None`（`:2100–2102`）；backup 清除并重选（`:2081–2084`）；同时移除失败 worker 的 `waiters` 槽（`:2079`） | **是**（继任 owner 或其它既有 worker 接管；极端情形若这是唯一 worker 且无其它存活 worker，退化为下方注 1 说明的「无后台 driver 但 `tick()` 可用」边界，而非静默卡死） | Gate 外**静态字面量 panic**（零格式化分配）→ worker 循环外层 L3 `catch_unwind` 捕获 → 先 `run_p6_prime_safe` 死前交接 → **`resume_unwind` 原 `&'static str` payload**。OS `JoinHandle` 结果 `Err(payload)`；若调用公开 `WorkerHandle::join()`（`:1629–1635`），注意 `join` 先 `sched.close()` 再 `resume_unwind`（详见行下注 2） | **是**：死前交接把角色交给继任；注册与 `tick()` 正常；Scheduler 不关闸（除非调用方随后主动调用 `join()` 触发 `close`，属用户 API 语义） | **否**：被交接的任务仍在 State 堆中且 `PENDING`（panic 发生在 `run_one_loop_step` 的 LP-3 入表阶段，尚未弹堆执行用户任务），继任 owner/其它 worker 在 LP-1/H2 重读 State 锚接管点火 | 既有：`z_cap_7_reserve_capacity_overflow_l3_handoff_original_payload`（`:7854`，注入真实 `CapacityOverflow`，断言 L3 死前交接与原 payload 重抛）+ `z_cap_4`（`:7588` 状态变化不发布）。**部分覆盖缺口**：`z_cap_7` 注入的是 `CapacityOverflow`（`target=usize::MAX`）；allocator 真实 `AllocError`（分配器拒绝）在 CI 上不宜真做 OOM ⇒ **05:36 review 后已取消 `TryReserveError` 内部分类设计**：现码与 v3 补丁都只有单一 `try_reserve_outside_gate(...).is_err()` 分支，因此 `CapacityOverflow` 与 `AllocError` 在代码上**共用同一条锁外静态字面量 panic 路径**（无单独 `AllocError` 分支可漏测）；`CapacityOverflow` 已有 `z_cap_7` 实测通过，`AllocError`（真分配器拒绝）不在 CI 真做 OOM ⇒ 「真实 OS OOM 注入」仍标 `UNVERIFIED`，但该分支代码路径本身与已测的 `Err` 分支为同一条（无未测独立分支）。 |
-| **2** | **B1/B4 checked 算术溢出 / 重试预算耗尽策略出口**（§2.2 拟议 v3 新增保护，当前代码尚未实现） | 同第 1 行（无论 `R-NORMAL` 还是 `R-L3` 均经 `run_p6_prime_safe` → 内部 `p6_prime_l3_safe` 移除 self 槽） | 与第 1 行完全相同（`run_p6_prime_safe` 清理 owner/backup） | 同第 1 行 | **区分两种出口**：(a) B1/B4 checked 算术溢出 → 无锁区静态字面量 panic → L3 死前交接 → `resume_unwind` 静态 payload（与行 1 同形）；(b) **重试预算耗尽（默认 `R-NORMAL`）→ 非 panic 走 `StepFlow::ExitNormal` 正常 P6′ 交接后干净 `return`**，OS `JoinHandle` 为 `Ok(())`、不重抛、不关闸（若维护者改批 `R-L3` 则与 (a) 同走 L3） | **是** | **否**（原因同行 1） | **全部 `PENDING / UNVERIFIED`**（拟议代码 §2.2 待批；测试 `z_cap_11`、`z_cap_12` 见 `z-s12` §4，均已给出判别步骤与变异，尚未实施）。当前代码 B1 用 `saturating_mul`（`:2443`）、B4 仅 `>= len+1` 且无重试上限（`:2515–2530`），故这些出口均尚未存在于代码中；v3 补丁代码块本身已在 MSRV 1.87 验证程序实测通过（含预算 override=3 的 3 轮真实重试耗尽测试），真实 `Scheduler` 集成测试 `z_cap_11`/`z_cap_12` 保持 `PENDING` 待批 |
+| **2** | **B1/B4 checked 算术溢出**（v4 拟议 `growth_target_checked` 返回 `None` 的新增保护，当前代码尚未实现） | 进入死前交接时由 `p6_prime_l3_safe` 移除 self 槽（进入前已释放 Gate） | 与第 1 行完全相同（`run_p6_prime_safe` 清理 owner/backup） | 同第 1 行 | 释放 Gate 后于锁外触发静态字面量 panic（B1/B4 各有固定静态文本） → L3 死前交接 → `resume_unwind` 原静态 payload | **是**（继任 worker 接管） | **否**（容量准备阶段未弹出任务，任务仍 `PENDING` 在堆中） | **`PENDING / UNVERIFIED`（仓库集成未实施）**：对应 `rcc_7_arithmetic_overflow_b1_and_b4`（见 `z-s12` §4.1）；补丁纯函数 `growth_target_checked` 与局部溢出臂已在 MSRV 1.87 验证程序实测通过，但按裁决稿规则独立 snippet 不计入仓库验收。当前代码 B1 用 `saturating_mul`（`:2443`）不存在该出口 |
 | **3** | **L3 死前交接失败**（`p6_prime_l3_safe` 内部二次 panic，或执行完但自洽校验 `ok == false`） | 进程被 `abort()` 立即终止 ⇒ 全部内存与 OS 线程资源由操作系统内核回收（不再存在有效的进程内后续 `waiters` 状态可供服务使用） | 进程终止，角色状态随地址空间销毁 | 进程终止（全系统停机，非继续服务模式） | **不传播 panic**（`catch_unwind` 已兜住内层二次 panic 或收到 `false`，`:2131–2133` 直接 `std::process::abort()`）⇒ 进程以信号/SIGABRT（Unix）或非零退出码终止 | **否**（fail-stop 设计：宁可终止进程也不让破坏内部不变量的角色状态继续服务） | 进程终止语境下无存活调用方；OS 回收全部资源（宿主持久化状态由调用方自身事务层负责，调度器内存队列随进程终止清空） | **代码路径已审（`run_p6_prime_safe` `:2130–2134`），运行时测试 `UNVERIFIED`**：当前仓库**没有**通过 OS 子进程实测 `abort` 退出码/信号的测试（进程内测试无法捕获 `abort`）。已给出可落地的子进程测试方案（见本节下方注 3），实施前保持 `UNVERIFIED`，绝不标 PASS |
 | **4** | **Gate / State Mutex 中毒（poison）**（锁内发生 panic 导致 `Mutex` 置 poison 位） | 按毒化时刻临界区所处位置：所有锁内操作结构紧凑且核心不变量写在临界区前半段（角色/槽位同 CS 更新）；毒化后下一次 `lock` 通过 `into_inner` **读取并继续操作该 Mutex 内的同一 `GateState`/`HeapState`**（数据未丢失、容器指针未损坏） | Gate 毒化后 `lock_gate`（`:1861` `unwrap_or_else(PoisonError::into_inner)`）立即恢复 guard，后续 `reconcile_backup`/E3 重验证自动修正角色 | **是**（Gate 锁立即可恢复获取，角色重验证继续；State 毒化同理恢复） | `lock_gate`（`:1861`）与 State 锁 `lock`（`:788–790`）统一 `unwrap_or_else(PoisonError::into_inner)`：**从不向外传播 `PoisonError`、绝不因锁中毒二次 panic**；若某次锁内 panic 发生在 worker 循环框架步，外层 L3 捕获（交接时不因锁毒化再 panic）后按该原始 panic 的归属层传播（L3 `resume_unwind`；L2 `fire` 内已消费则 `join Ok` 且 `panic_count+1`） | **是**（State 锁注释 `:785–787` 明确说明锁内零用户代码、毒位只可能来自框架自身路径；恢复后继续服务） | **否**（锁内用户代码为 0：回调、`FnOnce` 取出后执行、捕获物析构均在锁外；State 锁内不执行外部回调 ⇒ 锁内 panic 不会吞掉回调所有权而不入堆/不交接） | 既有强覆盖（全绿）：`z_l3_reclaim_lock_held_state_poison_recovers_and_handoffs`（`:4576`）、`z_l3_gate_cs_fault_gate_poison_into_inner_recovers`（`:4586`）、`t_z8b_l3_six_grid_and_gate_poison`（`:5748–5755`，覆盖 site 1 reclaim/2 clock/3 anchor 各带 mode 1 锁毒化 + site 4 Gate 毒化共 7 个 case）。**本行状态：`TESTED (PASS)`（限已列测试断言范围）** |
 | **5** | **OS 线程启动失败**（`try_spawn_worker` 的 `(self.shared.spawn)(...)` 在 `:1478` 返回 `Err(io::Error)`） | **零成员变化**：新 `WorkerNode` 只存在于未 spawn 成功的闭包捕获中，闭包被 drop 时节点释放，**从未进入 Gate、从未写 `wait_slot`**（`:1467–1469`）；现有 `waiters` 与其它 worker 完全不动 | **不变**（新节点从未担任过 owner/backup；既有 owner/backup 不受影响） | 原有 designated waker **完全保留**（若原本来就有 driver）；若是首次启动且失败 ⇒ 进程内**尚无后台 driver**（显式 `tick()` 仍可驱动） | `try_spawn_worker` 原样返回 `io::Error`（`kind` 不改写、不 panic，`:1451–1452`）；`spawn_worker`（`:1440–1448`）捕获 `Err` 后 panic（消息包含 `err.kind()` 与原始 `io::Error` Display 文本） | **是**（调度器保持 `closed == false`，注册照常受理，显式 `tick()` 正常点火） | **分模式**：若已有其它后台 worker 运行 → 不搁浅；若所有后台 spawn 全部失败且无后台线程 → **后台不会自动点火，必须由调用方显式调用 `tick()` 或重试 spawn**（这是 `#87` rustdoc `:1455–1457` 明文披露的「不假装生产调度已启动」合同，非隐藏搁浅） | 既有（全绿）：`try_spawn_worker_returns_original_io_error_without_residue`（`:3382`）、`failed_spawn_leaves_tick_kernel_intact`（`:3409`）、`spawn_worker_panics_with_io_error_cause_on_failed_os_spawn`（`:3441`）。**本行 OS 启动失败路径：`TESTED (PASS)`** |
@@ -193,6 +159,22 @@ rustdoc 增补（`try_spawn_worker` `# Errors` 段与 `spawn_worker` 说明段�
 - **注 1（无后台 driver 边界）**：所有「仍保留 designated waker」的论述前提是进程内还有 ≥1 个存活 worker。若调用方没有任何 worker（首次 spawn 失败）或把所有 `WorkerHandle` drop 到 0 个存活，则协议不保证自动后台点火，调用方需显式 `tick()`（G29-D11 / #87 明示的确定性内核双层形态）。
 - **注 2（`WorkerHandle::join()` 与裸 `JoinHandle` 的区别）**：公开 `WorkerHandle::join(mut self)`（`:1629–1635`）的第一步是 `self.sched.close()`，然后才 `thread.join()` 并在 `Err(panic)` 时 `resume_unwind(panic)`。因此如果调用方用公开 `join()` 去收集某个 L3 panic worker，它会**同时关闭整个调度器**；内部测试验证「不因为某个 worker L3 死亡而波及其他 worker」时，测试代码直接操作提取出的底层线程句柄或仅断言单线程 `join` 行为（具体 `z_l3_*` 辅助函数如此实现，调用方应知悉公开 `join` 的 `close` 副作用已在 rustdoc `:1622–1624` 披露）。在表中「Scheduler 是否继续服务 = 是」指 **panic 本身不关闸、其他 worker 继续服务**；若宿主随后主动调用了 `WorkerHandle::join()`，则关闸是 `join` 自身 API 语义导致的，与 panic 无关。
 - **注 3（行 3 `abort` 路径的可补子进程测试）**：可写一个集成测试 `tests/scheduler_l3_abort_subprocess.rs`：父进程用 `std::env::current_exe()` + 参数 `"--exact"` 启动自身测试二进制的隐藏子用例（标记 `#[ignore]` 或直接 env 变量门控），子进程内在 `#[cfg(test)]` 故障注入缝令 `p6_prime_l3_safe` 返回 `false`（例如注入测试 seam 或把自洽检查条件强制反转仅测试构建），父进程断言子进程 `ExitStatus` 非成功（Unix 可用 `std::os::unix::process::ExitStatusExt` 检查 `signal().is_some()`，Windows 检查 `code() != Some(0)`）。**当前尚未实现该测试 ⇒ 行 3 运行验证保持 `UNVERIFIED`。**
+
+- **注 4（stale B4 不属于本故障/退出矩阵的事件）**：按 RCC 与裁决稿 §2.4，**stale B4（候选容量因竞争过时）不是故障终态也不退出 worker**：它只释放 Gate、保留同一 `candidate`、锁外做诊断计数与 `yield_now()` 后回 B1 继续追赶。它既不进入本表的 `ExitNormal`、L3、`close()` 或 worker 退役任一格，也不减少 `waiters` 或 worker 数量；其正确性与「不造成 open-but-zero-workers」由专门可用性测试 `rcc_1`/`rcc_2`/`rcc_3`/`rcc_5`（`z-s12` §4.1）验收，状态当前均为 `PENDING`。
+
+---
+
+## C4. Wake Gate 协议 5 项必测对照（对齐 06:29 裁决稿 §5「Wake Gate 必测」）
+
+> 不把所有格涂绿：已有测试覆盖的列明真实测试名，尚未由确定性握手覆盖的精确窗口如实标 `UNVERIFIED`（与 `z-s9` §3 交叉一致）。全部测试禁用 `sleep` 猜竞态，统一用 `dock`/`Barrier`/`Condvar` 握手。
+
+| 裁决稿 Wake Gate 必测项 | 现有覆盖与状态 | 缺口与拟补测试 / 变异 |
+|---|---|---|
+| 1. 精确构造「最后一次 PENDING 检查完成 → cancel/notify → worker 开始 wait」窗口 | 部分覆盖：H3 旧 `d_b` 放弃 `t_zb6_h3_recheck_abandons_stale_db`（`:5761`）、owner_arm_hook 无锁窗内 token 覆盖 `z_owner_arm_hook_window_token_covers_park`（`:3946`）、H3 spurious 分类 `z_force_spurious_discharge_and_h2_recheck_ledger`（`:4241`） | **精确 `cancel` CAS 提交后落 Gate 与 worker 最终 park 前 recheck 之间的停靠格**：`z-s9` §3 已标 `UNVERIFIED`；拟在测试 commit 用 `h3_dock` 类锁外测试闸构造 `z_cancel_last_pending_check_to_park_window`（若批准实施） |
+| 2. 正确实现必过；删除最终 generation recheck、丢 notify 或破坏 Gate/park 原子交接的变异必红 | 已有 H3/LP-2 recheck 系列测试与正典 M-Z/M-ZC 变异记录（如 H3 代际失配放弃） | 具体定向变异 `M-WG-DEL-RECHECK`（删 H3 `generation == g0` 校验）/`M-WG-MISS-NOTIFY`（站点不通知）列入实施测试 commit 的 cargo-mutants / 定向变异运行，未跑前状态 `PENDING` |
+| 3. 覆盖 spurious wake、owner handoff、backup takeover、stop、close、cancel、reclaim 的组合交错 | 已有多组：E3 stop 重选 `z_e1_unique_backup_and_e3_reelects_on_stop`（`:4006`）、close 广播在途回调 `t_z9_close_broadcast_with_inflight_callback`（`:5139`）、owner 退出与 register/close 竞态 `t_z8_owner_exit_race_register_and_close`（`:5069`）、spurious 矩阵 `z_force_spurious_*` 等 | cancel × reclaim × owner handoff 的三方精确窗口若未有点对点停靠测试，按 `z-s9` §3 矩阵逐项标 `UNVERIFIED`/`PENDING`，不打包宣称全覆盖 |
+| 4. 覆盖 worker 在 Gate 外被抢占、Gate 内观察版本变化、重入 LP-1 的状态机边界 | LP-1 循环重取新鲜 `now` 与角色重分派由既有 `z_cap_4_revalidation_stop_and_close_during_prep`（`:7588`）、`z_lp3_plain_claim_removes_waiter_slot_and_not_e3_target`（`:6202`）等覆盖角色/状态重验证 | 「Gate 外人为拉长停靠使 Gate 内观察版本必变后回 LP-1」的纯握手测试：复用 `cap_prep_barrier` 或 H 系锁外 dock 在测试 commit 补齐（`PENDING`） |
+| 5. 测试不靠 sleep/timeout 猜竞态，统一用明确 dock/barrier/Condvar 握手 | 既有 Z 测试套件采用 `SettleGate`/`wait_until`/`recv_timeout` 失败保护模式（`SettleGate` `scheduler.rs:659–726` 为 Condvar 握手） | 新增测试（`rcc_*`、`z_cancel_*`）一律用 `cap_prep_barrier`/`SettleGate` 双相握手；超时仅作失败保护。本规范硬约束 |
 
 ---
 
@@ -317,12 +299,16 @@ rustdoc 增补（`try_spawn_worker` `# Errors` 段与 `spawn_worker` 说明段�
 
 ---
 
-## 附：获批后的实施顺序建议（不越权执行，仅供维护者排期参考）
+## 附：获批后的实施与验证顺序（对齐 06:29 裁决稿 §7–§9，当前阶段严格停在文档-only）
 
-1. **第一批复（纯设计批准）**：维护者审阅三份独立补充文件（`z-s12`、`z-s9`、`z-337-design-closure`），对 **A1 代码补丁方案、A2 包线/预算表述、C1/C2 补丁方案、CD-1 / CD-2 / CD-3** 逐项给出批准或修改意见。获批前产品代码保持 `3400817` 原样。
-2. **第二批落地（获批后的实施 commit，单独立 commit 便于审 diff 与重跑 mutation）**：
-   - 落地 `z-s12` §2.2 的 B4 `required_growth` 谓词 / `checked_*` 算术 / `MAX_CAPACITY_GROWTH_RETRIES = 64` 重试预算与 `R-NORMAL`/`R-L3` 策略出口（按维护者拍板）；
-   - 落地 C1 的 `generation` `checked_add(1)` + 解锁后 fail-stop 策略与 C2 的 `WorkerId` `fetch_update` 不回绕分配 + `ErrorKind::Other`（带固定静态消息 `WORKER_ID_EXHAUSTED_MSG`）返回；
-   - 补充纯测试代码（`#[cfg(test)]` 测试与集成测试文件，不动产品行为）：`z_cap_10..12`、burst 正确性测试 `z_cap_burst_many_publishers_full_table_synchronized`、`z_gen_1`（含 `is_poisoned()` 断言）、`z_wid_1`、`z-s9` §3.3 的三个取消交错测试；
-   - 同步更新 `docs/reference.md` 和 `scheduler.rs` 对应 rustdoc 行（按获批 CD 文本逐字写入）与 PR #338 描述。
-3. **第三批验证与审批闭环**：先本地跑 `cargo +1.87.0 check -p udf-std-ext --lib` 与 `cargo +1.87.0 test -p udf-std-ext --lib scheduler`，再跑 fmt/clippy/doc `-D warnings` 双面、三平台 CI（含 MSRV 1.87 job）、定向变异与 `cargo-mutants` 验证新增分支；收集新测试证据后请维护者复核 Correctness/Test 与 Implementation 门禁。性能采数（Performance gate）继续在 `BLOCKED-BY-AUTH` 中等待维护者单独解锁指令。所有批准版规范文件在获批后才把状态字段改为维护者指定的状态并生成**新的**独立哈希清单（不覆盖历史 SUMS，不改 `INDEX.md` 冻结行数）。
+1. **本轮（文档-only，当前步骤）**：仅同步 `z-s12-gate-capacity-supplement.md`（RCC 主体）、本文件（C1/C2/矩阵/Wake Gate/方案对照交叉引用）、必要的交叉引用状态字面值与非冻结 `SHA256SUMS-gate-supplement`。**不修改生产代码/测试代码、不修改冻结 canonical、`INDEX.md`、`MANIFEST.md`、历史 SUMS 或 `#52/#109` 原票正文**；所有提案维持 `PROPOSED`。
+2. **设计复核门**：维护者审阅文档一致性与合同边界。CD-1 / CD-2 / CD-3 / CD-4 作为独立合同决策记录**不得因 RCC 或 Wake Gate 实现获批而默认批准**；未单独批准 CD-1/CD-2 前，代码和文档不得把 `cancel` 变更写成生效合同。
+3. **生产实现 commit（设计获批后，单独一个 commit）**：只提交 RCC 与 C1/C2 的**生产代码**实现（保持 `prepare_waiter_spare(...) -> ()` 与 LP-3 调用者原形、不新增公开 API 或依赖）。不与设计文档修订混在同一 commit。
+4. **测试与变异 commit（再单独一个 commit）**：只提交仓库确定性测试与 mutation cases——新增 `z-s12` §4.1 的 `rcc_1`..`rcc_9`、C1 的 `z_gen_1`/`z_gen_2`、C2 的 `z_wid_1` 及 Wake Gate 缺口测试，按 `z-s12` §4.2 改写 `z_cap_3`、`z_cap_5` 恒等式与 `z_cap_9` 的 `S_exact` 临界值；若正典 §9 段需按已批合同同步更新 rustdoc，仅在对应获批范围内执行并单独审 diff。
+5. **仓库门禁验证（全绿后才可更新 Correctness/Test 与 Availability 状态）**：
+   - MSRV 1.87：`cargo +1.87.0 check -p udf-std-ext --lib`、`cargo +1.87.0 test -p udf-std-ext --lib scheduler`（及指定测试目标）；
+   - `cargo +1.96.0 fmt --check`、`clippy`（`-D warnings`）、`cargo doc`（`RUSTDOCFLAGS="-D warnings"`，覆盖 default、`--all-features` 与触碰的单 feature 面）；
+   - 全部 scheduler 测试与项目 CI（Linux/macOS/Windows、feature isolation、MSRV 1.87 job）；
+   - 定向 mutation（`z-s12` §4.3 十项变异 + C1/C2/Wake Gate 变异）全部按预期杀死；必要时 `cargo-mutants` 复核。
+   - **Availability 验收**：单 worker（`N=1`）、2 worker 与常规池规模及同步 burst 均证明 stale contention 不减少 worker 数、不出现 open-but-zero-workers，stop/close 正常；同时如实披露不提供任意 OS 不公平调度下的有限完成时间保证。
+6. **性能与合并独立**：正式性能采数仍维持 `BLOCKED-BY-AUTH`，须单独授权与预注册后运行，不得以独立 benchmark snippet 或旧实现数据替代。PR #338 在所有适用门禁通过且获得维护者**明确合并授权**前始终保持 **Draft / open**。Security 门仅陈述未新增攻击面/未进行独立安全审计的范围事实，不标「安全通过」。
