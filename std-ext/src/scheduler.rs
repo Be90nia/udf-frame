@@ -8359,6 +8359,200 @@ mod tests {
                     close_and_join_bounded(&mut pool, &sched);
                 }
             }
+
+            /// CD-1 / z-s9 §3.3-1：close 完成 Gate 段后被 State 锁挡住时，cancel 不取 State 锁，
+            /// 仍能经 Gate 通知有界完成 CAS→CANCELLED；释放 State 后 close 正常清堆收尾。
+            #[test]
+            fn z_cancel_win_close_gate_done_before_state_drain() {
+                let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+                let fired = Arc::new(AtomicBool::new(false));
+                let ff = Arc::clone(&fired);
+                let h = sched
+                    .after(Duration::from_secs(60), move || {
+                        ff.store(true, AtomicOrd::SeqCst);
+                    })
+                    .unwrap();
+
+                let s_guard = lock(&sched.shared.state);
+                let close_done = Arc::new(AtomicBool::new(false));
+                let sched_c = Arc::clone(&sched);
+                let cd = Arc::clone(&close_done);
+                let t_close = thread::spawn(move || {
+                    sched_c.close();
+                    cd.store(true, AtomicOrd::SeqCst);
+                });
+
+                wait_until_z("close Gate 段完成并阻塞在 State 锁外", || {
+                    let g = lock_gate(&sched.shared.gate);
+                    g.closed_g && g.timer_owner.is_none() && g.backup.is_none()
+                });
+                assert!(
+                    !s_guard.closed,
+                    "主线程持 State 锁期间 close 不可能完成 State 段"
+                );
+                assert!(!close_done.load(AtomicOrd::SeqCst));
+
+                assert!(
+                    h.cancel(),
+                    "Gate 已释放，cancel 无需 State 锁必须有界成功返回 true"
+                );
+                assert_eq!(h.cell.state.load(AtomicOrd::SeqCst), CANCELLED);
+                assert!(
+                    !close_done.load(AtomicOrd::SeqCst),
+                    "State 锁释放前 close 不得提前完成"
+                );
+
+                drop(s_guard);
+                t_close.join().expect("close 线程正常结束");
+                assert!(close_done.load(AtomicOrd::SeqCst));
+                assert!(sched.is_closed());
+                assert_eq!(sched.live_registrations(), 0);
+                assert!(!fired.load(AtomicOrd::SeqCst), "关闸并取消的任务不得点火");
+                assert!(sched.shared.check_gate_invariants());
+            }
+
+            /// CD-1 / z-s9 §3.3-2：外部线程持 Gate 时，cancel 已完成 CAS 与 cancel_epoch 递增
+            /// 但阻塞在 notify_four_sites 的 Gate 锁（证明 CAS 线性化点 ≠ 通知完成点）；
+            /// 同持 Gate 窗内并发 WorkerHandle::drop（P4′ 也等 Gate）在放锁后全部完成。
+            #[test]
+            fn z_cancel_win_notify_gate_window_with_worker_stop() {
+                let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+                let mut ws = vec![sched.spawn_worker(), sched.spawn_worker()];
+                wait_until_z("两个 worker 已建立路由槽", || {
+                    let g = lock_gate(&sched.shared.gate);
+                    (g.timer_owner.is_some() as usize) + g.waiters.len() >= 2
+                });
+
+                let fired = Arc::new(AtomicBool::new(false));
+                let ff = Arc::clone(&fired);
+                let h = Arc::new(
+                    sched
+                        .after(Duration::from_secs(60), move || {
+                            ff.store(true, AtomicOrd::SeqCst);
+                        })
+                        .unwrap(),
+                );
+
+                let g_guard = lock_gate(&sched.shared.gate);
+                let gen0 = g_guard.generation;
+                let epoch0 = sched.shared.cancel_epoch.load(AtomicOrd::SeqCst);
+                let cancel_won = Arc::new(AtomicBool::new(false));
+                let cancel_done = Arc::new(AtomicBool::new(false));
+                let h_c = Arc::clone(&h);
+                let (cw2, cd2) = (Arc::clone(&cancel_won), Arc::clone(&cancel_done));
+                let t_cancel = thread::spawn(move || {
+                    let w = h_c.cancel();
+                    cw2.store(w, AtomicOrd::SeqCst);
+                    cd2.store(true, AtomicOrd::SeqCst);
+                });
+
+                let w_last = ws.pop().unwrap();
+                let t_stop = thread::spawn(move || drop(w_last));
+
+                wait_until_z("cancel CAS 与 cancel_epoch 已落地", || {
+                    h.cell.state.load(AtomicOrd::SeqCst) == CANCELLED
+                        && sched.shared.cancel_epoch.load(AtomicOrd::SeqCst) == epoch0 + 1
+                });
+                assert!(
+                    !cancel_done.load(AtomicOrd::SeqCst),
+                    "持 Gate 期间 notify_four_sites 尚未完成"
+                );
+                assert_eq!(
+                    g_guard.generation, gen0,
+                    "持 Gate 期间 generation 尚未由 cancel 递增"
+                );
+
+                drop(g_guard);
+                t_cancel.join().expect("cancel 线程正常结束");
+                t_stop.join().expect("drop worker 句柄线程正常结束");
+                assert!(cancel_won.load(AtomicOrd::SeqCst));
+                assert!(cancel_done.load(AtomicOrd::SeqCst));
+                assert!(lock_gate(&sched.shared.gate).generation > gen0);
+                assert!(!fired.load(AtomicOrd::SeqCst), "已取消任务不得点火");
+                assert!(sched.shared.check_gate_invariants());
+                close_and_join_bounded(&mut ws, &sched);
+            }
+
+            /// CD-2 / z-s9 §3.3-3：非最早 deadline（60s，最早为 5s）任务的成功取消同样推进
+            /// Gate generation 触发通知；停在 H2→H3 间的 backup 在 H3 因 generation 变化
+            /// 弃用旧锚不提交，重入 H2 后下一次 H5 仍受 5s 最早锚约束而非 60s。
+            #[test]
+            fn z_cancel_non_earliest_h3_abandons_via_generation() {
+                let sched = Arc::new(Scheduler::new(Arc::new(SystemClock)));
+                let hold_a = cond_gate();
+                let hold_guard = OpenOnDrop(Arc::clone(&hold_a));
+                let a_entered = Arc::new(AtomicBool::new(false));
+                let (ae2, ha2) = (Arc::clone(&a_entered), Arc::clone(&hold_a));
+                sched
+                    .after(Duration::ZERO, move || {
+                        ae2.store(true, AtomicOrd::SeqCst);
+                        block_on_gate(&ha2);
+                    })
+                    .unwrap()
+                    .detach();
+                let mut ws = vec![sched.spawn_worker()];
+                wait_until_z("A 忙", || a_entered.load(AtomicOrd::SeqCst));
+                let _h_early = sched.after(Duration::from_secs(5), || {}).unwrap();
+                let h_non_early = sched.after(Duration::from_secs(60), || {}).unwrap();
+                ws.push(sched.spawn_worker());
+                let b_node = Arc::clone(&ws[1].node);
+                let zt = &sched.shared.z_test;
+                wait_until_z("B 初 H5 睡稳", || {
+                    b_node.park_state.load(AtomicOrd::Relaxed)
+                });
+                thread::sleep(ms(15));
+
+                zt.h2_dock.arm();
+                unpark_node(&b_node);
+                assert!(
+                    zt.h2_dock.wait_entered(Duration::from_secs(3)),
+                    "B 停在 H2 后 H3 前"
+                );
+                let gen0 = lock_gate(&sched.shared.gate).generation;
+                let arm_gen0 = zt.backup_arm_gen.load(AtomicOrd::Relaxed);
+
+                assert!(h_non_early.cancel(), "非最早 60s 任务成功取消");
+                assert_eq!(
+                    lock_gate(&sched.shared.gate).generation,
+                    gen0 + 1,
+                    "CD-2：非最早成功取消也须经 notify_four_sites 推进 Gate generation"
+                );
+
+                zt.h3_dock.arm();
+                zt.h2_dock.release();
+                assert!(
+                    zt.h3_dock.wait_entered(Duration::from_secs(3)),
+                    "停在 H3 决策后"
+                );
+                assert_ne!(
+                    zt.backup_phase.load(AtomicOrd::Relaxed),
+                    ArmPhase::Committed as u8,
+                    "generation 已变 ⇒ H3 不得提交旧锚"
+                );
+                assert_eq!(
+                    zt.backup_arm_gen.load(AtomicOrd::Relaxed),
+                    arm_gen0,
+                    "未产生新提交"
+                );
+
+                zt.e5_dock.arm();
+                zt.h3_dock.release();
+                assert!(
+                    zt.e5_dock.wait_entered(Duration::from_secs(3)),
+                    "复核失败重入 H5"
+                );
+                let next_to_ms = zt.last_h5_timeout_ms.load(AtomicOrd::Relaxed);
+                zt.e5_dock.release();
+                assert!(
+                    next_to_ms > 0 && next_to_ms < 10_000,
+                    "下一次 H5 timeout 须受最早 5s 锚约束而非 60s（实测 {next_to_ms}ms）"
+                );
+                assert_eq!(zt.h5_without_h2_reentry.load(AtomicOrd::Relaxed), 0);
+
+                open_gate(&hold_a);
+                drop(hold_guard);
+                close_and_join_bounded(&mut ws, &sched);
+            }
         }
     }
 }

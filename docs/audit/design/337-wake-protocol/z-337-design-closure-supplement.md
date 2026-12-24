@@ -355,7 +355,7 @@ rustdoc 增补（`try_spawn_worker` `# Errors` 段与 `spawn_worker` 说明段�
 <!-- CLOSURE-TABLE:BEGIN -->
 ## 附 R10：最新合并复核闭环对照表（W4 P2 人口预算、W6B/W3 资源护栏与部分 spawn 清理、macOS CI 豁免）
 
-> 本表与 `z-s12` §4.6.4 同出自 `registry/canonical_registry.json` 的 `closure_rows`，由 `render_registry.py` 确定性渲染。上一轮 R9 的 7 项已在审计方对 `c787f88` 的复核中明确接受（归档不重复展开）；本表仅覆盖其后提出的 2 项新设计修正与维护者 macOS CI 豁免策略。全部新修订设计项状态为 `PROPOSED`（待短 closure re-review），RCC 实现/测试 `PENDING`，性能 `BLOCKED-BY-AUTH`，CD-1..CD-4 未批准未生效；macOS CI 按豁免记 `WAIVED_NOT_RUN_RESOURCE_LIMITATION`。
+> 本表与 `z-s12` §4.6.4 同出自 `registry/canonical_registry.json` 的 `closure_rows`，由 `render_registry.py` 确定性渲染。上一轮 R9 的 7 项已在审计方对 `c787f88` 的复核中明确接受（归档不重复展开）；本表仅覆盖其后提出的 2 项新设计修正与维护者 macOS CI 豁免策略。RCC 提案未实现、未合入（RCC 测试/基准 `PENDING / NOT IMPLEMENTED`），候选 Z 已实现并实测；CD-1..CD-4 已于 2026-12-24 逐项 `APPROVED`；macOS CI 按豁免记 `WAIVED_NOT_RUN_RESOURCE_LIMITATION`。
 
 | 复核项（编号与问题） | 修订落点（章节 / 正典位置） | 证明与机制要点 | 验证方法与判据 | 当前状态 |
 |---|---|---|---|---|

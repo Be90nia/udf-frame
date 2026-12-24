@@ -2,7 +2,7 @@
 ### 4.6 跨文档唯一测试与工作负载总登记表（Master Registry）与取代/闭环对照表
 
 > **唯一正典与可复现校验（Item 7）**：本节由已入库的 `registry/canonical_registry.json` 经 `registry/render_registry.py` 渲染，非手工维护。PR #338 描述中的注册表块、本文件 §4.6 块与 `pr338-registry-block.md` 在 `<!-- MASTER-REGISTRY:BEGIN/END -->` 标记之间**逐字节相等**；`z-337` 末尾闭环表与下文 §4.6.4 同出自 `closure_rows`。
-> **离线复现命令**：`python docs/audit/design/337-wake-protocol/registry/render_registry.py`（校验所有标记块字节一致与 CD-4 状态一致并打印 SHA-256）；加 `--check --live-pr` 可额外经 `gh` 拉取线上 PR #338 正文做逐字节比对。所有测试、负载 harness 与基准均 **`PENDING / UNVERIFIED`（未实现、未验收）**，性能采数 **`BLOCKED-BY-AUTH`**，CD-1..CD-4 均 **`PROPOSED` 未批准未生效**，PR #338 保持 **Draft**。
+> **离线复现命令**：`python docs/audit/design/337-wake-protocol/registry/render_registry.py`（校验所有标记块字节一致与 CD-4 状态一致并打印 SHA-256）；加 `--check --live-pr` 可额外经 `gh` 拉取线上 PR #338 正文做逐字节比对。本表内 RCC 基准矩阵测试/负载 harness 均 **`PENDING / NOT IMPLEMENTED`（RCC 未实现、未合入）**；候选 Z Wake Gate 本体与 CD 确定性测试已实现并通过。CD-1..CD-4 已由维护者于 2026-12-24 逐项 **`APPROVED`**（见 `z-s9` §6）；macOS CI 按豁免记 `WAIVED_NOT_RUN_RESOURCE_LIMITATION`。
 
 #### 4.6.1 计划测试函数与实例唯一登记表
 

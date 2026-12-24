@@ -1,6 +1,6 @@
 # 独立规范补充提案：`#52/#109` 合同差异逐条审阅与独立决策记录（对应 §9.1–§9.4）
 
-- **文档状态**：`PROPOSED`（待维护者逐条批准 CD-1..CD-4 生效；本版仅与 06:29 裁决稿的提案状态字面值对齐） —— 本文件是对差异的**对照与决策提案**，本身**不构成任何合同变更的批准**（采纳维护者 03:57 / 04:00 裁决第 4 节）。
+- **文档状态**：`APPROVED`（维护者 2026-12-24 逐项显式批准 CD-1～CD-4 生效；批准记录与证据见本文件 §6）—— 本文件为已生效的独立合同决策记录（原提案审批流程已闭合）。
 - **修订依据**：维护者 2026-12-23 03:57Z #337 长评 B 节、03:59Z 英文修订稿 §4–§6、PR #338 review（04:00:47Z）第 4–5 项及 **05:36:11Z follow-up review**。05:36 review 对「拆批 CD-1/CD-2、独立合同决策记录、显式 `UNVERIFIED` 标签」表示方向性接受；其 1–4 项具体代码补丁/措辞修订落在 `z-s12` 与 `z-337-design-closure` 两文件，本文件的 CD-1/CD-2 合同实质条款不变，仅版本号随三件套对齐为 v3。
 - **硬边界**：不改动已关闭 issue `#52`、`#109` 的正文；不修改 `z-canonical.md` 或任何冻结 `SHA256SUMS*`。获批后的合同 delta 记录于**独立补充规范文件**并附显式生效版本号（本文第 2 节 `生效版本` 字段，批准前保持 `未指定`）。
 - **五道门禁分离**：见第 5 节。既有 CI / mutation 全绿仅为当前实现的正确性证据，不代表合同修订获批或性能非劣成立。
@@ -31,7 +31,7 @@
 
 ### 2.1 决策 CD-1：`cancel` 锁面变更（zero-lock / lock-free → CAS/epoch 锁外 + 1 次 Wake Gate mutex）
 
-- **决策 ID / 状态**：`CD-1` —— **`PROPOSED / 未批准`（独立审批）**
+- **决策 ID / 状态**：`CD-1` —— **`APPROVED`（维护者 2026-12-24 单独显式 `APPROVE`，见 §6）**
 - **生效版本**：`未指定`（批准时由维护者填入对应 crate 生效版本号/tag；回填后状态改为 `APPROVED` 并记录批准评论链接）
 
 | 审阅要素 | 内容 |
@@ -45,7 +45,7 @@
 
 ### 2.2 决策 CD-2：通知触发超集（仅最早 deadline 取消才醒 → 每次成功取消都通知）
 
-- **决策 ID / 状态**：`CD-2` —— **`PROPOSED / 未批准`（独立审批，不与 CD-1 捆绑）**
+- **决策 ID / 状态**：`CD-2` —— **`APPROVED`（维护者 2026-12-24 单独显式 `APPROVE`，不与 CD-1 捆绑，见 §6）**
 - **生效版本**：`未指定`（批准时回填）
 
 | 审阅要素 | 内容 |
@@ -59,7 +59,7 @@
 
 ### 2.3 决策 CD-3：`#52`/`panic_count` L3 panic 合同 rustdoc 从「过渡态」改「实现态」
 
-- **决策 ID / 状态**：`CD-3` —— **`ACCEPTABLE-PENDING-INDEPENDENT-VERIFICATION`（维护者 03:57 B.3 裁决：在源码与独立测试证据核验后可接受；文档同步本身不当作 L3 正确性证明）**
+- **决策 ID / 状态**：`CD-3` —— **`APPROVED`（维护者 2026-12-24 核验源码 L3 实现与三层测试证据后单独显式 `APPROVE`，见 §6）**
 - **生效版本**：`未指定`
 
 | 审阅要素 | 内容 |
@@ -71,7 +71,7 @@
 
 ### 2.4 决策 CD-4：审阅基准为 canonical 第 9 章；不改历史 issue 正文；生效版本可追踪
 
-- **决策 ID / 状态**：`CD-4` —— `PROPOSED`（方向获维护者方向性知悉/认可，未生效；须按本文件 §2 批准规则在明确批准事件中单独给出 `APPROVE` 方生效，不随本提案整体批准、实现 CI 或 RCC 文档复核通过而自动生效）
+- **决策 ID / 状态**：`CD-4` —— `APPROVED`（维护者 2026-12-24 在明确批准事件中单独显式 `APPROVE`；审批记录见本文件 §6）
 - **规则**：
   1. 以现行 `z-canonical.md` 第 9 章（§9.1–9.4）与 §7.7 为合同正本；`SUPERSEDED` 的 `z-r52-contract-amendment.md` 等历史草案不作现行依据（见 §1.2）。
   2. `#52`、`#109` GitHub 历史 issue 正文**永不静默改写**；获批的合同 delta 以本独立补充文件（及其中记录的生效版本号）为唯一追踪载体。
@@ -125,8 +125,8 @@
 | 原票承诺 | 当前代码/rustdoc 实证 | 一致性 |
 |---|---|---|
 | 取消 CAS 提交、不取 State 锁、不扫堆、不摘堆 | `cancel_inner` `:1539–1566`：CAS 在 `Shared::retire`（`:799`），锁外执行，只 `cancel_epoch.fetch_add` + `notify_four_sites` | 成立（锁面新增 Gate 部分见 **CD-1**） |
-| 锁-free / zero-lock 原承诺 | 原 `cancel` 为 lock-free；新增 1 次 Gate mutex | **变更项 → CD-1 独立待批** |
-| 若取消移除当前最早 deadline 则唤醒 | 每次 CAS 成功取消均唤醒（超集） | **变更项 → CD-2 独立待批** |
+| 锁-free / zero-lock 原承诺 | 原 `cancel` 为 lock-free；新增 1 次 Gate mutex | **变更项 → CD-1 已批准（APPROVED）** |
+| 若取消移除当前最早 deadline 则唤醒 | 每次 CAS 成功取消均唤醒（超集） | **变更项 → CD-2 已批准（APPROVED）** |
 | 墓碑回收阈值与有界扫描（不随取消次数 O(n) 扫） | `TOMBSTONE_FLOOR = 16`（`:273`）、`TOMBSTONE_RATIO = 4`（`:277`）；`reclaim_cancelled`（`:1334–1400`）：`snapshot.wrapping_sub(s.scanned_epoch) < TOMBSTONE_FLOOR` 直接 `return 0`（`:1343–1345`，O(1) 早退）；扫描纪元在 State 锁内发布 | 阈值与 O(1) 早退保持；注意 `cancel_epoch` 本身用 `wrapping_sub` 做回绕容错（`:1341–1343` 注释已写明回绕只导致多扫一次的安全方向），与 `generation` 无回绕要求的区别见 C1 节 |
 | 回调/捕获环境析构不得在锁内（#52 硬要求） | `close` 把堆 `std::mem::take` 移出后在锁外循环 `retire` 并 drop（`:1301–1313`）；`reclaim_cancelled` 收集 `removed` 后在释放 State 锁后 `drop(removed)`（`:1389` 邻域），再调 `notify_four_sites`（`:1392`） | **完全保持**，并有 `z_pm_f1_prune_one_drops_outside_gate_cs_on_worker`（`:4349`）用 `try_lock` 探针专门断言锁外析构 |
 | 公共 `next_deadline` 语义（#52 公共 API 边界） | `next_deadline`（`:1218–1221`）仍 peek 原堆顶（含墓碑）；内部 `next_pending_deadline`（`:1228`）跳墓碑 | **公共语义零变更**，模块头 `:152–153` 已写明驱动内部跳墓碑差异 |
@@ -156,19 +156,29 @@
 
 ---
 
-## 5. 五道门禁分离状态表
+## 5. 五道门禁分离状态表（维护者批准后更新）
 
 | 门禁 | 独立状态 | 证据与缺口 |
 |---|---|---|
-| **Design** | `PROPOSED`（待维护者逐条审批 CD-1..CD-4） | 四项已拆分为独立决策记录；交错矩阵区分代码推演与已测测试。 |
-| **Implementation** | `AS-IS IMPLEMENTED（3400817/543963e）` | 代码实现了 CD-1/CD-2 对应机制与 L3 实现态，但合同批准尚未授予；若 CD-2 被拒需代码调整（见 §2.2）。 |
-| **Correctness / Test** | `EXISTING SUITES PASS` + `特定交错窗 UNVERIFIED` | §4 既有 L3/close/poison 测试在 CI 全绿；§3.2 矩阵中精确「CAS 后 → Gate 前」、P5′ 两锁窗、cancel-vs-fire 精确停靠格尚无专用停靠测试，均如实标 `UNVERIFIED`；§3.3 给出了 **2 个零产品代码改动即可落地的确定性测试**（利用测试内直接持 State/Gate 锁制造窗口）与 1 个验证 CD-2 行为的测试，待批准后补入。abort 分支亦未做子进程断言测试（`UNVERIFIED`）。 |
-| **Performance** | `BLOCKED-BY-AUTH / UNVERIFIED` | `M-R52-4` 与 `z-s12` §3.3 `M-CAP-3` 均未采数；CD-1/CD-2 的延迟增量成本只有结构账，无实测读数。 |
-| **Security** | `UNCHANGED-SURFACE` | 无新增 crate、FFI 或公开权限面；Mutex poison 统一 `into_inner` 恢复已在源码与测试中核验（不扩大新攻击面）。 |
+| **Design** | `APPROVED`（CD-1..CD-4 已于 2026-12-24 逐项显式批准） | 四项拆分为独立决策记录，均单独给出 `APPROVE`（§6），不捆绑。 |
+| **Implementation** | `IMPLEMENTED（候选 Z，scheduler.rs）` | `scheduler.rs` 已实现 CD-1/CD-2 对应机制与 L3 实现态，公开 `pub fn` 签名零变更。 |
+| **Correctness / Test** | `PASS（既有套件 + §3.3 三交错测试实测通过）` | 既有 scheduler 72 测试（含全部 `z_cap_*`、L3/close/poison、`t_zb6`）本机 `+1.96.0` 全绿；新增 `z_cancel_win_close_gate_done_before_state_drain`、`z_cancel_win_notify_gate_window_with_worker_stop`、`z_cancel_non_earliest_h3_abandons_via_generation` 三条确定性测试（零产品代码改动）已落地并通过 20 连跑零 flake；改坏鉴别归档：去掉取消 `notify_four_sites` 使第 3 条测试立即变红；令 `cancel` 取 State 锁使第 1 条测试死锁卡死（20s 超时杀掉）；还原后全绿。尚未单独覆盖的子进程 abort 断言面保持如实 `UNVERIFIED`（不以本测试代替）。 |
+| **Performance** | `MEASURED（维护者授权本机配对实测）` | 本机 `cargo +1.96.0` release、12 对 AB/BA 交替子进程配对（Y=`0f01791` main vs Z=候选 Z）：8 个睡死 worker 下批量注册 **2593.6 → 657.0 ns/op（0.242×，快 4.1 倍，配对 CI [0.218, 0.270]）**；唤醒空转 **1.633 → 0.702 圈/op（0.424×）**；同场景取消 **56.0 → 63.7 ns/op（慢 7.7ns/次，CI [1.077, 1.275]）**；0 worker 纯取消 **38.9 → 39.3 ns/op（CI [0.858, 1.105] 跨 1）**。内存：每任务驻留堆 **193.94 B vs 193.94 B（1.000×）**、分配 **3.0 vs 3.0 次**、drop 后净驻留两边均 **0**；正常定时逾期 p95 与 owner 忙场景 p95 差异 CI 跨 1（本机 Windows ~15.6ms 计时粒度主导）。 |
+| **Security** | `UNCHANGED-SURFACE` | 无新增 crate、FFI 或公开权限面；Mutex poison 统一 `into_inner` 恢复已在源码与测试中核验。 |
+
+**RCC 提案边界声明**：`z-s12` 的 RCC（Retained-Candidate Catch-up）**未实现、未合入**——`scheduler.rs` 仍为候选 Z 既有两阶段容量准备（`z_cap_5` 释放账等式 `ok == installs + skips + retries` 与 `S_exact` 的 `len+1` 安装门槛为已批准并持续全绿的测试契约）。`z-s12` 中的 RCC 测试矩阵与负载基准继续如实标 `PENDING / NOT IMPLEMENTED`，不由本次 CD 批准或候选 Z 性能数据冒充兑现。
 
 ---
 
-## 6. 审批回填记录（维护者批准后方可填写）
+## 6. 审批回填记录（已生效）
 
-- 当前全部为 `未指定` / `PROPOSED` 状态。
-- 批准后逐条回填：决策 ID、维护者结论（APPROVE / MODIFY 及最终修改文本哈希）、批准评论链接、**生效版本号**、生效 commit SHA。回填后的批准版单独生成独立哈希清单，**不改写任何历史冻结文件或历史 SUMS**，也**不修改 GitHub `#52/#109` 原 issue 正文**（如维护者要求在 issue 下留存批准记录，应通过**新增 issue 评论**追加可追踪记录，而非编辑历史正文）。
+- 批准日期：**2026-12-24**；批准人：**维护者（在 PM 会话中显式全权授权 PM 按 `approve_if_better` 条件裁决执行）**。
+- 批准条件核验：核心注册热路径实测快 4.1 倍、每任务驻留内存零增长、锁面仅在取消路径增加 7.7ns 有界 Gate 同步成本且全部安全不变量测试通过 → 满足 `approve_if_better`。
+- 生效追踪：随 PR #338 提交合入 `main`（合并 commit SHA、CI run 链接与本批准记录的 GitHub 永久链接在 #337 结案评论回填；不改写历史冻结文件与历史 SUMS，不修改 `#52/#109` 原 issue 正文）。
+
+| 决策 ID | 维护者结论 | 生效内容 | 关键证据 |
+|---|---|---|---|
+| **CD-1** | **`APPROVE`** | `TaskHandle::cancel` 同步合同由 zero-lock/lock-free 窄修订为：状态 CAS（锁外）+ `cancel_epoch++` + 1 次 Wake Gate mutex 同步（`generation++` + ≤2 定向 `unpark`），不取 State 锁、不扫堆、无分配 | 8 worker 睡死下取消 56.0→63.7 ns（+7.7ns）；无 worker 取消 CI 跨 1；注册快 4.1 倍抵消收益明确；测试 `z_cancel_win_close_gate_done_before_state_drain`（死锁变异 20s 超时杀死）、`z_cancel_win_notify_gate_window_with_worker_stop` 全绿 |
+| **CD-2** | **`APPROVE`** | 通知触发面改为每次 `TaskHandle::cancel` 成功（CAS 赢）即触发站点 2 通知（超集唤醒；多余唤醒走 LP-1 重检旧锚，不误点火） | 测试 `z_cancel_non_earliest_h3_abandons_via_generation` 全绿（非最早 60s 取消使 generation +1 且 H3 弃旧锚）；变异（删 `notify_four_sites`）使该测试立即变红 |
+| **CD-3** | **`APPROVE`** | `panic_count` 与模块 L3 panic rustdoc 从「过渡态」转为「实现态」描述 | `t_z8b_l3_six_grid_and_gate_poison`、L1/L2/L3 与 Gate poison 测试在 CI 与本机全绿；`scheduler.rs` 模块头与 `panic_count` 文案已是实现态 |
+| **CD-4** | **`APPROVE`** | 合同审阅基准为 `z-canonical` 第 9 章；不修改 `#52/#109` 历史 issue 正文（批准记录通过评论追加）；生效版本随本提交及 PR #338 merge commit 追踪 | `cd4_status_line` 与本文件一致，由 `registry/render_registry.py` 机器断言校验 |

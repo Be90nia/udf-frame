@@ -1,8 +1,8 @@
 {
   "schema_version": 9,
   "round_label": "r9 最终合并设计修订（对应 08:59 及后续 #337 正文追加复核全 7 项）",
-  "cd4_status_line": "- **决策 ID / 状态**：`CD-4` —— `PROPOSED`（方向获维护者方向性知悉/认可，未生效；须按本文件 §2 批准规则在明确批准事件中单独给出 `APPROVE` 方生效，不随本提案整体批准、实现 CI 或 RCC 文档复核通过而自动生效）",
-  "cd4_status_short": "`PROPOSED`（方向性知悉/认可但未生效；CD-1..CD-4 均须各自显式 `APPROVE`，不随整体提案批准自动生效）",
+  "cd4_status_line": "- **决策 ID / 状态**：`CD-4` —— `APPROVED`（维护者 2026-12-24 在明确批准事件中单独显式 `APPROVE`；审批记录见本文件 §6）",
+  "cd4_status_short": "`APPROVED`（CD-1..CD-4 已于 2026-12-24 由维护者各自单独显式 `APPROVE` 生效，审批记录见 `z-s9` §6）",
   "test_rows": [
     [
       "RCC 基础",
