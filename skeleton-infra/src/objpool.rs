@@ -630,44 +630,75 @@ thread_local! {
 // 栈中，在 = 递归面 fail-fast（debug 与 release 同判——计量与构造都只发生在
 // miss 慢路径）；跨池组合（A→B）仍合法；`lock` 取锁点的检查保留为第二道边界
 // （仅 debug，拦钩子体内取本池片锁的读路径如 `metrics`）。
-// **栈体是定容数组**（同 `AFFINITY` / `SCAN_HINT` 的 const `Cell` 数组先例）：
+// **栈体是定容逐槽 `Cell` 数组**（原地读写单标量，避免整数组 `Cell` 按值拷贝）：
 // 零堆分配——`Vec` 首推会让 factory-miss 冷窗多一次分配（objpool_alloc 冷窗
 // 纪律钉死「TLS 首访零分配」）。容量 16 足够合法嵌套：同池递归在深度 2 即
 // fail-fast；跨池嵌套超过 16 层本身即病态，溢出 fail-fast。
+/// 活动池身份栈（安全 Rust 原地 `Cell` 槽读写）：替代 `Cell<([usize; 16], usize)>`——
+/// 后者每次 `get`/`set` 都对 136B 数组整组按值拷贝，在 release 常驻守卫下给每次
+/// `weight_of` 带来 ~10ns 开销；逐槽 `Cell` 只读写单个标量，无整组拷贝、零堆分配。
+struct ActivePoolStack {
+    slots: [Cell<usize>; 16],
+    len: Cell<usize>,
+}
+
+impl ActivePoolStack {
+    const fn new() -> Self {
+        Self {
+            slots: [const { Cell::new(0) }; 16],
+            len: Cell::new(0),
+        }
+    }
+    fn is_active(&self, pool: usize) -> bool {
+        let len = self.len.get();
+        self.slots[..len].iter().any(|slot| slot.get() == pool)
+    }
+    fn push(&self, pool: usize) {
+        let len = self.len.get();
+        assert!(
+            len < 16,
+            "objpool: hook nesting overflow (>16 distinct pools)"
+        );
+        self.slots[len].set(pool);
+        self.len.set(len + 1);
+    }
+    fn pop(&self, expected: usize) {
+        let len = self.len.get();
+        assert!(
+            len > 0 && self.slots[len - 1].get() == expected,
+            "objpool: hook guard LIFO violation"
+        );
+        self.slots[len - 1].set(0);
+        self.len.set(len - 1);
+    }
+}
+
 thread_local! {
     /// weight 钩子活动池身份栈：每层在途计量推入一个池身份，guard Drop 逐层
     /// 弹出（panic unwind 路径同样逐层恢复，不留脏身份）。
-    static ACTIVE_WEIGHT_POOLS: Cell<([usize; 16], usize)> = const { Cell::new(([0; 16], 0)) };
+    static ACTIVE_WEIGHT_POOLS: ActivePoolStack = const { ActivePoolStack::new() };
     /// factory 活动池身份栈：factory 体内同池 acquire 会再次走到 factory 调用
     /// 点（先耗尽 max 正常配额、再经降级路径无限递归）——调用点在进入 factory
     /// 之前按栈判重入。
-    static ACTIVE_FACTORY_POOLS: Cell<([usize; 16], usize)> = const { Cell::new(([0; 16], 0)) };
+    static ACTIVE_FACTORY_POOLS: ActivePoolStack = const { ActivePoolStack::new() };
 }
 
 /// weight 钩子执行窗（RAII：钩子 panic 时 unwind 路径逐层弹出，活动栈恢复到
-/// 钩子前状态，不留脏身份）。
+/// 钩子前状态，不留脏身份）。检查与推入合并进单次 TLS 访问（计量热路径）。
 struct WeightInFlightGuard(usize);
 
 impl WeightInFlightGuard {
-    /// 本池是否已在活动栈（含外层嵌套窗）：在 = 同池递归面（含间接 A→B→A——
-    /// 外层身份仍留在栈上，不被内层覆盖）。
     fn is_active(pool: usize) -> bool {
-        ACTIVE_WEIGHT_POOLS.with(|cell| {
-            let (slots, len) = cell.get();
-            slots[..len].contains(&pool)
-        })
+        ACTIVE_WEIGHT_POOLS.with(|s| s.is_active(pool))
     }
-    /// 推入「本线程正在 `pool` 的 weight 钩子体内」。调用前必须已通过
-    /// `is_active` 检查（检查与推入分离：检查先于用户钩子，推入紧随其后）。
-    fn enter(pool: usize) -> Self {
-        ACTIVE_WEIGHT_POOLS.with(|cell| {
-            let (mut slots, len) = cell.get();
-            assert!(
-                len < slots.len(),
-                "objpool: weight hook nesting overflow (>16 distinct pools)"
-            );
-            slots[len] = pool;
-            cell.set((slots, len + 1));
+    fn enter_checked(pool: usize) -> Self {
+        ACTIVE_WEIGHT_POOLS.with(|s| {
+            if s.is_active(pool) {
+                panic!(
+                    "ObjectPool: weight hook must not re-enter the same pool (recursion face: insert re-triggers the hook)"
+                );
+            }
+            s.push(pool);
         });
         Self(pool)
     }
@@ -675,17 +706,7 @@ impl WeightInFlightGuard {
 
 impl Drop for WeightInFlightGuard {
     fn drop(&mut self) {
-        ACTIVE_WEIGHT_POOLS.with(|cell| {
-            let (mut slots, len) = cell.get();
-            assert!(len > 0, "objpool: weight hook guard stack underflow");
-            assert_eq!(
-                slots[len - 1],
-                self.0,
-                "objpool: weight hook guard stack corrupted (LIFO violation)"
-            );
-            slots[len - 1] = 0;
-            cell.set((slots, len - 1));
-        });
+        ACTIVE_WEIGHT_POOLS.with(|s| s.pop(self.0));
     }
 }
 
@@ -694,41 +715,18 @@ impl Drop for WeightInFlightGuard {
 struct FactoryInFlightGuard(usize);
 
 impl FactoryInFlightGuard {
-    /// 本池是否已有 factory 在途（含外层嵌套窗：A→B→A 间接递归同样在册）。
     fn is_active(pool: usize) -> bool {
-        ACTIVE_FACTORY_POOLS.with(|cell| {
-            let (slots, len) = cell.get();
-            slots[..len].contains(&pool)
-        })
+        ACTIVE_FACTORY_POOLS.with(|s| s.is_active(pool))
     }
-    /// 推入「本线程正在 `pool` 的 factory 体内」。
     fn enter(pool: usize) -> Self {
-        ACTIVE_FACTORY_POOLS.with(|cell| {
-            let (mut slots, len) = cell.get();
-            assert!(
-                len < slots.len(),
-                "objpool: factory nesting overflow (>16 distinct pools)"
-            );
-            slots[len] = pool;
-            cell.set((slots, len + 1));
-        });
+        ACTIVE_FACTORY_POOLS.with(|s| s.push(pool));
         Self(pool)
     }
 }
 
 impl Drop for FactoryInFlightGuard {
     fn drop(&mut self) {
-        ACTIVE_FACTORY_POOLS.with(|cell| {
-            let (mut slots, len) = cell.get();
-            assert!(len > 0, "objpool: factory guard stack underflow");
-            assert_eq!(
-                slots[len - 1],
-                self.0,
-                "objpool: factory guard stack corrupted (LIFO violation)"
-            );
-            slots[len - 1] = 0;
-            cell.set((slots, len - 1));
-        });
+        ACTIVE_FACTORY_POOLS.with(|s| s.pop(self.0));
     }
 }
 
@@ -1546,7 +1544,12 @@ impl<T> ObjectPool<T> {
         SCAN_HINT.with(|c| {
             let mut table = c.get();
             match table.iter_mut().find(|entry| entry.0 == key) {
-                Some(slot) => slot.1 = shard,
+                Some(slot) => {
+                    if slot.1 != shard {
+                        slot.1 = shard;
+                        c.set(table);
+                    }
+                }
                 None => {
                     if let Some(slot) = table.iter().position(|entry| entry.0 == EMPTY_AFFINITY_KEY)
                     {
@@ -1738,16 +1741,10 @@ impl<T> ObjectPool<T> {
         let Some(w) = self.weight.as_ref() else {
             return 0;
         };
-        let identity = self.identity();
         // 重入检查必须在调用用户钩子**之前**（issue#324 锁前递归面：钩子内同池
         // insert / 归还会在任何片锁之前再次到达本函数——取锁点防呆来不及拦）。
-        // 活动身份栈令间接 A→B→A 同样在册（旧单值槽会被内层 B 覆盖外层 A）；
-        // debug 与 release 同判（计量只在入池慢路径，快路径零开销）。
-        assert!(
-            !WeightInFlightGuard::is_active(identity),
-            "ObjectPool: weight hook must not re-enter the same pool (recursion face: insert re-triggers the hook)"
-        );
-        let _in_flight = WeightInFlightGuard::enter(identity);
+        // 活动身份栈令间接 A→B→A 同样在册；检查+推入单次 TLS 访问，逐槽标量读写。
+        let _in_flight = WeightInFlightGuard::enter_checked(self.identity());
         w(obj)
     }
 
@@ -1959,6 +1956,43 @@ impl<T> Drop for Owned<T> {
         // 漏掉一次强引用计数，池永不析构）。
         if let Some(obj) = self.slot.take() {
             self.pool.drop_handle(self.home, self.degraded, obj);
+        }
+    }
+}
+
+#[cfg(test)]
+mod scan_hint_unit_tests {
+    use super::*;
+
+    /// 判别 `note_scan_hint` 在槽位已存在时的写回：第二次写入新片号后 `scan_start`
+    /// 必须返回新片号（修复前 `Some` 分支只改栈拷贝，此断言必红）。
+    #[test]
+    fn scan_hint_updates_on_subsequent_notes() {
+        let pool = ObjectPool::new(16, 8, || Vec::<u8>::with_capacity(16));
+        let home = pool.home_shard();
+        let s1 = (home + 2) % 8;
+        let s2 = (home + 5) % 8;
+        pool.note_scan_hint(s1);
+        assert_eq!(pool.scan_start(), s1, "first hint recorded");
+        pool.note_scan_hint(s2);
+        assert_eq!(
+            pool.scan_start(),
+            s2,
+            "hint must follow subsequent updates, not stay frozen at {s1}"
+        );
+    }
+
+    /// 认领与留存交错更新后提示仍指向最近片（同线程多次跨片迁移场景）。
+    #[test]
+    fn scan_hint_tracks_repeated_shard_moves() {
+        let pool = ObjectPool::new(16, 8, || Vec::<u8>::with_capacity(16));
+        let h = pool.home_shard();
+        pool.claim_growth(h);
+        pool.note_scan_hint(h);
+        for step in 1..=8 {
+            let target = (h + step * 3) % 8;
+            pool.note_scan_hint(target);
+            assert_eq!(pool.scan_start(), target, "step {step} hint drifted");
         }
     }
 }
