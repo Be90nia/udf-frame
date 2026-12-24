@@ -75,17 +75,17 @@ artifact 分层（本账引用格式）：
 | G37 | JSONL 账本 | journal/journal_append_line:239、journal/journal_flush_replay_recovery:3274（flush 含 sync 屏障 1.38ms/replay 小大/残尾恢复/超限拒绝/冷文件） | B+C+A | infra 含计量 | infra 参考实现（真实文件 IO） | ＋ N/A ✓ N/A ✗ ✓ ✗ | 并发 **N/A**：单写者顺序契约（同 G06）。缺：①**OLD↔NEW 配对对象**（首次基线无对比，升分硬门槛）；②replay 大文件 scaling（10 万条/MB 级）；③flush 批量梯度（100→10k）；④分配计量臂；⑤unix/mac fsync 语义差异归 CI |
 | G38 | 视图桥 | viewbridge/view_publish:1893、view_notify:1909、view_malformed_inputs:3148（7 臂）、view_bytes_payload:1966 | A+D+bench-247 | infra 含计量 | infra（view.rs 桥 + skeleton region_layout） | ✓ ✗ ＋ ✗ ✓ ✓ ✓ | 配对证据在案（见 §5）。缺：并发 publish 臂（多写者）；其余维度配对后覆盖良好 |
 | G39 | 区域读器 | viewbridge/region_scan:1938（dense/sparse/hostile × 1k/10k/50k）、view_malformed_inputs:3148、view_bytes_payload:1966 | bench-247+A+D | infra 含计量 | infra（view/read.rs，RawValue 旁路） | ✓ ✗ ＋ ✗ ✓ ✓ ✓ | 配对证据在案（64KiB/1MiB 峰值 33×→≈1×）。缺：并发读写面（读器×写者同时）臂 |
-| G40 | 日志落盘面 | observability/log_faces@infra_observability.rs:235-308（filesink_write_line_128b、mask 两臂、emit 面见 G41） | A | infra_observability 纯计时 | infra 参考实现（logx log-fs 面，真实文件行） | ＋ ✗ ✗ ✗ ✗ ✓ ✗ | #266 P0 组，缺口清单见 §3-G40 |
+| G40 | 日志落盘面 | observability/log_faces@infra_observability.rs:235-308；P0-A guard observability_log（10 pairs/arm，3 guard arms） | A | infra_observability 纯计时；C4 独立 allocs 计量 | infra 参考实现（logx log-fs 面，真实文件行） | ＋ ✗ ✗ ✗ ✗ ✓ ✗ | P0-A pairs.csv 可独立复算：filesink -0.89%、mask-8-hit -0.68%（均 NO-CHANGE）；mask-passthrough +16.16%（UNEXPECTED-CHANGE，95% bootstrap CI log≈[0.1430,0.1620]）。OLD/NEW src 零差异，bench/docs/Cargo target 改动；当前归类为 harness/codegen-layout 位移候选，不是已证实产品回退。C4 7 个既有 canary allocs/op 逐位相等。详细见 docs/audit/phase2/G40-P0A-review-2026-12-20.md。
 | G41 | 日志门面绑定 | observability/log_faces@infra_observability.rs:235-308（emit_unregistered/filtered/noop/overloaded） | A | infra_observability 纯计时 | infra（logx Channel/Registry/ChannelSink） | ✗ ✗ ✗ ✗ ✗ ✓ ✗ | #266 P0 组，缺口清单见 §3-G41 |
 | G42 | tracing 桥 | observability/tracing_bridge@infra_observability.rs:154（bridge_no_subscriber/bridge_sink_subscriber） | A | infra_observability 纯计时 | infra（tracingx.rs 兴趣缓存桥） | ✗ ✗ ✗ ✗ ✗ ＋ ✗ | 无订阅早退/有订阅者（fmt+io::sink 隔离 IO）两臂在案（单轮 obs-r1）。缺：无配对数据（≤5 纪律维持）、高频事件饱和、格式化字段数梯度 |
-| G43 | 内存治理 | pools/memory_pool_acquire_drop:431（idle_hit/empty_pool_create）、alloc_atomics:1761 | C | infra 含计量 | infra（memgov.rs） | ✗ ✗ ＋ ✗ ✓ ✓ ✗ | 缺：MemoryPool resize×in-flight、class 大小梯度、并发 t4 臂 |
-| G44 | 内存池 | pools/memory_pool_acquire_drop:431 | C | infra 含计量 | infra（memgov.rs memory_pool） | ✗ ✗ ＋ ✗ ✓ ✓ ✗ | 缺：resize×in-flight（ObjectPool 侧已由 pool_depth_matrix/resize_inflight_16 量，MemoryPool 侧无）、多 class 预算压力梯度、并发 t4。指标快照语义 N/A 维持（#248 文档化，不得误改） |
-| G45 | 归还闸 | — | — | — | 测试面（[memgov+pool+testing]） | N/A N/A N/A N/A N/A N/A N/A | **整组 N/A**：testing-only gate，无生产热路径（scorecard 明文「测试专用面」） |
-| G46 | 分配位点 | pools/alloc_atomics:1761（relaxed_rmw=计量原子开销隔离臂） | C | infra 含计量 | infra（alloc_site.rs/CountingAllocator） | ✗ ✗ ✗ ✗ ✓ ＋ ✗ | 计量开销隔离在案。缺：alloc_sites! 开关 on/off 对拍臂（注册位点增量成本） |
+| G43 | 内存治理 | pools/memory_pool_acquire_drop:431、alloc_atomics:1761 | C | infra 含计量 | infra（memgov.rs） | ✗ ✗ ＋ ✗ ✓ ✓ ✗ | #319 补 LeakGuard 全进程窗口误报/漏报与 BoundedRegistry eviction/drop 边界测试；性能仍缺 LeakGuard/BoundedRegistry 专属配对基准 |
+| G44 | 内存池 | pools/memory_pool_acquire_drop:431 | C | infra 含计量 | infra（memgov.rs memory_pool） | ✗ ✗ ＋ ✗ ✓ ✓ ✗ | #320 已补 MemoryPool 自身 resize×in-flight 确定性 barrier、factory panic rollback/wakeup、Drop/callback 锁外重入；指标快照非原子语义维持。性能仍缺 class/size 与 t4 配对梯度 |
+| G45 | 归还闸 | — | — | — | 测试面（[memgov+pool+testing]） | N/A N/A N/A N/A N/A N/A N/A | **Performance workload 全维 N/A**：testing-only gate，无生产热路径；仅表示无生产性能对象，不表示 scorecard 八维整组 N/A |
+| G46 | 分配位点 | pools/alloc_atomics:1761（relaxed_rmw=计量原子开销隔离臂） | C + #333 submitted | infra 含计量 | infra（alloc_site.rs） | ✗ ✗ ✗ ✗ ✓ ＋ ✗ | #333 真实 bump on/off 统计汇总可复算；tracked archive 缺 1,152 个 raw Criterion JSON，manifest rawdir 仍为绝对路径，raw hash 无法独立核验；保持 Perf=4，待原始证据闭环 |
 | G47 | 线程池 | threadpool/thread_pool_reject:513（abort/caller_runs/discard/discard_oldest 四策略）、thread_pool_scheduling:2920（idle/busy/saturating_batch_256/thread_spawn_join_cost）、thread_pool_resize:2997（idle/busy×扩缩 2×2）、thread_pool_retirement:3089（idle/drained） | A | infra 含计量 | infra（pool.rs） | ✓ ✓ ✓ ＋ ＋ ✓ ＋ | 全策略拒绝、resize 2×2、retirement 两态、线程创建成本单列（102µs/215µs×4 形态）在案。缺：队列深度梯度、worker N 梯度（臂固定形态） |
-| G48 | 对象池 | pools/object_pool_acquire_drop:410、object_pool_shard_skew:2450（uniform_t1/t8/skew_2hot_hold6_t8）、byte_budget_contention:600（unbudgeted/budgeted × t1/t4）、pool_depth_matrix:3719（6 臂） | C+D+A | infra 含计量 | infra（objpool.rs） | ＋ ✓ ✓ ✓ ✓ ✓ ＋ | 配对证据在案（见 §5）；pool-depth 仍 INCONCLUSIVE。缺：对象大小梯度（64B→1MiB）、weight hook 开销臂、统一的 skew/尾延迟配对协议 |
+| G48 | 对象池 | pools/object_pool_acquire_drop:410、object_pool_shard_skew:2450、byte_budget_contention:600、pool_depth_matrix:3719 | C+D+A | infra 含计量 | infra（objpool.rs） | ＋ ✓ ✓ ✓ ✓ ✓ ＋ | #324 已补 hook/factory 重入、InsertOutcome 与 resize×return 确定性交错语义测试；pool-depth 仍 INCONCLUSIVE，仍缺对象大小/weight hook 配对与 skew 尾延迟证据 |
 | G49 | 池化线程池组合件 | —（无 PTP Criterion；邻接：thread_pool_scheduling/thread_spawn_join_cost、ObjectPool pool_depth/shard_skew；手动七维采集见 pooled_thread_pool_multidim.rs） | A（邻接） | infra 示例含 CountingAllocator | infra（pooled_thread_pool.rs；examples/pooled_thread_pool_multidim.rs） | ✗ ＋ ＋ ✗ ✗ ＋ ✗ | 缺：组合态 Criterion + OLD↔NEW；手动 example 为单轮 std::Instant 诊断器，非 Criterion artifact；CountingAllocator 有 Relaxed 原子测量扰动。需分离纯计时/分配计量，并覆盖策略、CallerRuns 并发、两池 resize 顺序与 end-to-end 延迟 |
-| G50 | 尺寸分类池 | pools/size_class_acquire_drop:2496（unbudgeted_round_trip / budgeted_round_trip） | D | infra 含计量 | infra（size_class_pool.rs） | ＋ ✗ ✗ ✗ ✓ ✓ ✗ | 仅两档 [256,4096]，预热后单线程固定命中 4096 档；只对比 opt-out/opt-in ByteBudget，首轮基线无 OLD↔NEW。缺：K/class-depth/线程/热点分布、档内/档外降级、共享 budget 竞争及 metrics 成本；本地 artifact 未定位 |
+| G50 | 尺寸分类池 | pools/size_class_acquire_drop:2496（unbudgeted_round_trip / budgeted_round_trip） | D | infra 含计量 | infra（size_class_pool.rs） | ＋ ✗ ✗ ✗ ✓ ✓ ✗ | #326 已补 class 边界、档外 factory panic 计数、多档并发/skew、共享 byte budget 争用与回收、metrics mirror 语义；性能仍仅两档首轮基线，无 OLD↔NEW 配对，原始 artifact 未定位 |
 | G51 | 静态组合器 | syncstore/effect_compose_forms:2252（compat/legacy/fused × k1..1024）、effect_compose_matrix:2299（三路径 × reduce_only/dispatch × 13 screening configs = 78 arms；depth 1/2/4、width 1/4/16、output 1/16/64/256/1024、fanout 0/1/3、payload 8B/4KiB/64KiB，target First）、compose_branch_budget:2397（unbounded/budgeted × k1/16/256） | C+D | infra 含计量 | infra（compose.rs combine!/combine_into!） | ✓ ✗ ＋ ✓ ✓ ✓ ✓ | #250 D-250-1：预算收紧 w=64 staging peak 约 -97%，opt-out 六格 allocation/peak 逐字节相同，steady 偏移 ≤3.4%；#235 fused 数字仅单层单 child 1:1 fixture。仍缺复杂深度/多 sibling/fanout/Last-miss 的有效 OLD↔NEW latency、allocation 与 tail 配对；G51 Perf achieved 维持 4 |
 | G52 | 原地组合器 | syncstore/compose_mut_gradient:4031（Mut d{1,2,4}×w{4,16}，固定 o16/f1/s8/First，reduce_only+dispatch 12 臂；baseline d2w4 fused/compat dispatch 锚 2 臂）、compose_mut_panic_path（panic_any+catch_unwind，非稳态） | A′ | infra 七-feature 含计量 | infra（compose_mut.rs transactional_reduce/MutRoot/MutNode/BufferedMut） | ✗ ✗ ✗ ✗ ＋ ✗ ✓ | 首轮 fresh 14 臂；ledger 记录 reduce_only d1≈391ns、d2w4≈704ns、d4w4≈6.9µs、d4w16≈331µs；d2w4 dispatch 同 run fused≈1.0µs/compat≈1.7µs/mut≈1.3µs；panic path≈2.9µs（非稳态）。预算 with_branch_budget 未测同形臂。#238 full-grid historical summary: mut recommendation envelope d≥2, f≥1, not(w≥16&Last), 200 paired configs no regression + Ubuntu/macOS direction; raw verify directory is gitignored, not independently recomputable from tracked repo. Keep Perf=4 until reproducible artifacts/re-run and budget arms |
 | G53 | 停机编排 | —（#245 低频生命周期域，不登记 Criterion 热路径臂；相邻 SyncStore close/drain 基准不是 shutdown.rs） | N/A | examples/shutdown_multidim.rs 含 CountingAllocator/Instant 单轮粗测，非 Criterion | infra（shutdown.rs） | ✗ ✗ ✗ ✗ ✗ ✗ ✗ | 不以缺少 Criterion 判作优化缺口：手动示例覆盖注册分配、N=0/Done/watchdog 锚、组件数 10/100/1000、N=0 p50/p99；不测真实组件停机耗时，也不是配对性能证据。任何新 SLO 应另做 end-to-end 停机测量 |
@@ -121,13 +121,13 @@ artifact 分层（本账引用格式）：
 5. 并发面 N/A（单写者 fail-visible 契约）已声明。
 
 ### G40 日志落盘面（Perf=3）
-1. **文件轮转（retention rotate）成本臂**——现零覆盖。
-2. **flush/sync 周期策略对比**：每行 sync vs 批量 flush（耐久语义与性能成本分账，#266 P0 明文）。
-3. 行大小梯度（128B→4KiB；现单档 128B 小窗）。
-4. 持续满载吞吐（emit_sink_overloaded 是单点丢弃，无持续满载吞吐臂）。
-5. 并发 emit t4（现单线程）。
-6. 脱敏嵌套字段/错误链成本臂（D-252-3 修复后 perf 面）。
-7. 分配计量（纯计时口径无 allocs/op——需含计量口径变体）。
+1. **文件轮转/retention**：filesink_rotation_retention_64stale 已有 20-sample NEW-only descriptive baseline；没有 OLD↔NEW 配对，不能判性能收益/回退。
+2. **flush/sync 周期策略对比**：每行 sync vs 批量 flush 仍缺（耐久语义与性能成本分账，#266 P0 明文）。
+3. **行大小梯度**：128B guard + 4KiB NEW-only baseline 已登记；4KiB 缺 OLD 对照与配对，梯度未闭环。
+4. **持续满载吞吐**：emit_sink_overloaded_sustained_8k 已有 NEW-only descriptive baseline；需 OLD 对照和稳定持续负载配对，不能把单轮登记算完成。
+5. **并发 emit t4**：filesink_write_line_128b_t4 已有 NEW-only baseline，缺 OLD↔NEW 配对。
+6. **脱敏成本**：8-rule hit 与 passthrough 两 guard 已测；hit 为 NO-CHANGE，passthrough +16.16% UNEXPECTED-CHANGE。OLD/NEW 产品 src 零差异，bench-only harness 新臂可能改变布局/codegen；此为测量装置位移候选，须固定同一 harness 后复测，不能记成已证实产品回退。嵌套字段/错误链仍缺。
+7. **分配计量**：C4 7 个既有 canary（config 4 + log 3）allocs/op 逐位相等；新臂（passthrough/rotation/t4/4KiB/sustained）无完整 allocs/op 覆盖，不能宣称 G40 allocation matrix 完成。
 
 ### G41 日志门面绑定（Perf=3）
 1. **多 sink 扇出梯度**（1/4 sink；现单 sink 面）。
@@ -166,4 +166,4 @@ artifact 分层（本账引用格式）：
 - A 层产物：commit `6ca6fcf051af038877e7d4d357f20be39a6d1cb2`（wave2 运行时 HEAD）、env `verify/2026-12-13-wave2/env.json`、--list 对账 `reconciliation.json`（42/42）。
 - 本账编制时工作树 HEAD：`b2f76ce`（#256 后续 docs 波次）。
 - 本机纪律：机械盘（ST2000LM015）低 IO——所有本地 artifact 只读测绘，未重跑任何基准。
-- 本账为只读测绘产物，不改 manifest/代码/scorecard；改分与派单归 #266 Phase B/C（PM 主导）。例外（2026-12-14）：#276 尾节裁决授权的口径冲突修正（§3 G14 小节题及本脚注）直接落账，scorecard 同步改分记录于其文末「N/A 裁决改分」节与 na-adjudication.md；其余仍只读。
+- 本账为只读测绘产物，不改 manifest/代码；改分与派单归 #266 Phase B/C（PM 主导）。例外（2026-12-14）：#276 尾节裁决授权的口径冲突修正直接落账。例外（2026-12-20）：审计方依据 #319–#330 已进入 main 的源码/测试更新，同步 G43/G44/G46/G48/G50 证据描述，并将 G45 的 Performance workload 范围明确为 N/A；不改 benchmark manifest、不宣称新性能结果。scorecard 的 N/A 改分另记于其文末与 na-adjudication.md。
