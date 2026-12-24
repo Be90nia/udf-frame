@@ -1437,6 +1437,9 @@ impl Scheduler {
     /// 底层 `io::Error` 及其 `kind`。需要恢复面（失败后退回显式
     /// [`Scheduler::tick`] 确定性内核，或把错误传播给宿主启动流程）的调用方走
     /// [`Scheduler::try_spawn_worker`]。
+    ///
+    /// 内部 worker 身份标识空间耗尽（`ErrorKind::Other`）同样走带因 panic
+    /// （消息含固定耗尽说明，可与 OS 创建失败区分），绝不回绕复用身份。
     pub fn spawn_worker(self: &Arc<Self>) -> WorkerHandle {
         self.try_spawn_worker().unwrap_or_else(|err| {
             panic!(
@@ -1462,12 +1465,22 @@ impl Scheduler {
     /// 检查 `closed`；close 后调用仍返回 `Ok(WorkerHandle)`（worker 首轮发现
     /// 关闸即退出空转），`Ok` **不承诺**「driver 已启动可处理任务」；close 与
     /// spawn 并发同理（check-spawn race 不消除，worker 同样空转即退）。
-    /// `Err` 只来自 OS 创建失败。
+    ///
+    /// # Errors
+    ///
+    /// - OS 线程创建失败：原样返回 OS `io::Error`（不改写 `kind`）。已预留的内部
+    ///   worker 标识**不回滚不复用**（有意留出空洞，防并发复用竞态）。
+    /// - 内部 worker 身份标识空间耗尽：返回 `ErrorKind::Other`（固定消息
+    ///   `"scheduler internal worker id space exhausted"`），发生在任何节点/闭包/OS
+    ///   线程创建之前——不建线程、不进 Gate、不改 open/closed 状态；已有 worker 与
+    ///   显式 [`Scheduler::tick`] 照常可用。内部标识永不回绕、永不复用（即使调度器
+    ///   已 close，耗尽仍优先返回本错误且不创建线程）。
     pub fn try_spawn_worker(self: &Arc<Self>) -> std::io::Result<WorkerHandle> {
         // 闭包持 `Arc<Scheduler>` + 本 worker 的 `Arc<WorkerNode>`；`WorkerNode`
         // 不含 `Arc<Scheduler>`/`Arc<Shared>` 反向引用，spawn 失败时闭包随 std
         // 丢弃 ⇒ 节点随之释放且从未进过 Gate（失败零残留，调度器仍开放）。
-        let id = self.shared.next_worker_id.fetch_add(1, AtomicOrd::Relaxed);
+        // ID 预留先于节点/闭包/OS 线程创建：耗尽直接 Err（零副作用）；OS spawn 失败则有意留空洞。
+        let id = allocate_worker_id_checked(&self.shared.next_worker_id)?;
         let node = Arc::new(WorkerNode::new(id));
         let stop = Arc::clone(&node.stop);
         let body = Box::new({
@@ -1919,6 +1932,37 @@ fn remove_waiter_node_safe(g: &mut GateState, node: &WorkerNode) -> bool {
     }
 }
 
+/// `WorkerId` 耗尽时 `try_spawn_worker` 返回的稳定静态消息（`ErrorKind::Other`）。
+const WORKER_ID_EXHAUSTED_MSG: &str = "scheduler internal worker id space exhausted";
+
+/// 在创建 `WorkerNode`、闭包与 OS 线程之前预留 `WorkerId`（不持锁；`Relaxed` RMW 保证唯一预留）。
+/// 合法发放域为 `1..=u32::MAX - 1`；`u32::MAX` 保留为耗尽哨兵永不发放，`0` 为未用初始位。
+/// 预留成功后即使后续 OS spawn 失败也保持消耗（有意空洞、绝不回滚复用）。
+fn allocate_worker_id_checked(next_worker_id: &AtomicU32) -> std::io::Result<u32> {
+    next_worker_id
+        .fetch_update(AtomicOrd::Relaxed, AtomicOrd::Relaxed, |cur| {
+            if cur < u32::MAX { Some(cur + 1) } else { None }
+        })
+        .map_err(|_| std::io::Error::other(WORKER_ID_EXHAUSTED_MSG))
+}
+
+/// 协议纪元空间耗尽（`u64::MAX` 后再递增）的全局 fail-stop：立即终止进程、不 unwind、不 poison 锁。
+/// 覆盖宿主 `register`/`tick`/`cancel`、`Drop`、worker L1/L2/L3 全部上下文（`abort` 不可被捕获）。
+/// 持 Gate 锁调用时进程立即终止、由 OS 回收全部锁与内存，无存活线程观察半更新状态。
+#[cold]
+fn generation_fail_stop() -> ! {
+    std::process::abort();
+}
+
+/// 四站点 Gate 纪元递增唯一入口：调用方持 Gate mutex（由 `&mut GateState` 参数在编译期证明）。
+/// `checked_add(1)` 严格单调递增，禁 wrap/saturate；正常写回发生在定向 unpark 之前，顺序不变。
+fn advance_generation_or_abort(g: &mut GateState) {
+    match g.generation.checked_add(1) {
+        Some(next) => g.generation = next,
+        None => generation_fail_stop(),
+    }
+}
+
 /// P1′ 四站点同构通知（§3.2）：Gate CS 内 `generation++` 严格先于双路定向
 /// unpark；self-exclusion 仅跳过 `id == self_worker_id` 的那一路 unpark，
 /// **绝不豁免 `generation++`**（M-R53-1/5）。外部 producer 的 `self_id` 为
@@ -1926,7 +1970,7 @@ fn remove_waiter_node_safe(g: &mut GateState, node: &WorkerNode) -> bool {
 fn notify_four_sites(shared: &Shared) {
     let self_id = current_worker_id();
     let mut g = lock_gate(&shared.gate);
-    g.generation += 1;
+    advance_generation_or_abort(&mut g);
     if let Some(owner) = &g.timer_owner {
         if Some(owner.id) != self_id {
             unpark_node(owner);
@@ -2901,6 +2945,617 @@ mod tests {
     /// setter 的反向有界等待上限：正确实现下 setter 必被状态锁挡住 ⇒ 必然超时。
     const SETTER_BLOCK_LIMIT: Duration = Duration::from_millis(300);
 
+    // ── #337 post-merge hardening：C1 generation / C2 WorkerId 耗尽边界与 P2 backing 驻留观测 ──
+    // 测试只通过私有字段（本模块子作用域）注入边界值，生产代码无 cfg(test) 字段/分支/方法。
+
+    fn set_gate_gen_for_test(sched: &Scheduler, v: u64) {
+        lock_gate(&sched.shared.gate).generation = v;
+    }
+
+    fn gate_gen_for_test(sched: &Scheduler) -> u64 {
+        lock_gate(&sched.shared.gate).generation
+    }
+
+    fn hardening_wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready() {
+            assert!(Instant::now() < deadline, "有界等待超时: {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// 子进程环境守卫：父测试设 1 时才执行剧本，普通 `cargo test` 全量跑时本入口秒退。
+    const GEN_CHILD_ENV: &str = "SCHED_TEST_GEN_ABORT_CHILD";
+    const GEN_CHILD_MODE_ENV: &str = "SCHED_TEST_GEN_ABORT_MODE";
+    const GEN_CHILD_CTX_ENV: &str = "SCHED_TEST_GEN_ABORT_CTX";
+
+    /// 六个上下文覆盖全部四个真实通知站点 + Drop 析构 + L1 catch_unwind 内取消：
+    /// `register`(站点1) / `cancel`(站点2显式) / `drop_handle`(站点2 Drop) /
+    /// `reclaim`(站点3) / `every_rearm`(站点4) / `callback_cancel_l1`(站点2 在 L1 catch 内)。
+    const GEN_ABORT_CTXS: [&str; 6] = [
+        "register",
+        "cancel",
+        "drop_handle",
+        "reclaim",
+        "every_rearm",
+        "callback_cancel_l1",
+    ];
+
+    fn run_gen_child_script(mode: &str, ctx: &str) {
+        assert!(mode == "normal" || mode == "abort");
+        let normal = mode == "normal";
+        let start_gen = if normal { u64::MAX - 1 } else { u64::MAX };
+
+        match ctx {
+            "register" => {
+                let sched = Scheduler::new(Arc::new(MockClock::new()));
+                let h = sched
+                    .try_after(Duration::from_secs(60), || {})
+                    .expect("site1 register");
+                h.detach(); // 防 Drop 在 MAX 时再次触发站点 2
+                set_gate_gen_for_test(&sched, start_gen);
+                let h2 = sched
+                    .try_after(Duration::from_secs(60), || {})
+                    .expect("site1 register under test");
+                h2.detach();
+                if normal {
+                    assert_eq!(
+                        gate_gen_for_test(&sched),
+                        u64::MAX,
+                        "站点 1 正常边界恰增到 MAX"
+                    );
+                    assert_eq!(sched.live_registrations(), 2);
+                }
+            }
+            "cancel" => {
+                let sched = Scheduler::new(Arc::new(MockClock::new()));
+                let h = sched
+                    .try_after(Duration::from_secs(60), || {})
+                    .expect("register for cancel");
+                set_gate_gen_for_test(&sched, start_gen);
+                let won = h.cancel();
+                h.detach();
+                if normal {
+                    assert!(won, "取消必须赢");
+                    assert_eq!(
+                        gate_gen_for_test(&sched),
+                        u64::MAX,
+                        "站点 2 显式取消恰增到 MAX"
+                    );
+                    assert_eq!(sched.live_registrations(), 0);
+                }
+            }
+            "drop_handle" => {
+                let sched = Scheduler::new(Arc::new(MockClock::new()));
+                let h = sched
+                    .try_after(Duration::from_secs(60), || {})
+                    .expect("register for drop");
+                set_gate_gen_for_test(&sched, start_gen);
+                drop(h); // Drop -> cancel_inner(false) -> 站点 2
+                if normal {
+                    assert_eq!(gate_gen_for_test(&sched), u64::MAX, "Drop 取消恰增到 MAX");
+                    assert_eq!(sched.live_registrations(), 0);
+                }
+            }
+            "reclaim" => {
+                let sched = Scheduler::new(Arc::new(MockClock::new()));
+                let mut hs = Vec::with_capacity(TOMBSTONE_FLOOR);
+                for _ in 0..TOMBSTONE_FLOOR {
+                    hs.push(
+                        sched
+                            .try_after(Duration::from_secs(60), || {})
+                            .expect("tombstone seed"),
+                    );
+                }
+                for h in hs {
+                    assert!(h.cancel(), "预造墓碑取消必赢");
+                }
+                // 此时 cancel_epoch - scanned_epoch = 16、resident = 16、total = 16 全达阈值。
+                set_gate_gen_for_test(&sched, start_gen);
+                let fired = sched.tick(); // 顶部 reclaim_cancelled -> 重建 -> 站点 3
+                if normal {
+                    assert_eq!(fired, 0);
+                    assert_eq!(
+                        sched.heap_len(),
+                        0,
+                        "16 条墓碑必须确实被重建摘除（排除早退假过）"
+                    );
+                    assert_eq!(
+                        gate_gen_for_test(&sched),
+                        u64::MAX,
+                        "站点 3 reclaim 恰增到 MAX"
+                    );
+                }
+            }
+            "every_rearm" => {
+                let clock = Arc::new(MockClock::new());
+                let sched = Scheduler::new(clock.clone());
+                let fires = Arc::new(AtomicUsize::new(0));
+                let fires2 = Arc::clone(&fires);
+                let h = sched
+                    .every(Duration::from_millis(10), move || {
+                        fires2.fetch_add(1, AtomicOrd::SeqCst);
+                    })
+                    .expect("every register");
+                h.detach(); // 保留堆内周期任务，解除句柄 Drop 取消
+                clock.advance(Duration::from_millis(10));
+                set_gate_gen_for_test(&sched, start_gen);
+                let fired = sched.tick(); // Every 回调后重臂 push -> 站点 4
+                if normal {
+                    assert_eq!(fired, 1, "周期任务到期点火一次");
+                    assert_eq!(fires.load(AtomicOrd::SeqCst), 1, "回调真实执行（正向计数）");
+                    assert_eq!(sched.live_registrations(), 1, "重臂后周期任务仍活跃入堆");
+                    assert_eq!(gate_gen_for_test(&sched), u64::MAX, "站点 4 重臂恰增到 MAX");
+                }
+            }
+            "callback_cancel_l1" => {
+                let sched = Scheduler::new(Arc::new(MockClock::new()));
+                let inner = sched
+                    .try_after(Duration::from_secs(60), || {})
+                    .expect("inner handle");
+                let won_cell = Arc::new(AtomicBool::new(false));
+                let won_cb = Arc::clone(&won_cell);
+                let outer = sched
+                    .after(Duration::ZERO, move || {
+                        won_cb.store(inner.cancel(), AtomicOrd::SeqCst);
+                    })
+                    .expect("outer callback task");
+                outer.detach();
+                set_gate_gen_for_test(&sched, start_gen);
+                let fired = sched.tick(); // 回调在 L1 catch_unwind 内调 cancel -> 站点 2
+                if normal {
+                    assert_eq!(fired, 1);
+                    assert!(
+                        won_cell.load(AtomicOrd::SeqCst),
+                        "回调内取消真实获胜（正向事件）"
+                    );
+                    assert_eq!(sched.panic_count(), 0, "正常路径无 panic 被 L1 捕获");
+                    assert_eq!(
+                        gate_gen_for_test(&sched),
+                        u64::MAX,
+                        "L1 内站点 2 恰增到 MAX"
+                    );
+                }
+            }
+            other => panic!("unknown gen child ctx: {other}"),
+        }
+    }
+
+    /// 子进程入口（不直接触发当前 runner 的 abort）。
+    #[test]
+    fn z_gen_abort_child_entry() {
+        if std::env::var_os(GEN_CHILD_ENV).is_none() {
+            return;
+        }
+        let mode = std::env::var(GEN_CHILD_MODE_ENV).expect("child mode env");
+        let ctx = std::env::var(GEN_CHILD_CTX_ENV).expect("child ctx env");
+        run_gen_child_script(&mode, &ctx);
+        if mode == "abort" {
+            // abort 模式若未 fail-stop 而走到这里：显式 exit(0) 让父进程必判红。
+            std::process::exit(0);
+        }
+        // normal 模式：正常返回交 libtest 打印 "1 passed" 并以 0 退出（供父进程核验正向运行）。
+    }
+
+    fn spawn_gen_child(mode: &str, ctx: &str) -> std::process::Output {
+        let exe = std::env::current_exe().expect("current test executable");
+        // libtest 用例全名不含 crate 名（module_path!() 含 `std_ext::`，剥掉前缀）。
+        let path = module_path!()
+            .strip_prefix("std_ext::")
+            .unwrap_or(module_path!());
+        let full_name = format!("{path}::z_gen_abort_child_entry");
+        std::process::Command::new(exe)
+            .args(["--exact", "--nocapture"])
+            .arg(&full_name)
+            .env(GEN_CHILD_ENV, "1")
+            .env(GEN_CHILD_MODE_ENV, mode)
+            .env(GEN_CHILD_CTX_ENV, ctx)
+            .output()
+            .expect("spawn gen child test process")
+    }
+
+    fn assert_child_aborted_not_panicked(out: &std::process::Output, ctx: &str) {
+        assert!(
+            !out.status.success(),
+            "ctx={ctx}: 耗尽时必须异常终止，不得继续通知后正常返回；stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            // 精确要求 SIGABRT(6)：若变异成持锁 panic! 则 signal() 为 None（退出码 101）→ 红。
+            assert_eq!(
+                out.status.signal(),
+                Some(6),
+                "ctx={ctx}: 必须由 abort() 产生 SIGABRT 而非 panic/unwind 退出"
+            );
+        }
+        #[cfg(windows)]
+        {
+            // 101 为 Rust panic 标准退出码；排除 0 与 101 即证明非 unwind/panic 路径（MSVC abort 常为 0xC0000409）。
+            match out.status.code() {
+                Some(c) => assert!(
+                    c != 0 && c != 101,
+                    "ctx={ctx}: 非成功但退出码疑似 Rust panic(101): {c}"
+                ),
+                None => panic!("ctx={ctx}: 无退出码且非正常退出，无法确认 abort 终止"),
+            }
+        }
+    }
+
+    /// C1 正常边界：`MAX-2 -> MAX-1 -> MAX` 正常推进不误杀（debug/release 语义一致）。
+    #[test]
+    fn z_gen_1_boundary_normal_increment() {
+        let sched = Scheduler::new(Arc::new(MockClock::new()));
+        set_gate_gen_for_test(&sched, u64::MAX - 2);
+        let a = sched
+            .try_after(Duration::from_secs(1), || {})
+            .expect("first");
+        a.detach();
+        assert_eq!(gate_gen_for_test(&sched), u64::MAX - 1);
+        let b = sched
+            .try_after(Duration::from_secs(1), || {})
+            .expect("second");
+        b.detach();
+        assert_eq!(
+            gate_gen_for_test(&sched),
+            u64::MAX,
+            "最后一个合法值 MAX 必须正常递增成功"
+        );
+    }
+
+    /// C1 耗尽边界矩阵：六个真实上下文各跑 normal（MAX-1 正向断言）与 abort（MAX 必须 SIGABRT/非 101）。
+    /// normal 子进程断言 stdout 含 `1 passed`，排除 `--exact` 过滤零命中导致的假绿。
+    #[test]
+    fn z_gen_2_real_abort_subprocess() {
+        for ctx in GEN_ABORT_CTXS {
+            let norm = spawn_gen_child("normal", ctx);
+            assert!(
+                norm.status.success(),
+                "ctx={ctx}: normal 控制剧本（MAX-1）必须成功跑通目标站点: stderr={}",
+                String::from_utf8_lossy(&norm.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&norm.stdout).contains("1 passed"),
+                "ctx={ctx}: 子进程必须恰好执行 1 个测试而非过滤器零命中: stdout={}",
+                String::from_utf8_lossy(&norm.stdout)
+            );
+            let out = spawn_gen_child("abort", ctx);
+            assert_child_aborted_not_panicked(&out, ctx);
+        }
+    }
+
+    // WorkerId 测试专用静态缝：每个静态只被对应一个测试函数使用（测试并行互不串扰）。
+    static WID1_SPAWN_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static WID2_SPAWN_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static WID2_FAIL_SPAWN: AtomicBool = AtomicBool::new(false);
+
+    fn wid1_spawn_stub(
+        name: &str,
+        body: Box<dyn FnOnce() + Send>,
+    ) -> std::io::Result<JoinHandle<()>> {
+        WID1_SPAWN_CALLS.fetch_add(1, AtomicOrd::SeqCst);
+        thread::Builder::new().name(name.to_owned()).spawn(body)
+    }
+
+    fn wid2_spawn_stub(
+        name: &str,
+        body: Box<dyn FnOnce() + Send>,
+    ) -> std::io::Result<JoinHandle<()>> {
+        WID2_SPAWN_CALLS.fetch_add(1, AtomicOrd::SeqCst);
+        if WID2_FAIL_SPAWN.load(AtomicOrd::SeqCst) {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        thread::Builder::new().name(name.to_owned()).spawn(body)
+    }
+
+    /// C2 边界与耗尽：`MAX-1` 发放一次成功、此后恒 `Err(Other)`；耗尽失败零 OS spawn 调用、
+    /// 零 Gate/closed 状态变化；`spawn_worker` 带因 panic 含固定消息；调度器保持开放继续点火。
+    #[test]
+    fn z_wid_1_u32_exhaustion_never_wraps_or_reuses_and_scheduler_stays_open() {
+        WID1_SPAWN_CALLS.store(0, AtomicOrd::SeqCst);
+        let clock = Arc::new(skeleton::clock::SystemClock);
+        let sched = Arc::new(Scheduler::with_spawn(clock, wid1_spawn_stub as SpawnFn));
+
+        let h0 = sched.try_spawn_worker().expect("initial worker spawn");
+        assert_eq!(h0.node.id, 1, "首个 WorkerId 从 1 起");
+        assert_eq!(WID1_SPAWN_CALLS.load(AtomicOrd::SeqCst), 1);
+
+        sched
+            .shared
+            .next_worker_id
+            .store(u32::MAX - 1, AtomicOrd::Relaxed);
+        let h1 = sched.try_spawn_worker().expect("MAX-1 must be allocated");
+        assert_eq!(h1.node.id, u32::MAX - 1);
+        assert_ne!(h1.node.id, u32::MAX, "u32::MAX 哨兵永不发放给任何 worker");
+        assert_eq!(
+            sched.shared.next_worker_id.load(AtomicOrd::Relaxed),
+            u32::MAX,
+            "计数器推进到耗尽哨兵 MAX"
+        );
+
+        // h1 线程还在异步入表：先 drop h1（P4′ 停机），经 Weak<WorkerNode> 等 h1 节点与槽位彻底释放，
+        // 再等 Gate 快照连续两次一致（名册静止）后抓基线，避免把 h0/h1 正常入表误算成失败副作用。
+        let weak_h1 = Arc::downgrade(&h1.node);
+        drop(h1);
+        hardening_wait_until("h1 节点及全部 Gate 引用释放", || {
+            weak_h1.strong_count() == 0
+        });
+        let gate_before = loop {
+            let s1 = sched.shared.gate_snapshot_for_test();
+            thread::sleep(Duration::from_millis(5));
+            let s2 = sched.shared.gate_snapshot_for_test();
+            if s1 == s2 {
+                break s1;
+            }
+        };
+        let calls_after_ok = WID1_SPAWN_CALLS.load(AtomicOrd::SeqCst);
+        let closed_g_before = lock_gate(&sched.shared.gate).closed_g;
+        let strong_before = Arc::strong_count(&sched);
+
+        for attempt in 0..3 {
+            let err = sched.try_spawn_worker().err().unwrap_or_else(|| {
+                panic!("耗尽后第 {attempt} 次调用必须返回 Err，不得回绕/饱和复用")
+            });
+            assert_eq!(err.kind(), io::ErrorKind::Other);
+            assert_eq!(err.to_string(), WORKER_ID_EXHAUSTED_MSG);
+            assert_eq!(
+                sched.shared.next_worker_id.load(AtomicOrd::Relaxed),
+                u32::MAX,
+                "耗尽后计数器不得回绕或漂移"
+            );
+            assert_eq!(
+                WID1_SPAWN_CALLS.load(AtomicOrd::SeqCst),
+                calls_after_ok,
+                "耗尽失败不得触碰 OS spawn（若把检查放到 spawn 之后本条即红）"
+            );
+            assert_eq!(
+                sched.shared.gate_snapshot_for_test(),
+                gate_before,
+                "Gate 名册零副作用"
+            );
+            assert_eq!(
+                lock_gate(&sched.shared.gate).closed_g,
+                closed_g_before,
+                "Gate closed 位不变"
+            );
+            assert_eq!(
+                Arc::strong_count(&sched),
+                strong_before,
+                "无泄漏 Arc<Scheduler> 引用"
+            );
+        }
+
+        // 兼容 panic 入口：带因 panic，消息含固定耗尽文本与 Other kind，且仍不调用 OS spawn。
+        let panic_res = std::panic::catch_unwind(AssertUnwindSafe(|| sched.spawn_worker()));
+        let payload = match panic_res {
+            Ok(_) => panic!("spawn_worker 在耗尽时必须带因 panic"),
+            Err(payload) => payload,
+        };
+        let msg = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&'static str>().copied())
+            .unwrap_or("");
+        assert!(
+            msg.contains(WORKER_ID_EXHAUSTED_MSG),
+            "panic 消息须可区分耗尽: {msg}"
+        );
+        assert!(
+            msg.contains("Other"),
+            "panic 消息须含 ErrorKind::Other: {msg}"
+        );
+        assert_eq!(WID1_SPAWN_CALLS.load(AtomicOrd::SeqCst), calls_after_ok);
+        assert_eq!(sched.shared.gate_snapshot_for_test(), gate_before);
+
+        // 调度器仍开放、既有 worker 照常点火任务（真实 SystemClock + worker，符合 G29-D11）。
+        assert!(!sched.is_closed(), "耗尽不得关闸");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits2 = Arc::clone(&hits);
+        sched
+            .after(Duration::from_millis(1), move || {
+                hits2.fetch_add(1, AtomicOrd::SeqCst);
+            })
+            .expect("耗尽后注册照常受理")
+            .detach();
+        hardening_wait_until("既有 worker 点火到期任务", || {
+            hits.load(AtomicOrd::SeqCst) == 1
+        });
+        assert!(!sched.is_closed());
+        assert!(sched.shared.check_gate_invariants(), "Gate 名册不变量");
+
+        // 清理：先确认 open 语义断言已完成再 close（WorkerHandle::join 也会 close，这里用 drop + strong_count 等退出）。
+        sched.close();
+        drop(h0);
+        hardening_wait_until("全部 worker 线程退出释放 Scheduler", || {
+            Arc::strong_count(&sched.shared) == 1
+        });
+    }
+
+    /// C2 OS spawn 失败：消耗 ID 且不回滚（留下有意空洞）；错误 `kind` 原样保留与耗尽 `Other` 可区分；
+    /// close 后未耗尽遵循 G29-D5、耗尽优先返回 Other 且不建线程。
+    #[test]
+    fn z_wid_2_os_spawn_failure_consumes_id_and_no_rollback() {
+        WID2_SPAWN_CALLS.store(0, AtomicOrd::SeqCst);
+        WID2_FAIL_SPAWN.store(true, AtomicOrd::SeqCst);
+        let clock = Arc::new(skeleton::clock::SystemClock);
+        let sched = Arc::new(Scheduler::with_spawn(clock, wid2_spawn_stub as SpawnFn));
+
+        let e1 = sched
+            .try_spawn_worker()
+            .err()
+            .expect("injected OS spawn failure must Err");
+        assert_eq!(
+            e1.kind(),
+            io::ErrorKind::WouldBlock,
+            "OS 错误 kind 原样不改写"
+        );
+        assert_ne!(
+            e1.to_string(),
+            WORKER_ID_EXHAUSTED_MSG,
+            "OS 失败不与 ID 耗尽混淆"
+        );
+        assert_eq!(
+            WID2_SPAWN_CALLS.load(AtomicOrd::SeqCst),
+            1,
+            "确实调用了 OS spawn"
+        );
+        assert_eq!(
+            sched.shared.next_worker_id.load(AtomicOrd::Relaxed),
+            2,
+            "OS spawn 失败消耗已预留 ID 1，不回滚计数器"
+        );
+        assert_eq!(sched.shared.gate_waiter_len(), 0, "失败不残留 Gate 槽位");
+
+        WID2_FAIL_SPAWN.store(false, AtomicOrd::SeqCst);
+        let h = sched.try_spawn_worker().expect("next spawn succeeds");
+        assert_eq!(h.node.id, 2, "下一个成功 ID 为 2（空洞 1 永不复用）");
+        assert!(h.node.id != 1);
+
+        // close 后：ID 未耗尽遵循 G29-D5（仍建线程返回 Ok）；ID 耗尽则 Err(Other) 且不再建线程。
+        sched.close();
+        assert!(sched.is_closed());
+        let h_after_close = sched
+            .try_spawn_worker()
+            .expect("G29-D5 close 后未耗尽仍 Ok");
+        assert_eq!(h_after_close.node.id, 3);
+        drop(h_after_close);
+        let calls_before_exhausted = WID2_SPAWN_CALLS.load(AtomicOrd::SeqCst);
+        sched
+            .shared
+            .next_worker_id
+            .store(u32::MAX, AtomicOrd::Relaxed);
+        let e_closed = sched
+            .try_spawn_worker()
+            .err()
+            .expect("close 后耗尽仍返回 Err");
+        assert_eq!(e_closed.kind(), io::ErrorKind::Other);
+        assert_eq!(e_closed.to_string(), WORKER_ID_EXHAUSTED_MSG);
+        assert_eq!(
+            WID2_SPAWN_CALLS.load(AtomicOrd::SeqCst),
+            calls_before_exhausted
+        );
+        assert!(sched.is_closed(), "close 状态不被失败路径改动");
+
+        drop(h);
+        hardening_wait_until("close 后全部 worker 退出", || {
+            Arc::strong_count(&sched.shared) == 1
+        });
+    }
+
+    /// C2 并发临界竞争：`next = MAX-1` 放 N 线程同时抢，恰 1 个拿到最后合法 ID，其余全部 `Other`。
+    #[test]
+    fn z_wid_3_concurrent_exhaustion_at_most_one_winner() {
+        let sched = Arc::new(Scheduler::new(Arc::new(skeleton::clock::SystemClock)));
+        sched
+            .shared
+            .next_worker_id
+            .store(u32::MAX - 1, AtomicOrd::Relaxed);
+        const N: usize = 8;
+        let barrier = Arc::new(std::sync::Barrier::new(N));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut joiners = Vec::with_capacity(N);
+        for _ in 0..N {
+            let s = Arc::clone(&sched);
+            let b = Arc::clone(&barrier);
+            let txc = tx.clone();
+            joiners.push(thread::spawn(move || {
+                b.wait();
+                let r = s.try_spawn_worker();
+                let _ = txc.send(r);
+            }));
+        }
+        drop(tx);
+        for j in joiners {
+            j.join().expect("contender thread must not panic");
+        }
+        let mut ok_count = 0usize;
+        let mut err_count = 0usize;
+        let mut keep_handle = None;
+        while let Ok(r) = rx.recv_timeout(Duration::from_secs(5)) {
+            match r {
+                Ok(h) => {
+                    ok_count += 1;
+                    assert_eq!(h.node.id, u32::MAX - 1, "唯一成功者拿到最后合法 ID");
+                    assert_ne!(h.node.id, u32::MAX);
+                    keep_handle = Some(h);
+                }
+                Err(e) => {
+                    err_count += 1;
+                    assert_eq!(e.kind(), io::ErrorKind::Other);
+                    assert_eq!(e.to_string(), WORKER_ID_EXHAUSTED_MSG);
+                }
+            }
+        }
+        assert_eq!((ok_count, err_count), (1, N - 1), "恰 1 胜其余耗尽");
+        assert_eq!(
+            sched.shared.next_worker_id.load(AtomicOrd::Relaxed),
+            u32::MAX
+        );
+        assert!(sched.shared.gate_waiter_len() <= 1);
+        assert!(sched.shared.check_gate_invariants(), "Gate 名册不变量");
+        sched.close();
+        drop(keep_handle);
+        hardening_wait_until("并发测试 worker 全部退出", || {
+            Arc::strong_count(&sched.shared) == 1
+        });
+    }
+
+    /// P2 waiter backing 高水位驻留与 drop 释放观测：峰值并发 worker → 全部 stop → idle →
+    /// `waiters.len()==0` 而 `capacity` 保留（既有合同，非泄漏）→ 释放最后一个 `Arc<Scheduler>` 后
+    /// `Weak<Shared>` 必失效（`GateState` 连同 backing Vec 完整析构，不依赖 allocator RSS 是否归还 OS）。
+    #[test]
+    fn z_waiters_backing_peak_retained_until_scheduler_drop() {
+        const PEAK: usize = 32;
+        let sched = Arc::new(Scheduler::new(Arc::new(skeleton::clock::SystemClock)));
+        let mut handles = Vec::with_capacity(PEAK);
+        for _ in 0..PEAK {
+            handles.push(sched.try_spawn_worker().expect("spawn peak worker"));
+        }
+        // 等空闲 worker 稳定入 `waiters`（1 个 timer_owner 外其余为 waiter；>= PEAK-2 即足够）。
+        hardening_wait_until("峰值 worker 进入 waiters", || {
+            sched.shared.gate_waiter_len() >= PEAK - 2
+        });
+        let (peak_len, peak_cap) = {
+            let g = lock_gate(&sched.shared.gate);
+            (g.waiters.len(), g.waiters.capacity())
+        };
+        assert!(peak_cap >= peak_len && peak_len >= PEAK - 2);
+
+        // 全部 stop（WorkerHandle Drop 在 Gate CS 内 O(1) 摘槽，不关闭调度器）。
+        for h in handles {
+            drop(h);
+        }
+        assert_eq!(sched.shared.gate_waiter_len(), 0, "stop 摘槽后 len 归零");
+        thread::sleep(Duration::from_millis(200)); // 短时 idle 驻留观察（零锁持有）
+        let (idle_len, idle_cap) = {
+            let g = lock_gate(&sched.shared.gate);
+            assert!(!g.closed_g, "句柄 Drop 不关调度器");
+            (g.waiters.len(), g.waiters.capacity())
+        };
+        assert_eq!(idle_len, 0);
+        assert!(
+            idle_cap >= peak_cap,
+            "backing capacity 只增不减保留至 drop（合同：不在 Gate CS 内 shrink）"
+        );
+        let elem_bytes = std::mem::size_of::<Arc<WorkerNode>>();
+        let retained_backing_est_bytes = idle_cap * elem_bytes;
+        let weak_shared = Arc::downgrade(&sched.shared);
+        hardening_wait_until("全部 worker 线程退出闭包", || {
+            weak_shared.strong_count() == 1
+        });
+        drop(sched);
+        assert!(
+            weak_shared.upgrade().is_none(),
+            "Scheduler drop 后 Shared/GateState/waiters backing 必须完整释放（非驻留泄漏）"
+        );
+        eprintln!(
+            "scheduler backing manifest | peak_waiters_len={peak_len} | idle_waiters_len={idle_len} | \
+             waiters_capacity={idle_cap} | arc_worker_node_size_bytes={elem_bytes} | \
+             worker_peak_spawned={PEAK} | retained_backing_est_bytes={retained_backing_est_bytes} \
+             (Vec backing 估算，非 allocator RSS) | post_drop_shared_released=true"
+        );
+    }
     /// issue#95：注册已按旧 cap 裁决（仍持状态锁）时 setter **不可能返回**；
     /// 其后所有注册按新 cap 判定，旧 cap 接纳的注册不被回溯驱逐。
     ///
