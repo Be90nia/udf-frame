@@ -688,6 +688,7 @@ thread_local! {
 struct WeightInFlightGuard(usize);
 
 impl WeightInFlightGuard {
+    #[cfg(debug_assertions)]
     fn is_active(pool: usize) -> bool {
         ACTIVE_WEIGHT_POOLS.with(|s| s.is_active(pool))
     }
