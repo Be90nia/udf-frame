@@ -3972,30 +3972,46 @@ mod tests {
             // 驱动半途被吞，红方向失真。
             std::thread::sleep(Duration::from_millis(50));
             let before = sched.worker_passes();
+            // std `thread::park[_timeout]` 文档明示允许 spurious wakeup（驱动按粘滞
+            // token 复检后重入睡，属合法行为；本测试族另有 ForceSpurious 注入分支把
+            // spurious 当一等公民）。因此「圈数严格冻结」在数百毫秒窗上会被合法
+            // spurious 误伤（2026-12-24 windows CI 实录）。改为判别式设计：
+            //   - 窗内发 3 次 spaced 零回收 tick（各隔 SETTER_BLOCK_LIMIT；驱动 µs 级
+            //     重入睡 ⇒ 早退路径若加发 notify，每次 tick 必然各自 +1 圈 = 确定性
+            //     3 次唤醒）；
+            //   - 容忍 ≤1 次（孤立 spurious），≥2 即红；
+            //   - 正确实现误红率 = 窗内出现 ≥2 次孤立 spurious 的概率（≈p²，可忽略）。
             assert_eq!(
                 sched.tick(),
                 0,
                 "无人取消 ⇒ 清扫 O(1) 早退（reclaimed==0）；堆顶远期 ⇒ 不点火"
             );
-            let (wake_tx, wake_rx) = mpsc::channel::<()>();
+            let (wake_tx, wake_rx) = mpsc::channel::<usize>();
             let watcher_sched = Arc::clone(&sched);
             let watcher = std::thread::spawn(move || {
-                let deadline = Instant::now() + SETTER_BLOCK_LIMIT;
-                while watcher_sched.worker_passes() == before {
-                    if Instant::now() >= deadline {
-                        return;
+                let deadline = Instant::now() + Duration::from_millis(1500);
+                let mut last = before;
+                let mut wakes = 0usize;
+                while Instant::now() < deadline {
+                    let now = watcher_sched.worker_passes();
+                    if now != last {
+                        wakes += (now - last) as usize;
+                        last = now;
                     }
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                let _ = wake_tx.send(());
+                let _ = wake_tx.send(wakes);
             });
-            assert!(
-                wake_rx
-                    .recv_timeout(SETTER_BLOCK_LIMIT + Duration::from_millis(200))
-                    .is_err(),
-                "reclaimed==0 的 tick 不得唤醒 park 中的驱动（圈数须在窗口内冻结）"
-            );
+            for _ in 0..3 {
+                assert_eq!(sched.tick(), 0, "窗口内每次 tick 都必须是零回收早退");
+                std::thread::sleep(SETTER_BLOCK_LIMIT);
+            }
+            let wakes = wake_rx.recv().expect("观察线程必发唤醒计数");
             watcher.join().expect("观察线程退出");
+            assert!(
+                wakes <= 1,
+                "reclaimed==0 的 tick 不得唤醒 park 中的驱动：窗内 {wakes} 次唤醒，超出孤立 spurious 容忍（≤1）"
+            );
             stop_worker_node(&sched.shared, &worker.node);
             if let Some(thread) = worker.thread.take() {
                 thread.join().expect("worker 退出");
