@@ -478,6 +478,17 @@ fn concurrent_drop_and_take_never_breach_the_cap() {
                 }
             })
         };
+        // ⓪ churn 线程必须先真实认领过一次（确定性参与）：慢 CI 机器上整个并发窗口
+        // 可能都没轮到它调度，尾部「必须认领过」守卫就会误伤（2026-12-24 ubuntu 实录）。
+        // 与 ① 采样启动守卫同款口径。
+        let churn_started = Instant::now();
+        while churn_claims.load(Ordering::Relaxed) == 0 {
+            assert!(
+                churn_started.elapsed() < Duration::from_secs(5),
+                "churn 线程 5s 内零认领（未能启动）"
+            );
+            thread::yield_now();
+        }
         // ① 采样线程必须真的先跑起来：否则「未越界」可能一次都没采（空转假绿）。
         let started = Instant::now();
         while samples.load(Ordering::Relaxed) == 0 {
