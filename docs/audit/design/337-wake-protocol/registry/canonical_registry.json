@@ -1,0 +1,492 @@
+{
+  "schema_version": 9,
+  "round_label": "r9 最终合并设计修订（对应 08:59 及后续 #337 正文追加复核全 7 项）",
+  "cd4_status_line": "- **决策 ID / 状态**：`CD-4` —— `APPROVED`（维护者 2026-12-24 在明确批准事件中单独显式 `APPROVE`；审批记录见本文件 §6）",
+  "cd4_status_short": "`APPROVED`（CD-1..CD-4 已于 2026-12-24 由维护者各自单独显式 `APPROVE` 生效，审批记录见 `z-s9` §6）",
+  "test_rows": [
+    [
+      "RCC 基础",
+      "rcc_1_repeated_stale_b4_then_success",
+      "RCC 9 必测 1",
+      "裸线程直调 prepare_waiter_spare + §4.4.1 force_one_stale_round 4 轮后收敛，单实例",
+      1,
+      "M-R3 / M-R4 / M-R11"
+    ],
+    [
+      "RCC 基础",
+      "rcc_2_no_candidate_churn",
+      "RCC 9 必测 2",
+      "同 rcc_1 四轮确定性 stale；静止窗口 drop 探针与 cap_candidate_created 对账，单实例",
+      1,
+      "M-R1 / M-R2 / M-R14"
+    ],
+    [
+      "RCC 基础",
+      "rcc_3_single_real_contender_survives_repeated_stale",
+      "RCC 9 必测 3（已改名）",
+      "1 真实 OS worker contender C + 非线程 fixture timer_owner + C_init 个 fixture WorkWaiter 满表；4 轮 stale 后同一 C 线程亲自执行回调",
+      1,
+      "M-R3 / M-R3b / M-R11"
+    ],
+    [
+      "RCC 基础",
+      "rcc_4_many_worker_synchronized_burst",
+      "RCC 9 必测 4（§4.1.1）",
+      "0 后台 worker + 精确满表 fixture + K=32 Condvar 到齐闸，单实例",
+      1,
+      "M-R8 等（§4.1 行）"
+    ],
+    [
+      "RCC 基础",
+      "rcc_5_stop_close_during_retry",
+      "RCC 9 必测 5",
+      "预置 fixture timer_owner + 先完成 ≥1 stale 证实处于追赶后再 stop 或 close；2 子用例（stop/close）各用全新实例",
+      2,
+      "M-R12 / M-R7"
+    ],
+    [
+      "RCC 基础",
+      "rcc_6_reserve_failure_distinct_from_stale",
+      "RCC 9 必测 6",
+      "真实 worker_loop + 预置 fixture timer_owner 进入 Phase B；复用 reserve_overflow_inject 注 Err，断言 L3 恰 1 次",
+      1,
+      "M-R6 / M-R13"
+    ],
+    [
+      "RCC 基础",
+      "rcc_7_arithmetic_overflow_b1_and_b4",
+      "RCC 9 必测 7",
+      "纯函数边界 + B1/B4 两处 None 分支子相位（各用全新实例，释放 Gate 后 panic 不毒化锁）",
+      2,
+      "M-R5"
+    ],
+    [
+      "RCC 基础",
+      "rcc_8_drop_and_alloc_outside_gate",
+      "RCC 9 必测 8",
+      "混合 stale/安装/早退负载全程开启 Gate CS 分配探针与 TLS drop 探针，单实例",
+      1,
+      "M-R7"
+    ],
+    [
+      "RCC 基础",
+      "rcc_9_generation_and_workerid_boundaries",
+      "RCC 9 必测 9（交叉映射条目）",
+      "交叉映射条目：实际执行实例计入下方 C1/C2 行，此处实例数记 0 不重复计数",
+      0,
+      "M-R10"
+    ],
+    [
+      "A 持续争用",
+      "rcc_s1_repeated_stale_retains_one_candidate",
+      "07:43 A.1",
+      "单实例 4 轮连续 stale + B2 逐轮强等价断言",
+      1,
+      "M-R1/M-R2/M-R4/M-R11/M-R14"
+    ],
+    [
+      "A 持续争用",
+      "rcc_s2_worker_population_preserved_across_stale",
+      "07:43 A.2",
+      "单实例 stale-only 静止窗口 + 放行收敛阶段",
+      1,
+      "M-R3 / M-R11"
+    ],
+    [
+      "A 持续争用",
+      "rcc_s3_stop_close_at_b1_reserve_and_pre_b4",
+      "07:43 A.3",
+      "6 子用例（3 锁外钩子点 × stop/close），各用全新实例",
+      6,
+      "M-R12 / M-R7"
+    ],
+    [
+      "A 持续争用",
+      "rcc_s4_reserve_error_during_catchup_fails_visible_once",
+      "07:43 A.4",
+      "单实例先 ≥2 stale 再注 reserve Err（真实 worker_loop L3）",
+      1,
+      "M-R6 / M-R13 / M-R7"
+    ],
+    [
+      "A 持续争用",
+      "rcc_s5_converges_when_growth_quiesces_and_counter_not_limit",
+      "07:43 A.5",
+      "单实例 m=8 轮几何 stale（4→1024 槽）后竞争静止收敛",
+      1,
+      "M-R3 / M-R3b"
+    ],
+    [
+      "诊断压测（非性能层）",
+      "rcc_s6_w4_lockstep_diagnostic_stress",
+      "原 W4-lockstep 归口",
+      "单实例 B=8、m=64 轮锁步（无 2ms 节拍睡眠），只报非时间计数/容量/生命周期",
+      1,
+      "M-R1 / M-R2 / M-R3"
+    ],
+    [
+      "B 组合交错",
+      "wrc_1_notify_after_b1_before_b4",
+      "B 第 1 行",
+      "单实例；LP-1 State④ + sticky unpark 真实机制断言",
+      1,
+      "M-R12 / M-W1"
+    ],
+    [
+      "B 组合交错",
+      "wrc_2_notify_at_reserve_boundaries",
+      "B 第 2 行（边界夹逼）",
+      "2 子相位 H_B1_DONE / H_RESERVE_DONE 各用全新实例 + §4.5.2.1 等价证明",
+      2,
+      "M-W1 / M-R12"
+    ],
+    [
+      "B 组合交错",
+      "wrc_3_owner_handoff_during_stale_retry",
+      "B 第 3 行",
+      "单实例；外部真实 owner LP-2 pop 交接",
+      1,
+      "M-R11 / M-W3"
+    ],
+    [
+      "B 组合交错",
+      "wrc_4_backup_activation_while_candidate_retained",
+      "B 第 4 行",
+      "单实例；真实 reconcile_backup 选举",
+      1,
+      "M-R8 / M-W4"
+    ],
+    [
+      "B 组合交错",
+      "wrc_5_stop_during_reserve_or_before_b4",
+      "B 第 5 行",
+      "3 停靠点子相位（H_B1_DONE/H_RESERVE_DONE/H_PRE_B4）各用全新实例",
+      3,
+      "M-R12 / M-R7"
+    ],
+    [
+      "B 组合交错",
+      "wrc_6_close_during_reserve_or_before_b4",
+      "B 第 6 行",
+      "3 停靠点子相位（H_B1_DONE/H_RESERVE_DONE/H_PRE_B4）各用全新实例",
+      3,
+      "M-W2 / M-R7"
+    ],
+    [
+      "B 组合交错",
+      "wrc_7_spurious_wake_during_growth",
+      "B 第 7 行",
+      "单实例；park_fault 真实虚假唤醒 + pre_lp1_dock 与并发增长",
+      1,
+      "M-W5 / M-R3"
+    ],
+    [
+      "B 组合交错",
+      "wrc_8_cancel_reclaim_concurrent_with_growth",
+      "B 第 8 行",
+      "单实例；真实 cancel CAS + reclaim 重建锁步",
+      1,
+      "M-W6 / M-W7 / M-R12"
+    ],
+    [
+      "B 组合交错",
+      "wrc_9_combined_four_way_schedule",
+      "B 复合调度要求",
+      "1 个测试函数内含 2 个全新实例变体：wrc_9_variant_stop_close、wrc_9_variant_close（各 8 轮五步 S1a..S1e）",
+      2,
+      "M-R11 / M-R12 / M-W1 / M-W3"
+    ]
+  ],
+  "other_test_groups": [
+    [
+      "C1 generation 溢出",
+      "`z_gen_1_boundary_normal_increment`（1 函数/1 实例）、`z_gen_2_real_abort_subprocess`（1 父测试函数，子进程数 = `z-337` C1.4 上下文矩阵行数）、`z_gen_abort_child_entry`（1 子进程入口测试函数，由父进程 `--exact` 拉起）",
+      "见 `z-337` C1.4",
+      "PENDING / UNVERIFIED"
+    ],
+    [
+      "C2 WorkerId 耗尽",
+      "`z_wid_1`（1 测试函数 / 1 实例）",
+      "见 `z-337` C2.5",
+      "PENDING / UNVERIFIED"
+    ],
+    [
+      "Wake Gate 既有必测",
+      "沿用 `z-canonical` 第 8 章与 `z-337` C4 对照表所列既有测试与变异（非本轮新增，不重复计入下表新增测试函数总数）",
+      "见 `z-337` C4 与 `z-s12` §4.3 M-R9",
+      "既有测试已存在；本轮未改"
+    ]
+  ],
+  "workload_rows": [
+    [
+      "W1 `hot_uncontended_no_growth`",
+      "`W1_P1` (`W_threads=1, P_prod=1`)；`W1_P2` (`W_threads=4, P_prod=8`)",
+      "预热容量 ≥64 保持 len<capacity；H_harness=1",
+      "性能非劣门（无增长热路径）",
+      "≥12（目标 30）配对 block × 3s 计量窗；块级配对 log-ratio CI",
+      "Gate CS Δalloc/Δdealloc=0 硬红线；计量窗 cap_installs 增量==0 方为本层有效 block"
+    ],
+    [
+      "W2 `low_worker_count`",
+      "`W2_a` (`W=1,P_prod=2`)、`W2_b` (`W=1,P_prod=8`)、`W2_c` (`W=2,P_prod=8`)、`W2_d` (`W=4,P_prod=8`)",
+      "W_threads 为全实例 worker 总数（1 owner 在表外）；SystemClock + 真实 OS worker；H_harness=1",
+      "性能非劣门（低 worker 负载）",
+      "每档 ≥12（目标 30）配对 block，每 producer 固定 Q_ops 工作量；块级配对 CI",
+      "完成规定 Q_ops 且 deadline overshoot/吞吐统计完整；红线失败即 FAIL"
+    ],
+    [
+      "W3 `many_workers_sync_growth`",
+      "`(N,B)` 冻结对：`(4,8),(8,8),(16,16),(64,32),(256,64),(1024,64)`；另列超包线纯增长档 `(1024,1024)`",
+      "配对 `(N,B)` 全真实 OS worker、零 fixture：`C_init`（首满表实测 `capacity`）须落 `[N, 2*N]`，非 owner 入表数 `N_actual = C_init`，`W_threads = C_init + 1 + B` 恒定（`t0` 前全部预 spawn 完成并释放 latch，计量窗内零 spawn 零 join），`P_prod = 4` 外部 producer、主控线程 1（`H_aux = 0`）；预注册冻结资源上界（ubuntu-latest 与 windows-latest 同值，OLD/NEW 严格相同，采数前冻结）：`(4,8)`→`C_init_max=8`、`W_threads_max=17`、`T_process_bound_max=22`、`C_cap_max=112`；`(8,8)`→`C_init_max=16`、`W_threads_max=25`、`T_process_bound_max=30`、`C_cap_max=128`；`(16,16)`→`C_init_max=32`、`W_threads_max=49`、`T_process_bound_max=54`、`C_cap_max=192`；`(64,32)`→`C_init_max=128`、`W_threads_max=161`、`T_process_bound_max=166`、`C_cap_max=448`；`(256,64)`→`C_init_max=512`、`W_threads_max=577`、`T_process_bound_max=582`、`C_cap_max=1344`；`(1024,64)`→`C_init_max=2048`、`W_threads_max=2113`、`T_process_bound_max=2118`、`C_cap_max=4416`；`(1024,1024)`→`C_init_max=2048`、`W_threads_max=3073`、`T_process_bound_max=3078`、`C_cap_max=8256`",
+      "**仅同步几何扩容、Gate hold/wait 与线程核算证据**（**不宣称 stale-B4 争用证据**，N=1024,B=N 首装腾出 N 个 spare 而剩余 N−1 人填不满）",
+      "每档 ≥12（目标 30）配对 block；报告 Gate hold/wait、安装 old_len 与描述性 stale/install 计数",
+      "零新增 stale 地板（`cap_retry_insufficient` 与 `cap_installs` 仅描述性记录）；新增 **spawn 前资源预算硬门**：全部容量与线程预算检查均在未计时 setup 内、`t0` 前逐批执行（每批 spawn 前核对 Gate 锁内 `capacity <= C_init_max`、投影 `W_threads` 与 `T_process_bound_event_counted` 不超上限，超则零新增 spawn 直接走统一确定性清理）；`t1` 计量结束核对实测 `C_peak_actual <= C_cap_max`（安装探针记录峰值，不额外在计时窗内轮询 Gate）；任一预算上限被突破 ⇒ 块判 **`INCONCLUSIVE_RESOURCE_LIMIT`** 且 `profile_budget_status = PROFILE_INVALID_RESOURCE_BUDGET`（**该 `profile_id` 整体作废、禁止用 25% 补采洗白、不进 CI**）；预算未超但 OS `spawn` 中途 `Err` ⇒ 完成确定性清理且 `outstanding_unjoined == 0` 后判 **`INCONCLUSIVE_RESOURCE_LIMIT`**（`OS_SPAWN_ERR`，**不判 FAIL_CORRECTNESS**、不占 25% 名额、替换占比单独 `<=10%` 上限）；凡进入部分 spawn 清理的子进程由外层脚本立即销毁不复用，替换块另起全新子进程"
+    ],
+    [
+      "W4 `multi_epoch_growth_stale_contention`（W4-free 多全新实例 epoch，实测 C_init 由 pre-freeze pilot 冻结）",
+      "`W4P_std`（`C_target=64`，pilot 实测冻结可达 `C_init` 整数且须落在 `[32,128]`；`N_pool=448` 非 owner worker + 1 owner ⇒ `W_threads_init=W_threads_peak=449`；`B_wave=16`）；`W4P_wide`（`C_target=128`，冻结 `C_init` 须落在 `[64,256]`；`N_pool=896` 非 owner worker + 1 owner ⇒ `W_threads_init=W_threads_peak=897`；`B_wave=32`）",
+      "`W4P_std`（`C_target=64`，冻结 `C_init ∈ [32,64]` 或 pilot 在预算内实测可达整数且落 `[32,128]`；`N_pool=448` 非 owner worker + 1 owner ⇒ `W_threads_init=W_threads_peak=449`；`B_wave=16`，预注册并发 Phase-B 需求 `B_min_std=16` ⇒ 硬 stale 阶段人口预算 `C^(k) <= N_pool - B_min = 432`）；`W4P_wide`（`C_target=128`，冻结 `C_init ∈ [64,256]`；`N_pool=896` + 1 owner ⇒ `W_threads=897`；`B_wave=32`，`B_min_wide=32` ⇒ 硬预算 `C^(k) <= 864`）。`profile_id` 统一编码 `..._C<C_init>_NP<N_pool>`；1 个表外 `timer_owner`；`P_prod`（std=8 / wide=16）与主控线程 1 显式分列；所有 `N_pool` 个非 owner worker 在 epoch `t0` 前预 spawn 完毕（其中 `C_init` 个在初满表、其余阻塞在 pre-loop start latch），计量窗内零 spawn 零 join；冻结资源上界（两 runner class 同值、两臂相等）：`W4P_std` `W_threads_max=449`、`T_process_bound_max=458`、`C_cap_max=1792`；`W4P_wide` `W_threads_max=897`、`T_process_bound_max=914`、`C_cap_max=3584`",
+      "自然竞争性能层（W4-free：释放进 worker_loop 后 `cap_prep_barrier=None`、全部 SettleGate 撤防、`cap_prep_once=false`，Phase B 内零阻塞钩子；主张多 epoch 增长与真实竞争非劣）",
+      "每实例 epoch 固定时长 `T_epoch=1000ms`，按预注册时刻 `τ_r = 50ms×r`（`r=0..15`，共 16 波）从 pre-loop latch 定时定量释放 `B_wave` 个 worker（首波在 `t0` 释放，初态 burst 数 `B_ep=B_wave`；std 共放 `16×16=256` 个 held worker，wide 共放 `16×32=512` 个，均 ≤ `N_pool - C_init` 保证 latch 池充足）；聚合 1 个 epoch 的 20 实例/或 20 epoch 块级指标（块 = `E=20` 个新实例 epoch 聚合），目标 `N_PAIRS=30`（≥12）配对块，块级配对 log-ratio + pair bootstrap CI",
+      "先验事件地板按块级（`E=20` epoch）冻结：`cap_installs` delta≥40、`stale_eligible_sum`≥20（**只计合格阶段 stale**）、`phase_b_entry_cnt`≥200；**固定池人口硬约束（禁止 latch 波次超池补人）**：每一被宣称产生 stale 的容量阶段 `k` 必须满足 `C^(k) <= N_pool - B_min` **且** `C^(k) <= R_released`（累计 latch 放行非 owner 数），不满足即标记 `pool_budget_ok=false`、该阶段/epoch stale **不得计入 `stale_eligible_sum` 地板**（另记 `excluded_stale_pool_budget`）；`stale_event_ledger` 逐事件记录 `N_pool`/`C_stage`/`len`/`capacity`/`phase_b_contenders`/`refill_workers`/`R_released`/`budget_ok` 并由解析器机器核验，计入地板的事件不满足不等式即判解析失败；需更大容量阶段时只能在预注册前增大真实 `N_pool`、重算 `W_threads_max`/`T_process_bound_max` 并另立带新 `NP<N_pool>` 的新 `profile_id` 重跑 pilot；pre-freeze pilot ≥12 块要求三块地板（`installs`/`stale_eligible_sum`/`Phase B`）块均值均 ≥ `3×` 地板，不达标正式采数前改参重立 `profile_id`；正式块地板未达判 `INVALID_WORKLOAD`（≤25% 上限，全新子进程重配）"
+    ],
+    [
+      "W5 `notification_heavy_during_growth`（四站点配额 + 站点级独立四账对账）",
+      "`W5_std`：`P_prod=16` 闭环 producer、`K_every=32` 个 period=50ms `try_every` 周期任务（全部在基线快照前创建并持 `TaskHandle` 于向量中防 Drop）、并行小档增长压力 `N=64,B=32`；`P_prod`/`W_threads`/`H_harness=1` 在 manifest 分列",
+      "精确配额（先验最小工作量门）：`Q1=8000` 次成功 register（`try_after` Ok）、`Q2=8000` 次 producer 赢家的 `cancel`（另加墓碑喂料 cancel，均进 N2 站点总账）、`Q3=200` 次喂够 ≥32 墓碑且 `resident×4≥total` 的真重建（`rebuild_scans` 核账）、`Q4` 期间自然发生足量 Every 重臂；`K_every` 在 t0 基线快照前全部创建完成，利用首触发期限 50ms 地平线且断言 `every_cb_started==0` 取得零重臂静默基线 `(gen0, c0_1..c0_4)`",
+      "增长期通知完成延迟与四站点代数对账非劣（增长量本身不作无限增长宣称）",
+      "每块四站点最小配额 `Q1/Q2` 达标且四账恒等成立；目标 `N_PAIRS=30`（≥12）配对块，块级指标配对 CI（每站点每块样本数千级，块级 p99 尾部充足，见 §3.3.3）",
+      "四个 `notify_four_sites` 调用点各自独立 `#[cfg(test)]` 站点计数（不改生产签名）：N1=`:1089` `reg_notify_cnt`（覆盖 `try_after` 与 `try_every` 共用 `register` 的全部成功准入，另断言窗口内 `Q1` 返回值交叉核对）、N2=`:1554` `cancel_win_notify_cnt`（含 `:1589` Drop `cancel_inner(false)` 赢家的全部站点 2 通知）、N3=既有 `rebuild_scans` delta（`:1379` 与 `:1394` 重建出口一一对应）、N4=`:1198` `every_rearm_notify_cnt`；`Q1..Q4` 是工作量地板不与 `N_i` 强行画等号；`t1` 先 join 全部 producer、cancel 全部 `K_every` 句柄并等 Gate 锁内 `(g.generation,N1..N4)` 两次快照（间隔 100ms）逐位相等取得静默线性化点 `t1`；硬断言 `N1+N2+N3+N4 == g.generation(t1)-g.generation(t0)`，由实现漏通知/重通知导致不符判 `FAIL_CORRECTNESS`"
+    ],
+    [
+      "W5 `notification_heavy_during_growth`",
+      "`W5_std` (P_prod=16 闭环 producer；K_every=32 个 period=5ms 周期任务；并行小档增长压力 N=64,B=32)",
+      "每块四站点配额先验冻结：Q1=8000 次成功 register（Ok 返回）；Q2=8000 次**赢家的 cancel**（`cancel()==true` 才计，幂等重复取消不计！）；Q3=200 次真重建回收（每次先喂 ≥32 个墓碑满足 TOMBSTONE_FLOOR=16 且 resident×4≥total，`rebuild_scans` 增量核账）；Q4=8000 次 Every 重臂（由 `:1198` 调用点旁纯 `#[cfg(test)]` 计数器 `every_rearm_notify_cnt` 独立实测，不改生产函数签名；N4 不由减法倒推）",
+      "性能非劣门（四站点通知混合负载，禁止把未触发的站点算作覆盖）",
+      "每块跑至四配额齐或 30s 失败保护上限；≥12（目标 30）配对 block；块级配对 CI",
+      "四配额 N1≥Q1,N2≥Q2,N3≥Q3,N4≥Q4 全满足且 N1+N2+N3+N4==Δg.generation（四路独立计数对总 generation 差做非恒等式对账） 才为有效 block；任一未达且无红线=INVALID_WORKLOAD"
+    ],
+    [
+      "W6B `large_waiter_pop_staircase_growth`（按实测容量驱动的确定性单调阶梯，取代名义 P_stage）",
+      "`W6B_cap6`（主预注册档：计划安装次数 `J_plan=6`、共 7 个实测容量水平 `C_0..C_6`，起始实测容量 `C_0_actual` 由 setup 实测且须落在 `[4,8]`（名义期望 4，由首次安装 `MIN_WAITER_CAPACITY=4` 起算），要求配对 OLD/NEW `C_0` 相等）；可选超包线 `W6B_cap8`（`J_plan=8`）仅当独立 pilot 通过后才另立启用",
+      "`W6B_cap6`（`J_plan = 6` 个安装阶段，主预注册档；起始 `C_0_actual` setup 实测且落在 `[4,8]`，须与配对侧相等）；预注册逐阶段容量上限 **`C_STAGE_MAX = [8, 32, 64, 128, 256, 512, 1024]`**（`j=0..6`），实例线程与进程预算上限 **`W_threads_max = 1025`**、**`T_process_bound_max = 1026`**（`P_prod=0`、主控 1、`H_aux=0`；`ubuntu-latest` 与 `windows-latest` 冻结同值、OLD/NEW 严格相等、采数前冻结绝不看臂放宽）；阶梯全程 0 任务注册保证人口只增不减，每阶段只 spawn 1 跨界 worker 并在数学上排除第二次安装，随后 fill 到刚实测的 `C_j_actual`",
+      "**唯一支撑 `M_total` 结构摊销主张的确定性审计**（`M_total < C_m` 逐实例整数硬判据）+ 各 stage 转换耗时（辅助非劣参考，P_prod=0、H_harness=1）",
+      "`N_PAIRS=30`（≥12）配对块，每 block = 1 个全新实例跑完整 `J_plan=6` 阶梯（记录 7 个 `C_j_actual` 向量与每次 `old_len_k`）；结构整数审计确定性逐实例判 PASS/FAIL，阶段耗时按同 stage 配对 CI 附报",
+      "每实例硬断言：`m_actual == J_plan == 6`、`M_total_measured < C_m_measured`、OLD/NEW 7 元实测容量向量 `V_cap` 逐值相等（违例按原正确性/配对规则判 `FAIL_CORRECTNESS` 或 `INVALID_WORKLOAD`）；**spawn 前资源预算硬门**：① B1 跨界 spawn 前检查 `C_{j-1}_actual <= C_STAGE_MAX[j-1]` 与 `W_cross_proj = C_{j-1}_actual + 2 <= W_threads_max` 且 `T_proj <= T_process_bound_max`；② B1 安装测得 `C_j_actual` 后、**B2 spawn 任何 fill worker 之前**检查 `C_j_actual <= C_STAGE_MAX[j]`、`W_fill_end_proj = C_j_actual + 1 <= W_threads_max`、`T_fill_end_proj = 1 + W_fill_end_proj <= T_process_bound_max` 且 `Δn_j >= 0`；③ B2 每批（≤32）spawn 前检查容量未变且累计 spawn 不超 `C_j_actual`；任一超限 ⇒ **立即停止后续 spawn** 并执行统一 6 步确定性清理（释闸→`sched.close()`→先 join producer/harness→持节点强引用逐个 `raw.join()` 收完所有 `wh.thread.take()` 原始句柄→核验 `spawned_ok == join_returned` 与 `outstanding_unjoined == 0`→外层销毁本子进程）；预算超限块判 `verdict_class = INCONCLUSIVE_RESOURCE_LIMIT` 且 **`profile_budget_status = PROFILE_INVALID_RESOURCE_BUDGET`**（该 `profile_id` 整体作废、禁 25% 补采洗白、不进 CI）；预算内 OS `spawn` `Err` 清理完成后判 `INCONCLUSIVE_RESOURCE_LIMIT`（`OS_SPAWN_ERR`），**绝不当作 RCC correctness failure**，替换占比上限单独 `≤10%`"
+    ],
+    [
+      "W7a `W7_hooked_diag`（原 Condvar 钩子保持 W7）",
+      "`P_W7_A` (B_W7=4, P_waiters=4, owner=1 ⇒ W_threads=9)；`P_W7_B` (B_W7=16, P_waiters=16, owner=1 ⇒ W_threads=33)",
+      "每样本全新 Scheduler；setup 在 H_PRE_B4 按槽 SettleGate 停住 B_W7 个 contender；P_prod=0、H_harness=1；先 `wh.thread.take()` 取原始 JoinHandle（close 时保留 wrapper 不 drop 防 P4′ 污染），**禁止用公开 `WorkerHandle::join()`**（它会触发全局 close）",
+      "**钩子保持收敛 / 正确性诊断（非产品响应性能门）**：输出带 hooked 标签，不进性能非劣或收益结论",
+      "每组合 N_diag=100 个新实例顺序执行；只报描述性统计（中位数/范围，不报 p99 门）",
+      "setup 逐槽 wait_entered 全真且 `h_pre_b4_arrived==B_W7`、`cap_in_phase_b==B_W7`、钩子内 `candidate.len()==0`、精确 `P_waiters`、owner 在场、`len==capacity` 全满；并分别记 `T_api_stop`/`T_api_close` 与 `T_*_hooked`"
+    ],
+    [
+      "W7b-stop-owner `W7U_stop_owner_idle`（无钩子 stop 性能门：空闲 timer_owner 层）",
+      "`U_small`（`W_threads` 基线 9）/ `U_large`（`W_threads` 基线 33）基底 + stop-owner 角色层；目标 `tid` 在 `t0` 前 Gate 锁内断言：`g.timer_owner.id == tid`、`node.role()==Role::TimerOwner`、`slot_of` 为 None、`owner_armed==true`（owner 空闲非回调在途）、`node.park_state==true`（`#[cfg(test)]` 字段 `scheduler.rs:402`）、`!g.closed_g`、`node.stop==false`、`g.backup.is_none()`",
+      "每样本一个全新 Scheduler（每实例仅 1 次 stop 动作，顺序执行，同时最多 1 个存活实例）；`t0` 前 `S_pre` 冻结并核验：`W_threads_live` 等于基底档值、`P_waiters` 基底定值、`P_pending=128`（预注册 128 个 `+5s` 未来到期 `try_after` 句柄持于 harness 向量）、`C_inflight_running=4`（4 个非目标普通 worker 跑 `D_cb=20ms` 定长 `Instant` 忙转 `black_box` 回调，从最晚回调开始后 <8ms 内完成核验并进入 `t0`，Gate 锁内数 `role==Role::Running` 恰为 4）、`N_phase_b=0`、`heap_len` 记录实测值；配对 OLD/NEW 必须 `S_pre` 全字段逐值相等（不等在动作前判 `SETUP_INVALID` 重配，≤25% 上限）；计量全程零 SettleGate/Barrier 钩子",
+      "无钩子产品 stop 响应非劣门（owner 定向 stop）",
+      "每臂×每基底档（`U_small`/`U_large`）×每指标：20 配对块 × 每块 500 有效原始样本 = **10,000 原始观测**；仅门 nearest-rank p99（配对块 bootstrap 重算池化 p99，§3.3.2 W7 统计细则）；p50/p95/max 仅附报",
+      "producer（`P_prod=4`）在 stop 样本**贯穿 `T_api_stop` 与 `T_worker_exit` 持续发固定操作**，直到 `join_target.join()` 返回（`t_after_join`）后 harness 置停止旗标、producer 在有界 1 轮操作内退出并 join（producer 退出/join 不计入两指标）；区间：`T_api_stop`=`drop(wh_target)` 前后墙钟，`T_worker_exit`=`t_before_drop` 到目标原始 `JoinHandle.join()` 返回（`wh.thread.take()` 预取，严禁公开 `join()`）；硬红线：Gate 分配/释放探针、非注入 L3/panic、不变量破坏即 `FAIL_CORRECTNESS`"
+    ],
+    [
+      "W7b-stop-waiter `W7U_stop_waiter_plain`（无钩子 stop 性能门：普通表内 WorkWaiter 层）",
+      "`U_small` / `U_large` 基底 + 普通表内 waiter 角色层；目标 `tid` 在 `t0` 前 Gate 锁内断言：`slot_of(node).is_some()`（且 `g.waiters[slot_of]` 的 `Arc` 指针等于该 node，`INV-SLOT`）、`node.role()==Role::WorkWaiter`、`!is_backup_node(&g, tid)`、`g.timer_owner.id != tid`、`node.park_state==true`、`!g.closed_g`、`node.stop==false`、`owner_armed==true`、`g.backup.is_none()`",
+      "同 `W7U_stop_owner_idle` 的每样本全新实例、`S_pre` 冻结向量与配对逐字段相等规则（`P_pending=128`、`C_inflight_running=4` 在其它非目标普通 worker 上、`N_phase_b=0`、`heap_len` 配对相等、20ms 回调窗口保护），`t0` 前撤防全部测试钩子",
+      "无钩子产品 stop 响应非劣门（普通 WorkWaiter P4′ 定向 stop）",
+      "每臂×每基底档×每指标：20 块×500 = **10,000 原始观测**；仅门 nearest-rank p99 + 配对块 bootstrap 池化 p99 CI",
+      "producer 区间规则与 `W7U_stop_owner_idle` 相同（贯穿 `T_api_stop` 与 `T_worker_exit` 至 `join_target.join()` 返回后停发 join）；`T_api_stop` 与 `T_worker_exit` 定义同上，目标 raw `JoinHandle` 预取"
+    ],
+    [
+      "W7b-stop-cb `W7U_stop_running_cb`（无钩子 stop 性能门：在途回调 Running worker 层）",
+      "`U_small` / `U_large` 基底 + 在途回调角色层；目标 `tid` 在 `t0` 前 Gate 锁内断言：`node.role()==Role::Running`、`slot_of` 为 None（claim 时已摘表槽，`scheduler.rs:2730–2733`）、`g.timer_owner.id != tid`、非 backup、`node.stop==false`、`!g.closed_g`；并核全实例 `role==Role::Running` 总数恰为 `C_inflight_running=4`",
+      "每样本全新实例；目标在 `t0` 前正在执行其 `D_cb=20ms` 定长回调（从目标回调原子 `cb_started` 置位到 `t0` 经过时间 <8ms 硬窗口检查，确保目标回调在 `t0` 尚未自然结束）；其余 `S_pre` 字段（`P_pending=128`、`P_waiters` 剩余表内数、`heap_len` 等）OLD/NEW 配对逐字段相等，零钩子",
+      "无钩子产品 stop 响应非劣门（P4′ 不打断在途回调、观察退出收敛）",
+      "每臂×每基底档×每指标：20 块×500 = **10,000 原始观测**；仅门 nearest-rank p99 + 配对块 bootstrap 池化 p99 CI",
+      "producer 区间与上述 stop 层一致；因目标回调定长 20ms，`T_worker_exit` 自然含剩余回调执行时长（OLD/NEW 配对同相位窗口 `<8ms` 使起算剩余回调时长近似且由 `S_pre` 中记录 `target_cb_elapsed_ms` 并要求配对差 `≤1ms` 进一步收紧）"
+    ],
+    [
+      "W7b-close `W7U_close_base`（无钩子 close 性能门：冻结全局关闭初态层）",
+      "`U_small` / `U_large` 基底 close 层（close 为全局终态不按单目标角色分层）；`t0` 前 Gate⊃State 锁序核验：`!g.closed_g`、所有 worker `!node.stop`、`g.timer_owner.is_some()`、`owner_armed` 与 `g.backup` 状态记录进 `S_pre` 并要求配对一致",
+      "每样本一个全新 Scheduler、每实例仅 1 次 `sched.close()`（严禁对同实例重复 close 测空转）；`S_pre` 冻结：`P_pending=128` 未来任务、`C_inflight_running=4`（4 个 20ms 回调在途）、`N_phase_b=0`、`P_waiters` 基底定值、`heap_len` 实测记录，OLD/NEW `S_pre` 全字段相等配对；预取全部原始句柄 `raw_joins: Vec<JoinHandle<()>>`，`WorkerHandle` wrapper 向量 `wrappers` 保留至计时结束后才统一 drop（防提前 P4′ 污染）",
+      "无钩子产品 close 响应非劣门（`sched.close()` API 与全局 worker 收敛）",
+      "每臂×每基底档×每指标（`T_api_close`、`T_all_workers_joined`）：20 块×500 = **10,000 原始观测**；仅门 nearest-rank p99 + 配对块 bootstrap 池化 p99 CI",
+      "producer 区间精确冻结：4 个 producer 在 `close()` 调用期间**持续发操作直至 `sched.close()` 返回 `t_close_a1`**（close 置 `closed` 后其后续 `try_after` 返回 `Err(Closed)`，producer 遇 `Err(Closed)` 或 `t_close_a1` 置位的 `stop_producers` 立即退出，至多完成 1 轮有界在途操作）；`T_api_close`=`[t_close_a0, t_close_a1]`（**不含** producer join 也不含 raw worker join）；`T_all_workers_joined`=`[t_before_close, t_all_joined]` 区间**包含** close 返回后立即 join 全部 producer（在 `raw_joins` 逐个 join 之前完成 producer join）与全部 `raw_joins` join；硬红线同 §3.3.1"
+    ]
+  ],
+  "supersession_rows": [
+    [
+      "`rcc_3_one_worker_survival_after_stale`（「只 spawn 1 个 worker」）",
+      "`rcc_3_single_real_contender_survives_repeated_stale`（1 真实 contender + 预置非线程 fixture `timer_owner` + fixture 满表项）",
+      "单 worker 在 LP-1 必自任 `timer_owner`（`:2633–2636`）永不进 `PrepareCapacity`",
+      "8f6003c 之后本轮合并修订",
+      "已修订文档，测试未实现（PENDING）"
+    ],
+    [
+      "W7 Condvar 钩子保持样本直接当产品 stop/close 延迟",
+      "`W7a W7_hooked_diag`（仅诊断）与 `W7b W7_unhooked_gate`（无阻塞钩子，唯一产品响应性能门）分离",
+      "`SettleGate` 用 Condvar，`unpark` 唤不醒它；钩子 release 时间混入墙钟",
+      "本轮合并修订",
+      "已修订文档，基准未实现"
+    ],
+    [
+      "W7 每臂 200 样本报 p99/p99.9 并对块级 p99 bootstrap",
+      "每臂/档/动作 10,000 原始样本（20 块×500），只门 p99，nearest-rank + 重抽配对块重算池化 p99 的 bootstrap",
+      "200 样本估 p99 只有约 2 个尾部样本，p99.9 无有效尾部群体",
+      "本轮合并修订",
+      "已修订文档"
+    ],
+    [
+      "`T_total = W_threads + P_prod` 称为「进程总线程数」、每秒 1s 轮询峰及把 OS 瞬时快照称「进程 HWM」",
+      "`T_load` / `T_process_os`（期望构成）+ `T_process_bound_event_counted`（`1 + hwm_live_unjoined + hwm_live_unjoined_prod + hwm_live_unjoined_harness + T_other_explicit` 事件计数保守上界）与 `T_process_os_snapshot_max`（OS 瞬时快照最大值，非历史 HWM）分列",
+      "1s 轮询漏瞬时峰且漏算主控线程；OS 线程接口只给瞬时快照不给历史 HWM；事件计数存活未 join 才构成可证保守上界",
+      "本轮最终合并修订",
+      "已修订文档（旧 `T_total` 废弃，`T_process_os_hwm_observed` 字段名废弃）"
+    ],
+    [
+      "W4-free 单实例 3s 连续几何扩容/stale；W6 一比一 churn 称重复增长；W3 `B=N` 当 stale 证据",
+      "对数饱和基本律（`m≤log2(C_m/C_init)` 与自然 stale 前置条件）；W4 多 epoch 新实例+事件地板；W6A 留存 churn / W6B 单调阶梯；W3 只作增长证据",
+      "`capacity` 只增不减且每次安装至少翻倍；一比一替换不超过已留存容量",
+      "本轮合并修订",
+      "已修订文档"
+    ],
+    [
+      "W5 不设站点配额，或 N1 只算 try_after、N2 只数用户 cancel() 返回值、N4 由减法倒推",
+      "Q1..Q4 配额地板 + 四个 `notify_four_sites` 调用点各自独立站点计数（`reg_notify_cnt` / `cancel_win_notify_cnt` / 既有 `rebuild_scans` / `every_rearm_notify_cnt`）与两端静默快照 `N1+N2+N3+N4 == Δg.generation`",
+      "`try_every` 共用 `register` 的 `:1089` 通知；Drop 走 `cancel_inner(false)` 也会赢 CAS 触发 `:1554`；减法倒推是恒等式空断言",
+      "本轮最终合并修订",
+      "已修订文档"
+    ],
+    [
+      "PR 索引只列 `wrc_s`/`wrc` 部分表、与 `z-s12` 标题曾出现的多余 `wrc` 编号不一致",
+      "唯一 §4.6 Master Registry（含全部 rcc/rcc_s/wrc 与 C1/C2/Wake Gate 索引及 W1–W7 全负载档）+ PR 索引同源生成逐项一致",
+      "消除多处各自维护清单的漂移",
+      "本轮合并修订",
+      "已修订并脚本核对一致"
+    ],
+    [
+      "旧 Gate 本地测试证据标「最新 head `8680112`」",
+      "已改标为「采集时代码 commit `8680112` 历史本地记录」并区分 `3400817` 三平台 CI 与当前文档 head",
+      "`8680112` 非当前 head，旧 CI/旧实现 ≠ RCC 证据",
+      "8f6003c 已修",
+      "持续保留"
+    ],
+    [
+      "W4 只写「W3 准入建满表」不冻结 `P_waiters_init`/`C_init`/`B_ep`，假定容量恰为名义 2 幂",
+      "显式冻结 `W4P_std`/`W4P_wide` 初态 Profile（`P_waiters_init=C_init` 实测满表、`C_init` 由 pre-freeze pilot 实测冻结整数、OLD/NEW `C_init` 相等、`B_ep`、`N_pool`、`W_threads_init=W_threads_peak`、owner/producer/harness 数）+ 人口不等式与几何 stale 不等式 `T_X < 2*C^{(1)}` + pilot ≥3× 地板验证",
+      "`try_reserve_exact` 实际容量不可由请求值假定；初容与 burst 关系决定二次安装/refill 是否可行",
+      "本轮最终合并修订",
+      "已修订文档"
+    ],
+    [
+      "W6B 固定名义 `P_stage` 序列并引用理想模型求和值",
+      "`W6B_cap6` 按实测 `C_{j-1}_actual` 驱动的算法阶梯（0 任务注册单调人口、每阶段放 1 个跨界 worker + fill 补齐，每 stage `Δcap_installs==1`、`m==J_plan=6`），实测 `M_total<C_m` 与 OLD/NEW 实测容量向量相等配对",
+      "`capacity()` 可能大于名义请求数导致 `len=N_j` 未满表不安装；理想模型和不是实测证据",
+      "本轮最终合并修订",
+      "已修订文档"
+    ],
+    [
+      "`W7_unhooked_gate` 仅写自然混合负载、不锁定 `t0` 目标角色与 pending/在途回调/producer 状态",
+      "拆 `W7U_stop_owner_idle`、`W7U_stop_waiter_plain`、`W7U_stop_running_cb` 与 `W7U_close_base` 四层，`t0` 前 Gate 锁内断言角色 + 冻结 `S_pre`（20ms 定长回调、P_pending=128、C_inflight=4 等）且 OLD/NEW `S_pre` 逐字段相等配对，producer 行为与四个时间区间精确规定",
+      "owner/普通 waiter/Running 回调/pending 堆深度与 producer 锁竞争均改变 stop/close 尾延迟，事后快照不等于样本可比",
+      "本轮最终合并修订",
+      "已修订文档"
+    ],
+    [
+      "`z-s9` CD-4 标「方向获维护者认可，随本提案整体批准而生效」",
+      "`CD-4` 统一为 `PROPOSED`（方向获维护者方向性知悉/认可，未生效；须按 `z-s9` §2 批准规则在明确批准事件中单独给出 `APPROVE` 方生效，不随整体提案或 CI 自动生效）",
+      "原标签与同文件「维护者必须逐项给出 APPROVE / REJECT / MODIFY 结论后各决策才生效」批准规则冲突",
+      "本轮最终合并修订",
+      "已修订文档（z-s9 §2.4 与全局 CD-1..CD-4 状态一致 PROPOSED 未生效）"
+    ],
+    [
+      "声称「同一数据源生成 §4.6 与 PR 索引」但生成器仅在未入库的本地 verify/ 下，评审无法复现",
+      "入库唯一正典 `registry/canonical_registry.json` + 生成/校验器 `registry/render_registry.py` + 镜像快照 `registry/pr338-registry-block.md`；离线 `python docs/audit/design/337-wake-protocol/registry/render_registry.py` 字节级校验全部标记块与 CD-4 状态，`--check --live-pr` 可拉取线上 PR 正文核验",
+      "评审纪律要求生成来源可复现，不可复现的「同源」只是口头声明",
+      "本轮最终合并修订",
+      "已入库可复现（机器校验通过）"
+    ],
+    [
+      "W4 P2 声称 `C^(1) > N_pool − B_min` 时可靠后续 latch 波次补充新人口接力 refill/Phase B",
+      "W4 固定池守恒：latch 波次只释放 `N_pool` 内既有 worker，每阶段硬需 `C^(k) <= N_pool - B_min` 且 `C^(k) <= R_released`（逐事件 `stale_event_ledger` 机器核验；`profile_id` 含 `NP<N_pool>`）",
+      "预 spawn 总人口 `N_pool` 固定，波次只改释放时机不增加总人口；超上限阶段不计入 `stale_eligible_sum` 地板",
+      "R10（c787f88 后合并修订）",
+      "`PROPOSED`（新口径替代旧句，待短 closure re-review）"
+    ],
+    [
+      "W6B/W3 按 `C_j_actual` 差值或超资源子档无容量/线程上限硬撑 spawn，部分 spawn 失败清理未合同化",
+      "预注册按 runner class 冻结的 `W_threads_max`/`T_process_bound_max`/`C_STAGE_MAX`（W6B）与 `C_init_max`/`C_cap_max`（W3）+ 超限时 spawn 前中止 + 6 步确定性清理与全新子进程隔离",
+      "防分配器超配把线程规模推至失控；OS spawn Err 与超预算归为 `INCONCLUSIVE_RESOURCE_LIMIT` / `PROFILE_INVALID_RESOURCE_BUDGET` 而非 RCC correctness failure",
+      "R10（c787f88 后合并修订）",
+      "`PROPOSED`（新口径替代旧空白，待短 closure re-review）"
+    ],
+    [
+      "把 macOS GitHub-hosted runner 排队取消当代码失败或要求为 PR #338 重试至绿",
+      "维护者 macOS CI 豁免：Required = Ubuntu + Windows + MSRV 1.87 + feature isolation + mutation audit 等非 macOS 门；macOS 记 `WAIVED_NOT_RUN_RESOURCE_LIMITATION`（非 success、非代码失败、不重试、不阻塞）",
+      "维护者明确豁免（GitHub macOS runner 高负载期约 15 分钟未分配回收）；文档不得声称当前 head 有 macOS runtime test evidence，历史 `3400817` macOS 绿只作历史证据标注",
+      "R10（维护者豁免生效）",
+      "`WAIVED_NOT_RUN_RESOURCE_LIMITATION`（验收策略生效；其余门禁状态不变）"
+    ]
+  ],
+  "mw_rows": [
+    [
+      "M-W1",
+      "`notify_four_sites` 删除 `g.generation += 1`",
+      "`wrc_1`/`wrc_2`（`gen_after > g0` 断言红）及既有 H3 代数测试"
+    ],
+    [
+      "M-W2",
+      "B4 首段删除 `g.closed_g` 检查，使 `close()` 后 contender 重装 `waiters`",
+      "`wrc_6`（`close()` 后 `waiters.is_empty()` 恒真红）"
+    ],
+    [
+      "M-W3",
+      "LP-2 Owner handoff 未清干净旧 owner 槽位/角色导致双身份",
+      "`wrc_3`/`wrc_9`（`owner_out_of_table` 与 `check_gate_invariants` 红）"
+    ],
+    [
+      "M-W4",
+      "`reconcile_backup`/`p6_e3_safe` 选入 `wait_slot == SLOT_NONE` 陈旧 `Arc` 或漏 `owner_busy`",
+      "`wrc_4`（`INV-BACKUP` 与 `Arc::ptr_eq` 红）"
+    ],
+    [
+      "M-W5",
+      "虚假唤醒返回后走旁路重复执行上一次 `push` 而不重进 LP-1",
+      "`wrc_7`（同 `id` 重复入表或 INV-SLOT 破红）"
+    ],
+    [
+      "M-W6",
+      "持 `shared.state` 锁内嵌套取 `shared.gate` 反转 `Gate ⊃ State`",
+      "`wrc_8`（锁序探针/有界 join 死锁守卫判红，超时只作失败）"
+    ],
+    [
+      "M-W7",
+      "`remove_waiter_at`（`swap_remove`）漏改被移末位 `wait_slot`",
+      "`wrc_8`（INV-SLOT 断言红）"
+    ]
+  ],
+  "closure_rows": [
+    [
+      "R10-1（设计修正 1）W4 P2 人口补充逻辑矛盾：固定 `N_pool` 不能靠后续 latch 波次凭空增加总人口",
+      "`z-s12` §3.3.2 W4 §B 条件 P2 全条重写 + §C 事件地板口径（`stale_eligible_sum`）+ `profile_id` 编码规则；§3.3.1 manifest `stale_event_ledger`；`canonical_registry.json` 的 W4 行、取代表与本闭环表",
+      "守恒划分 `N_pool = P_in_table + P_phase_b + P_on_latch + P_other_transit`：latch 波次仅把 `P_on_latch` 转为已释放人口、绝不增加 `N_pool`。每个 stale 合格阶段硬需 `C^(k) <= N_pool - B_min`（std `B_min=16` → `<=432`；wide `B_min=32` → `<=864`）且 `C^(k) <= R_released`；不满足的阶段/epoch stale 一律排除出 `stale_eligible_sum` 地板证据（另记 `excluded_stale_pool_budget`）。需更大容量阶段时只能在预注册前增大真实 `N_pool`、重算线程与资源预算并另立含 `NP<N_pool>` 的新 `profile_id`",
+      "pilot 与正式块均落 `stage_ledger`（逐阶段 `C_stage`/`R_released_at_stage`/`pool_budget_ok`）与 `stale_event_ledger`（每事件 `N_pool`/`C_stage`/`len`/`capacity`/`phase_b_contenders`/`refill_workers`/`R_released`/`budget_ok`）；解析器机器核验所有计入地板的事件满足 `C^(k) <= N_pool - B_min` 与 `C^(k) <= R_released`，违例判解析失败且块不得 PASS；预算不足致地板不达按 `INVALID_WORKLOAD`/`PROFILE_INVALID`/`INCONCLUSIVE_NO_EVENT` 处理",
+      "`PROPOSED`（待短 closure re-review；性能仍 `BLOCKED-BY-AUTH`）"
+    ],
+    [
+      "R10-2（设计修正 2）W6B/W3 实际容量驱动缺资源硬上界与部分 spawn 失败确定性清理合同",
+      "`z-s12` §3.3.1 新增「统一预注册资源硬上界合同与部分 spawn 失败确定性清理」块 + manifest 字段/`verdict_class`/作废规则第 3 条（补采规则顺移为第 4、5 条）+ §3.3.4 资源裁决行；§3.3.2 W6B 新增 B-Guard 预检块、W3 新增资源预算与固定线程公式块；`canonical_registry.json` W3/W6B 行与取代表",
+      "按 runner class 冻结（`ubuntu-latest`/`windows-latest` 默认同值、OLD/NEW 同预算、采数前冻结绝不看臂放宽）：W6B `C_STAGE_MAX = [8, 32, 64, 128, 256, 512, 1024]`、`W_threads_max = 1025`、`T_process_bound_max = 1026`，在 B1 跨界前、B1 安装后 B2 fill 前及每批 fill 前做投影预检；W3 每 `(N,B)` 档冻结 `C_init_max=2N`、`W_threads_max=2N+1+B`、`T_process_bound_max=2N+B+6`、`C_cap_max=4N+4B+64`，全部检查在未计时 setup（`t0` 前）与 `t1` 后完成（计量窗零新 spawn、无额外 Gate 轮询扰动）。超限即零新增 spawn 并走 6 步清理（停 spawn/旗标→释放全部测试闸防 Condvar 死锁→`sched.close()`→先 join producer/harness→`wh.thread.take()`+`drop(wh)` 取原始句柄、持 `Arc<WorkerNode>` 到 join 后、收完所有 `Err` 也继续 join→核 `spawned_ok == join_returned` 且 `outstanding_unjoined == 0` 并由外层销毁本子进程换全新子进程）",
+      "预算超限：块 `INCONCLUSIVE_RESOURCE_LIMIT` + `profile_budget_status = PROFILE_INVALID_RESOURCE_BUDGET`，该 `profile_id` 整体作废、禁用 25% 补采洗白、不进 CI；预算内 OS `spawn` `Err`：清理验证完成后判 `INCONCLUSIVE_RESOURCE_LIMIT`（`OS_SPAWN_ERR`），明确不判 `FAIL_CORRECTNESS`，单独 `≤10%` 替换上限。manifest 增 `runner_class`/`budgets`/`resource_reason`/`outstanding_unjoined_after_cleanup` 字段，解析器强检",
+      "`PROPOSED`（待短 closure re-review；测试/实现仍 `PENDING`）"
+    ],
+    [
+      "R10-3（验收策略）维护者 macOS GitHub-hosted CI 豁免的正式落盘与证据归类",
+      "`z-s12` §5 门禁矩阵新增 CI 验收/macOS 豁免行并修订 §6 步骤 5；`z-337` 步骤 5 CI 门与历史三平台表述加注当前豁免边界；#337、#335 正文与 PR #338 description 同步写入",
+      "Required CI 门禁 = `ubuntu-latest` + `windows-latest` 主 `fmt / test / bench / clippy`、MSRV 1.87、feature isolation、consumer fixture 及 `mutation audit` 等非 macOS 门；macOS GitHub-hosted 记为 **`WAIVED_NOT_RUN_RESOURCE_LIMITATION`**——非 `success`、非代码测试失败、**停止一切重试**、不作为当前设计审查/G29/PR #338 的等待条件。明确声明本 head 未获得 macOS runtime test evidence（仅有平台原语可移植性分析；`3400817` 的 macOS 绿仅作历史 commit 证据标注，不充当当前 head 或 RCC 证据）",
+      "`render_registry.py` 离线 drift 校验断言 `WAIVED_NOT_RUN_RESOURCE_LIMITATION` 在 `z-s12`、`z-337` 与 PR 镜像块中均存在；PM 不触发任何 macOS job 重试；后续仅在资源恢复或自托管 runner 可用时另行补跑，不阻塞当前复核",
+      "`WAIVED_NOT_RUN_RESOURCE_LIMITATION`（豁免策略生效，其余门禁状态不变）"
+    ]
+  ]
+}

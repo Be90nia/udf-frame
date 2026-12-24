@@ -13,7 +13,7 @@ action ──▶ Store ──▶ Reducer（纯函数）──▶ 新状态 + 效
 | crate | 层 | 内容 | 依赖 |
 |---|---|---|---|
 | [`skeleton`](skeleton) | 契约层 | trait（`Reducer` 根契约 / `Fragment` 分片契约 / `Store`/`EffectRuntime`/`Driver`/`JournalPort`/`PoolManaged`/`JsonPort`/`SqlDialectPort`/`MarkdownPort`）+ 数据词汇（`Effect`/`EffectBuf`/`EffectId`/`ActionSender`/`Subscription`/`NoFx`/`Restore`/`PoolMetrics`/`Json`/`MdTag`/`MdEvent`）+ 语义契约文本 | **零依赖** |
-| [`std-ext`](std-ext) | 散件层 | 十四域（`text`/`encode`/`hash`/`iter`/`backoff`/`fsx`/`paths`/`clock`/`retry`/`scheduler`/`ratelimit`/`cache`/`id`/`json`；十三域零门常驻、本体纯 std；`json` 域门控 `json` feature，`random` 门控凭据级 CSPRNG `RandomId`）+ `log-embed` 埋点（七域 48 调用点） | 默认树：仅 `skeleton`（workspace 路径依赖）——零三方（开 `json` 门时 `serde_json` 子树按需进树） |
+| [`std-ext`](std-ext) | 散件层 | 十四域（`text`/`encode`/`hash`/`iter`/`backoff`/`fsx`/`paths`/`clock`/`retry`/`scheduler`/`ratelimit`/`cache`/`id`/`json`；十三域零门常驻、本体纯 std；`json` 域门控 `json` feature，`random` 门控凭据级 CSPRNG `RandomId`）+ `log-embed` 埋点（六域 46 调用点） | 默认树：仅 `skeleton`（workspace 路径依赖）——零三方（开 `json` 门时 `serde_json` 子树按需进树） |
 | [`skeleton-infra`](skeleton-infra) | 实现层 | `runtime::SyncStore`（契约参考实现：同步排空环 + 快照广播）+ `audit` 审计事件流 + `pool` 池化管理组合件 + `compose` 组合器 + `view` 语言无关视图桥（ADR 0006）+ `testing` 测试替身（含 `parse_mock` 解析面 mock）+ `shutdown` 停机编排 + 生态绑定（tokio fx / journal / memgov / logx / tracingx / config） | 默认树：仅 `skeleton` + `std-ext`（均 workspace 路径依赖）——零三方 |
 
 契约（约束后面代码长法的形状）与实现（机器）分家：`skeleton` 十分钟读完，`skeleton-infra` 按域查典。核心无 IO 依赖，且框架不向 reducer 参数暴露 IO 能力 → 副作用只能以 `Effect::Run { op }` 描述值离场，由宿主提供的解释器执行；但「reducer 禁 IO」是**实现/架构不变式，不是编译期保证**（下游实现仍可直接调用 std/OS，见 issue#136）。
@@ -91,7 +91,7 @@ let handle = scope
 | `log-fs` | `logx` 文件落盘面（纯 std 零三方：`log-fs` 面自身口径；crate 树见下方 `cargo tree` 段——默认树零三方）：密钥掩码 + 路径解析（契约 `LogPathResolver` 住 `skeleton::logpath`；`DefaultPathResolver` debug=编译期锚**仅框架自身 dogfood 用**——采用方 debug 态必须注入自有 resolver）+ `FileSink` 按日滚动 |
 | `log` | `logx` 门面绑定层（=`log-fs`+log+tracing+tracing-subscriber+tracing-log）：init 系（`init_tracing_from_env`/`init_with_file` console+file 双 sink） |
 | `tracing` | `tracingx`：审计事件流 → tracing 桥 |
-| `log-embed` | 行为+数据域 tracing 埋点（本 crate：shutdown 一域 6 + fx 一域 1 = 7 调用点；`std-ext` 自有同款 feature：七域 48 调用点；合计九域 55——口径=`embed_event!` 宏调用点，排除宏定义/文档注释/`#[cfg(test)]` 之后内容，多行调用按一次计；target `skeleton::<domain>[::<phase>]`，级别规范见各模块头注；默认关=宏消除，tracing 不进树） |
+| `log-embed` | 行为+数据域 tracing 埋点（本 crate：shutdown 一域 6 + fx 一域 1 = 7 调用点；`std-ext` 自有同款 feature：六域 46 调用点（retry 14/cache 11/scheduler 11/fsx 5/ratelimit 4/iter 1，backoff 纯算术零事件）；合计九域 53——口径=`embed_event!` 宏调用点，排除宏定义/文档注释/全部 `#[cfg(test)]` 测试项，多行调用按一次计；target `skeleton::<domain>[::<phase>]`，级别规范见各模块头注；默认关=宏消除，tracing 不进树） |
 | `config-json` | `ConfigFile` 分层装配（default→file→层叠合并）+ `save` 原子落盘（serde/serde_json 仅此门可达；契约 `ConfigPort` 住 `skeleton::config`） |
 | `config-toml` | `load_toml`/`save_toml` 类型化直读直写 + `file_layer_toml`（TOML↔值面翻译；toml 仅此门可达；连带 `config-json`） |
 | `full` | 一键全开：上表 14 个消费面叶子并集（`--all-features` = `full` + `unsafe-evidence`；**不**含证据开关） |
@@ -180,7 +180,7 @@ cargo build --workspace --all-features
 cargo test --workspace --all-features
 ```
 
-采用方一键全开（tokio 先例）：`features = ["full"]` = 14 个消费面叶子并集（不含 `unsafe-evidence` 证据开关；`--all-features` = full + unsafe-evidence）；默认集仍最小（零三方），子开关=进阶裁剪。`std-ext` 的七域 48 埋点（`log-embed`）由其自有同款 feature 承载，不随本 crate `full` 点亮（ADR 0005：跨 crate 强制耦合否决）——workspace 全量埋点=两 crate 各自 `--all-features`（CI 同款）。
+采用方一键全开（tokio 先例）：`features = ["full"]` = 14 个消费面叶子并集（不含 `unsafe-evidence` 证据开关；`--all-features` = full + unsafe-evidence）；默认集仍最小（零三方），子开关=进阶裁剪。`std-ext` 的六域 46 埋点（`log-embed`）由其自有同款 feature 承载，不随本 crate `full` 点亮（ADR 0005：跨 crate 强制耦合否决）——workspace 全量埋点=两 crate 各自 `--all-features`（CI 同款）。
 
 ## License
 
