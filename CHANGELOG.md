@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Changed(scheduler): #337 post-merge hardening — `generation` 纪元与 `WorkerId` 身份耗尽闭合（公开 API 签名零变更）
+- **`generation` fail-stop**：Wake Gate 四个通知站点统一经私有 `advance_generation_or_abort` 做 `checked_add(1)`（写回仍在定向 unpark 之前，顺序不变）；到达 `u64::MAX` 后再通知立即持 Gate `std::process::abort()`（`#[cold]` 冷路径，不 unwind、不 poison 锁、不被 L1/L2/L3 捕获、不对宿主 `register`/`tick`/`cancel` 抛未声明 panic、不在析构里 double-panic，debug/release 行为一致）。
+- **`WorkerId` 防回绕耗尽错误**：`try_spawn_worker` 在创建节点/闭包/OS 线程之前用 `fetch_update` 预留 ID（`u32::MAX` 保留为永不发放的耗尽哨兵），耗尽返回 `ErrorKind::Other` 与固定消息 `"scheduler internal worker id space exhausted"`——不建线程、不进 Gate、不改 open/closed 状态（close 后耗尽亦如此），已有 worker 与 `tick()` 照常可用；OS spawn 失败保持已预留 ID 消耗不回滚（有意空洞），错误 `kind` 原样保留以区分两类失败。`spawn_worker` 耗尽走带因 panic。
+- **容量驻留合同不变**：`waiters` backing 仍按历史峰值保留至 `Scheduler` drop（不在 Gate CS 内 shrink）；补生命周期观测测试证明停机后 `len=0`/`capacity` 保留且 drop 后完整释放。RCC 维持未实现、未合入。
+- **验证**：新增 7 个确定性测试（含 6 上下文 normal+abort 子进程矩阵、8 线程临界竞争、P2 drop 释放证明），debug/release/MSRV 1.87 全绿、20 连跑零 flake；9 个定向变异（wrap/saturate/unchecked/单站点绕过/fetch_add/检查后置/失败回滚等）11 次运行全部被测试断言杀死；常态 criterion `register`/`cancel`/`cancel_reclaim` 与 spawn 微基准无可测回退、字节基线不变（详见 `docs/audit/design/337-wake-protocol/z-c1c2-hardening-impl.md`）。
+
 ### Changed(scheduler): #337 候选 Z Owner + Backup 双观察者唤醒协议（公开 API 签名零变更）
 - **内部机制替换**：驱动线程唤醒由 Condvar 改为专用 Wake Gate `Mutex`（`timer_owner`/`backup`/`waiters` 功能槽位）+ `thread::park` / `thread::park_timeout`；空堆无限 `park()` 不做周期轮询；注册、取消赢家、回收重建、周期重臂四站点在 Gate CS 做 `generation++` + ≤2 定向 `unpark`（producer 为 worker 自身时 self-exclusion 只免自身冗余 unpark）。
 - **角色与交接合同**：唯一 owner + 至多一名 backup（仅 owner 忙/未臂且 `waiters` 非空时选举）持有 deadline 观察臂，其余 waiter 纯 `park()`；backup 按 H1–H5 握手与三相生命周期（醒后首语句恒置 `discharged`，token / timeout / spurious 三源统一回 LP-1 重检，不携旧锚再入睡）；owner 领取任务若 `waiters` 非空先交接继任再执行回调（先交接再执行、接管即重检）。
