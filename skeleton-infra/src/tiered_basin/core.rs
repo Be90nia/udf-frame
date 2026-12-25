@@ -1150,9 +1150,11 @@ pub(crate) fn worker_main(w: usize, core: Arc<SharedCore>) {
             sticky_started_at: core.clock.now(),
             pops_since_clock: 0,
         };
-        let mut g = lock(&core.sched_mu);
-        // 上一任务的 inflight 记录（已 take 出簿记、已扣 running_total），只在锁外析构（MUT-19）
+        // 上一任务的 inflight 记录（已 take 出簿记、已扣 running_total），只在锁外析构（MUT-19）。
+        // 声明必须先于 g：局部变量逆序 drop ⇒ unwind 路径上 g（sched_mu）先释放、
+        // 记录（含用户结果 R）在锁外析构，绝不在持锁状态下析构用户数据。
         let mut prev_done: Option<InflightRecord> = None;
+        let mut g = lock(&core.sched_mu);
         // 不变式：进入每轮循环体时 g 必须在持（park 返回路径保证）
         loop {
             let claimed = claim_locked(&core, &mut g, w, &mut local);
@@ -1172,6 +1174,18 @@ pub(crate) fn worker_main(w: usize, core: Arc<SharedCore>) {
                 drop(g);
                 drop(prev_done);
                 break;
+            }
+            // 冷路径：空闲驻留前归还已完成任务的槽位——否则结果 R 与元数据预算
+            // （live_bytes_used 在 TaskSlot::drop 才减账）在整个 cv_sched.wait 睡眠
+            // 期被钉住，紧预算下执行器明明空闲却拒收新任务。take 只搬走所有权，
+            // 析构必须在锁外（先 drop(g) 再 drop(d)）；释放后重拿锁并 continue 回
+            // 循环顶重查入队/关闭谓词，防丢唤醒与关闭滞留。
+            if prev_done.is_some() {
+                let d = prev_done.take();
+                drop(g);
+                drop(d);
+                g = lock(&core.sched_mu);
+                continue;
             }
             #[cfg(test)]
             let before_wait_cb = lock(&core.test_hooks).before_cv_wait.clone();

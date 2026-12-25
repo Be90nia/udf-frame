@@ -9,7 +9,7 @@ use crate::objpool::{ByteBudget, ObjectPool};
 
 use super::core;
 use super::tests::{
-    DropCounter, ManualClock, RECV_TIMEOUT, base_builder, charge_of, opts, park_gate_ex,
+    DropCounter, ManualClock, RECV_TIMEOUT, base_builder, charge_of, opts, park_gate_ex, set_hook,
     unit_claim_and_dispose,
 };
 use super::*;
@@ -946,5 +946,108 @@ fn natural_reselect_rotates_across_equal_buckets() {
     );
     gate.open();
     drop(handles);
+    let _ = ex.join();
+}
+/// I-1 判别探针：结果 R 活在 TaskSlot 的 outcome 里，槽归还析构时才掉。
+struct PrevDoneProbe {
+    count: Arc<AtomicUsize>,
+}
+
+impl Drop for PrevDoneProbe {
+    fn drop(&mut self) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+// I-1 回归：worker 空闲驻留（cv_sched.wait）前必须归还上一任务的 inflight 槽——
+// 否则已完成任务的结果 R 与元数据预算（live_bytes_used 在 TaskSlot::drop 才减账）
+// 在整个睡眠期被钉住，紧预算下执行器明明空闲却拒收新任务。确定性：before_cv_wait
+// 钩子（持 sched_mu 调用 ⇒ 钩子只发信号，绝不读锁内状态）在修复后的冷路径释放
+// 之后触发，钩子触发即 worker 即将驻留；断言全为硬指标，零固定睡眠。
+#[test]
+fn idle_park_releases_prev_done_slot_under_tight_metadata_budget() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let job = {
+        let drops = Arc::clone(&drops);
+        move |_: CancelToken, _: usize| {
+            TaskExit::Completed(PrevDoneProbe {
+                count: Arc::clone(&drops),
+            })
+        }
+    };
+    let one_charge = charge_of(&job);
+
+    // 同构双胞胎执行器测基准容量：idle 时 metadata_used_total = 队列容量字节，
+    // live_bytes_used = 0。
+    let twin = base_builder(1, 1, 1)
+        .metadata_budget(256 * 1024 * 1024)
+        .build()
+        .expect("twin build");
+    let base_cap = twin.metrics_snapshot().metadata_used_total;
+    assert_eq!(twin.metrics_snapshot().live_bytes_used, 0);
+    let _ = twin.join();
+
+    // 紧预算执行器（k=1, w=1, 1 worker）：恰好 = 基准容量 + 单任务元数据占用。
+    let (ex, gate) = park_gate_ex(base_builder(1, 1, 1).metadata_budget(base_cap + one_charge));
+    let m0 = ex.metrics_snapshot();
+    assert_eq!(m0.live_bytes_used, 0);
+    assert_eq!(m0.metadata_used_total, base_cap);
+
+    let (in_window_tx, in_window_rx) = mpsc::channel::<()>();
+    let armed = Arc::new(AtomicBool::new(true));
+    let armed_in = Arc::clone(&armed);
+    set_hook(&ex, |h| {
+        h.before_cv_wait = Some(Arc::new(move || {
+            if armed_in.swap(false, Ordering::SeqCst) {
+                in_window_tx.send(()).ok();
+            }
+        }));
+    });
+
+    let c0 = ex.class_id(0).expect("slot 0");
+    let h1 = ex
+        .submit(SubmitItem {
+            options: opts(0, c0, true),
+            handle: 1usize,
+            job,
+        })
+        .expect("task 1 accepted");
+    drop(h1); // 放弃观察：结果 R 留在槽里，槽归还时才析构
+    gate.open();
+
+    in_window_rx
+        .recv_timeout(RECV_TIMEOUT)
+        .expect("worker reached park window (before_cv_wait fired)");
+
+    // 硬指标（修复后释放先于钩子 ⇒ 首查即成立，轮询只为有界防挂死）：
+    // live_bytes_used 回落基线 0 + 结果探针已析构（锁外释放的直接证据）。
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let live = ex.core.live_bytes_used.load(Ordering::Relaxed);
+        let dropped = drops.load(Ordering::Relaxed);
+        if live == 0 && dropped == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "prev_done not released before park: live_bytes_used={live}, drops={dropped}"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    // 空闲紧预算执行器必须立即收下新任务（修复前：MetadataBudgetExhausted）。
+    let h2 = ex
+        .submit(SubmitItem {
+            options: opts(0, c0, true),
+            handle: 2usize,
+            job: |_: CancelToken, _: usize| TaskExit::Completed(42usize),
+        })
+        .expect("task 2 accepted while worker parked (prev_done released)");
+    assert_eq!(
+        h2.wait_timeout(Duration::from_secs(2)),
+        WaitOutcome::Completed(42),
+        "task 2 must run to honest completion (no pinned-slot pollution)"
+    );
+
     let _ = ex.join();
 }

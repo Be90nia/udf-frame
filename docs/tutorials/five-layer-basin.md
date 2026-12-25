@@ -7,6 +7,7 @@
 > `ObjectPool` + `TieredByteBudget`）。本教程每步只加一层、逐级叠加；
 > 全部代码块取自可运行示例 [`skeleton-infra/examples/five_layer_basin.rs`](../../skeleton-infra/examples/five_layer_basin.rs)，
 > 预期输出均为该示例真实运行捕获文本（`basin_switches` 一项每次运行不同）。
+> 个别代码块是示例的忠实节录或教学简化示意（已随文标注），照抄即可复现输出。
 
 ## 第 0 步（选读）：读者与选型表——什么场景该用哪一层
 
@@ -71,7 +72,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"
 | `pool`（**默认已含**） | 第 5 层：`ObjectPool` + `ByteBudget` + `TieredByteBudget` | 纯 std，连带 `memgov` |
 | `class-basin` | 第 2/3/4 层：`tiered_basin`（执行器 + 池句柄包装） | 连带 `pool`；纯 std |
 | `class-basin,tokio` | 第 1 层：`tiered_basin::async_bridge`（外层 async 收派） | `tokio` 单开不解锁桥接 |
-| 懒人一步到位 | `features = ["full"]` | 全部开关并集 |
+| 五层栈一步到位 | `features = ["class-basin", "tokio"]` | 五层全开（`class-basin` 已连带 `pool`） |
+| ⚠️ 别拿 `full` 当五层开关 | `features = ["full"]` | `full` 是部分传统开关的并集，**不含** `class-basin`——五层栈照上一行 |
 
 在仓库内直接体验完整串联（不用建项目）：
 
@@ -172,21 +174,44 @@ metrics: completed=4 pending=0 running=0 workers_alive=4
 `exec.wrap_owned(owned)` 包成绑定执行器 `ClosePoolPolicy` 的 `PooledHandle<T>`：
 执行器 close 之后延迟释放的句柄按策略回池（`RetainIdle`）或销毁（`DropOnReturn`）。
 
+任务体真实工作在示例里收敛为 `fill_and_sum`（把缓冲写成 `BUF_BYTES = 1024` 的
+1KiB 图样——字节值 = `seed % 251`——再求和）；`id = 0` 时字节全 0（sum=0），
+`id = 1` 时字节全 1（sum=1024），正好对应下方输出：
+
 ```rust
-let owned = pool_a.acquire_owned();          // 第 5 层借出（'static）
-let handle = exec.wrap_owned(owned);         // 第 4 层包装（绑定 close 策略）
-let item = SubmitItem {
-    options: SubmitOptions { weight_tier: 0, class_id: cid, cancellable: true },
-    handle,                                  // H = PooledHandle<Vec<u8>>
-    job: move |token: CancelToken, mut buf: PooledHandle<Vec<u8>>| {
-        if token.is_cancelled() {
-            return TaskExit::Cancelled;      // 协作取消：闭包自查自查标志
-        }
-        buf.clear();
-        buf.resize(1024, 7);                 // 用借到的缓冲做真实工作
-        TaskExit::Completed(buf.iter().map(|&b| b as u64).sum())
-    },
-};
+const BUF_BYTES: usize = 1024;
+
+/// 任务体真实工作：把缓冲写成 1KiB 图样（字节值 = `seed % 251`）并求和。
+fn fill_and_sum(buf: &mut Vec<u8>, seed: u64) -> u64 {
+    buf.clear();
+    buf.resize(BUF_BYTES, (seed % 251) as u8);
+    buf.iter().map(|&b| b as u64).sum()
+}
+
+for id in 0..2u64 {
+    let pool = if id.is_multiple_of(2) { &pool_a } else { &pool_b };
+    let cid = exec.class_id(id as u32).expect("slot < k");
+    let owned = pool.acquire_owned();    // 第 5 层借出（'static）
+    let handle = exec.wrap_owned(owned); // 第 4 层包装（绑定 close 策略）
+    let item = SubmitItem {
+        options: SubmitOptions {
+            weight_tier: (id % 3) as u8,
+            class_id: cid,
+            cancellable: true,
+        },
+        handle,                          // H = PooledHandle<Vec<u8>>
+        job: move |token: CancelToken, mut buf: PooledHandle<Vec<u8>>| {
+            if token.is_cancelled() {
+                return TaskExit::Cancelled; // 协作取消：闭包自查取消标志
+            }
+            TaskExit::Completed(fill_and_sum(&mut buf, id))
+        },
+    };
+    match exec.submit(item).expect("executor open").wait() {
+        WaitOutcome::Completed(sum) => println!("task{id}: sum={sum}（缓冲写满并求和）"),
+        other => panic!("stage 2 honest completion expected, got {other:?}"),
+    }
+}
 ```
 
 示例阶段 2 两个任务各带一件池缓冲（tag 0 → 池 A、tag 1 → 池 B，实测捕获）：
@@ -294,6 +319,11 @@ close_drain + join: workers_joined=4 completed_total=73 其他终态=取消0+0 p
 
 - **completed_total=73** = 全部接受任务（4+2+3+64），取消/panic/worker 退出/超时后
   完成全 0——句柄与任务精确守恒，`result_unobserved=0` 表示每个结果恰好取回一次。
+  口径说明：「超时后完成」（`completed_after_timeout`）只统计**内层**
+  `TaskHandle::wait_timeout` 触发过超时的任务；桥接层 `AsyncBasinClient` 的外层
+  `with_timeout` 只 best-effort 置 `CancelToken`、不置内层 `timed_out` /
+  `wait_deadline`，因此阶段 3 外层超时后迟到的任务**不计入**该计数——收官为 0
+  是符合设计的，不是漏统计。
 - **构造=4 / 复用=30 / 降级=0**：每池稳定 4 件对象循环复用（波界全借出归还），
   `降级=0` 说明从未击穿宇宙配额；`借出=0` + `idle=4` = 全部归还且留存。
 - **held 峰值=终态=8192**（= 8 件 × 1024B idle 驻留），保底内认领（4096+4096 ≤
