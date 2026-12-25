@@ -183,6 +183,24 @@ pub(crate) struct InflightRecord {
     pub(crate) started_at: Instant,
 }
 
+/// 缓存行隔离单元：多 worker 每任务读写的共享热字段独占一条缓存行，消除与相邻
+/// 字段的伪共享乒乓（W=16 微任务下实测为吞吐主导瓶颈之一）。
+#[repr(align(64))]
+pub(crate) struct CacheLine<T>(pub(crate) T);
+
+/// 每 worker 独占的 inflight 槽位：相邻 worker 的记录不再共享缓存行。
+pub(crate) type InflightCell = CacheLine<Option<InflightRecord>>;
+
+/// 认领热路径计数器：每次 claim 都写这些字段，集中装箱独占一条缓存行，
+/// 把「每任务 4 条脏行」压成 1 条（`rr_cursor` 为重选平局轮转游标）。
+#[derive(Clone, Copy)]
+pub(crate) struct ClaimHot {
+    pub(crate) since_last_floor_pop: u64,
+    pub(crate) basin_switches: u64,
+    pub(crate) pops_since_tier_eval: u32,
+    pub(crate) rr_cursor: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CloseState {
     Open,
@@ -240,12 +258,11 @@ pub(crate) struct SchedState {
     pub(crate) running_total: usize,
     pub(crate) settling_cancelled: usize,
     pub(crate) close_state: CloseState,
-    pub(crate) inflight: Vec<Option<InflightRecord>>,
+    pub(crate) inflight: Vec<InflightCell>,
     pub(crate) workers_alive: usize,
     pub(crate) crashed_workers: u64,
-    pub(crate) since_last_floor_pop: u64,
-    pub(crate) basin_switches: u64,
-    pub(crate) pops_since_tier_eval: u32,
+    /// 认领热路径计数器（含 rr_cursor 轮转游标），单缓存行隔离。
+    pub(crate) hot: CacheLine<ClaimHot>,
     pub(crate) next_enqueue_seq: u64,
     pub(crate) registry_tag: u64,
     pub(crate) class_queue_depth: [usize; K_MAX],
@@ -399,7 +416,7 @@ fn pop_bucket_and_account_locked(
     t: usize,
     c: usize,
 ) -> Option<Envelope> {
-    debug_assert!(s.inflight[w].is_none());
+    debug_assert!(s.inflight[w].0.is_none());
     if s.tag_len[t][c] == 0 {
         refresh_masks_locked(s, t, c);
         return None;
@@ -410,11 +427,11 @@ fn pop_bucket_and_account_locked(
     s.class_queue_depth[c] -= 1;
     s.running_total += 1;
     refresh_masks_locked(s, t, c);
-    s.inflight[w] = Some(InflightRecord {
+    s.inflight[w] = CacheLine(Some(InflightRecord {
         task_id: env.task_id,
         slot: Arc::clone(&env.slot),
         started_at: core.clock.now(),
-    });
+    }));
     Some(env)
 }
 
@@ -439,9 +456,9 @@ fn update_sticky_after_pop(
 
 fn after_successful_claim(core: &SharedCore, s: &mut SchedState, t: usize, c: usize, seq: u64) {
     let _ = (t, c, seq);
-    s.pops_since_tier_eval += 1;
-    if s.pops_since_tier_eval >= TIER_EVAL_POP_INTERVAL {
-        s.pops_since_tier_eval = 0;
+    s.hot.0.pops_since_tier_eval += 1;
+    if s.hot.0.pops_since_tier_eval >= TIER_EVAL_POP_INTERVAL {
+        s.hot.0.pops_since_tier_eval = 0;
         if s.auto.enabled {
             eval_all_fall_and_hygiene_locked(s, core.clock.now());
         }
@@ -454,26 +471,61 @@ fn after_successful_claim(core: &SharedCore, s: &mut SchedState, t: usize, c: us
     }
 }
 
+/// 环形轮转选桶（锁内调用）：从 `rr_cursor` 起环形扫描 tier `t` 内长度最大的桶
+/// （平局取轮转序首个遇到的），可排除某桶下标。每次调用推进 `rr_cursor`，
+/// 破除「多空闲 worker 平局同算同一 `best_c`、恒挤最小索引桶」的羊群效应；
+/// 长度严格更大的桶仍优先（work-conserving 最长优先不变）。
+fn rotated_best_bucket_locked(
+    s: &mut SchedState,
+    t: usize,
+    exclude: Option<usize>,
+) -> Option<usize> {
+    let k = s.k;
+    let start = (s.hot.0.rr_cursor as usize) % k;
+    s.hot.0.rr_cursor = s.hot.0.rr_cursor.wrapping_add(1);
+    let mut best: Option<usize> = None;
+    let mut best_len = 0u32;
+    for off in 0..k {
+        let c = (start + off) % k;
+        if Some(c) == exclude {
+            continue;
+        }
+        let len = s.tag_len[t][c];
+        if len > best_len {
+            best_len = len;
+            best = Some(c);
+        }
+    }
+    best
+}
+
 /// 锁内选盆认领（契约 §3.3）：调用方必须持有 `sched_mu` 且 `inflight[w]` 为 `None`。
 /// 返回 `None` 表示当前无可服务任务（若开启动态插件，顺带触发降档摊销评估）。
+///
+/// 重选动因分账：`limit_hit` = 因 `q_limit`/`t_limit` 耗尽触发的重选（`cur_basin` 存在）。
+/// 此时优先切换到「非旧 tag」的非空桶（最高非空档内优先，该档只有旧 tag 非空再试其它
+/// 非空档），阻断有界粘滞把旧盆重新吸回导致单盆连跑；全局只有旧 tag 有活（或全空）时
+/// 落回自然选择（含旧盆），保证 work-conserving 不空睡。`StickyFIFO`（两上限均为 MAX）
+/// 实际恒不触发 `limit_hit`，「当前盆吃空才换」语义不变。自然重选与平局扫描走
+/// `rr_cursor` 环形轮转破平局，多空闲 worker 落到不同非空 tag 并行消费。
 pub(crate) fn claim_locked(
     core: &SharedCore,
     s: &mut SchedState,
     w: usize,
     local: &mut WorkerLocal,
 ) -> Option<Envelope> {
-    debug_assert!(s.inflight[w].is_none());
+    debug_assert!(s.inflight[w].0.is_none());
     let mode = s.sticky;
 
     // 步骤 0：全局最老 Ready 公平兜底（严格服务机会上界 M）
     if let Some(cap) = s.fairness_cap {
-        if s.since_last_floor_pop >= cap {
+        if s.hot.0.since_last_floor_pop >= cap {
             if let Some((t, c)) = global_min_seq_bucket_locked(s) {
                 let prev = local.cur_basin;
                 if let Some(task) = pop_bucket_and_account_locked(core, s, w, t, c) {
-                    s.since_last_floor_pop = 0;
+                    s.hot.0.since_last_floor_pop = 0;
                     if prev != Some((t, c)) {
-                        s.basin_switches = s.basin_switches.saturating_add(1);
+                        s.hot.0.basin_switches = s.hot.0.basin_switches.saturating_add(1);
                     }
                     update_sticky_after_pop(local, (t, c), true, prev, Some(core.clock.now()));
                     after_successful_claim(core, s, t, c, task.enqueue_seq);
@@ -485,6 +537,7 @@ pub(crate) fn claim_locked(
 
     // 步骤 1：判断是否重选（Q 每次精确判；T 每 16 次 pop 摊销读时钟）
     let mut reselect = local.cur_basin.is_none() || local.consumed_in_sticky >= mode.q_limit;
+    let mut limit_hit = reselect && local.cur_basin.is_some();
     if !reselect && mode.t_limit != Duration::MAX {
         local.pops_since_clock += 1;
         if local.pops_since_clock >= STICKY_CLOCK_CHECK_POPS {
@@ -492,6 +545,7 @@ pub(crate) fn claim_locked(
             let now = core.clock.now();
             if now.saturating_duration_since(local.sticky_started_at) >= mode.t_limit {
                 reselect = true;
+                limit_hit = true;
             }
         }
     }
@@ -517,23 +571,35 @@ pub(crate) fn claim_locked(
             }
             return None;
         };
-        if let Some((_, cur_c)) = prev_coord {
-            if cur_c < s.k && s.tag_len[t][cur_c] > 0 {
-                chosen = Some((t, cur_c));
+        let cur_c = prev_coord.map(|(_, c)| c);
+        if limit_hit {
+            // 上限耗尽重选：先在最高非空档找「非旧 tag」的最长非空桶；该档只有旧 tag
+            // 非空则按层号降序尝试其它非空档；全局只有旧 tag 有活时 chosen 保持 None，
+            // 落到下方自然选择（旧盆仍在则粘住旧盆），work-conserving 不空睡。
+            if let Some(c) = rotated_best_bucket_locked(s, t, cur_c) {
+                chosen = Some((t, c));
+            } else {
+                let mut mask = s.tier_mask & !(1u64 << t);
+                while mask != 0 {
+                    let ti = (63 - mask.leading_zeros()) as usize;
+                    mask &= !(1u64 << ti);
+                    if let Some(c) = rotated_best_bucket_locked(s, ti, cur_c) {
+                        chosen = Some((ti, c));
+                        break;
+                    }
+                }
             }
         }
         if chosen.is_none() {
-            let mut best_c = usize::MAX;
-            let mut best_len = 0u32;
-            for c in 0..s.k {
-                let len = s.tag_len[t][c];
-                if len > best_len {
-                    best_len = len;
-                    best_c = c;
+            if let Some(cur_c) = cur_c {
+                if cur_c < s.k && s.tag_len[t][cur_c] > 0 {
+                    chosen = Some((t, cur_c));
                 }
             }
-            if best_c != usize::MAX {
-                chosen = Some((t, best_c));
+        }
+        if chosen.is_none() {
+            if let Some(c) = rotated_best_bucket_locked(s, t, None) {
+                chosen = Some((t, c));
             }
         }
         if chosen.is_some() {
@@ -544,7 +610,7 @@ pub(crate) fn claim_locked(
     let (t, c) = chosen?;
     let task = pop_bucket_and_account_locked(core, s, w, t, c)?;
     if prev_coord != Some((t, c)) {
-        s.basin_switches = s.basin_switches.saturating_add(1);
+        s.hot.0.basin_switches = s.hot.0.basin_switches.saturating_add(1);
     }
     let now_opt = if did_reselect || prev_coord != Some((t, c)) {
         Some(core.clock.now())
@@ -552,7 +618,7 @@ pub(crate) fn claim_locked(
         None
     };
     update_sticky_after_pop(local, (t, c), did_reselect, prev_coord, now_opt);
-    s.since_last_floor_pop = s.since_last_floor_pop.saturating_add(1);
+    s.hot.0.since_last_floor_pop = s.hot.0.since_last_floor_pop.saturating_add(1);
     after_successful_claim(core, s, t, c, task.enqueue_seq);
     Some(task)
 }
@@ -806,6 +872,211 @@ where
     Ok(handles)
 }
 
+/// 单任务专用提交核心（`Executor::submit` 热路径）：不经 `Vec<SubmitItem>` /
+/// `Vec<TaskHandle>` 中间堆分配，A/B0/B1 语义与 [`submit_items_core`] 的 n=1 形态逐分支
+/// 等价——要么全部接受要么把原 `SubmitItem` 原封退回（单元素天然原子）。
+pub(crate) fn submit_one_core<H, F, R>(
+    core: &Arc<SharedCore>,
+    item: SubmitItem<H, F>,
+) -> Result<TaskHandle<R>, SubmitErrorOf<SubmitItem<H, F>>>
+where
+    H: 'static + Send + Sync,
+    R: Send + 'static,
+    F: FnOnce(CancelToken, H) -> TaskExit<R> + Send + 'static,
+{
+    let mut g = lock(&core.sched_mu);
+
+    // 阶段 A：纯标量只读检查（不消费 item、不装箱、不分配用户对象）
+    if g.close_state != CloseState::Open {
+        drop(g);
+        return Err(SubmitErrorOf {
+            kind: SubmitErrorKind::Closed,
+            item,
+        });
+    }
+    if item.options.class_id.registry_tag != g.registry_tag {
+        drop(g);
+        return Err(SubmitErrorOf {
+            kind: SubmitErrorKind::ForeignClassRegistry,
+            item,
+        });
+    }
+    if item.options.class_id.slot >= g.k as u32 {
+        let got = item.options.class_id.slot;
+        let max_k = g.k as u32;
+        drop(g);
+        return Err(SubmitErrorOf {
+            kind: SubmitErrorKind::InvalidClass { got, max_k },
+            item,
+        });
+    }
+    let tier_ok = match g.mode {
+        ExecutorMode::StaticWeightTier => item.options.weight_tier < g.w as u8,
+        ExecutorMode::DynamicTierPlugin { .. } => item.options.weight_tier == 0,
+    };
+    if !tier_ok {
+        let got = item.options.weight_tier;
+        let max_w = match g.mode {
+            ExecutorMode::StaticWeightTier => g.w as u8,
+            ExecutorMode::DynamicTierPlugin { .. } => 1,
+        };
+        drop(g);
+        return Err(SubmitErrorOf {
+            kind: SubmitErrorKind::InvalidTier { got, max_w },
+            item,
+        });
+    }
+    if g.pending_total.saturating_add(1) > g.max_pending_tasks {
+        let cap = g.max_pending_tasks;
+        drop(g);
+        return Err(SubmitErrorOf {
+            kind: SubmitErrorKind::QueueSoftCapExceeded { cap },
+            item,
+        });
+    }
+    let (t, c) = match g.mode {
+        ExecutorMode::StaticWeightTier => (
+            item.options.weight_tier as usize,
+            item.options.class_id.slot as usize,
+        ),
+        ExecutorMode::DynamicTierPlugin { .. } => (
+            g.auto.next_enqueue_tier[item.options.class_id.slot as usize] as usize,
+            item.options.class_id.slot as usize,
+        ),
+    };
+    let meta_cost = live_charge::<F>();
+    let env_bytes = std::mem::size_of::<Envelope>();
+    let est_extra_cap_bytes = g.queues[t][c]
+        .len()
+        .saturating_add(1)
+        .saturating_sub(g.accounted_capacity[t][c])
+        .saturating_mul(env_bytes);
+    let used_now = g
+        .capacity_bytes_used
+        .saturating_add(core.live_bytes_used.load(Ordering::Relaxed));
+    if used_now
+        .saturating_add(est_extra_cap_bytes)
+        .saturating_add(meta_cost)
+        > g.metadata_budget
+    {
+        let avail = g.metadata_budget.saturating_sub(used_now);
+        drop(g);
+        return Err(SubmitErrorOf {
+            kind: SubmitErrorKind::MetadataBudgetExhausted {
+                need: est_extra_cap_bytes.saturating_add(meta_cost),
+                avail,
+            },
+            item,
+        });
+    }
+
+    #[cfg(test)]
+    {
+        let cb = lock(&core.test_hooks).after_phase_a.clone();
+        if let Some(cb) = cb {
+            cb(1);
+        }
+    }
+
+    // 阶段 B0：单桶 try_reserve_exact + 预算复核（其余桶账目在持锁临界区内恒同步，
+    // 只需对本次触碰的桶做增量复核，不必全 W×K 重扫）
+    let mut alloc_failed = false;
+    {
+        let q = &mut g.queues[t][c];
+        if q.len().saturating_add(1) > q.capacity() && q.try_reserve_exact(1).is_err() {
+            alloc_failed = true;
+        }
+    }
+    if alloc_failed {
+        g.sync_accounted_capacities();
+        g.capacity_bytes_used = g.total_capacity_bytes();
+        drop(g);
+        return Err(SubmitErrorOf {
+            kind: SubmitErrorKind::AllocFailed,
+            item,
+        });
+    }
+    let new_cap = g.queues[t][c].capacity();
+    let real_delta_bytes = new_cap
+        .saturating_sub(g.accounted_capacity[t][c])
+        .saturating_mul(env_bytes);
+    let used_before_b0 = g
+        .capacity_bytes_used
+        .saturating_add(core.live_bytes_used.load(Ordering::Relaxed));
+    if used_before_b0
+        .saturating_add(real_delta_bytes)
+        .saturating_add(meta_cost)
+        > g.metadata_budget
+    {
+        g.sync_accounted_capacities();
+        g.capacity_bytes_used = g.total_capacity_bytes();
+        let avail = g.metadata_budget.saturating_sub(used_before_b0);
+        drop(g);
+        return Err(SubmitErrorOf {
+            kind: SubmitErrorKind::MetadataBudgetExhausted {
+                need: real_delta_bytes.saturating_add(meta_cost),
+                avail,
+            },
+            item,
+        });
+    }
+    g.accounted_capacity[t][c] = new_cap;
+    g.capacity_bytes_used = g.capacity_bytes_used.saturating_add(real_delta_bytes);
+
+    // 阶段 B1：单元素零分配 push（容量已由 B0 保证），notify 后原子发布
+    let SubmitItem {
+        options,
+        handle: h,
+        job: job_fn,
+    } = item;
+    let enqueue_seq = g.next_enqueue_seq;
+    g.next_enqueue_seq = g.next_enqueue_seq.saturating_add(1);
+    let task_id = enqueue_seq;
+    let cancel_token = CancelToken::new();
+    let slot = Arc::new(TaskSlot::new(
+        meta_cost,
+        Arc::downgrade(core),
+        cancel_token.clone(),
+    ));
+    let run: JobRun = Box::new(move |token: CancelToken| match job_fn(token, h) {
+        TaskExit::Completed(v) => (
+            TaskOutcome::Completed,
+            Some(Box::new(v) as Box<dyn Any + Send>),
+        ),
+        TaskExit::Cancelled => (TaskOutcome::CancelledCooperative, None),
+    });
+    g.queues[t][c].push_back(Envelope {
+        task_id,
+        enqueue_seq,
+        cancellable: options.cancellable,
+        cancel_token,
+        slot: Arc::clone(&slot),
+        run: Some(run),
+    });
+    g.tag_len[t][c] += 1;
+    g.pending_total += 1;
+    g.class_queue_depth[c] += 1;
+    refresh_masks_locked(&mut g, t, c);
+    core.live_bytes_used.fetch_add(meta_cost, Ordering::Relaxed);
+    let handle = TaskHandle::new(task_id, slot, options.cancellable);
+    if g.auto.enabled {
+        let now = core.clock.now();
+        eval_class_rise_only_locked(&mut g, c, now);
+    }
+
+    #[cfg(test)]
+    {
+        let cb = lock(&core.test_hooks).on_enqueue_event.clone();
+        if let Some(cb) = cb {
+            cb(enqueue_seq, 1);
+        }
+    }
+
+    core.cv_sched.notify_all();
+    drop(g);
+    Ok(handle)
+}
+
 pub(crate) fn should_worker_exit_locked(s: &SchedState) -> bool {
     matches!(s.close_state, CloseState::Closing(_))
         && s.pending_total == 0
@@ -880,21 +1151,26 @@ pub(crate) fn worker_main(w: usize, core: Arc<SharedCore>) {
             pops_since_clock: 0,
         };
         let mut g = lock(&core.sched_mu);
+        // 上一任务的 inflight 记录（已 take 出簿记、已扣 running_total），只在锁外析构（MUT-19）
+        let mut prev_done: Option<InflightRecord> = None;
+        // 不变式：进入每轮循环体时 g 必须在持（park 返回路径保证）
         loop {
-            if let Some(claimed) = claim_locked(&core, &mut g, w, &mut local) {
+            let claimed = claim_locked(&core, &mut g, w, &mut local);
+            if let Some(env) = claimed {
                 drop(g);
-                run_claimed_outside_lock(&core, claimed);
-                let mut g2 = lock(&core.sched_mu);
-                // MUT-19-ANCHOR: inflight[w] 的 Arc 必须 take 到栈局部并释放 g2 后再 drop
-                let done_rec = g2.inflight[w].take();
-                g2.running_total = g2.running_total.saturating_sub(1);
-                maybe_notify_all_done(&core, &g2);
-                drop(g2);
-                drop(done_rec);
+                drop(prev_done.take());
+                run_claimed_outside_lock(&core, env);
                 g = lock(&core.sched_mu);
+                // 结算本次任务：take 到栈局部并立即扣账，析构推迟到下一轮锁外（热路径
+                // 「结算上一任务 + 认领下一任务」合并为单次持锁临界区）
+                prev_done = g.inflight[w].0.take();
+                g.running_total = g.running_total.saturating_sub(1);
+                maybe_notify_all_done(&core, &g);
                 continue;
             }
             if should_worker_exit_locked(&g) {
+                drop(g);
+                drop(prev_done);
                 break;
             }
             #[cfg(test)]
@@ -923,7 +1199,7 @@ impl Drop for WorkerExitGuard {
         let mut need_orphan_drain = false;
         let taken_rec = {
             let mut s = lock(&self.core.sched_mu);
-            let rec = s.inflight[self.w].take();
+            let rec = s.inflight[self.w].0.take();
             if rec.is_some() {
                 s.running_total = s.running_total.saturating_sub(1);
             }
@@ -1055,7 +1331,7 @@ pub(crate) fn close_core(core: &Arc<SharedCore>, mode: CloseMode) -> bool {
 pub(crate) fn metrics_snapshot_locked(core: &SharedCore, s: &SchedState) -> ExecutorMetrics {
     let mut inflight_count = 0usize;
     for rec in &s.inflight {
-        if rec.is_some() {
+        if rec.0.is_some() {
             inflight_count += 1;
         }
     }
@@ -1067,8 +1343,8 @@ pub(crate) fn metrics_snapshot_locked(core: &SharedCore, s: &SchedState) -> Exec
         inflight_count,
         workers_alive: s.workers_alive,
         crashed_workers: s.crashed_workers,
-        since_last_floor_pop: s.since_last_floor_pop,
-        basin_switches: s.basin_switches,
+        since_last_floor_pop: s.hot.0.since_last_floor_pop,
+        basin_switches: s.hot.0.basin_switches,
         completed_total: core.completed_total.load(Ordering::Relaxed),
         completed_after_timeout: core.completed_after_timeout.load(Ordering::Relaxed),
         result_unobserved: core.result_unobserved.load(Ordering::Relaxed),

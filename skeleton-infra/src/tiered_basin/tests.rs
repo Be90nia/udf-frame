@@ -73,7 +73,7 @@ pub(crate) fn unit_claim_and_dispose(
         let done_rec = {
             let mut s = core::lock(&core.sched_mu);
             s.running_total = s.running_total.saturating_sub(1);
-            s.inflight[0].take()
+            s.inflight[0].0.take()
         };
         drop(done_rec);
         drop(env);
