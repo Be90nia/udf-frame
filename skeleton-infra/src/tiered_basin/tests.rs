@@ -90,8 +90,12 @@ pub(crate) fn unit_claim_and_dispose(
         core::write_terminal_once(&env.slot, TaskOutcome::CancelledBeforeStart, None);
         let done_rec = {
             let mut s = core::lock(&core.sched_mu);
+            let taken = s.inflight[0].0.take();
+            if let Some(rec) = taken.as_ref() {
+                core::note_floor_release_locked(&mut s, rec.floor_group);
+            }
             s.running_total = s.running_total.saturating_sub(1);
-            s.inflight[0].0.take()
+            taken
         };
         drop(done_rec);
         drop(env);

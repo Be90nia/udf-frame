@@ -29,7 +29,7 @@ use super::auto_tier::{
     eval_class_rise_only_locked,
 };
 use super::{
-    BasinClock, CancelToken, CloseMode, ExecutorMetrics, ExecutorMode, K_MAX,
+    BasinClock, CancelToken, CloseMode, ExecutorMetrics, ExecutorMode, K_MAX, MAX_FLOOR_GROUPS,
     SLOT_META_OVERHEAD_BYTES, StickyMode, SubmitErrorKind, SubmitErrorOf, SubmitItem, TaskExit,
     TaskHandle, TaskOutcome, W_MAX,
 };
@@ -218,6 +218,9 @@ pub(crate) struct InflightRecord {
     pub(crate) task_id: u64,
     pub(crate) slot: Arc<TaskSlot>,
     pub(crate) started_at: Instant,
+    /// 认领时一次性写入的保底组号（`floor` 关闭时恒 0 且从不读；结算路径据此递减
+    /// `active_by_group`，避免结算时再反查 `group_of_class`）。
+    pub(crate) floor_group: u8,
 }
 
 /// 缓存行隔离单元：多 worker 每任务读写的共享热字段独占一条缓存行，消除与相邻
@@ -275,6 +278,21 @@ pub(crate) struct WorkerLocal {
     pub(crate) pops_since_clock: u32,
 }
 
+/// Min-Active Floor 保底状态（opt-in；`ExecutorBuilder::min_active_floor` 开启才
+/// `Some`，整体堆装箱——关闭时 `SchedState` 只多一个空指针字段，热路径零触碰）。
+/// 仅在 `sched_mu` 锁内读写，全部计数用普通整数（不用原子）。
+pub(crate) struct FloorState {
+    /// 类下标 `c` → 保底组号 `g` 的映射表（长度恒等于 `k`，build 期校验）。
+    pub(crate) group_of_class: Box<[u8]>,
+    /// 映射中出现的最大组号 + 1（`1..=MAX_FLOOR_GROUPS`）。
+    pub(crate) n_groups: usize,
+    /// 各组当前在途任务数（认领 +1 / 结算 -1，与 `running_total` 同生命周期；
+    /// debug 断言 `sum(active_by_group[..n_groups]) == running_total`）。
+    pub(crate) active_by_group: [u32; MAX_FLOOR_GROUPS],
+    /// 累计通过保底分支认领的次数（步骤 0 公平抽样的认领不计入）。
+    pub(crate) floor_claims: u64,
+}
+
 pub(crate) struct SchedState {
     pub(crate) k: usize,
     pub(crate) w: usize,
@@ -306,6 +324,8 @@ pub(crate) struct SchedState {
     /// 4.2KB）与 `class_queue_depth`（512B）合计约 4.7KB 移出热路径内联字段。
     /// 仅 `ExecutorMode::DynamicTierPlugin` 时 `Some`，静态模式恒 `None`。
     pub(crate) legacy_auto: Option<Box<LegacyAutoState>>,
+    /// Min-Active Floor 保底状态（opt-in；`None` = 关闭，热路径零开销直通）。
+    pub(crate) floor: Option<Box<FloorState>>,
     /// ADP-A shadow 状态（V4.0 §5.2）：未开 feature 零字节增量；开了但未配策略恒 `None`。
     #[cfg(feature = "adaptive-policy")]
     pub(crate) adp: Option<Box<AdaptiveState>>,
@@ -480,6 +500,54 @@ fn global_min_seq_bucket_locked(s: &SchedState) -> Option<(usize, usize)> {
     best.map(|(_, t, c)| (t, c))
 }
 
+/// floor 认领记账（唯一加计点，`pop_bucket_and_account_locked` 成功 pop 后调用）：
+/// `floor` 关闭零开销直通。返回该任务的保底组号供 `InflightRecord.floor_group` 存档。
+#[inline]
+pub(crate) fn note_floor_claim_locked(s: &mut SchedState, c: usize) -> u8 {
+    match s.floor.as_mut() {
+        None => 0,
+        Some(f) => {
+            let g = f.group_of_class[c];
+            let cell = &mut f.active_by_group[g as usize];
+            *cell = cell.saturating_add(1);
+            g
+        }
+    }
+}
+
+/// floor 结算记账（唯一减计点；worker 正常结算与 `WorkerExitGuard::drop` 兜底两条
+/// 路径共用）：`floor` 关闭零开销直通；`saturating_sub` 防御性防下溢。
+#[inline]
+pub(crate) fn note_floor_release_locked(s: &mut SchedState, floor_group: u8) {
+    if let Some(f) = s.floor.as_mut() {
+        let cell = &mut f.active_by_group[floor_group as usize];
+        *cell = cell.saturating_sub(1);
+    }
+}
+
+/// debug 不变式：floor 开启时各组在途之和必须恒等于 `running_total`（认领与结算
+/// 增减点一一配对、全部在 `sched_mu` 同锁内完成）；release 零开销直通。
+#[inline]
+pub(crate) fn debug_floor_invariant_locked(s: &SchedState) {
+    #[cfg(debug_assertions)]
+    {
+        if let Some(f) = s.floor.as_ref() {
+            let sum: usize = f.active_by_group[..f.n_groups]
+                .iter()
+                .map(|&x| x as usize)
+                .sum();
+            debug_assert_eq!(
+                sum, s.running_total,
+                "floor active_by_group 之和必须守恒于 running_total"
+            );
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = s;
+    }
+}
+
 fn pop_bucket_and_account_locked(
     core: &SharedCore,
     s: &mut SchedState,
@@ -509,10 +577,12 @@ fn pop_bucket_and_account_locked(
         }
     }
     s.running_total += 1;
+    let floor_group = note_floor_claim_locked(s, c);
     s.inflight[w] = CacheLine(Some(InflightRecord {
         task_id: env.task_id,
         slot: Arc::clone(&env.slot),
         started_at: now,
+        floor_group,
     }));
     Some(env)
 }
@@ -772,6 +842,42 @@ fn rotated_best_bucket_locked(
     best
 }
 
+/// floor 保底选桶（仅 floor 开启时调用，O(W·K) 单遍扫描）：返回 `(t, c)`。
+///
+/// 判据（PR #358 审查 C-1 修正）：候选桶 = `active_by_group[group_of_class[c]] == 0`
+/// （该组零在途）且 `tag_len[t][c] > 0` 的桶；**组间与组内统一按「队首 `enqueue_seq`
+/// 最小（最老未派发任务）」选桶，选与弹同一个桶**——被选组弹出的就是贡献该组最小
+/// seq 的桶，每次 pop 后该组队首 seq 严格递增（`enqueue_seq` 全局唯一单调），组间
+/// 最小序号严格递增 ⇒ 必然轮流服务，绝不出现「小桶贡献 min_seq 却弹大桶」的钉死。
+/// 平局（seq 相同不可能，仅防御）取最小 `(t, c)`。无候选组返回 `None`，调用方回落
+/// 原认领路径——work-conserving：挨饿组队列已空或各组在途均非零时绝不空睡。
+fn floor_pick_bucket_locked(s: &SchedState) -> Option<(usize, usize)> {
+    let f = s.floor.as_ref()?;
+    let mut best: Option<(u64, usize, usize)> = None;
+    for t in 0..s.w {
+        let row_mask = s.tag_mask[t];
+        if row_mask == 0 {
+            continue;
+        }
+        for c in 0..s.k {
+            if row_mask & (1u64 << c) == 0 {
+                continue;
+            }
+            if f.active_by_group[f.group_of_class[c] as usize] != 0 {
+                continue;
+            }
+            let seq = s.queues[t][c]
+                .front()
+                .map_or(u64::MAX, |env: &Envelope| env.enqueue_seq);
+            if best.is_none_or(|(bseq, _, _)| seq < bseq) {
+                best = Some((seq, t, c));
+            }
+        }
+    }
+    best.filter(|(seq, _, _)| *seq != u64::MAX)
+        .map(|(_, t, c)| (t, c))
+}
+
 /// 锁内选盆认领（契约 §3.3）：调用方必须持有 `sched_mu` 且 `inflight[w]` 为 `None`。
 /// 返回 `None` 表示当前无可服务任务（若开启动态插件，顺带触发降档摊销评估）。
 ///
@@ -802,8 +908,32 @@ pub(crate) fn claim_locked(
                     }
                     update_sticky_after_pop(local, (t, c), true, prev, Some(core.clock.now()));
                     after_successful_claim(core, s, t, c, task.enqueue_seq);
+                    debug_floor_invariant_locked(s);
                     return Some(task);
                 }
+            }
+        }
+    }
+
+    // 步骤 0.5：Min-Active Floor 保底认领（opt-in；`floor == None` 整块直通零开销）。
+    // 放在公平抽样之后、粘滞重选之前：优先于粘滞 q_limit 与重量层高低，又不挡住
+    // 步骤 0 每 M 次一次的全局最老抽样（本分支按普通 dispatch 递增
+    // `since_last_floor_pop`，M 服务机会界对全局最老任务仍然成立）。
+    if s.floor.is_some() {
+        if let Some((t, c)) = floor_pick_bucket_locked(s) {
+            let prev = local.cur_basin;
+            if let Some(task) = pop_bucket_and_account_locked(core, s, w, t, c) {
+                if let Some(f) = s.floor.as_mut() {
+                    f.floor_claims = f.floor_claims.saturating_add(1);
+                }
+                if prev != Some((t, c)) {
+                    s.hot.0.basin_switches = s.hot.0.basin_switches.saturating_add(1);
+                }
+                update_sticky_after_pop(local, (t, c), true, prev, Some(core.clock.now()));
+                s.hot.0.since_last_floor_pop = s.hot.0.since_last_floor_pop.saturating_add(1);
+                after_successful_claim(core, s, t, c, task.enqueue_seq);
+                debug_floor_invariant_locked(s);
+                return Some(task);
             }
         }
     }
@@ -840,6 +970,7 @@ pub(crate) fn claim_locked(
     if chosen.is_none() {
         let Some(t) = highest_nonempty_tier_locked(s) else {
             eval_legacy_auto_all_locked(s, core.clock.now());
+            debug_floor_invariant_locked(s);
             return None;
         };
         let cur_c = prev_coord.map(|(_, c)| c);
@@ -891,6 +1022,7 @@ pub(crate) fn claim_locked(
     update_sticky_after_pop(local, (t, c), did_reselect, prev_coord, now_opt);
     s.hot.0.since_last_floor_pop = s.hot.0.since_last_floor_pop.saturating_add(1);
     after_successful_claim(core, s, t, c, task.enqueue_seq);
+    debug_floor_invariant_locked(s);
     Some(task)
 }
 
@@ -1622,6 +1754,9 @@ pub(crate) fn worker_main(w: usize, core: Arc<SharedCore>) {
                     adp_check_window_locked(&mut g, now);
                 }
                 prev_done = g.inflight[w].0.take();
+                if let Some(rec) = prev_done.as_ref() {
+                    note_floor_release_locked(&mut g, rec.floor_group);
+                }
                 g.running_total = g.running_total.saturating_sub(1);
                 maybe_notify_all_done(&core, &g);
                 continue;
@@ -1693,6 +1828,9 @@ impl Drop for WorkerExitGuard {
                 settle_adp_now(&mut s, now);
             }
             let rec = s.inflight[self.w].0.take();
+            if let Some(rec) = rec.as_ref() {
+                note_floor_release_locked(&mut s, rec.floor_group);
+            }
             if rec.is_some() {
                 s.running_total = s.running_total.saturating_sub(1);
             }
@@ -2843,6 +2981,21 @@ mod basefix_tests {
         done
     }
 
+    /// 终态可见 ≠ 调度账本已落账（bf04 同款末窗，6d49590 预注册修法）：worker 写
+    /// 终态（wait 返回 Completed）后仍可能在锁外短暂持有末个槽位，live 账要等
+    /// `TaskSlot::drop` 才退——紧跟 wait 的立即断言在负载下假红（实测 144 = 1 个
+    /// ZST 槽位残留）。用有界轮询替代，与 `tests/tiered_basin_basefix.rs` 的
+    /// `wait_live_zero` 同一窗口语义。
+    fn wait_live_zero(ex: &crate::tiered_basin::Executor) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ex.metrics_snapshot().live_bytes_used != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "live 账未在 5s 内归零（预算泄漏）"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
     fn make_item(
         c0: crate::tiered_basin::ClassId,
         handle: usize,
@@ -2874,6 +3027,10 @@ mod basefix_tests {
             let m_mid = ex.metrics_snapshot();
             assert!(m_mid.metadata_used_total <= m_mid.metadata_budget);
             assert_eq!(wait_all_completed(receipt.handles), n);
+            // 终态可见 ≠ 调度账本已落账（bf04 同款末窗）：worker 写终态后仍可能在
+            // 锁外短暂持有末个槽位，live 账在 TaskSlot::drop 才退——立即断言在负载
+            // 下假红（实测 144 = 1 个 ZST 槽位残留），改有界轮询与 bf04 对齐。
+            wait_live_zero(&ex);
             let m = ex.metrics_snapshot();
             assert_eq!(m.live_bytes_used, 0, "live 账必须全额退回");
             assert_eq!(m.pending_total, 0);
@@ -3132,7 +3289,12 @@ mod basefix_tests {
             WaitOutcome::Completed(9)
         ));
         drop(h);
-        assert_eq!(ex.metrics_snapshot().live_bytes_used, 0);
+        wait_live_zero(&ex);
+        assert_eq!(
+            ex.metrics_snapshot().live_bytes_used,
+            0,
+            "live 账必须全额退回"
+        );
         let _ = ex.join();
     }
 }
