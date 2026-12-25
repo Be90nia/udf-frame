@@ -49,6 +49,7 @@ udf-skeleton-infra = { path = "<UDF_ROOT>/skeleton-infra" }
 契约即可实现：十几行即可实现 `skeleton::Store`（见 [skeleton](skeleton) 的 crate 文档 toy 环）。
 
 **串联教程**：[docs/tutorials/thirty-min.md](docs/tutorials/thirty-min.md)——30 分钟走完非零效果路径（journal 持久化 → FxScope 效果作用域 → combine 分片 → TestStore 验收），每块代码真实编译运行过。
+**五层调度教程**：[docs/tutorials/five-layer-basin.md](docs/tutorials/five-layer-basin.md)——外层 async 收派 × 类盆执行 × 池句柄 × 分层字节预算逐层叠加（选型表教你什么时候别用），配套 `examples/five_layer_basin.rs` 可运行示例。
 
 **第一天提示**（盲测实测 8 坑的高频五处，全表见 [cheatsheet](docs/tutorials/cheatsheet.md)）：
 - `FxScope::spawn_tracked` 需要 tokio reactor 上下文——同步 `main` 直接用会 panic，demo 从 `#[tokio::main]` 起步；

@@ -681,3 +681,43 @@ mod readonly_pages {
         drop(page_b);
     }
 }
+
+// join_timeout 预 join 少计修复：4 worker 空闲退出（join_timeout 的 Converged 分支先 join
+// 全部已 finish 句柄）后再调 join()，workers_joined 必须报告全部 4 个（预 join 计数并入）。
+#[test]
+fn it17_join_timeout_prejoin_then_join_reports_all_workers() {
+    let mut ex = base_builder(1, 2, 4).build().expect("build");
+    let c0 = ex.class_id(0).expect("c0");
+    let mut handles = Vec::new();
+    for _ in 0..4u32 {
+        handles.push(
+            ex.submit(SubmitItem {
+                options: SubmitOptions {
+                    weight_tier: 0,
+                    class_id: c0,
+                    cancellable: false,
+                },
+                handle: (),
+                job: |_, ()| TaskExit::Completed(()),
+            })
+            .expect("submit quick task"),
+        );
+    }
+    for h in &handles {
+        assert_eq!(
+            h.wait_timeout(Duration::from_secs(3)),
+            WaitOutcome::Completed(())
+        );
+    }
+    // close 后 worker 排空退出；join_timeout 的 Converged 分支将已 finish 句柄预 join
+    assert!(ex.close(CloseMode::Drain));
+    match ex.join_timeout(Duration::from_secs(5)) {
+        JoinObservation::Converged => {}
+        other => panic!("expected Converged after close+drain, got {other:?}"),
+    }
+    let report = ex.join();
+    assert_eq!(
+        report.workers_joined, 4,
+        "prejoined workers must be counted into join report workers_joined"
+    );
+}

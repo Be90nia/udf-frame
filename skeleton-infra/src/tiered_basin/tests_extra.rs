@@ -9,7 +9,7 @@ use crate::objpool::{ByteBudget, ObjectPool};
 
 use super::core;
 use super::tests::{
-    DropCounter, ManualClock, RECV_TIMEOUT, base_builder, charge_of, opts, park_gate_ex,
+    DropCounter, ManualClock, RECV_TIMEOUT, base_builder, charge_of, opts, park_gate_ex, set_hook,
     unit_claim_and_dispose,
 };
 use super::*;
@@ -835,4 +835,219 @@ fn completed_result_delivered_once_repeat_wait_fixed_sentinel() {
     );
     assert_eq!(hc.outcome(), Some(TaskOutcome::CancelledCooperative));
     let _ = ex2.join();
+}
+
+// 有界粘滞上限耗尽重选：必须切到「非旧 tag」的非空桶（洪泛公平修复），且全局只有
+// 旧 tag 有活时回落旧盆（work-conserving 不空睡）。
+#[test]
+fn bounded_sticky_limit_reselect_switches_off_old_basin() {
+    let (ex, gate) = park_gate_ex(base_builder(2, 1, 1).sticky_mode(
+        StickyMode::BoundedStickyImmersion {
+            max_batch_q: 2,
+            max_slice_t: Duration::from_secs(60),
+        },
+    ));
+    let c0 = ex.class_id(0).expect("c0");
+    let c1 = ex.class_id(1).expect("c1");
+    let mut ids0 = std::collections::HashSet::new();
+    let mut ids1 = std::collections::HashSet::new();
+    let mut handles = Vec::new();
+    for _ in 0..5 {
+        let h = ex
+            .submit(SubmitItem {
+                options: opts(0, c0, true),
+                handle: (),
+                job: |_, _| TaskExit::Completed(()),
+            })
+            .expect("submit c0");
+        ids0.insert(h.task_id());
+        handles.push(h);
+    }
+    let h1 = ex
+        .submit(SubmitItem {
+            options: opts(0, c1, true),
+            handle: (),
+            job: |_, _| TaskExit::Completed(()),
+        })
+        .expect("submit c1");
+    ids1.insert(h1.task_id());
+    handles.push(h1);
+
+    let mut local = fresh_local();
+    let first = unit_claim_and_dispose(&ex.core, &mut local).expect("claim 1");
+    assert!(ids0.contains(&first), "first claim lands in old basin c0");
+    assert_eq!(local.cur_basin, Some((0, 0)));
+    // claim 2：粘滞窗口内（consumed=1 < Q=2）留在 c0
+    let second = unit_claim_and_dispose(&ex.core, &mut local).expect("claim 2");
+    assert!(ids0.contains(&second));
+    // claim 3：consumed=2 == Q 触发上限耗尽重选 → 必须切到非空旧盆之外的同档 tag c1
+    let third = unit_claim_and_dispose(&ex.core, &mut local).expect("claim 3");
+    assert!(
+        ids1.contains(&third),
+        "q_limit exhaustion must switch to the other non-empty tag, got {third}"
+    );
+    assert_eq!(local.cur_basin, Some((0, 1)));
+    // claim 4：c1 已空 → 自然重选回 c0；此后每 2 次 pop 重复上限耗尽重选，
+    // 但全局只有 c0 有活 → 必须回落 c0（work-conserving，绝不空睡）
+    for step in 0..3 {
+        let id = unit_claim_and_dispose(&ex.core, &mut local)
+            .unwrap_or_else(|| panic!("work-conserving fallback claim {step}"));
+        assert!(
+            ids0.contains(&id),
+            "fallback must stay on sole live basin c0"
+        );
+    }
+    // 队列已全部排空
+    assert_eq!(ex.metrics_snapshot().pending_total, 0);
+    gate.open();
+    drop(handles);
+    let _ = ex.join();
+}
+
+// 羊群效应修复：多个空闲 worker（fresh local）自然重选时平局扫描按 rr_cursor 轮转，
+// 连续 4 个空闲 worker 落到 4 个不同非空 tag，而不是全部挤进最小索引桶串行清。
+#[test]
+fn natural_reselect_rotates_across_equal_buckets() {
+    const K: u32 = 4;
+    let (ex, gate) = park_gate_ex(base_builder(K, 1, 1));
+    let mut ids_by_class: Vec<std::collections::HashSet<u64>> =
+        vec![Default::default(); K as usize];
+    let mut handles = Vec::new();
+    for c in 0..K {
+        let cid = ex.class_id(c).expect("class id");
+        for _ in 0..2 {
+            let h = ex
+                .submit(SubmitItem {
+                    options: opts(0, cid, true),
+                    handle: (),
+                    job: |_, _| TaskExit::Completed(()),
+                })
+                .expect("submit equal-depth task");
+            ids_by_class[c as usize].insert(h.task_id());
+            handles.push(h);
+        }
+    }
+    // 四个「新空闲 worker」各自首次认领：平局（各桶深度相等）按轮转起始扫，互不挤同桶
+    let mut hit = Vec::new();
+    for _ in 0..K {
+        let mut local = fresh_local();
+        let id = unit_claim_and_dispose(&ex.core, &mut local).expect("claim");
+        let cls = ids_by_class
+            .iter()
+            .position(|ids| ids.contains(&id))
+            .expect("claimed id belongs to a seeded class");
+        hit.push(cls);
+    }
+    hit.sort_unstable();
+    assert_eq!(
+        hit,
+        vec![0, 1, 2, 3],
+        "four idle workers must spread across all four non-empty tags, got {hit:?}"
+    );
+    gate.open();
+    drop(handles);
+    let _ = ex.join();
+}
+/// I-1 判别探针：结果 R 活在 TaskSlot 的 outcome 里，槽归还析构时才掉。
+struct PrevDoneProbe {
+    count: Arc<AtomicUsize>,
+}
+
+impl Drop for PrevDoneProbe {
+    fn drop(&mut self) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+// I-1 回归：worker 空闲驻留（cv_sched.wait）前必须归还上一任务的 inflight 槽——
+// 否则已完成任务的结果 R 与元数据预算（live_bytes_used 在 TaskSlot::drop 才减账）
+// 在整个睡眠期被钉住，紧预算下执行器明明空闲却拒收新任务。确定性：before_cv_wait
+// 钩子（持 sched_mu 调用 ⇒ 钩子只发信号，绝不读锁内状态）在修复后的冷路径释放
+// 之后触发，钩子触发即 worker 即将驻留；断言全为硬指标，零固定睡眠。
+#[test]
+fn idle_park_releases_prev_done_slot_under_tight_metadata_budget() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let job = {
+        let drops = Arc::clone(&drops);
+        move |_: CancelToken, _: usize| {
+            TaskExit::Completed(PrevDoneProbe {
+                count: Arc::clone(&drops),
+            })
+        }
+    };
+    let one_charge = charge_of(&job);
+
+    // 同构双胞胎执行器测基准容量：idle 时 metadata_used_total = 队列容量字节，
+    // live_bytes_used = 0。
+    let twin = base_builder(1, 1, 1)
+        .metadata_budget(256 * 1024 * 1024)
+        .build()
+        .expect("twin build");
+    let base_cap = twin.metrics_snapshot().metadata_used_total;
+    assert_eq!(twin.metrics_snapshot().live_bytes_used, 0);
+    let _ = twin.join();
+
+    // 紧预算执行器（k=1, w=1, 1 worker）：恰好 = 基准容量 + 单任务元数据占用。
+    let (ex, gate) = park_gate_ex(base_builder(1, 1, 1).metadata_budget(base_cap + one_charge));
+    let m0 = ex.metrics_snapshot();
+    assert_eq!(m0.live_bytes_used, 0);
+    assert_eq!(m0.metadata_used_total, base_cap);
+
+    let (in_window_tx, in_window_rx) = mpsc::channel::<()>();
+    let armed = Arc::new(AtomicBool::new(true));
+    let armed_in = Arc::clone(&armed);
+    set_hook(&ex, |h| {
+        h.before_cv_wait = Some(Arc::new(move || {
+            if armed_in.swap(false, Ordering::SeqCst) {
+                in_window_tx.send(()).ok();
+            }
+        }));
+    });
+
+    let c0 = ex.class_id(0).expect("slot 0");
+    let h1 = ex
+        .submit(SubmitItem {
+            options: opts(0, c0, true),
+            handle: 1usize,
+            job,
+        })
+        .expect("task 1 accepted");
+    drop(h1); // 放弃观察：结果 R 留在槽里，槽归还时才析构
+    gate.open();
+
+    in_window_rx
+        .recv_timeout(RECV_TIMEOUT)
+        .expect("worker reached park window (before_cv_wait fired)");
+
+    // 硬指标（修复后释放先于钩子 ⇒ 首查即成立，轮询只为有界防挂死）：
+    // live_bytes_used 回落基线 0 + 结果探针已析构（锁外释放的直接证据）。
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let live = ex.core.live_bytes_used.load(Ordering::Relaxed);
+        let dropped = drops.load(Ordering::Relaxed);
+        if live == 0 && dropped == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "prev_done not released before park: live_bytes_used={live}, drops={dropped}"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    // 空闲紧预算执行器必须立即收下新任务（修复前：MetadataBudgetExhausted）。
+    let h2 = ex
+        .submit(SubmitItem {
+            options: opts(0, c0, true),
+            handle: 2usize,
+            job: |_: CancelToken, _: usize| TaskExit::Completed(42usize),
+        })
+        .expect("task 2 accepted while worker parked (prev_done released)");
+    assert_eq!(
+        h2.wait_timeout(Duration::from_secs(2)),
+        WaitOutcome::Completed(42),
+        "task 2 must run to honest completion (no pinned-slot pollution)"
+    );
+
+    let _ = ex.join();
 }

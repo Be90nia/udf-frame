@@ -50,7 +50,7 @@ fn it01_claim_before_unlock_serializes_two_workers() {
             t1_holds_lock_tx.send(()).ok();
             let env = core::claim_locked(&core1, &mut guard, 0, &mut local).expect("t1 claim 1");
             let after1 = guard.pending_total;
-            let inflight1 = guard.inflight.iter().filter(|r| r.is_some()).count();
+            let inflight1 = guard.inflight.iter().filter(|r| r.0.is_some()).count();
             t1_claimed_tx.send((after1, inflight1)).ok();
             let _ = release_t1_rx.recv_timeout(RECV_TIMEOUT);
             drop(guard);
@@ -97,8 +97,8 @@ fn it01_claim_before_unlock_serializes_two_workers() {
 
     {
         let mut s = core::lock(&ex.core.sched_mu);
-        let r0 = s.inflight[0].take();
-        let r1 = s.inflight[1].take();
+        let r0 = s.inflight[0].0.take();
+        let r1 = s.inflight[1].0.take();
         s.running_total = s.running_total.saturating_sub(2);
         drop(s);
         drop(r0);

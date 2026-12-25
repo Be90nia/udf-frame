@@ -483,3 +483,9 @@ required-features = ["memgov"]
 [[test]]
 name = "g43_registry_resource_edges"
 required-features = ["memgov"]
+
+# 五层联合示例（L 档教程配套）：外层 async 收派 × 类盆执行器 × 池句柄 × 分层字节
+# 预算的完整串联（对应 docs/tutorials/five-layer-basin.md 五步教程的第 5 步）。
+[[example]]
+name = "five_layer_basin"
+required-features = ["class-basin", "tokio", "pool"]

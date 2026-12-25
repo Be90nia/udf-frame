@@ -153,6 +153,11 @@ pub struct TieredByteBudget {
 impl TieredByteBudget {
     /// 构造三账本预算器（fail-fast，纪律同 [`crate::objpool::ByteBudget::new`]）。
     ///
+    /// 与对象池接线的语义（认领/回卷发生点、idle 驻留口径）见
+    /// [`crate::objpool::ObjectPool::with_tiered_byte_quota`]；本类型只提供认领
+    /// （[`Self::try_take_for`]）与对称回卷（[`Self::give_back_for`]）原语，不关心
+    /// 字节来自什么对象。
+    ///
     /// 配置在构造期校验后不可变（不可 resize、不可动态增删参与者）；本接口按原始
     /// 字节配置，不做对象尺寸向下取整（调用方若需按 `obj_size` 对齐，应在传入前
     /// 自行以 checked 整数运算取整并核对件数）。
@@ -209,6 +214,21 @@ impl TieredByteBudget {
     ///    elastic 禁用或弹性源 CAS 未成功（两源均未占成）返回
     ///    [`RejectReason::SourceQuotaUnavailable`]。`held` 拒收时转其它源语义等价
     ///    且回滚已保证账本干净，故各源回滚后直接以对应原因拒收。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use skeleton_infra::tiered_budget::{RejectReason, TierSpec, TieredByteBudget};
+    ///
+    /// // 单参与者：保底 60B、禁弹性（配置死区形态，用最小配置演示拒收分类）。
+    /// let budget = TieredByteBudget::new(100, &[TierSpec { reserved_bytes: 60, elastic_enabled: false }]);
+    /// // 保底内认领恒成功（结构性保证）：
+    /// assert!(budget.try_take_for(0, 60).is_ok());
+    /// // 超出自身剩余保底且 elastic_enabled == false：结构性拒收，不影响已认领账本。
+    /// let denied = budget.try_take_for(0, 1).unwrap_err();
+    /// assert_eq!(denied.reason(), RejectReason::SourceQuotaUnavailable);
+    /// assert_eq!(budget.held(), 60);
+    /// ```
     ///
     /// # Panics
     ///

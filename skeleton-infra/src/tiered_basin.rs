@@ -6,6 +6,22 @@
 //! 集合**不包含**它。未开启 `class-basin` 时本模块零编译、零符号导出，默认 `FIFO`、
 //! `ByteBudget`、`ThreadPool`、`ObjectPool` 行为零改动。纯 `std` 实现，零新增三方依赖。
 //!
+//! # 五层总览（外层 async 收派 × 任务调度 × 线程调度 × 池句柄 × 内存预算）
+//!
+//! 统一模型的五层在本仓库对应三个 opt-in 模块，本模块承担中间三层：
+//!
+//! | 层 | 归属模块（feature） | 入口 |
+//! |---|---|---|
+//! | ① 外层 async 收派（提交/等待/超时/取消联动） | [`async_bridge`]（`class-basin` + `tokio`） | [`async_bridge::AsyncBasinClient`] |
+//! | ② 任务调度（`k`×`w` 类盆矩阵、粘滞、公平兜底） | 本模块 | [`ExecutorBuilder`] → [`Executor`] |
+//! | ③ 线程调度（OS worker 粘滞消费、零自旋退出） | 本模块 | [`ExecutorBuilder::worker_count`] |
+//! | ④ 池句柄（close 策略绑定、单所有/共享） | 本模块 | [`Executor::wrap_owned`] / [`Executor::wrap_shared`] → [`PooledHandle`] / [`SharedPooled`] |
+//! | ⑤ 池调度 + 内存保底（idle 驻留分层字节预算） | `objpool` + `tiered_budget`（`pool`） | [`crate::objpool::ObjectPool`] + [`crate::tiered_budget::TieredByteBudget`] |
+//!
+//! 五层逐级叠加的可运行教程见 `docs/tutorials/five-layer-basin.md`；完整串联示例
+//! `examples/five_layer_basin.rs`（`cargo run -p udf-skeleton-infra --example
+//! five_layer_basin --features class-basin,tokio,pool`）。
+//!
 //! # 优先级、粘滞/浸没与服务机会界 vs 墙钟界
 //!
 //! - [`ExecutorMode::StaticWeightTier`]：按 `SubmitOptions.weight_tier`（`0..W`）入队。
@@ -831,7 +847,7 @@ pub struct ExecutorMetrics {
 /// `join(self)` 收敛报告：仅在全部 worker OS 线程退出并 join 完毕后返回。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JoinReport {
-    /// 已调用 `JoinHandle::join` 的 worker 数。
+    /// 已调用 `JoinHandle::join` 的 worker 数（含 `join_timeout` 预 join 的部分）。
     pub workers_joined: usize,
     /// 完成总数（含超时后完成）。
     pub completed_total: u64,
@@ -883,7 +899,18 @@ pub struct ExecutorBuilder {
 }
 
 impl ExecutorBuilder {
-    /// 新建 builder：`k` 为类槽数（`1..=64`），`w` 为权重档数（`1..=8`）。
+    /// 新建 builder。
+    ///
+    /// **三个数各管一层，新手最易混淆**：
+    ///
+    /// - `k`：**tag 类别桶数**（`1..=64`）——任务按 [`SubmitOptions::class_id`] 落进
+    ///   哪个类别盆；类别是业务分片（如「图像任务 / 音频任务」），不是并发度。
+    /// - `w`：**重量/高度档位层数**（`1..=8`）——每类内部按 [`SubmitOptions::weight_tier`]
+    ///   分几层优先级；`w` **不是 worker 线程数**。
+    /// - OS 线程数由 [`ExecutorBuilder::worker_count`] 显式设置（默认 4），与
+    ///   `k` / `w` 完全独立。
+    ///
+    /// 参数名不表意的场合可用自解释别名 [`ExecutorBuilder::with_shape`]（等价委托）。
     pub fn new(k: u32, w: u8) -> Self {
         Self {
             k,
@@ -901,6 +928,28 @@ impl ExecutorBuilder {
             #[cfg(test)]
             test_worker_start_gate: None,
         }
+    }
+
+    /// [`Self::new`] 的自解释别名：`k_tags` = tag 类别桶数，`weight_tiers` =
+    /// 重量/高度档位层数（OS 线程数仍由 [`Self::worker_count`] 显式设置，不在本
+    /// 签名内）。内部委托 [`Self::new`]，行为完全等价。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use skeleton_infra::tiered_basin::{ClosePoolPolicy, ExecutorBuilder, StickyMode};
+    ///
+    /// let exec = ExecutorBuilder::with_shape(4, 3) // 4 类别桶 × 3 重量档（不是 4 线程！）
+    ///     .sticky_mode(StickyMode::StickyFIFO)
+    ///     .fairness_dispatch_cap(Some(64))
+    ///     .close_pool_policy(ClosePoolPolicy::DropOnReturn)
+    ///     .worker_count(4) // OS 线程数在这里
+    ///     .build()
+    ///     .expect("config valid");
+    /// assert_eq!(exec.class_registry().len(), 4);
+    /// ```
+    pub fn with_shape(k_tags: u32, weight_tiers: u8) -> Self {
+        Self::new(k_tags, weight_tiers)
     }
 
     #[cfg(test)]
@@ -1047,7 +1096,9 @@ impl ExecutorBuilder {
             ExecutorMode::DynamicTierPlugin { cfg } => cfg,
         };
         let auto_enabled = matches!(self.mode, ExecutorMode::DynamicTierPlugin { .. });
-        let inflight = (0..self.worker_count).map(|_| None).collect();
+        let inflight = (0..self.worker_count)
+            .map(|_| core::CacheLine(None))
+            .collect();
         let registry_tag = NEXT_REGISTRY_TAG.fetch_add(1, Ordering::Relaxed);
         let close_pool_policy_shared = Arc::new(PoolPolicyShared {
             policy: close_policy,
@@ -1081,9 +1132,12 @@ impl ExecutorBuilder {
                 inflight,
                 workers_alive: 0,
                 crashed_workers: 0,
-                since_last_floor_pop: 0,
-                basin_switches: 0,
-                pops_since_tier_eval: 0,
+                hot: core::CacheLine(core::ClaimHot {
+                    since_last_floor_pop: 0,
+                    basin_switches: 0,
+                    pops_since_tier_eval: 0,
+                    rr_cursor: 0,
+                }),
                 next_enqueue_seq: 1,
                 registry_tag,
                 class_queue_depth: [0; K_MAX],
@@ -1141,6 +1195,7 @@ impl ExecutorBuilder {
                 registry_tag,
             },
             joined: false,
+            prejoined_workers: 0,
         })
     }
 }
@@ -1155,6 +1210,9 @@ pub struct Executor {
     join_handles: Mutex<Option<Vec<std::thread::JoinHandle<()>>>>,
     registry: ClassRegistry,
     joined: bool,
+    /// `join_timeout` 已提前 join 掉的 worker 数（`join()` 的 `workers_joined` 必须并入计数，
+    /// 否则预 join 后再 `join()` 会少报已 join worker 总数）。
+    prejoined_workers: usize,
 }
 
 impl fmt::Debug for Executor {
@@ -1191,7 +1249,8 @@ impl Executor {
         self.registry.id(slot_index)
     }
 
-    /// 提交单任务（内部复用与批次完全一致的 A/B0/B1 原子核心，失败原封退回 `SubmitItem`）。
+    /// 提交单任务（单任务专用 A/B0/B1 原子核心，与批次语义逐分支等价，失败原封退回
+    /// `SubmitItem`；热路径零 `Vec` 中间分配）。
     pub fn submit<H, F, R>(
         &self,
         item: SubmitItem<H, F>,
@@ -1201,20 +1260,8 @@ impl Executor {
         R: Send + 'static,
         F: FnOnce(CancelToken, H) -> TaskExit<R> + Send + 'static,
     {
-        match core::submit_items_core(&self.core, vec![item]) {
-            Ok(mut handles) => match handles.pop() {
-                Some(h) => Ok(h),
-                None => unreachable!("exactly one task enqueued"),
-            },
-            Err(e) => {
-                let kind = e.kind;
-                let mut items = e.into_item();
-                match items.pop() {
-                    Some(single) => Err(SubmitErrorOf { kind, item: single }),
-                    None => unreachable!("exactly one item returned on error"),
-                }
-            }
-        }
+        // 单任务热路径：不经 Vec 中间分配（与批次 A/B0/B1 语义逐分支等价）
+        core::submit_one_core(&self.core, item)
     }
 
     /// 原子批次提交：全部接受或全部拒绝，绝无任何半批对 worker 可见。
@@ -1254,6 +1301,9 @@ impl Executor {
     /// 返回时严格保证：全部 worker 已退出；每个 accepted 任务终态已恰好一次写入；`running_total == 0`、
     /// `pending_total == 0`、所有 `inflight` 为空；队列与闭包中未交付的句柄均已按策略释放。
     /// **不承诺**外部调用方仍持有的 `SharedPooled`/`Owned` 已回池（请用 `observe_pool_convergence`）。
+    ///
+    /// `workers_joined` = 本调用实际 join 的句柄数 + 此前 `join_timeout` 已预 join 的句柄数
+    /// （`prejoined_workers`），保证先 `join_timeout` 后 `join()` 仍报告全部 worker 总数。
     pub fn join(mut self) -> JoinReport {
         self.close(CloseMode::Drain);
         let handles = self
@@ -1261,7 +1311,7 @@ impl Executor {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        let mut workers_joined = 0usize;
+        let mut workers_joined = self.prejoined_workers;
         if let Some(handles) = handles {
             for h in handles {
                 let _ = h.join();
@@ -1282,6 +1332,14 @@ impl Executor {
     }
 
     /// 非无限阻塞等待收敛。到期未收敛返回真实快照 `StillRunning`；绝不强杀 OS 线程。
+    ///
+    /// 收敛判定（返回 [`JoinObservation::Converged`]）：`workers_alive == 0`（全部 worker OS
+    /// 线程已退出，通常此前已 `close`）**或**执行器已 quiescent（`pending_total == 0` 且
+    /// `running_total == 0` 且 `settling_cancelled == 0`，即便尚未调用 `close`）即返回
+    /// `Converged`。`Converged` 分支会对已 finish 的 worker 句柄先行 join 并计入
+    /// `prejoined_workers`；这些句柄随后不再出现在 `join()` 的剩余列表中，因此 `join()`
+    /// 的 `workers_joined` 必须并入该预 join 计数，才能如实报告全部已 join worker 总数。
+    /// 本调用**不改变关闭状态**（不代替 `close`，也不写任何任务终态）。
     pub fn join_timeout(&mut self, dur: Duration) -> JoinObservation {
         let start = Instant::now();
         loop {
@@ -1300,6 +1358,8 @@ impl Executor {
                     for h in handles.drain(..) {
                         if h.is_finished() {
                             let _ = h.join();
+                            // 预 join 落账：join() 的 workers_joined 必须并入，否则少报
+                            self.prejoined_workers += 1;
                         } else {
                             still.push(h);
                         }
@@ -1346,7 +1406,8 @@ impl Executor {
         g.inflight
             .iter()
             .filter_map(|rec| {
-                rec.as_ref()
+                rec.0
+                    .as_ref()
                     .map(|r| (r.task_id, now.saturating_duration_since(r.started_at)))
             })
             .collect()
@@ -1427,3 +1488,6 @@ impl Drop for Executor {
         }
     }
 }
+
+#[cfg(feature = "tokio")]
+pub mod async_bridge;
