@@ -2887,20 +2887,73 @@ mod basefix_tests {
     fn basefix_single_submit_growth_path_invariants() {
         let ex = basin_builder(1, 1, 1).build().expect("build");
         let c0 = ex.class_id(0).expect("slot 0");
-        // 20 个单任务不等待地压入：len 冲到 20 > 16 → 单任务路径也必须几何扩容
+        // 先用闸门闭包卡住唯一的 worker（worker=1），确保后续 20 个单任务全部真实排队
+        // 而不会被 worker 抢先消费导致 len 达不到 16（Linux 快 worker 曾偶发此测试假红）。
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate_job = Arc::clone(&gate);
+        let started_job = Arc::clone(&started);
         let mut handles = Vec::new();
+        handles.push(
+            ex.submit(SubmitItem {
+                options: SubmitOptions {
+                    weight_tier: 0,
+                    class_id: c0,
+                    cancellable: true,
+                },
+                handle: 0usize,
+                job: move |_tok: CancelToken, _v: usize| {
+                    started_job.store(true, std::sync::atomic::Ordering::Release);
+                    let mut g = gate_job.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    while !*g {
+                        let (ng, timeout) = gate_job
+                            .1
+                            .wait_timeout(g, Duration::from_millis(200))
+                            .unwrap_or_else(PoisonError::into_inner);
+                        g = ng;
+                        if timeout.timed_out() {
+                            break;
+                        }
+                    }
+                    TaskExit::Completed(0usize)
+                },
+            })
+            .expect("submit gate task"),
+        );
+        let start_wait = Instant::now();
+        while !started.load(std::sync::atomic::Ordering::Acquire) {
+            assert!(
+                start_wait.elapsed() < Duration::from_secs(5),
+                "gate task did not start"
+            );
+            std::thread::yield_now();
+        }
+        // worker 已被闸门卡住：20 个单任务不等待压入，len 必达 21 > 16 → 单任务路径几何扩容
         for i in 0..20usize {
             handles.push(ex.submit(make_item(c0, i)).expect("single submit"));
         }
         let m_mid = ex.metrics_snapshot();
         assert!(m_mid.metadata_used_total <= m_mid.metadata_budget);
-        assert_eq!(wait_all_completed(handles), 20);
         {
             let g = lock(&ex.core.sched_mu);
             assert_queue_invariants_locked(&g);
+            assert_eq!(g.queues[0][0].len(), 20);
             assert!(g.queues[0][0].capacity() >= 20, "单任务路径必须几何扩容");
         }
-        assert_eq!(ex.metrics_snapshot().live_bytes_used, 0);
+        {
+            let mut guard = gate.0.lock().unwrap_or_else(PoisonError::into_inner);
+            *guard = true;
+            gate.1.notify_all();
+        }
+        assert_eq!(wait_all_completed(handles), 21);
+        let start_live = Instant::now();
+        while ex.metrics_snapshot().live_bytes_used != 0 {
+            assert!(
+                start_live.elapsed() < Duration::from_secs(5),
+                "live_bytes_used did not drain to 0"
+            );
+            std::thread::yield_now();
+        }
         let _ = ex.join();
     }
 
