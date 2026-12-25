@@ -203,53 +203,68 @@ fn shadow_w4_task_outcome_conservation_and_scheduler_untouched() {
 // T-42
 #[test]
 fn shadow_park_wait_timeout_closes_sparse_idle_windows_and_downs() {
-    // window_ns = 100ms：真实 cv_sched timed-wait 到期自然闭合；OS oversleep 有 100ms 余量不混入 Coalesced
-    let mut p = policy(4, 100_000_000);
+    // window_ns = 250ms：Stale 超窗容差 500ms，对 macOS/CI runner 常规 OS oversleep 有充足余量。
+    let mut p = policy(4, 250_000_000);
     p.min_samples = 4;
-    p.rise_backlog_permille = 300;
-    p.down_backlog_permille = 150;
+    p.rise_backlog_permille = 200;
+    // down_backlog_permille=2 在 queue_ref=512 下要求积压 <= 1 个；down_streak=2 保证第 2 个达标窗
+    // 至多残留 1 次 pop（闭包仅 2ms），整窗仍属 Sparse（win_pops < min_samples=4）与低利用率。
+    p.down_backlog_permille = 2;
     p.min_idle_ratio_permille = 700;
     p.rise_streak = 1;
-    p.down_streak = 1;
+    p.down_streak = 2;
     p.cooldown_windows = 0;
-    let ex = base_builder(4, 4, 24)
+    let ex = base_builder(4, 4, 512)
         .adaptive_policy(p)
         .build()
         .expect("shadow build");
     let c0 = ex.class_id(0).expect("class 0");
 
-    // 洪峰 20 个任务（每个睡 130ms）：首窗 worker 全忙（util≈1000‰）、win_pops=4>=4、
-    // 队列剩余约 16/24≈666‰>=300‰ 且净增 Growing ⇒ 触发一次 Raise 到 q_suggested=8。
-    let mut burst_handles = Vec::with_capacity(20);
-    for i in 0..20u64 {
-        burst_handles.push(
-            ex.submit(item(c0, 0, i, |_, v| {
-                std::thread::sleep(Duration::from_millis(130));
-                TaskExit::Completed(v)
-            }))
-            .expect("burst submit"),
-        );
-    }
-
-    // 无新 submit/pop 注入：纯靠 worker 自己的 cv_sched timed-wait 到期闭合窗口，
-    // 主线程只做有界事件断言（零固定长 sleep），观察 Raise 后 Sparse 空窗推进 Lower。
+    // 阶段 1：持续有界喂入轻任务直到观察到 Raise（不强求「一次性提交恰好落在同一窗口内完成且 Growing」——
+    // 该假设在慢调度下会让到达留在窗口 1、完成漂到窗口 2 而永远无法 Growing）。
+    let mut handles = Vec::new();
+    let mut next_val = 0u64;
     let mut saw_raise = false;
-    let mut found_sparse_lower = false;
     poll_until(
-        "Sparse idle window lowers suggestion after Raise via timed-wait",
-        Duration::from_secs(6),
+        "first Raise via sustained arrivals",
+        Duration::from_secs(8),
         || {
-            let recs = ex.adaptive_policy_decisions(64);
-            for r in &recs {
+            for r in ex.adaptive_policy_decisions(64) {
                 if r.action == SuggestedAction::Raise {
                     assert_eq!(r.q_suggested, 8, "Raise 建议从 4 升到 8");
                     saw_raise = true;
                 }
-                if saw_raise
-                    && r.action == SuggestedAction::Lower
-                    && r.status == WindowStatus::Sparse
-                    && r.win_pops < 4
-                {
+            }
+            if saw_raise {
+                return true;
+            }
+            for _ in 0..8 {
+                let v = next_val;
+                next_val += 1;
+                if let Ok(h) = ex.submit(item(c0, 0, v, |_, val| {
+                    std::thread::sleep(Duration::from_millis(2));
+                    TaskExit::Completed(val)
+                })) {
+                    handles.push(h);
+                }
+            }
+            false
+        },
+    );
+    assert!(saw_raise, "sustained arrivals must trigger Raise");
+
+    // 阶段 2：停止一切 submit/pop 注入，纯靠 worker 自己的 cv_sched timed-wait 到期闭合 Sparse 空窗触发 Lower。
+    let mut found_sparse_lower = false;
+    poll_until(
+        "Sparse idle window lowers suggestion after Raise via timed-wait",
+        Duration::from_secs(8),
+        || {
+            for r in ex.adaptive_policy_decisions(64) {
+                if r.action == SuggestedAction::Lower && r.status == WindowStatus::Sparse {
+                    assert!(
+                        r.win_pops < 4,
+                        "Sparse Lower window pops must be < min_samples"
+                    );
                     assert_eq!(r.cur_idx, 0);
                     assert_eq!(r.q_suggested, 4, "Sparse 空窗 Lower 建议回到初始档 4");
                     found_sparse_lower = true;
@@ -258,9 +273,11 @@ fn shadow_park_wait_timeout_closes_sparse_idle_windows_and_downs() {
             found_sparse_lower
         },
     );
-    assert!(found_sparse_lower);
+    assert!(
+        found_sparse_lower,
+        "Sparse idle window must trigger Lower via timed-wait"
+    );
 
-    // Lower 回初始档后保持（空闲窗不再触发 Up）
     poll_until(
         "snapshot settles back to initial tier",
         Duration::from_secs(3),
@@ -273,11 +290,15 @@ fn shadow_park_wait_timeout_closes_sparse_idle_windows_and_downs() {
         "shadow 建议降回 4，实际 sticky 参数从未改变"
     );
 
-    for h in &burst_handles {
+    for h in &handles {
         assert_eq!(h.outcome(), Some(TaskOutcome::Completed));
     }
+    let expected_total = handles.len() as u64;
     let report = ex.join();
-    assert_eq!(report.completed_total, 20, "洪峰任务全部正常完成");
+    assert_eq!(
+        report.completed_total, expected_total,
+        "全部已提交任务正常完成且不丢不重"
+    );
 }
 
 // T-43
