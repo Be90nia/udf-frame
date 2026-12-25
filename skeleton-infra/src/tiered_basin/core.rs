@@ -10,11 +10,19 @@
 use std::any::Any;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+#[cfg(feature = "tokio")]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use super::auto_tier::{AutoState, eval_all_fall_and_hygiene_locked, eval_class_rise_only_locked};
+#[cfg(feature = "tokio")]
+use super::task_notify;
+
+use super::auto_tier::{
+    LegacyAutoState, class_depth_locked, class_depths_locked, eval_all_fall_and_hygiene_locked,
+    eval_class_rise_only_locked,
+};
 use super::{
     BasinClock, CancelToken, CloseMode, ExecutorMetrics, ExecutorMode, K_MAX,
     SLOT_META_OVERHEAD_BYTES, StickyMode, SubmitErrorKind, SubmitErrorOf, SubmitItem, TaskExit,
@@ -62,6 +70,10 @@ pub(crate) struct TaskSlot {
     pub(crate) meta_charge: usize,
     pub(crate) core: Weak<SharedCore>,
     pub(crate) cancel_token: CancelToken,
+    /// FP-1 预冻结槽位字段（V4.0 §2.5.3）：异步事件唤醒注册点，由 Wave 2A 注册
+    /// 路径 `set()`；PR-A 仅在终态写成的锁外位置消费（`wake_registered`）。
+    #[cfg(feature = "tokio")]
+    pub(crate) async_notify: OnceLock<Arc<task_notify::TaskNotifyInner>>,
 }
 
 impl TaskSlot {
@@ -82,6 +94,8 @@ impl TaskSlot {
             meta_charge,
             core,
             cancel_token,
+            #[cfg(feature = "tokio")]
+            async_notify: OnceLock::new(),
         }
     }
 
@@ -129,6 +143,10 @@ pub(crate) fn write_terminal_once(
         record_terminal_counter(slot, outcome, was_timed_out);
     }
     slot.cv.notify_all();
+    // FP-1（V4.0 §2.5.3）：终态写成返回 true 前的同一锁外位置唤醒已注册 async
+    // waker（slot.mu 已释放、sched_mu 未持有——四锁零嵌套）。
+    #[cfg(feature = "tokio")]
+    task_notify::wake_registered(&slot.async_notify);
     true
 }
 
@@ -265,8 +283,10 @@ pub(crate) struct SchedState {
     pub(crate) hot: CacheLine<ClaimHot>,
     pub(crate) next_enqueue_seq: u64,
     pub(crate) registry_tag: u64,
-    pub(crate) class_queue_depth: [usize; K_MAX],
-    pub(crate) auto: AutoState,
+    /// Legacy 动态档插件装箱状态（V4.0 §2.1，gh-346 隔离）：原内联 `auto`（约
+    /// 4.2KB）与 `class_queue_depth`（512B）合计约 4.7KB 移出热路径内联字段。
+    /// 仅 `ExecutorMode::DynamicTierPlugin` 时 `Some`，静态模式恒 `None`。
+    pub(crate) legacy_auto: Option<Box<LegacyAutoState>>,
 }
 
 impl SchedState {
@@ -378,6 +398,35 @@ fn refresh_masks_locked(s: &mut SchedState, t: usize, c: usize) {
     }
 }
 
+/// Legacy 动态档插件求值门（V4.0 §2.1）：仅装箱态 `Some` 且 enabled 时执行；
+/// `None`（静态模式）零开销直通——热路径不再触碰任何 legacy 内联状态。
+fn eval_legacy_auto_all_locked(s: &mut SchedState, now: Instant) {
+    if s.legacy_auto.is_none() {
+        return; // 静态模式零开销直通（不触碰 tag_len 求和）
+    }
+    let k = s.k;
+    let depths = class_depths_locked(s);
+    if let Some(la) = s.legacy_auto.as_mut() {
+        if la.state.enabled {
+            eval_all_fall_and_hygiene_locked(&mut la.state, k, &depths, now);
+        }
+    }
+}
+
+/// 单类 legacy 升档求值门（submit 路径挂点；深度由 `tag_len` 现算，恒等于旧
+/// `class_queue_depth[c]`）。
+fn eval_legacy_auto_class_locked(s: &mut SchedState, c: usize, now: Instant) {
+    if s.legacy_auto.is_none() {
+        return; // 静态模式零开销直通（不触碰 tag_len 求和）
+    }
+    let depth = class_depth_locked(s, c);
+    if let Some(la) = s.legacy_auto.as_mut() {
+        if la.state.enabled {
+            eval_class_rise_only_locked(&mut la.state, c, depth, now);
+        }
+    }
+}
+
 fn highest_nonempty_tier_locked(s: &SchedState) -> Option<usize> {
     if s.tier_mask == 0 {
         None
@@ -424,7 +473,6 @@ fn pop_bucket_and_account_locked(
     let env = s.queues[t][c].pop_front()?;
     s.tag_len[t][c] -= 1;
     s.pending_total -= 1;
-    s.class_queue_depth[c] -= 1;
     s.running_total += 1;
     refresh_masks_locked(s, t, c);
     s.inflight[w] = CacheLine(Some(InflightRecord {
@@ -459,9 +507,7 @@ fn after_successful_claim(core: &SharedCore, s: &mut SchedState, t: usize, c: us
     s.hot.0.pops_since_tier_eval += 1;
     if s.hot.0.pops_since_tier_eval >= TIER_EVAL_POP_INTERVAL {
         s.hot.0.pops_since_tier_eval = 0;
-        if s.auto.enabled {
-            eval_all_fall_and_hygiene_locked(s, core.clock.now());
-        }
+        eval_legacy_auto_all_locked(s, core.clock.now());
     }
     #[cfg(test)]
     let cb = lock(&core.test_hooks).on_claim_event.clone();
@@ -566,9 +612,7 @@ pub(crate) fn claim_locked(
 
     if chosen.is_none() {
         let Some(t) = highest_nonempty_tier_locked(s) else {
-            if s.auto.enabled {
-                eval_all_fall_and_hygiene_locked(s, core.clock.now());
-            }
+            eval_legacy_auto_all_locked(s, core.clock.now());
             return None;
         };
         let cur_c = prev_coord.map(|(_, c)| c);
@@ -670,12 +714,14 @@ where
                 item: items,
             });
         }
+        #[allow(deprecated)] // legacy 变体校验臂（gh-346，语句级最小豁免）
         let tier_ok = match g.mode {
             ExecutorMode::StaticWeightTier => item.options.weight_tier < g.w as u8,
             ExecutorMode::DynamicTierPlugin { .. } => item.options.weight_tier == 0,
         };
         if !tier_ok {
             let got = item.options.weight_tier;
+            #[allow(deprecated)]
             let max_w = match g.mode {
                 ExecutorMode::StaticWeightTier => g.w as u8,
                 ExecutorMode::DynamicTierPlugin { .. } => 1,
@@ -699,15 +745,22 @@ where
     let mut cnt = [[0usize; K_MAX]; W_MAX];
     let mut est_extra_cap_bytes = 0usize;
     for item in &items {
+        #[allow(deprecated)]
         let (t, c) = match g.mode {
             ExecutorMode::StaticWeightTier => (
                 item.options.weight_tier as usize,
                 item.options.class_id.slot as usize,
             ),
-            ExecutorMode::DynamicTierPlugin { .. } => (
-                g.auto.next_enqueue_tier[item.options.class_id.slot as usize] as usize,
-                item.options.class_id.slot as usize,
-            ),
+            ExecutorMode::DynamicTierPlugin { .. } => {
+                let la = g
+                    .legacy_auto
+                    .as_ref()
+                    .expect("DynamicTierPlugin 模式必须装箱 legacy_auto");
+                (
+                    la.state.next_enqueue_tier[item.options.class_id.slot as usize] as usize,
+                    item.options.class_id.slot as usize,
+                )
+            }
         };
         cnt[t][c] += 1;
     }
@@ -807,14 +860,21 @@ where
             handle: h,
             job: job_fn,
         } = item;
+        #[allow(deprecated)]
         let (t, c) = match g.mode {
             ExecutorMode::StaticWeightTier => {
                 (options.weight_tier as usize, options.class_id.slot as usize)
             }
-            ExecutorMode::DynamicTierPlugin { .. } => (
-                g.auto.next_enqueue_tier[options.class_id.slot as usize] as usize,
-                options.class_id.slot as usize,
-            ),
+            ExecutorMode::DynamicTierPlugin { .. } => {
+                let la = g
+                    .legacy_auto
+                    .as_ref()
+                    .expect("DynamicTierPlugin 模式必须装箱 legacy_auto");
+                (
+                    la.state.next_enqueue_tier[options.class_id.slot as usize] as usize,
+                    options.class_id.slot as usize,
+                )
+            }
         };
         // 单一单调计数器派生：task_id 与 enqueue_seq 恒等，去掉双轨冗余计数器
         let enqueue_seq = g.next_enqueue_seq;
@@ -843,7 +903,6 @@ where
         });
         g.tag_len[t][c] += 1;
         g.pending_total += 1;
-        g.class_queue_depth[c] += 1;
         refresh_masks_locked(&mut g, t, c);
         core.live_bytes_used
             .fetch_add(meta_charge, Ordering::Relaxed);
@@ -851,11 +910,11 @@ where
         touched_classes[c] = true;
     }
 
-    if g.auto.enabled {
+    if g.legacy_auto.is_some() {
         let now = core.clock.now();
         for (c, &touched) in touched_classes.iter().enumerate().take(g.k) {
             if touched {
-                eval_class_rise_only_locked(&mut g, c, now);
+                eval_legacy_auto_class_locked(&mut g, c, now);
             }
         }
     }
@@ -910,12 +969,14 @@ where
             item,
         });
     }
+    #[allow(deprecated)] // legacy 变体校验臂（gh-346，语句级最小豁免）
     let tier_ok = match g.mode {
         ExecutorMode::StaticWeightTier => item.options.weight_tier < g.w as u8,
         ExecutorMode::DynamicTierPlugin { .. } => item.options.weight_tier == 0,
     };
     if !tier_ok {
         let got = item.options.weight_tier;
+        #[allow(deprecated)]
         let max_w = match g.mode {
             ExecutorMode::StaticWeightTier => g.w as u8,
             ExecutorMode::DynamicTierPlugin { .. } => 1,
@@ -934,15 +995,22 @@ where
             item,
         });
     }
+    #[allow(deprecated)]
     let (t, c) = match g.mode {
         ExecutorMode::StaticWeightTier => (
             item.options.weight_tier as usize,
             item.options.class_id.slot as usize,
         ),
-        ExecutorMode::DynamicTierPlugin { .. } => (
-            g.auto.next_enqueue_tier[item.options.class_id.slot as usize] as usize,
-            item.options.class_id.slot as usize,
-        ),
+        ExecutorMode::DynamicTierPlugin { .. } => {
+            let la = g
+                .legacy_auto
+                .as_ref()
+                .expect("DynamicTierPlugin 模式必须装箱 legacy_auto");
+            (
+                la.state.next_enqueue_tier[item.options.class_id.slot as usize] as usize,
+                item.options.class_id.slot as usize,
+            )
+        }
     };
     let meta_cost = live_charge::<F>();
     let env_bytes = std::mem::size_of::<Envelope>();
@@ -1055,13 +1123,12 @@ where
     });
     g.tag_len[t][c] += 1;
     g.pending_total += 1;
-    g.class_queue_depth[c] += 1;
     refresh_masks_locked(&mut g, t, c);
     core.live_bytes_used.fetch_add(meta_cost, Ordering::Relaxed);
     let handle = TaskHandle::new(task_id, slot, options.cancellable);
-    if g.auto.enabled {
+    if g.legacy_auto.is_some() {
         let now = core.clock.now();
-        eval_class_rise_only_locked(&mut g, c, now);
+        eval_legacy_auto_class_locked(&mut g, c, now);
     }
 
     #[cfg(test)]
@@ -1261,7 +1328,6 @@ impl Drop for WorkerExitGuard {
                                         batch[k] = Some(env);
                                         k += 1;
                                         s.tag_len[t][c] -= 1;
-                                        s.class_queue_depth[c] -= 1;
                                         s.pending_total -= 1;
                                     }
                                     None => break,
@@ -1312,7 +1378,6 @@ pub(crate) fn close_core(core: &Arc<SharedCore>, mode: CloseMode) -> bool {
                                 removed.push(env);
                                 g.tag_len[t][c] -= 1;
                                 g.pending_total -= 1;
-                                g.class_queue_depth[c] -= 1;
                             }
                         } else {
                             i += 1;
@@ -1373,6 +1438,199 @@ pub(crate) fn metrics_snapshot_locked(core: &SharedCore, s: &SchedState) -> Exec
         base_metadata_bytes: s.base_metadata_bytes,
         initial_queue_capacity_bytes: s.initial_queue_capacity_bytes,
         max_pending_tasks: s.max_pending_tasks,
-        class_queue_depth: s.class_queue_depth[..s.k].to_vec(),
+        class_queue_depth: {
+            // V4.0 §2.1：公开指标改由 Σ_w tag_len 在快照时锁内 O(k*w) 现算（与旧
+            // 内联数组恒等：旧增减点与 tag_len 增减点一一对应），不在任何
+            // submit/pop 热路径维护。
+            let mut class_queue_depth = vec![0usize; s.k];
+            for row in s.tag_len.iter().take(s.w) {
+                for (c, &len) in row.iter().take(s.k).enumerate() {
+                    class_queue_depth[c] += len as usize;
+                }
+            }
+            class_queue_depth
+        },
+    }
+}
+
+#[cfg(test)]
+mod pr_a_tests {
+    use super::*;
+    use crate::tiered_basin::{
+        CancelKind, CloseMode, ClosePoolPolicy, Executor, SubmitOptions, WaitOutcome,
+    };
+
+    /// T-03：`try_extract` 非终态 None；Completed/Cancelled/Panicked/WorkerExit 四种
+    /// 终态均 Some 且映射正确；`R` 仅交付一次（重复观察 Panicked 哨兵）；
+    /// `wait_deadline` 绝不被改动。
+    #[test]
+    fn task_handle_try_extract_terminal_and_repeat_semantics() {
+        // 非终态 → None
+        let slot = Arc::new(TaskSlot::new(8, Weak::new(), CancelToken::new()));
+        let handle = TaskHandle::<u32>::new(1, Arc::clone(&slot), true);
+        assert!(handle.try_extract().is_none(), "非终态必须 None");
+        {
+            let mut inner = lock(&slot.mu);
+            inner.wait_deadline = Some(Instant::now() + Duration::from_secs(3600));
+        }
+
+        // Completed：R 恰好交付一次；重复观察 Panicked 哨兵不改真实终态
+        write_terminal_once(&slot, TaskOutcome::Completed, Some(Box::new(42u32)));
+        assert_eq!(handle.try_extract(), Some(WaitOutcome::Completed(42)));
+        assert_eq!(handle.try_extract(), Some(WaitOutcome::Panicked));
+        assert_eq!(handle.outcome(), Some(TaskOutcome::Completed));
+        assert!(lock(&slot.mu).wait_deadline.is_some(), "deadline 不被清除");
+
+        // 其余三种终态：幂等 Some 且映射正确，wait_deadline 不动
+        let cases = [
+            (
+                TaskOutcome::CancelledBeforeStart,
+                WaitOutcome::<u32>::Cancelled(CancelKind::BeforeStart),
+            ),
+            (
+                TaskOutcome::CancelledCooperative,
+                WaitOutcome::<u32>::Cancelled(CancelKind::Cooperative),
+            ),
+            (TaskOutcome::Panicked, WaitOutcome::<u32>::Panicked),
+            (TaskOutcome::WorkerExit, WaitOutcome::<u32>::WorkerExit),
+        ];
+        for (outcome, expected) in cases {
+            let slot = Arc::new(TaskSlot::new(8, Weak::new(), CancelToken::new()));
+            {
+                let mut inner = lock(&slot.mu);
+                inner.wait_deadline = Some(Instant::now() + Duration::from_secs(60));
+            }
+            let handle = TaskHandle::<u32>::new(2, slot.clone(), false);
+            assert!(write_terminal_once(&slot, outcome, None));
+            assert_eq!(handle.try_extract(), Some(expected.clone()));
+            assert_eq!(
+                handle.try_extract(),
+                Some(expected),
+                "非 Completed 终态幂等"
+            );
+            assert!(
+                lock(&slot.mu).wait_deadline.is_some(),
+                "try_extract 绝不改动 wait_deadline"
+            );
+        }
+    }
+
+    /// T-04：装箱后随机 submit/cancel/pop/close 下 `metrics_snapshot().class_queue_depth`
+    /// 与 `Σ_w tag_len` 恒等；静态模式 `legacy_auto` 为 None、legacy 模式为 Some。
+    #[test]
+    #[allow(deprecated)] // legacy 模式装箱断言触及 deprecated 变体（gh-346 最小豁免）
+    fn legacy_class_queue_depth_matches_tag_len_sum() {
+        // 静态模式：装箱恒 None
+        {
+            let ex = mk_exec(1);
+            let g = ex
+                .core
+                .sched_mu
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            assert!(g.legacy_auto.is_none(), "静态模式 legacy_auto 必须为 None");
+            drop(g);
+            ex.join();
+        }
+        // legacy 模式：装箱 Some（原 4.7KB 内联字段已移出 SchedState）
+        {
+            let ex = Executor::builder(2, 4)
+                .mode(ExecutorMode::DynamicTierPlugin {
+                    cfg: Default::default(),
+                })
+                .sticky_mode(StickyMode::BoundedStickyImmersion {
+                    max_batch_q: 8,
+                    max_slice_t: Duration::from_secs(60),
+                })
+                .fairness_dispatch_cap(Some(8))
+                .close_pool_policy(ClosePoolPolicy::RetainIdle)
+                .worker_count(1)
+                .build()
+                .expect("legacy config valid");
+            let g = ex
+                .core
+                .sched_mu
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            assert!(g.legacy_auto.is_some(), "legacy 模式必须装箱 Some");
+            drop(g);
+            ex.join();
+        }
+
+        // 随机 submit/cancel/pop/close：同一锁区间内双视图恒等
+        let ex = mk_exec(2);
+        let assert_eq_locked = |ex: &Executor, i: u64| {
+            let g = ex
+                .core
+                .sched_mu
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let m = metrics_snapshot_locked(&ex.core, &g);
+            let mut manual = vec![0usize; g.k];
+            for row in g.tag_len.iter().take(g.w) {
+                for (c, &len) in row.iter().enumerate() {
+                    manual[c] += len as usize;
+                }
+            }
+            assert_eq!(m.class_queue_depth, manual, "双视图恒等（round {i}）");
+        };
+        let mut handles: Vec<TaskHandle<()>> = Vec::new();
+        let mut rng: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for i in 0..1000u64 {
+            match next() % 5 {
+                0..=2 => {
+                    let class = (next() % 2) as u32;
+                    let tier = (next() % 2) as u8;
+                    let cancellable = next() % 2 == 0;
+                    if let Ok(h) = ex.submit(SubmitItem {
+                        options: SubmitOptions {
+                            weight_tier: tier,
+                            class_id: ex.class_id(class).expect("slot"),
+                            cancellable,
+                        },
+                        handle: (),
+                        job: |_, _| TaskExit::Completed(()),
+                    }) {
+                        handles.push(h);
+                    }
+                }
+                3 if !handles.is_empty() => {
+                    let idx = (next() as usize) % handles.len();
+                    handles[idx].request_cancel();
+                }
+                _ => {} // pop 由 worker 并发完成，round 末校验恒等
+            }
+            if i % 10 == 0 {
+                assert_eq_locked(&ex, i);
+            }
+        }
+        assert_eq_locked(&ex, 1000);
+        // close(Cancel) 摘除在队可取消任务后恒等保持
+        assert!(ex.close(CloseMode::Cancel));
+        assert_eq_locked(&ex, 1001);
+        let core = Arc::clone(&ex.core); // join 消费外壳，先留 SharedCore 引用做收敛断言
+        ex.join();
+        // 收敛后归零
+        let g = core.sched_mu.lock().unwrap_or_else(PoisonError::into_inner);
+        let m = metrics_snapshot_locked(&core, &g);
+        assert!(m.class_queue_depth.iter().all(|&d| d == 0));
+        assert_eq!(m.pending_total, 0);
+        assert_eq!(m.running_total, 0);
+    }
+
+    fn mk_exec(workers: usize) -> Executor {
+        Executor::builder(2, 2)
+            .sticky_mode(StickyMode::StickyFIFO)
+            .fairness_dispatch_cap(Some(64))
+            .close_pool_policy(ClosePoolPolicy::RetainIdle)
+            .worker_count(workers)
+            .build()
+            .expect("config valid")
     }
 }

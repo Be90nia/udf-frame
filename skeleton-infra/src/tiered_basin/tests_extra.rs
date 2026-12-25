@@ -159,6 +159,7 @@ fn bounded_sticky_respects_q_limit() {
 
 // MUT-10：fall_threshold < rise_threshold 硬校验
 #[test]
+#[allow(deprecated)] // legacy 动态档插件配置面（gh-346，函数级最小豁免）
 fn auto_tier_config_rejects_invalid_thresholds() {
     let mk = |fall: usize, rise: usize| {
         Executor::builder(2, 4)
@@ -190,6 +191,7 @@ fn auto_tier_config_rejects_invalid_thresholds() {
 }
 
 #[test]
+#[allow(deprecated)] // legacy 动态档插件配置面（gh-346，函数级最小豁免）
 fn builder_and_config_validation() {
     assert_eq!(
         Executor::builder(1, 0)
@@ -368,6 +370,7 @@ fn builder_and_config_validation() {
 }
 
 #[test]
+#[allow(deprecated)] // legacy 动态档插件拒绝面（gh-346，函数级最小豁免）
 fn submit_rejection_kinds_return_items_intact() {
     let (ex, gate) = park_gate_ex(base_builder(1, 2, 1).max_pending_tasks(2));
     let c0 = ex.class_id(0).expect("c0");
