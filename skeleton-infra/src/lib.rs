@@ -190,6 +190,9 @@ pub mod pool;
 pub mod objpool;
 
 #[cfg(feature = "pool")]
+pub mod tiered_budget;
+
+#[cfg(feature = "pool")]
 pub mod pooled_thread_pool;
 
 #[cfg(feature = "pool")]
