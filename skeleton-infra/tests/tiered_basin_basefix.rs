@@ -58,9 +58,12 @@ fn wait_live_zero(ex: &Executor) {
 #[test]
 fn bf01_reject_returns_items_closures_unconsumed_and_resubmittable() {
     let base = probe_base_bytes();
+    // Minor #2（审查 2026-12-26）：慢任务与被拒闭包使用独立计数器——消除
+    // 「counter==0 断言依赖 80ms sleep 未醒来」的定窗调度假红源。
     let counter = Arc::new(AtomicUsize::new(0));
+    let rejected_counter = Arc::new(AtomicUsize::new(0));
 
-    // max_pending=4：4 条慢任务恰好占满软容量，第 5 条单任务确定性触发
+    // max_pending=4：4 条慢任务恰好占满软容量，5 条批次确定性触发
     // QueueSoftCapExceeded（Phase A 纯标量检查，与 charge 数值无关）。
     let ex = base_builder(1, 1, 1)
         .max_pending_tasks(4)
@@ -69,8 +72,8 @@ fn bf01_reject_returns_items_closures_unconsumed_and_resubmittable() {
         .expect("build");
     let c0 = ex.class_id(0).expect("slot 0");
 
-    let make_item = |i: usize, slow: bool| {
-        let counter = Arc::clone(&counter);
+    let make_item = |cnt: &Arc<AtomicUsize>, i: usize, slow: bool| {
+        let counter = Arc::clone(cnt);
         SubmitItem {
             options: SubmitOptions {
                 weight_tier: 0,
@@ -100,7 +103,7 @@ fn bf01_reject_returns_items_closures_unconsumed_and_resubmittable() {
         let c0b = ex2.class_id(0).expect("slot 0");
         let big: Vec<_> = (0..64)
             .map(|i| {
-                let counter = Arc::clone(&counter);
+                let counter = Arc::clone(&rejected_counter);
                 SubmitItem {
                     options: SubmitOptions {
                         weight_tier: 0,
@@ -128,11 +131,16 @@ fn bf01_reject_returns_items_closures_unconsumed_and_resubmittable() {
         assert_eq!(m.live_bytes_used, 0, "拒绝路径预构建骨架 drop 不得动预算账");
         assert_eq!(m.capacity_bytes_used, base, "拒绝不得虚增容量账");
         assert_eq!(m.pending_total, 0);
+        assert_eq!(
+            rejected_counter.load(Ordering::Relaxed),
+            0,
+            "被拒闭包绝不能在拒绝路径被执行（独立计数器，无时序窗依赖）"
+        );
         let _ = ex2.join();
     }
 
     // 4 条慢任务占满软容量（4×charge ≤ 4KB，4 ≤ max_pending）
-    let batch: Vec<_> = (0..4).map(|i| make_item(i, true)).collect();
+    let batch: Vec<_> = (0..4).map(|i| make_item(&counter, i, true)).collect();
     let receipt = ex
         .submit_batch(batch)
         .expect("4 slow tasks must fit budget and cap");
@@ -140,7 +148,9 @@ fn bf01_reject_returns_items_closures_unconsumed_and_resubmittable() {
 
     // 5 条批次：max_pending=4，无论 worker 已 claim 多少（pending 0..4），
     // pending+5 > 4 恒成立 → 确定性整批拒绝（QueueSoftCapExceeded）
-    let five: Vec<_> = (5..10).map(|i| make_item(i, false)).collect();
+    let five: Vec<_> = (5..10)
+        .map(|i| make_item(&rejected_counter, i, false))
+        .collect();
     let err = ex.submit_batch(five).expect_err("batch of 5 exceeds cap 4");
     assert!(matches!(
         err.kind(),
@@ -148,9 +158,9 @@ fn bf01_reject_returns_items_closures_unconsumed_and_resubmittable() {
     ));
     let mut returned = err.into_item();
     assert_eq!(returned.len(), 5);
-    // 闭包从未被调用（执行计数器仍 0）——拒绝不消费 job
+    // 被拒闭包从未被调用（独立计数器仍 0，与在跑慢任务彻底解耦）——拒绝不消费 job
     assert_eq!(
-        counter.load(Ordering::Relaxed),
+        rejected_counter.load(Ordering::Relaxed),
         0,
         "被拒闭包绝不能在拒绝路径被执行"
     );
@@ -179,7 +189,12 @@ fn bf01_reject_returns_items_closures_unconsumed_and_resubmittable() {
         h5.wait_timeout(Duration::from_secs(5)),
         WaitOutcome::Completed(v) if v == expect_v
     ));
-    assert_eq!(counter.load(Ordering::Relaxed), 5);
+    assert_eq!(counter.load(Ordering::Relaxed), 4);
+    assert_eq!(
+        rejected_counter.load(Ordering::Relaxed),
+        1,
+        "重提的被拒项应恰好执行一次"
+    );
     // wait_timeout 借用 &self：句柄必须先 drop 释放末个槽位 Arc，live 账才能归零
     drop(h5);
     wait_live_zero(&ex);
@@ -370,5 +385,108 @@ fn bf03_growth_then_full_drift_free_drain() {
         prev_cap_bytes > m_init.capacity_bytes_used,
         "跨扩容边界后容量账必须高于初始基线"
     );
+    let _ = ex.join();
+}
+
+/// 4（C-1 回归，审查 2026-12-26）：多桶（k=2）零基线容量 + 紧预算扫描——两桶同时
+/// 几何扩容不得互相透支同一笔剩余预算。修复前 buggy 版本在 500..1900 档把 Phase A
+/// 已证明可容的 2 任务批次误拒为 `MetadataBudgetExhausted`，且拒绝后
+/// `metadata_used_total > metadata_budget`（公开可观测超限）。
+#[test]
+fn bf04_multibucket_tight_budget_no_false_reject() {
+    // 预算扫描横跨「Phase A 通过但 buggy 双桶几何放大叠加超配额」窗口：
+    // Phase A 真实需求 = 2×env + 2×charge ≤ 400B（任意 feature 面）；
+    // buggy 双桶满几何 = 32×env + 2×charge ≥ ~2000B。500..2100 全档在修复后必须接纳。
+    for budget in (500..=2100).step_by(200) {
+        let ex = base_builder(1, 2, 1)
+            .initial_queue_capacity_per_bucket(0)
+            .metadata_budget(budget)
+            .build()
+            .expect("build");
+        let c0 = ex.class_id(0).expect("c0");
+        let c1 = ex.class_id(1).expect("c1");
+        let items: Vec<_> = [c0, c1]
+            .into_iter()
+            .enumerate()
+            .map(|(i, cid)| SubmitItem {
+                options: SubmitOptions {
+                    weight_tier: 0,
+                    class_id: cid,
+                    cancellable: true,
+                },
+                handle: i,
+                job: |_tok: CancelToken, v: usize| TaskExit::Completed(v),
+            })
+            .collect();
+        let receipt = ex.submit_batch(items).unwrap_or_else(|e| {
+            panic!(
+                "budget={budget} 的多桶小批次被误拒（C-1 回归）: {:?}",
+                e.kind()
+            )
+        });
+        assert_eq!(receipt.len(), 2);
+        for h in receipt.handles {
+            assert!(matches!(
+                h.wait_timeout(Duration::from_secs(5)),
+                WaitOutcome::Completed(_)
+            ));
+        }
+        let m = ex.metrics_snapshot();
+        assert_eq!(m.live_bytes_used, 0, "排空后 live 账零漂移");
+        assert!(
+            m.metadata_used_total <= m.metadata_budget,
+            "budget={budget}: 账面不得超预算"
+        );
+        let _ = ex.join();
+    }
+
+    // 配套：真实需求确实超预算的多桶批次必须被拒，且拒绝后零物理扩容残留、
+    // 公开指标不超上限、被拒闭包（独立计数器）未执行。
+    let rejected_counter = Arc::new(AtomicUsize::new(0));
+    let ex = base_builder(1, 2, 1)
+        .initial_queue_capacity_per_bucket(0)
+        .metadata_budget(200)
+        .build()
+        .expect("build");
+    let c0 = ex.class_id(0).expect("c0");
+    let c1 = ex.class_id(1).expect("c1");
+    let items: Vec<_> = [c0, c1]
+        .into_iter()
+        .enumerate()
+        .map(|(i, cid)| {
+            let rejected_counter = Arc::clone(&rejected_counter);
+            SubmitItem {
+                options: SubmitOptions {
+                    weight_tier: 0,
+                    class_id: cid,
+                    cancellable: true,
+                },
+                handle: i,
+                job: move |_tok: CancelToken, v: usize| {
+                    rejected_counter.fetch_add(1, Ordering::Relaxed);
+                    TaskExit::Completed(v)
+                },
+            }
+        })
+        .collect();
+    let err = ex
+        .submit_batch(items)
+        .expect_err("200B 预算不足以容纳真实需求，必须拒绝");
+    assert!(matches!(
+        err.kind(),
+        SubmitErrorKind::MetadataBudgetExhausted { .. }
+    ));
+    drop(err);
+    assert_eq!(
+        rejected_counter.load(Ordering::Relaxed),
+        0,
+        "被拒闭包绝不能在拒绝路径被执行"
+    );
+    let m = ex.metrics_snapshot();
+    assert!(
+        m.metadata_used_total <= m.metadata_budget,
+        "拒绝后公开指标不得超预算（C-1 第二症状）"
+    );
+    assert_eq!(m.capacity_bytes_used, 0, "拒绝不得留下任何物理扩容残留");
     let _ = ex.join();
 }

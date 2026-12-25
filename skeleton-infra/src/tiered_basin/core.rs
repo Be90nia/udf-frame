@@ -71,7 +71,8 @@ pub(crate) struct SlotInner {
     /// 预算账激活标志（base-fix 候选 B）：锁外预构建、未入账的骨架槽位为 `false`，
     /// `Drop` 时零预算副作用；仅当对应 `live_bytes_used` 入账已发生（B1 预扣点）
     /// 才置 `true`，保证「一扣一退」严格配对——未入队对象绝不退未扣过的账。
-    /// 置位点在 Arc 仍独占时经 `Arc::get_mut` 零锁完成；失败只会保守少退、不会多退。
+    /// 置位点在 Arc 仍独占时经 `Arc::get_mut` 零锁完成；独占是「一扣一退」预算对称
+    /// 的前提，`Arc::get_mut` 失败即 panic 暴露（绝不静默漏退）。
     pub(crate) budget_charged: bool,
     pub(crate) wait_deadline: Option<Instant>,
     pub(crate) terminal_at: Option<Instant>,
@@ -894,7 +895,8 @@ pub(crate) fn claim_locked(
 }
 
 /// 原子提交核心（单任务与批次共用，契约 §3.4）：阶段 A 纯标量检查 → 阶段 B0
-/// `try_reserve_exact(cnt)` 预留与真实 `capacity()` 预算复核 → 阶段 B1 纯装箱 push。
+/// 预算配额封顶的几何预留（两遍法，见 B0 注释）与真实 `capacity()` 预算复核 →
+/// 阶段 B1 纯装箱 push。
 pub(crate) type BatchSubmitCoreResult<H, F, R> =
     Result<Vec<TaskHandle<R>>, SubmitErrorOf<Vec<SubmitItem<H, F>>>>;
 
@@ -1013,7 +1015,7 @@ where
             }
         }
     }
-    let meta_cost = n.saturating_mul(live_charge::<F>());
+    let meta_cost = n.saturating_mul(meta_charge);
     let used_now = g
         .capacity_bytes_used
         .saturating_add(core.live_bytes_used.load(Ordering::Relaxed));
@@ -1040,11 +1042,74 @@ where
         cb(n);
     }
 
-    // 阶段 B0：预算封顶的几何容量预留 + 按真实 capacity() 预算复核（仍不消费 items）。
-    // 预注册策略：目标容量 = `max(2×cap, len+n_c, 16)`，再用「剩余预算可容槽位数」
-    // （budget_max_cap）封顶，避免几何放大冲破 `metadata_budget`；Phase B0 尾部按
-    // 真实 `capacity()` 的全矩阵复核（多退少补）仍是最终预算闸，账面恒与物理容量一致。
+    // 阶段 B0：预算配额封顶的几何容量预留（两遍法）+ 按真实 capacity() 预算复核
+    // （仍不消费 items）。
+    // 预注册策略：每桶几何目标 = `need + min(2×cap − need, 剩余配额槽位)`（且 ≥
+    // `MIN_RESERVE_TARGET_SLOTS` 语义由 want 承载），本批全部增长桶共享同一笔增长
+    // 配额 `growth_quota = budget − live − meta_cost − capacity_bytes_used`（增长桶
+    // 旧容量字节已含在该账内）。C-1 修复（审查 2026-12-26）：两遍法消除多桶互相
+    // 透支——第一遍纯只读模拟（不动队列、不改容量账），按确定性顺序（t,c 升序）
+    // 分配配额并求出各桶 target；预算不足在此直接拒绝，物理队列零扩容残留；
+    // 第二遍对已定 target 统一执行真实 `try_reserve_exact`（OOM 走既有 AllocFailed
+    // 路径，账面按物理真实容量对齐）；尾部按真实 `capacity()` 全矩阵复核（多退少补）
+    // 仍是最终账实闸。`Σ target_i` 恒 ≤ 配额 ⟹ 尾部复核对预算恒通过。
     let env_bytes = std::mem::size_of::<Envelope>();
+    let growth_quota = g
+        .metadata_budget
+        .saturating_sub(core.live_bytes_used.load(Ordering::Relaxed))
+        .saturating_sub(meta_cost)
+        .saturating_sub(g.capacity_bytes_used);
+    // 第一遍（纯只读）：先累加全部增长桶的最小增长需求（need − cap），Phase A 已
+    // 证明其 ≤ 配额；此处防御性兜底（不变量漂移时零残留拒绝）。
+    let mut total_min_growth = 0usize;
+    for (t, row) in cnt.iter().enumerate().take(g.w) {
+        for (c, &n_c) in row.iter().enumerate().take(g.k) {
+            if n_c == 0 {
+                continue;
+            }
+            let q_cap = g.queues[t][c].capacity();
+            let need = g.queues[t][c].len().saturating_add(n_c);
+            if need <= q_cap {
+                continue;
+            }
+            total_min_growth =
+                total_min_growth.saturating_add((need - q_cap).saturating_mul(env_bytes));
+        }
+    }
+    if total_min_growth > growth_quota {
+        drop(g);
+        return Err(SubmitErrorOf {
+            kind: SubmitErrorKind::MetadataBudgetExhausted {
+                need: total_min_growth,
+                avail: growth_quota,
+            },
+            item: items,
+        });
+    }
+    // 第一遍（纯只读）：按确定性顺序给各桶分配几何冗余（先到先得、受剩余配额封顶），
+    // target 恒 ≥ need（最小增长已在配额内预留），全部落在栈上定长表，零堆分配。
+    let mut targets = [0usize; W_MAX * K_MAX];
+    let mut leftover_slots = (growth_quota - total_min_growth) / env_bytes;
+    for (t, row) in cnt.iter().enumerate().take(g.w) {
+        for (c, &n_c) in row.iter().enumerate().take(g.k) {
+            if n_c == 0 {
+                continue;
+            }
+            let q_cap = g.queues[t][c].capacity();
+            let need = g.queues[t][c].len().saturating_add(n_c);
+            if need <= q_cap {
+                continue;
+            }
+            let want_cap = q_cap
+                .saturating_mul(2)
+                .max(need)
+                .max(MIN_RESERVE_TARGET_SLOTS);
+            let extra = want_cap.saturating_sub(need).min(leftover_slots);
+            leftover_slots -= extra;
+            targets[t * K_MAX + c] = need + extra;
+        }
+    }
+    // 第二遍：统一执行真实预留（此刻才允许物理扩容；此前拒绝路径零残留）。
     let mut alloc_failed = false;
     for (t, row) in cnt.iter().enumerate().take(g.w) {
         for (c, &n_c) in row.iter().enumerate().take(g.k) {
@@ -1056,22 +1121,8 @@ where
             if need <= q_cap {
                 continue;
             }
-            // 先算纯标量再借 &mut，避免 MutexGuard 字段借用冲突
-            let this_q_bytes = q_cap.saturating_mul(env_bytes);
-            let other_used = g
-                .capacity_bytes_used
-                .saturating_add(core.live_bytes_used.load(Ordering::Relaxed))
-                .saturating_sub(this_q_bytes);
-            let avail_for_q = g
-                .metadata_budget
-                .saturating_sub(other_used)
-                .saturating_sub(meta_cost);
-            let budget_max_cap = avail_for_q / env_bytes;
-            let want_cap = q_cap
-                .saturating_mul(2)
-                .max(need)
-                .max(MIN_RESERVE_TARGET_SLOTS);
-            let target_cap = want_cap.min(budget_max_cap).max(need);
+            let target_cap = targets[t * K_MAX + c];
+            debug_assert!(target_cap >= need, "模拟分配的 target 不得低于 need");
             let q = &mut g.queues[t][c];
             if q.try_reserve_exact(target_cap.saturating_sub(q.len()))
                 .is_err()
@@ -1118,16 +1169,16 @@ where
 
     // 阶段 B1：零分配 push（容量已由 B0 保证），全部 push 完才 notify_all，释放锁即原子发布。
     // 铁律 2 预扣激活：先给全部预构建槽位零锁置位退账标志（此刻每个 Arc 仍独占、
-    // `Arc::get_mut` 必成功；万一失败只会保守少退、绝不多退），再按批一次
-    // `fetch_add(meta_cost)`——此后任何路径（含 panic unwind）drop 槽位都精确退回，
-    // 账面与「逐任务入账」严格等价。本点之后 B1 无失败路径（容量已预留，push 不分配）；
-    // 锁内共享原子 RMW 由每任务 1 次 → 每批 1 次。
+    // 无 Weak——独占是「一扣一退」预算对称的前提，`Arc::get_mut` 失败即 panic 暴露，
+    // 绝不静默漏退），再按批一次 `fetch_add(meta_cost)`——此后任何路径（含 panic
+    // unwind）drop 槽位都精确退回，账面与「逐任务入账」严格等价。本点之后 B1 无
+    // 失败路径（容量已预留，push 不分配）；锁内共享原子 RMW 由每任务 1 次 → 每批 1 次。
     for slot in prebuilt.iter_mut() {
-        if let Some(s) = Arc::get_mut(slot) {
-            s.mu.get_mut()
-                .unwrap_or_else(PoisonError::into_inner)
-                .budget_charged = true;
-        }
+        let s = Arc::get_mut(slot)
+            .expect("prebuilt TaskSlot Arc must be uniquely owned before enqueue");
+        s.mu.get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .budget_charged = true;
     }
     core.live_bytes_used.fetch_add(meta_cost, Ordering::Relaxed);
     let mut touched_classes = [false; K_MAX];
@@ -1409,13 +1460,14 @@ where
     g.capacity_bytes_used = g.capacity_bytes_used.saturating_add(real_delta_bytes);
 
     // 阶段 B1：单元素零分配 push（容量已由 B0 保证），notify 后原子发布。
-    // 铁律 2 预扣激活：Arc 此刻仍独占，零锁置位退账标志后一次入账；
+    // 铁律 2 预扣激活：Arc 此刻仍独占（独占是「一扣一退」预算对称的前提，
+    // `Arc::get_mut` 失败即 panic 暴露，绝不静默漏退），零锁置位退账标志后一次入账；
     // 本点之后无失败路径（容量已预留，push 不分配）。
-    if let Some(s) = Arc::get_mut(&mut prebuilt_slot) {
-        s.mu.get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .budget_charged = true;
-    }
+    let s = Arc::get_mut(&mut prebuilt_slot)
+        .expect("prebuilt TaskSlot Arc must be uniquely owned before enqueue");
+    s.mu.get_mut()
+        .unwrap_or_else(PoisonError::into_inner)
+        .budget_charged = true;
     core.live_bytes_used.fetch_add(meta_cost, Ordering::Relaxed);
     let SubmitItem {
         options,
@@ -2883,6 +2935,140 @@ mod basefix_tests {
             let g = lock(&ex.core.sched_mu);
             assert_queue_invariants_locked(&g);
         }
+        let _ = ex.join();
+    }
+
+    /// C-1 回归（审查 2026-12-26）：多桶（k=2）同时几何扩容不得互相透支同一笔剩余
+    /// 预算。零基线容量 + 紧预算（meta_cost + 8×env）：Phase A 证明 2 任务批次真实
+    /// 需求（2env + meta_cost）可容，修复前 buggy 版本两桶各自按未扣除前桶增量的
+    /// 陈旧 `capacity_bytes_used` 计算几何目标，双桶 8+8 槽叠加超出 8 槽配额，
+    /// 尾部复核误拒 `MetadataBudgetExhausted` 且拒绝后 `metadata_used_total > budget`；
+    /// 修复后两遍法按总配额分配（7+1 槽），批次必须被接纳。
+    #[test]
+    fn basefix_multibucket_geometric_no_false_reject() {
+        let env_bytes = std::mem::size_of::<Envelope>();
+        let job = |_tok: CancelToken, v: usize| TaskExit::Completed(v);
+        let charge = std::mem::size_of_val(&job) + SLOT_META_OVERHEAD_BYTES;
+        let meta_cost = 2 * charge;
+        let budget = meta_cost + 8 * env_bytes;
+        let ex = basin_builder(1, 2, 1)
+            .initial_queue_capacity_per_bucket(0)
+            .metadata_budget(budget)
+            .build()
+            .expect("build");
+        let c0 = ex.class_id(0).expect("c0");
+        let c1 = ex.class_id(1).expect("c1");
+        let items = vec![
+            SubmitItem {
+                options: SubmitOptions {
+                    weight_tier: 0,
+                    class_id: c0,
+                    cancellable: true,
+                },
+                handle: 0usize,
+                job,
+            },
+            SubmitItem {
+                options: SubmitOptions {
+                    weight_tier: 0,
+                    class_id: c1,
+                    cancellable: true,
+                },
+                handle: 1usize,
+                job,
+            },
+        ];
+        let receipt = ex
+            .submit_batch(items)
+            .expect("多桶小批次必须被接纳（C-1 误拒回归：真实需求在预算内）");
+        assert_eq!(receipt.len(), 2);
+        assert_eq!(wait_all_completed(receipt.handles), 2);
+        let m = ex.metrics_snapshot();
+        assert_eq!(m.live_bytes_used, 0, "live 账必须全额退回");
+        assert!(m.metadata_used_total <= m.metadata_budget, "账面不得超预算");
+        {
+            let g = lock(&ex.core.sched_mu);
+            assert_queue_invariants_locked(&g);
+            // 总几何增长被本批配额精确约束：两桶目标 7+1 = 8 槽（预算允许的全部配额）
+            assert_eq!(
+                g.capacity_bytes_used,
+                8 * env_bytes,
+                "两桶几何目标之和必须恰好等于预算配额，不得互相透支"
+            );
+        }
+        let _ = ex.join();
+    }
+
+    /// C-1 配套：真实需求确实超预算的多桶批次必须被拒，且拒绝后（零物理扩容残留）
+    /// 公开指标不得超预算、账实相符、后续小额提交仍正常。
+    #[test]
+    fn basefix_multibucket_true_over_budget_reject_clean_state() {
+        let env_bytes = std::mem::size_of::<Envelope>();
+        let job = |_tok: CancelToken, v: usize| TaskExit::Completed(v);
+        let charge = std::mem::size_of_val(&job) + SLOT_META_OVERHEAD_BYTES;
+        // 预算恰差 1 字节装不下真实需求（est=2env + meta=2charge）→ Phase A 确定性拒绝
+        let budget = 2 * charge + 2 * env_bytes - 1;
+        let ex = basin_builder(1, 2, 1)
+            .initial_queue_capacity_per_bucket(0)
+            .metadata_budget(budget)
+            .build()
+            .expect("build");
+        let c0 = ex.class_id(0).expect("c0");
+        let c1 = ex.class_id(1).expect("c1");
+        let items = vec![
+            SubmitItem {
+                options: SubmitOptions {
+                    weight_tier: 0,
+                    class_id: c0,
+                    cancellable: true,
+                },
+                handle: 0usize,
+                job,
+            },
+            SubmitItem {
+                options: SubmitOptions {
+                    weight_tier: 0,
+                    class_id: c1,
+                    cancellable: true,
+                },
+                handle: 1usize,
+                job,
+            },
+        ];
+        let err = ex.submit_batch(items).expect_err("真实需求超预算必须拒绝");
+        assert!(matches!(
+            err.kind(),
+            SubmitErrorKind::MetadataBudgetExhausted { .. }
+        ));
+        drop(err);
+        let m = ex.metrics_snapshot();
+        assert_eq!(m.live_bytes_used, 0);
+        assert_eq!(m.capacity_bytes_used, 0, "拒绝不得留下任何物理扩容残留");
+        assert!(
+            m.metadata_used_total <= m.metadata_budget,
+            "拒绝后公开指标不得超预算（C-1 第二症状）"
+        );
+        {
+            let g = lock(&ex.core.sched_mu);
+            assert_queue_invariants_locked(&g);
+        }
+        // 后续小额提交仍正常（est=env + meta=charge < budget）
+        let one = SubmitItem {
+            options: SubmitOptions {
+                weight_tier: 0,
+                class_id: c0,
+                cancellable: true,
+            },
+            handle: 9usize,
+            job,
+        };
+        let h = ex.submit(one).expect("小额提交必须成功");
+        assert!(matches!(
+            h.wait_timeout(Duration::from_secs(5)),
+            WaitOutcome::Completed(9)
+        ));
+        drop(h);
+        assert_eq!(ex.metrics_snapshot().live_bytes_used, 0);
         let _ = ex.join();
     }
 }
