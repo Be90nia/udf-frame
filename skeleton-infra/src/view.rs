@@ -1095,7 +1095,7 @@ struct Core<V> {
 }
 
 /// 区域索引条目（背衬 Index 区的内存镜像）。
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct RegionEntry {
     binding_id: u32,
     kind: u16,
@@ -1347,7 +1347,7 @@ impl<R: RegionEncoder> RegionChannel<R> {
                     offset: 0,
                     len: 0,
                     gen: 0,
-                    ..e.clone()
+                    ..*e
                 })
                 .collect::<Vec<_>>()
         } else {
