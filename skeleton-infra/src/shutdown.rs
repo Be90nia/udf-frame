@@ -356,12 +356,12 @@ fn saturating_ms(d: Duration) -> u64 {
 
 /// panic 载荷 → 人读消息（`&'static str`/`String` 常见两形，其余如实兜底）。
 fn panic_reason(payload: Box<dyn Any + Send>) -> String {
-    if let Some(s) = payload.downcast_ref::<&'static str>() {
-        (*s).to_string()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "panic（非字符串载荷）".into()
+    match payload.downcast::<String>() {
+        Ok(s) => *s,
+        Err(payload) => match payload.downcast::<&'static str>() {
+            Ok(s) => (*s).to_string(),
+            Err(_) => "panic（非字符串载荷）".into(),
+        },
     }
 }
 

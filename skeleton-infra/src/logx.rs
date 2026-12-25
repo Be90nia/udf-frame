@@ -455,12 +455,12 @@ impl DefaultPathResolver {
     /// `Err(LogPathError::HomeUnresolvable)`。
     pub fn new(project_name: impl Into<String>) -> Result<Self, LogPathError> {
         let project_name = project_name.into();
-        validate_project_name(&project_name).map_err(|reason| {
-            LogPathError::InvalidProjectName {
-                name: project_name.clone(),
+        if let Err(reason) = validate_project_name(&project_name) {
+            return Err(LogPathError::InvalidProjectName {
+                name: project_name,
                 reason,
-            }
-        })?;
+            });
+        }
         #[cfg(not(debug_assertions))]
         {
             let home = std_ext::paths::home_dir()
@@ -2167,16 +2167,14 @@ fn init_with_file_inner(
         return Err(LogInitError::RelativeRoot { root });
     }
     // #130：归属回执——只有本调用**新建**的根才允许在 init 失败时回收。
-    let root_created_here = create_root(&root).map_err(|source| LogInitError::RootCreate {
-        root: root.clone(),
-        source,
-    })?;
-    let sink = std::sync::Arc::new(FileSink::new(root.clone()).map_err(|source| {
-        LogInitError::RootCreate {
-            root: root.clone(),
-            source,
-        }
-    })?);
+    let root_created_here = match create_root(&root) {
+        Ok(created) => created,
+        Err(source) => return Err(LogInitError::RootCreate { root, source }),
+    };
+    let sink = std::sync::Arc::new(match FileSink::new(&root) {
+        Ok(s) => s,
+        Err(source) => return Err(LogInitError::RootCreate { root, source }),
+    });
     let file_writer = match secrets {
         Some(secrets) => FileSinkWriter::with_secrets(sink, secrets),
         None => FileSinkWriter::new(sink),
