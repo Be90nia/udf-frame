@@ -26,7 +26,8 @@ pub(crate) struct NotifyBudget {
 }
 
 impl NotifyBudget {
-    /// 当前已占名额（`Relaxed` 读数；测试与诊断用）。
+    /// 当前已占名额（`Relaxed` 读数；测试用）。
+    #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
         self.held.load(Ordering::Relaxed)
     }
@@ -77,6 +78,7 @@ impl NotifyInner {
     ///
     /// 拒绝路径把 waker **原样交还调用方**（锁外由调用方析构），本方法锁内绝不
     /// drop 任何 `Waker`。
+    #[cfg(test)]
     pub(crate) fn try_register_waker(
         &mut self,
         reg_id: u64,

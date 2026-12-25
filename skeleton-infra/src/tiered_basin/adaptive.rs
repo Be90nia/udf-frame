@@ -1,32 +1,41 @@
 //! ADP-A shadow 纯逻辑（契约 V4.0 §5，Wave 2B；Wave 3 在 `core.rs`/`tiered_basin.rs` 接线）。
 //!
 //! 本模块只用纯 `std`（`adaptive-policy` 单开时不依赖 `tokio`），纯函数路径不读时钟、
-//! 不做 IO、不分配堆内存（`DecisionRing::read_latest` 返回快照 Vec 除外）。所有 Wave 3
-//! 才接线的公开符号上的 `#[allow(dead_code)]` 均在注释标注「Wave 3 接线后移除」。
+//! 不做 IO、不分配堆内存（`DecisionRing::read_latest` 返回快照 Vec 除外）。
 
 use std::time::Instant;
 
 /// Tiered Basin 专属自适应批次策略配置（V4.0 §5.1）。
 ///
 /// `q_ladder` 含 `Vec<u32>`，故意只实现 `Clone` 不实现 `Copy`。
-#[allow(dead_code)] // Wave 3 接线后移除
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TieredBasinAdaptivePolicy {
+    /// 严格递增建议阶梯；首项须等于 builder 的 `max_batch_q`，各项 `<= max_batch_q * 64`。
     pub q_ladder: Vec<u32>,
+    /// 观测窗口时长（纳秒，`> 0`）。
     pub window_ns: u64,
+    /// Up 所需的最小窗口 pop 样本数（`>= 1`，不门控 Down）。
     pub min_samples: u32,
+    /// Up 积压水位阈值（千分比，`0..=1000`，须大于 `down_backlog_permille`）。
     pub rise_backlog_permille: u32,
+    /// Down 积压水位阈值（千分比，`0..=1000`，须小于 `rise_backlog_permille`）。
     pub down_backlog_permille: u32,
+    /// Down 所需最低空闲率（千分比，`0..=1000`）。
     pub min_idle_ratio_permille: u32,
+    /// Up 连续命中窗口数（`>= 1`）。
     pub rise_streak: u32,
+    /// Down 连续命中窗口数（`>= 1`）。
     pub down_streak: u32,
+    /// 建议切换后的冷却窗口数（可为 0）。
     pub cooldown_windows: u32,
+    /// 每个翻滚 epoch 的建议切换次数上限（`>= 1`）。
     pub switch_budget_per_epoch: u32,
+    /// 固定翻滚 epoch 的窗口数（`>= 1`）。
     pub epoch_windows: u32,
+    /// 预分配决策日志环容量（`1..=65536`）。
     pub ring_cap: usize,
 }
 
-#[allow(dead_code)] // Wave 3 接线后移除
 impl TieredBasinAdaptivePolicy {
     /// 构建期校验（PR-A semver 修订后返回独立的 `AdaptiveConfigError`）。
     ///
@@ -104,26 +113,30 @@ impl TieredBasinAdaptivePolicy {
 }
 
 /// 窗口闭合状态（V4.0 §5.5，4 态）。
-#[allow(dead_code)] // Wave 3 接线后移除
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowStatus {
+    /// 窗口时长在 `[1, 2)×window_ns`、样本达标且利用率可用。
     Valid,
+    /// 窗口时长在 `[1, 2)×window_ns`、样本不足（含 0-pop 空窗）但利用率可用。
     Sparse,
+    /// 时钟回拨或利用率不可用（`util_invalid` 时进入 Fallback，否则中性跳过）。
     Stale,
+    /// 迟到合并窗（`elapsed >= 2*window_ns`），中性跳过不推动 streak。
     Coalesced,
 }
 
 /// shadow 建议动作（只观察不改行为）。
-#[allow(dead_code)] // Wave 3 接线后移除
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SuggestedAction {
+    /// 建议维持当前档位（shadow 下不触发任何实际变更）。
     Hold,
+    /// 建议升档。
     Raise,
+    /// 建议降档。
     Lower,
 }
 
 /// 决策原因码（与 §5.5 序 0～7 一一对应）。
-#[allow(dead_code)] // Wave 3 接线后移除
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecisionReason {
     FallbackLatched,
@@ -140,7 +153,6 @@ pub enum DecisionReason {
 }
 
 /// 窗口净增/净减趋势（带符号差的枚举表达，避免负数混乱）。
-#[allow(dead_code)] // Wave 3 接线后移除
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetTrend {
     Growing { permille: u32 },
@@ -149,20 +161,24 @@ pub enum NetTrend {
 }
 
 /// 执行器级自适应模式；`FallbackLatched` 只能锁存到 Executor 生命周期结束（恢复须新建 Executor）。
-#[allow(dead_code)] // Wave 3 接线后移除
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdaptiveModeState {
+    /// 正常观测中。
     Observing,
+    /// 已锁存 Fallback：后续建议恒为 Hold，仅新建 `Executor` 可恢复。
     FallbackLatched,
 }
 
 /// 触发永久 Fallback 的首因。
-#[allow(dead_code)] // Wave 3 接线后移除
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FallbackReason {
+    /// 入队序号 `next_enqueue_seq` 达到 `u64::MAX` 饱和。
     SeqSaturated,
+    /// 窗口计数或日志计数 checked_add 溢出。
     CounterOverflow,
+    /// 时钟回拨导致账本时间差为负。
     ClockRollback,
+    /// worker 存活/忙碌积分账本不变式或算术检查失败。
     LedgerInvalid,
 }
 
@@ -170,7 +186,6 @@ pub enum FallbackReason {
 ///
 /// `settle` 由调用方在锁内只读一次时钟后显式传入 `now`，函数内部绝不读时钟。
 /// `util_invalid` 一旦置位在 Executor 生命周期内永不清除。
-#[allow(dead_code)] // Wave 3 接线后移除
 pub(crate) struct WorkerTimeLedger {
     pub(crate) last_settle_at: Instant,
     pub(crate) live_ns_total: u128,
@@ -180,7 +195,6 @@ pub(crate) struct WorkerTimeLedger {
     pub(crate) util_invalid: bool,
 }
 
-#[allow(dead_code)] // Wave 3 接线后移除
 impl WorkerTimeLedger {
     pub(crate) fn new(now: Instant) -> Self {
         Self {
@@ -283,7 +297,6 @@ impl WorkerTimeLedger {
 }
 
 /// 纯状态游标与计数器（除这些字段外 `evaluate_window` 无任何副作用）。
-#[allow(dead_code)] // Wave 3 接线后移除
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControllerState {
     pub cur_idx: usize,
@@ -296,14 +309,12 @@ pub struct ControllerState {
     pub first_fallback_reason: Option<FallbackReason>,
 }
 
-#[allow(dead_code)] // Wave 3 接线后移除
 impl Default for ControllerState {
     fn default() -> Self {
         Self::new(0)
     }
 }
 
-#[allow(dead_code)] // Wave 3 接线后移除
 impl ControllerState {
     pub fn new(cur_idx: usize) -> Self {
         Self {
@@ -328,7 +339,6 @@ impl ControllerState {
 }
 
 /// 窗口计数器累加入口：checked_add 溢出时锁存 `CounterOverflow` Fallback 且不改原计数。
-#[allow(dead_code)] // Wave 3 接线后移除
 pub fn checked_add_window_count(state: &mut ControllerState, acc: &mut u64, delta: u64) -> bool {
     match acc.checked_add(delta) {
         Some(next) => {
@@ -345,7 +355,6 @@ pub fn checked_add_window_count(state: &mut ControllerState, acc: &mut u64, delt
 /// 窗口闭合前的外部异常信号锁存入口：序号 `u64::MAX` 饱和 / 计数溢出 / 积分账本失效。
 ///
 /// `next_enqueue_seq` 未饱和（`< u64::MAX`）时绝不因序号差触发 Fallback。
-#[allow(dead_code)] // Wave 3 接线后移除
 pub fn latch_fallback_from_signals(
     state: &mut ControllerState,
     next_enqueue_seq: u64,
@@ -362,7 +371,6 @@ pub fn latch_fallback_from_signals(
 }
 
 /// 单窗口决策输入（全部为纯值参数，`enqueue_seq_lag` 仅诊断不触发 Fallback）。
-#[allow(dead_code)] // Wave 3 接线后移除
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowInputs {
     pub status: WindowStatus,
@@ -378,7 +386,6 @@ pub struct WindowInputs {
     pub enqueue_seq_lag: u64,
 }
 
-#[allow(dead_code)] // Wave 3 接线后移除
 impl Default for WindowInputs {
     fn default() -> Self {
         Self {
@@ -398,7 +405,6 @@ impl Default for WindowInputs {
 }
 
 /// 纯决策输出。
-#[allow(dead_code)] // Wave 3 接线后移除
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Decision {
     pub action: SuggestedAction,
@@ -407,7 +413,6 @@ pub struct Decision {
     pub cur_idx: usize,
 }
 
-#[allow(dead_code)] // Wave 3 接线后移除
 fn make_decision(
     action: SuggestedAction,
     reason: DecisionReason,
@@ -429,7 +434,6 @@ fn make_decision(
 }
 
 /// 翻滚 epoch 推进。调用点冻结：序 0/1/2 不调；序 3/4/5/6/7 各出口恰好调一次。
-#[allow(dead_code)] // Wave 3 接线后移除
 fn advance_epoch_pos(state: &mut ControllerState, cfg: &TieredBasinAdaptivePolicy) {
     state.epoch_pos = state.epoch_pos.saturating_add(1);
     if state.epoch_pos >= cfg.epoch_windows {
@@ -438,7 +442,6 @@ fn advance_epoch_pos(state: &mut ControllerState, cfg: &TieredBasinAdaptivePolic
     }
 }
 
-#[allow(dead_code)] // Wave 3 接线后移除
 fn eval_down(
     state: &mut ControllerState,
     cfg: &TieredBasinAdaptivePolicy,
@@ -467,7 +470,6 @@ fn eval_down(
     make_decision(action, reason, cfg, state.cur_idx)
 }
 
-#[allow(dead_code)] // Wave 3 接线后移除
 fn eval_up(
     state: &mut ControllerState,
     cfg: &TieredBasinAdaptivePolicy,
@@ -498,7 +500,6 @@ fn eval_up(
 /// 窗口决策表（V4.0 §5.5 唯一有序匹配序列 0～7，首个命中即返回）。
 ///
 /// 除显式修改 `state` 外无 IO、无时钟、无随机、无浮点、无堆分配；同一输入序列重放 100% 一致。
-#[allow(dead_code)] // Wave 3 接线后移除
 pub fn evaluate_window(
     input: &WindowInputs,
     state: &mut ControllerState,
@@ -595,28 +596,42 @@ pub fn evaluate_window(
 }
 
 /// 预分配环形决策日志记录（固定尺寸 POD，§5.6）。
-#[allow(dead_code)] // Wave 3 接线后移除
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecisionRecord {
+    /// 环内单调写入序号（从 1 开始，覆盖不重置）。
     pub seq: u64,
+    /// 窗口序号。
     pub win_index: u64,
+    /// 闭合窗口归类。
     pub status: WindowStatus,
+    /// shadow 建议动作。
     pub action: SuggestedAction,
+    /// 决策原因码。
     pub reason: DecisionReason,
+    /// 决策后建议游标下标。
     pub cur_idx: u16,
+    /// 决策后建议批次大小。
     pub q_suggested: u32,
+    /// 窗口闭合瞬间物理排队任务数。
     pub backlog_now: u64,
+    /// 窗口内累计成功入队数。
     pub win_arrivals: u64,
+    /// 窗口内累计成功 pop 数。
     pub win_pops: u64,
+    /// 诊断用入队序号跨度（仅观测，不触发 Fallback）。
     pub enqueue_seq_lag: u64,
+    /// 窗口忙碌利用率千分比；`util_known == false` 时无意义。
     pub util_permille: u32,
+    /// 利用率是否已知（区分 Unknown 与 0‰）。
     pub util_known: bool,
+    /// 决策后的 epoch 内窗口位置。
     pub epoch_pos: u32,
+    /// 决策后本 epoch 已用建议切换次数。
     pub switch_used_in_epoch: u32,
+    /// 是否为关闭态收尾观测窗（不开启新窗、不动控制计数器）。
     pub close_flush: bool,
 }
 
-#[allow(dead_code)] // Wave 3 接线后移除
 impl Default for DecisionRecord {
     fn default() -> Self {
         Self {
@@ -640,7 +655,6 @@ impl Default for DecisionRecord {
     }
 }
 
-#[allow(dead_code)] // Wave 3 接线后移除
 impl DecisionRecord {
     /// 由本窗输入、决策与状态组装快照记录（`util_known` 显式区分利用率 Unknown）。
     pub fn from_window(
@@ -672,7 +686,6 @@ impl DecisionRecord {
 }
 
 /// 固定预分配决策日志环（启动一次性分配；`push` 原地覆盖零堆分配）。
-#[allow(dead_code)] // Wave 3 接线后移除
 pub struct DecisionRing {
     pub(crate) buf: Vec<DecisionRecord>,
     pub(crate) head: usize,
@@ -681,7 +694,6 @@ pub struct DecisionRing {
     pub(crate) overflow_latched: bool,
 }
 
-#[allow(dead_code)] // Wave 3 接线后移除
 impl DecisionRing {
     pub fn new(cap: usize) -> Self {
         Self {
@@ -738,6 +750,113 @@ impl DecisionRing {
 
     pub fn log_stats(&self) -> (u64, u64) {
         (self.total_written, self.dropped_log_count)
+    }
+}
+
+/// `Executor::adaptive_policy_snapshot` 返回的只读 Copy 快照（V4.0 §5.6）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdaptivePolicySnapshot {
+    /// 当前 shadow 建议档位下标（未配置策略时为 0）。
+    pub cur_idx: usize,
+    /// 当前建议的批次大小（未配置策略时为 0）。
+    pub q_suggested: u32,
+    /// 当前自适应模式（`Observing` / `FallbackLatched`）。
+    pub mode_state: AdaptiveModeState,
+    /// 触发 Fallback 的首因（未锁存为 `None`；永不覆盖首因）。
+    pub first_fallback_reason: Option<FallbackReason>,
+    /// 剩余建议冷却窗口数。
+    pub cooldown_left: u32,
+    /// 本翻滚 epoch 已用建议切换次数。
+    pub switch_used_in_epoch: u32,
+    /// 积分账本是否已失效锁存（一旦 `true` 生命周期内不复位）。
+    pub util_invalid: bool,
+    /// 当前连续 Up 信号窗口计数。
+    pub up_streak: u32,
+    /// 当前连续 Down 信号窗口计数。
+    pub down_streak: u32,
+    /// 当前 epoch 内窗口位置。
+    pub epoch_pos: u32,
+}
+
+impl Default for AdaptivePolicySnapshot {
+    fn default() -> Self {
+        Self {
+            cur_idx: 0,
+            q_suggested: 0,
+            mode_state: AdaptiveModeState::Observing,
+            first_fallback_reason: None,
+            cooldown_left: 0,
+            switch_used_in_epoch: 0,
+            util_invalid: false,
+            up_streak: 0,
+            down_streak: 0,
+            epoch_pos: 0,
+        }
+    }
+}
+
+/// ADP-A shadow 执行器内运行态（仅 `adp.is_some()` 时存在，随 `SchedState` 在 `sched_mu` 下访问）。
+pub(crate) struct AdaptiveState {
+    pub(crate) policy: TieredBasinAdaptivePolicy,
+    pub(crate) ledger: WorkerTimeLedger,
+    pub(crate) controller: ControllerState,
+    pub(crate) ring: DecisionRing,
+    pub(crate) win_open_at: Instant,
+    pub(crate) win_arrivals: u64,
+    pub(crate) win_pops: u64,
+    pub(crate) win_index: u64,
+    pub(crate) win_start_backlog: u64,
+    pub(crate) win_first_seq: Option<u64>,
+    pub(crate) win_last_seq: u64,
+    pub(crate) pops_since_window_check: u32,
+    pub(crate) close_flushed: bool,
+}
+
+impl AdaptiveState {
+    /// 构造 shadow 账本；调用方须已持有 `sched_mu` 并只读一次 `now` 传入。
+    pub(crate) fn new(
+        now: Instant,
+        policy: TieredBasinAdaptivePolicy,
+        initial_backlog: u64,
+    ) -> Self {
+        let ring = DecisionRing::new(policy.ring_cap);
+        Self {
+            policy,
+            ledger: WorkerTimeLedger::new(now),
+            controller: ControllerState::new(0),
+            ring,
+            win_open_at: now,
+            win_arrivals: 0,
+            win_pops: 0,
+            win_index: 1,
+            win_start_backlog: initial_backlog,
+            win_first_seq: None,
+            win_last_seq: 0,
+            pops_since_window_check: 0,
+            close_flushed: false,
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> AdaptivePolicySnapshot {
+        let q_suggested = self
+            .policy
+            .q_ladder
+            .get(self.controller.cur_idx)
+            .copied()
+            .or_else(|| self.policy.q_ladder.last().copied())
+            .unwrap_or(0);
+        AdaptivePolicySnapshot {
+            cur_idx: self.controller.cur_idx,
+            q_suggested,
+            mode_state: self.controller.mode_state,
+            first_fallback_reason: self.controller.first_fallback_reason,
+            cooldown_left: self.controller.cooldown_left,
+            switch_used_in_epoch: self.controller.switch_used_in_epoch,
+            util_invalid: self.ledger.util_invalid,
+            up_streak: self.controller.up_streak,
+            down_streak: self.controller.down_streak,
+            epoch_pos: self.controller.epoch_pos,
+        }
     }
 }
 
