@@ -431,6 +431,7 @@ fn bf04_multibucket_tight_budget_no_false_reject() {
                 WaitOutcome::Completed(_)
             ));
         }
+        wait_live_zero(&ex);
         let m = ex.metrics_snapshot();
         assert_eq!(m.live_bytes_used, 0, "排空后 live 账零漂移");
         assert!(
