@@ -31,7 +31,7 @@
 //!   - [`StickyMode::BoundedStickyImmersion`]：最多连续消费当前盆 `max_batch_q` 个或
 //!     `max_slice_t` 时间片（每 16 次 pop 摊销读时钟一次）后重选最高非空档。
 //! - [`ExecutorMode::DynamicTierPlugin`]：可插拔零先验自动升降档插件（Legacy /
-//!   Experimental，默认关闭，已 `#[deprecated]` + `#[doc(hidden)]`，gh-346）。
+//!   Experimental，默认关闭，已 `#[deprecated]`，gh-346）。
 //!   要求 `W == 4` 且 `fairness_dispatch_cap` 为 `Some(M >= 1)`。提交时 `weight_tier`
 //!   必须填 `0`
 //!   （非 `0` 返回 `SubmitErrorKind::InvalidTier`），实际入队层由该类当前
@@ -76,8 +76,9 @@ mod auto_tier;
 mod core;
 mod handle;
 /// FP-1 预冻结纯 std 通知原语（V4.0 §2.5.3）：Wave 1 交付实现与单测，Wave 2A
-/// `async_bridge` 接线消费——模块级 `allow(dead_code)` 仅覆盖「未接线」窗口，
-/// Wave 2A 合入后接线点自然归零（非行为豁免）。
+/// `async_bridge` 接线消费。FP-1 前向预留：Wave 2A 在 `async_bridge.rs` 消费
+/// `task_notify` 时**必须手动删除本 `#[allow(dead_code)]` 属性并同步验证
+/// 不带该属性编译**。
 #[cfg(feature = "tokio")]
 #[allow(dead_code)]
 pub(crate) mod task_notify;
@@ -225,11 +226,9 @@ pub enum StickyMode {
 ///
 /// # Legacy / Experimental（默认关闭）
 ///
-/// legacy 实验插件参数（gh-346），已随插件整体 `#[deprecated]` + `#[doc(hidden)]`；
+/// legacy 实验插件参数（gh-346），已随插件整体 `#[deprecated]`；
 /// 默认 `ExecutorMode::StaticWeightTier` 路径完全不使用本类型。
-#[doc(hidden)]
 #[deprecated(note = "Legacy experimental plugin (gh-346); use StaticWeightTier or adaptive-policy")]
-#[allow(deprecated)] // 本类型自身已 deprecated：derive 展开内的自引用不再重复告警
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AutoTierConfig {
     /// 全部类初始入队层号（唯一合法值 `1`）。
@@ -273,12 +272,11 @@ pub enum ExecutorMode {
     ///
     /// # Legacy / Experimental（默认关闭）
     ///
-    /// legacy 实验插件变体（gh-346），已 `#[deprecated]` + `#[doc(hidden)]`；
+    /// legacy 实验插件变体（gh-346），已 `#[deprecated]`；
     /// 新负载请用 [`ExecutorMode::StaticWeightTier`]（或等待 `adaptive-policy` 面）。
     #[deprecated(
         note = "Legacy experimental plugin (gh-346); use StaticWeightTier or adaptive-policy"
     )]
-    #[doc(hidden)]
     DynamicTierPlugin {
         /// 插件参数。
         cfg: AutoTierConfig,
@@ -298,11 +296,13 @@ pub enum ConfigError {
     StickyModeRequired,
     /// 未显式调用 `fairness_dispatch_cap`（即使要 `None` 也须显式调用）。
     FairnessCapRequired,
-    /// `fairness_dispatch_cap` 为 `Some(0)`（必须为 `None` 或 `Some(M >= 1)`）。
+    /// `fairness_dispatch_cap` 为 `Some(0)`（必须为 `None` 或 `Some(M >= 1)`；
+    /// Wave 2B/3 的自适应策略校验失败同样映射到本变体返回）。
     InvalidFairnessCap,
     /// 未显式设置 `close_pool_policy`。
     ClosePolicyRequired,
-    /// `BoundedStickyImmersion` 的 `max_batch_q == 0`。
+    /// `BoundedStickyImmersion` 的 `max_batch_q == 0`（Wave 2B/3 的自适应策略校验
+    /// 失败同样映射到本变体返回）。
     InvalidStickyBatch,
     /// 动态升降档模式要求 `w == 4`。
     DynamicTierRequiresFourTiers,
@@ -310,7 +310,8 @@ pub enum ConfigError {
     DynamicTierRequiresFairnessCap,
     /// `fall_threshold` 未严格小于 `rise_threshold`。
     InvalidAutoTierThresholds,
-    /// 自动升降档 `initial_tier` / `max_tier` 越界。
+    /// 自动升降档 `initial_tier` / `max_tier` 越界（Wave 2B/3 的自适应策略配置
+    /// 字段校验失败同样映射到本变体返回）。
     InvalidAutoTierConfig,
     /// `cooldown` 为 0 或小于 `max(hold_window, settle_window)`。
     InvalidAutoTierCooldown,
@@ -323,41 +324,57 @@ pub enum ConfigError {
     },
     /// OS worker 线程创建失败（已回收已启动 worker）。
     WorkerSpawnFailed,
-    // ── FP-1 前向预留（V4.0 §2.3/§2.5）：ADP-A（Wave 2B/3）专用，PR-A 仅冻结
-    // 定义与 Display 文本；不触发任何校验路径，不受 dead_code 审查。
-    /// 自适应调度策略（`TieredBasinAdaptivePolicy`）与 legacy `DynamicTierPlugin`
-    /// 同时开启：两套调度策略互斥，只能二选一。
-    AdaptivePolicyConflict,
-    /// 开启自适应策略但 `sticky_mode` 不是 `BoundedStickyImmersion`。
-    AdaptiveRequiresBoundedSticky,
-    /// 开启自适应策略但 `fairness_dispatch_cap` 不是 `Some(M >= 1)`。
-    AdaptiveRequiresFairnessCap,
-    /// 自适应策略配置字段校验失败（详细字段错误由校验方法返回静态说明文本）。
-    InvalidAdaptiveConfig,
 }
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            // FP-1 冻结文本（T-08 钉死非空稳定；Wave 2B 校验路径消费）
-            ConfigError::AdaptivePolicyConflict => f.write_str(
-                "class-basin config error: adaptive policy conflicts with legacy DynamicTierPlugin (only one scheduling policy may be enabled)",
-            ),
-            ConfigError::AdaptiveRequiresBoundedSticky => f.write_str(
-                "class-basin config error: adaptive policy requires sticky_mode == BoundedStickyImmersion",
-            ),
-            ConfigError::AdaptiveRequiresFairnessCap => f.write_str(
-                "class-basin config error: adaptive policy requires fairness_dispatch_cap == Some(M >= 1)",
-            ),
-            ConfigError::InvalidAdaptiveConfig => {
-                f.write_str("class-basin config error: invalid adaptive policy config")
-            }
-            other => write!(f, "class-basin config error: {other:?}"),
-        }
+        write!(f, "class-basin config error: {self:?}")
     }
 }
 
 impl std::error::Error for ConfigError {}
+
+/// 自适应调度策略配置错误（FP-1 冻结的独立新公开类型，V4.0 §2.3/§2.5；additive
+/// semver 合规——绝不向既有 `ConfigError` 增补变体）。
+///
+/// Wave 2B/3 的 `TieredBasinAdaptivePolicy::validate` 与 builder 自适应校验使用本
+/// 类型返回字段级错误；`build()` 需要经由 `ConfigError` 汇报时映射到既有
+/// `InvalidFairnessCap` / `InvalidStickyBatch` / `InvalidAutoTierConfig`
+/// （三者的 rustdoc 已注明该映射约定）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdaptiveConfigError {
+    /// 自适应调度策略（`TieredBasinAdaptivePolicy`）与 legacy `DynamicTierPlugin`
+    /// 同时开启：两套调度策略互斥，只能二选一。
+    ConflictWithLegacy,
+    /// 开启自适应策略但 `sticky_mode` 不是 `BoundedStickyImmersion`。
+    RequiresBoundedSticky,
+    /// 开启自适应策略但 `fairness_dispatch_cap` 不是 `Some(M >= 1)`。
+    RequiresFairnessCap,
+    /// 自适应配置字段校验失败，携带静态字段错误说明。
+    Invalid(&'static str),
+}
+
+impl fmt::Display for AdaptiveConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            // FP-1 冻结文本（T-08 钉死非空稳定；Wave 2B/3 校验路径消费）
+            AdaptiveConfigError::ConflictWithLegacy => f.write_str(
+                "adaptive policy error: conflicts with legacy DynamicTierPlugin (only one scheduling policy may be enabled)",
+            ),
+            AdaptiveConfigError::RequiresBoundedSticky => f.write_str(
+                "adaptive policy error: requires sticky_mode == BoundedStickyImmersion",
+            ),
+            AdaptiveConfigError::RequiresFairnessCap => f.write_str(
+                "adaptive policy error: requires fairness_dispatch_cap == Some(M >= 1)",
+            ),
+            AdaptiveConfigError::Invalid(what) => {
+                write!(f, "adaptive policy error: invalid config: {what}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AdaptiveConfigError {}
 
 /// 稠密类槽标识：字段全私有，只能由 `ClassRegistry` 产出。携带 `registry_tag` 防跨注册表串号。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -488,13 +505,14 @@ pub type BatchItem<H, F> = SubmitItem<H, F>;
 /// use skeleton_infra::tiered_basin::weight_tier_from_band;
 ///
 /// // ① 已知业务 tag → 档位（w = 3 层）：调用方显式映射后再换算。
-/// fn tier_for_task(kind: u32) -> u8 {
+/// fn tier_for_task(kind: u32) -> u32 {
 ///     match kind {
 ///         0 => 2, // 关键路径
 ///         1 => 1, // 常规批
 ///         _ => 0, // 后台
 ///     }
 /// }
+/// // `band` 是调用方业务原始档位值（u32 宽度），本函数返回的才是 u8 档位。
 /// assert_eq!(weight_tier_from_band(tier_for_task(0), 0, 3), 2);
 /// // ② 未知/超先验 band → 截断到最高档；tier_count == 0 → 中性 fallback。
 /// assert_eq!(weight_tier_from_band(9, 0, 3), 2);
@@ -694,7 +712,10 @@ impl<R: 'static> TaskHandle<R> {
     /// 返回 `None` 把 future 挂死。复用 `extract_locked` 保证 `R` 仅交付一次、重复
     /// 观察返回 `Panicked` 哨兵不改 `phase`，且**绝不修改 `wait_deadline`**（不污染
     /// `wait_timeout` 计时指标）。
-    #[allow(dead_code)] // FP-1 预冻结：Wave 2A async future 轮询挂点（接线前 dead_code 窗口）
+    ///
+    /// FP-1 前向预留：Wave 2A 在 `async_bridge.rs` 消费 `try_extract` 时
+    /// **必须手动删除下方 `#[allow(dead_code)]` 属性并同步验证不带该属性编译**。
+    #[allow(dead_code)] // FP-1 预冻结：Wave 2A async future 轮询挂点
     pub(crate) fn try_extract(&self) -> Option<WaitOutcome<R>> {
         let mut inner = self.slot.mu.lock().unwrap_or_else(PoisonError::into_inner);
         if !inner.phase.is_terminal() {
@@ -1555,12 +1576,11 @@ impl Executor {
     ///
     /// # Legacy / Experimental（默认关闭）
     ///
-    /// legacy 动态档插件专用观察口（gh-346，已 `#[deprecated]` + `#[doc(hidden)]`）。
+    /// legacy 动态档插件专用观察口（gh-346，已 `#[deprecated]`）。
     /// 静态模式（`legacy_auto == None`）返回空 `Vec`。
     #[deprecated(
         note = "Legacy experimental plugin (gh-346); use StaticWeightTier or adaptive-policy"
     )]
-    #[doc(hidden)]
     pub fn auto_tier_snapshot(&self) -> Vec<u8> {
         let g = self
             .core
@@ -1577,12 +1597,11 @@ impl Executor {
     ///
     /// # Legacy / Experimental（默认关闭）
     ///
-    /// legacy 动态档插件专用观察口（gh-346，已 `#[deprecated]` + `#[doc(hidden)]`）。
+    /// legacy 动态档插件专用观察口（gh-346，已 `#[deprecated]`）。
     /// 静态模式（`legacy_auto == None`）返回 `(0, 0)`（两个空 `Vec`）。
     #[deprecated(
         note = "Legacy experimental plugin (gh-346); use StaticWeightTier or adaptive-policy"
     )]
-    #[doc(hidden)]
     pub fn auto_tier_counts(&self) -> (Vec<u64>, Vec<u64>) {
         let g = self
             .core
@@ -1690,6 +1709,58 @@ mod pr_a_tests {
             cfg!(feature = "tokio"),
             core::live_charge::<u8>()
         );
+
+        // M-3（不依赖时钟）：真实 builder 的 metadata_budget 紧边界断言。错误
+        // `MetadataBudgetSmallerThanBase { base_bytes }` 携带真实初始桶容量字节，
+        // 以 `base + N*live_charge` 边界验证「恰能建 vs 被拒」与紧预算槽数公式。
+        let builder = || {
+            Executor::builder(2, 2)
+                .sticky_mode(StickyMode::StickyFIFO)
+                .fairness_dispatch_cap(Some(64))
+                .close_pool_policy(ClosePoolPolicy::RetainIdle)
+                .worker_count(1)
+        };
+        let ConfigError::MetadataBudgetSmallerThanBase { base_bytes, budget } =
+            builder().metadata_budget(1).build().unwrap_err()
+        else {
+            panic!("预算 1 必然小于初始桶容量字节");
+        };
+        assert_eq!(budget, 1);
+        // 恰好 base + 1*charge：初始容量账面 + 恰 1 个槽位 charge 可建（紧边界）
+        let charge = core::live_charge::<()>();
+        let ex = builder()
+            .metadata_budget(base_bytes + charge)
+            .build()
+            .expect("metadata_budget == base + 1*charge 必须恰好可建");
+        let c0 = ex.class_id(0).expect("slot 0");
+        let mk_item = |c0: ClassId| SubmitItem {
+            options: SubmitOptions {
+                weight_tier: 0,
+                class_id: c0,
+                cancellable: true,
+            },
+            handle: (),
+            job: |_, _: ()| TaskExit::Completed(()),
+        };
+        let _ = ex
+            .submit(mk_item(c0))
+            .expect("预算恰含 1 个 charge 时首任务必收");
+        assert!(
+            matches!(
+                ex.submit(mk_item(c0)),
+                Err(SubmitErrorOf {
+                    kind: SubmitErrorKind::MetadataBudgetExhausted { .. },
+                    ..
+                })
+            ),
+            "第二任务必因 live_charge 超出 base+1*charge 紧预算被拒"
+        );
+        ex.join();
+        // 反向：base_bytes - 1 必被拒（< 初始桶容量字节）
+        assert!(matches!(
+            builder().metadata_budget(base_bytes - 1).build(),
+            Err(ConfigError::MetadataBudgetSmallerThanBase { .. })
+        ));
     }
 
     /// T-07：纯整数映射截断与 `tier_count == 0` 防下溢（不 panic）。
@@ -1707,26 +1778,29 @@ mod pr_a_tests {
         assert_eq!(weight_tier_from_band(u32::MAX, 6, 0), 6);
     }
 
-    /// T-08：FP-1 预留 `ConfigError` 变体 `Display` 文本冻结（非空稳定）。
+    /// T-08：FP-1 新公开类型 `AdaptiveConfigError` 的 `Display` 文本冻结（非空稳定；
+    /// additive semver——`ConfigError` 零新增变体），并断言既有 `ConfigError`
+    /// 变体不受影响。
     #[test]
     fn pr_a_config_error_variants_display_frozen() {
         assert_eq!(
-            ConfigError::AdaptivePolicyConflict.to_string(),
-            "class-basin config error: adaptive policy conflicts with legacy DynamicTierPlugin (only one scheduling policy may be enabled)"
+            AdaptiveConfigError::ConflictWithLegacy.to_string(),
+            "adaptive policy error: conflicts with legacy DynamicTierPlugin (only one scheduling policy may be enabled)"
         );
         assert_eq!(
-            ConfigError::AdaptiveRequiresBoundedSticky.to_string(),
-            "class-basin config error: adaptive policy requires sticky_mode == BoundedStickyImmersion"
+            AdaptiveConfigError::RequiresBoundedSticky.to_string(),
+            "adaptive policy error: requires sticky_mode == BoundedStickyImmersion"
         );
         assert_eq!(
-            ConfigError::AdaptiveRequiresFairnessCap.to_string(),
-            "class-basin config error: adaptive policy requires fairness_dispatch_cap == Some(M >= 1)"
+            AdaptiveConfigError::RequiresFairnessCap.to_string(),
+            "adaptive policy error: requires fairness_dispatch_cap == Some(M >= 1)"
         );
         assert_eq!(
-            ConfigError::InvalidAdaptiveConfig.to_string(),
-            "class-basin config error: invalid adaptive policy config"
+            AdaptiveConfigError::Invalid("field x out of range").to_string(),
+            "adaptive policy error: invalid config: field x out of range"
         );
-        // 旧变体兜底臂非空保持
+        // 既有 ConfigError 变体不受 FP-1 影响（含 Debug 兜底臂非空保持）
         assert!(!ConfigError::StickyModeRequired.to_string().is_empty());
+        assert!(!ConfigError::InvalidFairnessCap.to_string().is_empty());
     }
 }
