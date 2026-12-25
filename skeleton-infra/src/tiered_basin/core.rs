@@ -604,16 +604,18 @@ fn adp_close_window_locked(s: &mut SchedState, now: Instant, close_flush: bool) 
     let backlog_now = s.pending_total as u64;
     let queue_ref = s.max_pending_tasks.max(s.pending_total).max(1) as u64;
     #[cfg(debug_assertions)]
-    let tag_len_sum: usize = s
-        .tag_len
-        .iter()
-        .flat_map(|row| row.iter())
-        .map(|&v| v as usize)
-        .sum();
-    debug_assert_eq!(
-        s.pending_total, tag_len_sum,
-        "pending_total == sum(tag_len)"
-    );
+    {
+        let tag_len_sum: usize = s
+            .tag_len
+            .iter()
+            .flat_map(|row| row.iter())
+            .map(|&v| v as usize)
+            .sum();
+        debug_assert_eq!(
+            s.pending_total, tag_len_sum,
+            "pending_total == sum(tag_len)"
+        );
+    }
 
     let Some(a) = s.adp.as_mut() else {
         return;
