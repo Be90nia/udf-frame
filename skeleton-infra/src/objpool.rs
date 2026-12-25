@@ -223,6 +223,15 @@
 //! 是合法组合。片锁取锁点的检查保留为第二道边界（仅 debug，拦钩子体内取本池
 //! 片锁的读路径如 `metrics`）。
 //!
+//! **分层变体（ADR 0013）**：[`ObjectPool::with_tiered_byte_quota`] /
+//! [`ObjectPool::with_shared_tiered_byte_quota`] 把 [`ByteBudget`] 的
+//! 「先到先得」换成「静态保底 + 共享弹性」——多池共享同一
+//! `Arc<TieredByteBudget>`，各池绑定自己的 participant 认领保底配额（每类池
+//! = 一类资源上下文）。判定点 / 拒收计数 / 回卷纪律与 `ByteBudget` 路径逐条
+//! 同口径，差异只有两处：认领记账带来源（[`crate::tiered_budget::ClaimSource`]
+//! 随槽存档、按槽回卷）与构造期 participant 越界 fail-fast。借出命中热路径
+//! 不做预算判定（同 `ByteBudget` 铁律）；无预算池路径零新增开销。
+//!
 //! # 强制清零（缺口：reset 钩子可选，忘配 = 明文驻留）
 //!
 //! [`ObjectPool::with_zeroing_reset`] 是「含明文/密钥对象」的**指定构造路**：
@@ -272,6 +281,7 @@ use skeleton::{
 };
 
 use crate::pool::{AUDIT_RING_DEFAULT_CAP, PoolAuditSink, validate};
+use crate::tiered_budget::{ClaimSource, TieredByteBudget};
 
 // 术语表：**池宇宙** = idle 槽 + 正常借出数（硬上界 `max`）；**降级对象**在
 // 宇宙之外。下文所有「宇宙」均指此口径。
@@ -351,6 +361,9 @@ pub struct ObjectPoolMetrics {
     /// 常驻 idle 字节合计（字节配额池：预算已认领部分；未启用恒 0）。**共享
     /// 预算池（`with_shared_byte_quota`）的读数 = 共享 [`ByteBudget`] 的全局
     /// held（含其他池的认领）**——字节记账单一账本（共享件一处），池内不双记。
+    /// **分层预算池（`with_tiered_byte_quota`）同理读全局三账本合计 `held`**
+    /// （含其他参与者认领；按池归因看 [`TieredByteBudget::reserved_held`] 与
+    /// 池自身 `metrics()`）。
     ///
     /// **共享预算下本字段不构成按池归因**（issue#20）：多池共用一份
     /// `Arc<ByteBudget>` 时只能全局看总数（[`ByteBudget::held`] /
@@ -359,7 +372,7 @@ pub struct ObjectPoolMetrics {
     /// `ByteBudget`——本件刻意不引入「池侧第二账本」（双记会漂移，且漂移
     /// 只能在生产撞见，运维面无法区分真占用与记账误差）。
     pub idle_bytes: usize,
-    /// 池字节预算（构造期定死；未启用恒 0）。
+    /// 池字节预算（构造期定死；未启用恒 0；tiered 预算池 = 全局 `total()`）。
     pub byte_budget: usize,
 }
 /// 单片配额快照（诊断面）：per-shard quota 行为的可观测出口（issue#248 B
@@ -539,6 +552,17 @@ impl std::fmt::Debug for ByteBudget {
     }
 }
 
+/// 分层字节预算绑定（opt-in）：共享 [`TieredByteBudget`] + 本池 participant。
+///
+/// 与 `budget: Option<Arc<ByteBudget>>` **构造期严格互斥**（[`ObjectPool::build`]
+/// fail-fast）——两套账本并存会让同一笔驻留字节双记且回卷口径分叉；认领来源
+/// （[`ClaimSource`]）只在 tiered 路径有意义，随 [`IdleSlot`] 存槽、按槽回卷。
+struct TieredBinding {
+    budget: Arc<TieredByteBudget>,
+    /// 本池在三账本预算器中的参与者槽（构造期定死；越界构造期 panic）。
+    participant: usize,
+}
+
 /// 按值插入的结果（issue#324）：区分「成功入槽」「容量拒收并交回」「钩子失败
 /// 销毁」三态——旧 `insert` 的 `Option` 把「入槽」与「销毁」折叠成同一个
 /// `None`，不可判定。模块级公开件，经 `skeleton_infra::objpool::InsertOutcome`
@@ -568,6 +592,13 @@ struct IdleSlot<T> {
     last_used: Instant,
     /// 入池计量值（[`ObjectPool::weight_of`] 的返回；未启用字节配额的池恒 0）。
     weight: usize,
+    /// tiered 认领来源（入池认领成功时存真实来源，回卷按槽精确配对
+    /// `give_back_for`；未启用 tiered 预算的池恒 `Reserve`、回卷路径不消费）。
+    /// 1 字节 Copy 枚举置尾：槽体 +≤8B 对齐填充（Win/Linux `Instant` 16 B 满
+    /// 排、本无既有空隙，实测槽 48→56 B；macOS 8 B ⇒ 48 B 不变）。仍是
+    /// `Vec<IdleSlot>` 连续存储，零新增堆分配 / 间接层；非 tiered 路径不读
+    /// 该字段。
+    claim_source: ClaimSource,
 }
 
 /// 分片：槽位 + **片内计数**——借还热路径只碰本片锁与片内普通 `usize`，无跨线程
@@ -847,6 +878,8 @@ pub struct ObjectPool<T> {
     weight: Option<WeightHook<T>>,
     /// 字节预算（构造期定死；`None` = 不启用字节配额——借还零额外开销）。
     budget: Option<Arc<ByteBudget>>,
+    /// 分层字节预算绑定（opt-in；与 `budget` 构造期互斥，见 [`TieredBinding`]）。
+    tiered: Option<TieredBinding>,
 }
 
 impl<T> ObjectPool<T> {
@@ -867,6 +900,7 @@ impl<T> ObjectPool<T> {
             Box::new(factory),
             None,
             ResetPhase::OnReturn,
+            None,
             None,
             None,
         )
@@ -891,6 +925,7 @@ impl<T> ObjectPool<T> {
             Box::new(factory),
             Some(Box::new(reset)),
             phase,
+            None,
             None,
             None,
         )
@@ -921,6 +956,7 @@ impl<T> ObjectPool<T> {
             ResetPhase::OnReturn,
             None,
             None,
+            None,
         )
     }
 
@@ -947,6 +983,7 @@ impl<T> ObjectPool<T> {
             ResetPhase::OnReturn,
             Some(Box::new(weight)),
             Some(Arc::new(ByteBudget::new(byte_budget))),
+            None,
         )
     }
 
@@ -971,15 +1008,88 @@ impl<T> ObjectPool<T> {
             ResetPhase::OnReturn,
             Some(Box::new(weight)),
             Some(budget),
+            None,
         )
+    }
+
+    /// 构造 + **分层字节预算**（ADR 0013）：`tiered_budget` 为多池共用的同一份
+    /// `Arc<TieredByteBudget>`，`participant` 是本池在其中的参与者槽——各池按
+    /// 自身保底（[`TieredByteBudget`] 构造时的 `TierSpec.reserved_bytes`）独立
+    /// 驻留，超出自身剩余保底的认领在 `elastic_enabled` 时竞争共享弹性区。
+    /// 归还 / 插入在片锁内向预算认领（`try_take_for` 原子 check+act），超预算
+    /// 即丢弃 + `dropped_overflow`（容量因，与件数溢出同一计数）；借出 / prune
+    /// / resize / 池析构按**槽存储的 [`ClaimSource`]** 精确回卷（来源错配 =
+    /// 源账下溢 fail-fast）。
+    ///
+    /// 与 [`Self::with_byte_quota`] / [`Self::with_shared_byte_quota`] 构造期
+    /// 互斥（单池只挂一套账本）；`weight` 钩子纪律与字节配额族逐条同款
+    /// （入池一次计量随槽存档、释放路径不调用户代码、重入 fail-fast）。
+    ///
+    /// 借出（`acquire`）命中路径不做预算判定——预算只在入池驻留判定点（同
+    /// [`ByteBudget`] 纪律）；无预算池路径零新增开销（`tiered: None` 首判早退）。
+    ///
+    /// # Panics
+    ///
+    /// 同 [`Self::new`]；`participant >= tiered_budget.participant_count()`
+    /// （fail-fast，不等到运行期认领才越界 panic）。
+    ///
+    /// # 预算语义
+    ///
+    /// - 预算只计**池内 idle 驻留字节**（入池认领、借出 / prune / resize / Drop
+    ///   回卷），不约束已借出在途对象；对象存活数仍由 `max` / `idle_cap` 独立
+    ///   约束。
+    /// - 各池保底不可被他人占用：参与者 `p` 认领 `n <= reserve(p) -
+    ///   reserve_held(p)` 恒成功（[`TieredByteBudget`] 结构性保证）——A 池灌满
+    ///   自身保底 + 全部弹性区后，B 池仍能保住自身保底驻留。
+    /// - [`Self::metrics`] 的 `byte_budget` / `idle_bytes` 在本构造路读**全局
+    ///   三账本总账**（`total()` / `held()`，含其他池认领）——按池归因看
+    ///   [`TieredByteBudget::reserved_held(participant)`] 与池自身 `metrics()`。
+    pub fn with_tiered_byte_quota(
+        max: usize,
+        idle_cap: usize,
+        factory: impl Fn() -> T + Send + Sync + 'static,
+        tiered_budget: Arc<TieredByteBudget>,
+        participant: usize,
+        weight: impl Fn(&T) -> usize + Send + Sync + 'static,
+    ) -> Self {
+        Self::build(
+            max,
+            idle_cap,
+            Box::new(factory),
+            None,
+            ResetPhase::OnReturn,
+            Some(Box::new(weight)),
+            None,
+            Some(TieredBinding {
+                budget: tiered_budget,
+                participant,
+            }),
+        )
+    }
+
+    /// 构造 + **共享分层字节预算**（多池别名）：与 [`Self::with_tiered_byte_quota`]
+    /// 同一构造路——`tiered_budget` 本就是多池共用的 `Arc`（各池传同一份、各自
+    /// 绑定自己的 `participant`），本别名只为与 [`Self::with_byte_quota`] /
+    /// [`Self::with_shared_byte_quota`] 的「私有 / 共享」命名对仗保留。
+    /// Panics / 预算语义同上。
+    pub fn with_shared_tiered_byte_quota(
+        max: usize,
+        idle_cap: usize,
+        factory: impl Fn() -> T + Send + Sync + 'static,
+        tiered_budget: Arc<TieredByteBudget>,
+        participant: usize,
+        weight: impl Fn(&T) -> usize + Send + Sync + 'static,
+    ) -> Self {
+        Self::with_tiered_byte_quota(max, idle_cap, factory, tiered_budget, participant, weight)
     }
 
     /// 构造收口（公开构造器共用）：校验 fail-fast + 分片自适应 + 片内计数清零。
     /// `weight` / `budget` 必须成对出现（字节计量与配额缺一不可记账，单边
-    /// panic——半配置比不配置更危险：有预算无计量 = 恒拒收）。
+    /// panic——半配置比不配置更危险：有预算无计量 = 恒拒收）；`tiered` 与
+    /// `budget` 构造期互斥、与 `weight` 成对，participant 越界 fail-fast。
     #[allow(
         clippy::too_many_arguments,
-        reason = "构造收口聚齐七个构造参数（max/idle_cap/factory/reset/phase/weight/budget），拆 builder 反而引入第二构造面"
+        reason = "构造收口聚齐八个构造参数（max/idle_cap/factory/reset/phase/weight/budget/tiered），拆 builder 反而引入第二构造面"
     )]
     fn build(
         max: usize,
@@ -989,14 +1099,29 @@ impl<T> ObjectPool<T> {
         phase: ResetPhase,
         weight: Option<WeightHook<T>>,
         budget: Option<Arc<ByteBudget>>,
+        tiered: Option<TieredBinding>,
     ) -> Self {
         if let Err(e) = validate(max, idle_cap) {
             panic!("ObjectPool::new: {e}");
         }
+        // 计量与配额成对（字节配额族任一路径缺 weight = 无从记账）；ByteBudget
+        // 与 tiered 构造期互斥（单池一套账本，见 [`TieredBinding`]）。
         assert!(
-            weight.is_some() == budget.is_some(),
+            weight.is_some() == (budget.is_some() || tiered.is_some()),
             "ObjectPool: byte budget and weight hook must be provided together"
         );
+        assert!(
+            budget.is_none() || tiered.is_none(),
+            "ObjectPool: byte budget and tiered byte budget are mutually exclusive"
+        );
+        if let Some(t) = tiered.as_ref() {
+            assert!(
+                t.participant < t.budget.participant_count(),
+                "ObjectPool: tiered participant index out of range (participant {}, participant_count {})",
+                t.participant,
+                t.budget.participant_count()
+            );
+        }
         // 分片自适应（构造期定死，resize 不改——doc 钉死）。
         let shards = idle_cap.clamp(1, 8);
         Self {
@@ -1025,6 +1150,7 @@ impl<T> ObjectPool<T> {
             phase,
             weight,
             budget,
+            tiered,
         }
     }
 
@@ -1226,18 +1352,20 @@ impl<T> ObjectPool<T> {
             let max = self.max.load(Ordering::Relaxed);
             if shard.idle.len() < share(idle_cap, shards, idx)
                 && shard.alive < share(max, shards, idx)
-                && self.budget_admits(weight)
             {
-                shard.idle.push(IdleSlot {
-                    obj,
-                    last_used: Instant::now(),
-                    weight,
-                });
-                shard.alive += 1;
-                if idx != start {
-                    self.note_scan_hint(idx);
+                if let Some(source) = self.budget_admit_slot(weight) {
+                    shard.idle.push(IdleSlot {
+                        obj,
+                        last_used: Instant::now(),
+                        weight,
+                        claim_source: source,
+                    });
+                    shard.alive += 1;
+                    if idx != start {
+                        self.note_scan_hint(idx);
+                    }
+                    return Ok(());
                 }
-                return Ok(());
             }
         }
         Err(obj)
@@ -1400,7 +1528,8 @@ impl<T> ObjectPool<T> {
         // 规避时钟粒度下「同一瞬间归还/调用」的 0 龄漏放）。
         let zero_sweep = max_idle_age == Duration::ZERO;
         let mut doomed: Vec<T> = Vec::new();
-        let mut doomed_bytes = 0usize;
+        let mut doomed_reserve = 0usize;
+        let mut doomed_elastic = 0usize;
         for idx in 0..self.slots.len() {
             let mut shard = self.shard_lock(idx);
             let mut i = 0;
@@ -1411,7 +1540,10 @@ impl<T> ObjectPool<T> {
                     || now.saturating_duration_since(shard.idle[i].last_used) > max_idle_age;
                 if expired {
                     let slot = shard.idle.swap_remove(i);
-                    doomed_bytes += slot.weight;
+                    match slot.claim_source {
+                        ClaimSource::Reserve => doomed_reserve += slot.weight,
+                        ClaimSource::Elastic => doomed_elastic += slot.weight,
+                    }
                     doomed.push(slot.obj);
                     take(&mut shard.alive, 1, "universe alive");
                 } else {
@@ -1421,8 +1553,10 @@ impl<T> ObjectPool<T> {
         }
         let n = doomed.len();
         self.pruned.fetch_add(n as u64, Ordering::Relaxed);
-        // 字节额度随件回卷（锁外——ByteBudget 自持锁，锁序干净）。
-        self.budget_release(doomed_bytes);
+        // 字节额度随件回卷（锁外——ByteBudget 自持锁 / tiered 纯无锁原子，
+        // 锁序干净）；按来源分账回卷（tiered 来源错配 = 源账下溢 fail-fast）。
+        self.budget_release_slot(doomed_reserve, ClaimSource::Reserve);
+        self.budget_release_slot(doomed_elastic, ClaimSource::Elastic);
         drop(doomed); // 锁外析构
         n
     }
@@ -1466,14 +1600,18 @@ impl<T> ObjectPool<T> {
         // 混账——resize 丢弃走前者，`prune_idle` 释放走后者）。
         let shards = self.slots.len();
         let mut doomed: Vec<T> = Vec::new();
-        let mut doomed_bytes = 0usize;
+        let mut doomed_reserve = 0usize;
+        let mut doomed_elastic = 0usize;
         for idx in 0..shards {
             let cap = share(tuning.idle_cap, shards, idx);
             let mut shard = self.shard_lock(idx);
             if shard.idle.len() > cap {
                 let excess = shard.idle.len() - cap;
                 for slot in shard.idle.drain(0..excess) {
-                    doomed_bytes += slot.weight;
+                    match slot.claim_source {
+                        ClaimSource::Reserve => doomed_reserve += slot.weight,
+                        ClaimSource::Elastic => doomed_elastic += slot.weight,
+                    }
                     doomed.push(slot.obj);
                 }
                 take(&mut shard.alive, excess, "universe alive");
@@ -1481,8 +1619,9 @@ impl<T> ObjectPool<T> {
         }
         self.dropped_overflow
             .fetch_add(doomed.len() as u64, Ordering::Relaxed);
-        // 字节额度随裁剪回卷（与 prune 同款锁外回卷）。
-        self.budget_release(doomed_bytes);
+        // 字节额度随裁剪回卷（与 prune 同款锁外按来源分账回卷）。
+        self.budget_release_slot(doomed_reserve, ClaimSource::Reserve);
+        self.budget_release_slot(doomed_elastic, ClaimSource::Elastic);
         drop(doomed); // 锁外析构
         self.sink.emit(PoolAuditKind::Resized);
         Ok(())
@@ -1573,7 +1712,7 @@ impl<T> ObjectPool<T> {
                 shard.borrowed += 1;
                 shard.reused += 1;
                 // 借出 = 不再驻留：字节回卷（与归还的 `try_take` 对称配平）。
-                self.budget_release(slot.weight);
+                self.budget_release_slot(slot.weight, slot.claim_source);
                 // 跨片命中：更新 last-hit 提示——下次同池借还从该片起扫（1 锁命中）。
                 if idx != start {
                     self.note_scan_hint(idx);
@@ -1642,13 +1781,16 @@ impl<T> ObjectPool<T> {
         let idle_cap = self.idle_cap.load(Ordering::Relaxed);
         // 字节裁决与片配额同一临界区：`try_take` 原子 check+act（失败无副作用
         // ——额度从未占住，丢弃路径无需回卷）。
-        if shard.idle.len() < share(idle_cap, shards, home) && self.budget_admits(weight) {
-            shard.idle.push(IdleSlot {
-                obj,
-                last_used: Instant::now(),
-                weight,
-            });
-            return None;
+        if shard.idle.len() < share(idle_cap, shards, home) {
+            if let Some(source) = self.budget_admit_slot(weight) {
+                shard.idle.push(IdleSlot {
+                    obj,
+                    last_used: Instant::now(),
+                    weight,
+                    claim_source: source,
+                });
+                return None;
+            }
         }
         drop(shard); // 迁片前先放锁：逐片取锁、锁不嵌套
         for i in 1..shards {
@@ -1659,14 +1801,19 @@ impl<T> ObjectPool<T> {
             let max = self.max.load(Ordering::Relaxed);
             if candidate.idle.len() >= share(idle_cap, shards, idx)
                 || candidate.alive >= share(max, shards, idx)
-                || !self.budget_admits(weight)
             {
                 continue;
             }
+            // 配额通过后才试预算（与原 `||` 短路序一致：拒收计数只数真实字节
+            // 判定，不掺配额拒收）。
+            let Some(source) = self.budget_admit_slot(weight) else {
+                continue;
+            };
             candidate.idle.push(IdleSlot {
                 obj,
                 last_used: Instant::now(),
                 weight,
+                claim_source: source,
             });
             candidate.alive += 1;
             // 迁移留存：last-hit 提示指向迁入片（下次同池借还 1 锁命中）。
@@ -1729,8 +1876,9 @@ impl<T> ObjectPool<T> {
         self as *const Self as usize
     }
 
-    /// 单件字节计量（未启用字节配额的池恒 0——`weight`/`budget` 成对出现，
-    /// `budget: None` ⇒ `weight: None`）。调用点仅**入池计量**两处、都在片锁外：
+    /// 单件字节计量（未启用字节配额的池恒 0——`weight` 与 `budget`/tiered
+    /// 预算成对出现，`budget: None && tiered: None` ⇒ `weight: None`）。
+    /// 调用点仅**入池计量**两处、都在片锁外：
     /// [`Self::drop_handle`]（归还计量，panic ⇒ 账目回卷后传播）与
     /// [`Self::push_inserted`]（插入计量）——值随 [`IdleSlot`] 存槽，释放路径
     /// （`pop_idle` / prune / resize / 池析构）一律用存储值，不再对已记账对象
@@ -1749,25 +1897,56 @@ impl<T> ObjectPool<T> {
         w(obj)
     }
 
-    /// 向字节预算认领 `n`（未启用恒 true）。原子 check+act——失败即容量因
-    /// 丢弃（调用方计 `dropped_overflow`），无「认领一半」形态。
-    fn budget_admits(&self, n: usize) -> bool {
-        self.budget.as_ref().is_none_or(|b| b.try_take(n))
+    /// 入池驻留字节判定：认领成功返回来源 [`ClaimSource`]（随 [`IdleSlot`]
+    /// 存槽，供释放路径按来源精确回卷），拒收返回 `None`（调用方按容量因
+    /// 丢弃、计 `dropped_overflow`），无「认领一半」形态。无预算池首判双
+    /// `None` 立即返回——借还热路径与改前零新增开销；tiered 分支的
+    /// `try_take_for` 是纯无锁原子三账本（叶子锁序安全），两预算分支构造期
+    /// 严格互斥。
+    fn budget_admit_slot(&self, n: usize) -> Option<ClaimSource> {
+        if self.budget.is_none() && self.tiered.is_none() {
+            return Some(ClaimSource::Reserve);
+        }
+        if let Some(b) = self.budget.as_ref() {
+            return b.try_take(n).then_some(ClaimSource::Reserve);
+        }
+        let t = self
+            .tiered
+            .as_ref()
+            .expect("tiered claim without binding (bookkeeping bug)");
+        t.budget.try_take_for(t.participant, n).ok()
     }
 
     /// 字节回卷（借出 / prune / resize 裁剪的对称面；未启用恒 0 字节，短路）。
-    fn budget_release(&self, n: usize) {
+    /// `source` 必须与入池认领时存槽的来源一致——tiered 路径来源错配在
+    /// [`TieredByteBudget::give_back_for`] 源账下溢 fail-fast，不静默错账。
+    fn budget_release_slot(&self, n: usize, source: ClaimSource) {
+        if self.budget.is_none() && self.tiered.is_none() {
+            return;
+        }
         if let Some(b) = self.budget.as_ref() {
             b.give_back(n);
+            return;
         }
+        let t = self
+            .tiered
+            .as_ref()
+            .expect("tiered release without binding (bookkeeping bug)");
+        t.budget.give_back_for(t.participant, source, n);
     }
 
     /// 池字节读数（metrics 用）：`(byte_budget, idle_bytes)`；未启用 `(0, 0)`。
+    /// tiered 预算池读**全局三账本总账**（`total()` / `held()`，含其他池认领
+    /// ——单一账本一处记账、池内不双记；按池归因走
+    /// [`TieredByteBudget::reserved_held(participant)`] 与池自身 `metrics()`）。
     fn budget_snapshot(&self) -> (usize, usize) {
-        match self.budget.as_ref() {
-            Some(b) => (b.total(), b.held()),
-            None => (0, 0),
+        if let Some(b) = self.budget.as_ref() {
+            return (b.total(), b.held());
         }
+        if let Some(t) = self.tiered.as_ref() {
+            return (t.budget.total(), t.budget.held());
+        }
+        (0, 0)
     }
 }
 
@@ -1796,10 +1975,11 @@ impl<T> Drop for ObjectPool<T> {
     /// panic 还会升级成**进程 abort**。这里**只**处理 `PoisonError`，其余 panic
     /// 照常传播——禁 `catch_unwind` 吞一切，那会静默掩盖真实 bug。
     fn drop(&mut self) {
-        if self.budget.is_none() {
+        if self.budget.is_none() && self.tiered.is_none() {
             return;
         }
-        let mut idle_bytes = 0usize;
+        let mut reserve_bytes = 0usize;
+        let mut elastic_bytes = 0usize;
         for shard_mutex in &self.slots {
             let doomed = {
                 let mut shard = shard_mutex
@@ -1807,12 +1987,18 @@ impl<T> Drop for ObjectPool<T> {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 std::mem::take(&mut shard.idle)
             };
-            idle_bytes += doomed.iter().map(|slot| slot.weight).sum::<usize>();
+            for slot in &doomed {
+                match slot.claim_source {
+                    ClaimSource::Reserve => reserve_bytes += slot.weight,
+                    ClaimSource::Elastic => elastic_bytes += slot.weight,
+                }
+            }
             drop(doomed); // 锁外析构
         }
         // 逐片累积 ⇒ 本行对所有片（含取锁失败的中毒片）都必达：中毒片经
         // `into_inner` 拿到的槽位照样按入池存储权重计账。
-        self.budget_release(idle_bytes);
+        self.budget_release_slot(reserve_bytes, ClaimSource::Reserve);
+        self.budget_release_slot(elastic_bytes, ClaimSource::Elastic);
     }
 }
 
