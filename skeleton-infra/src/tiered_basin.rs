@@ -1,0 +1,1429 @@
+//! 二维类盆阻塞任务调度器与池句柄生命周期封装（opt-in，feature `class-basin`）。
+//!
+//! # 默认关闭与零改动承诺
+//!
+//! 本模块由 `class-basin` feature 门控（`class-basin = ["pool"]`），默认 feature
+//! 集合**不包含**它。未开启 `class-basin` 时本模块零编译、零符号导出，默认 `FIFO`、
+//! `ByteBudget`、`ThreadPool`、`ObjectPool` 行为零改动。纯 `std` 实现，零新增三方依赖。
+//!
+//! # 优先级、粘滞/浸没与服务机会界 vs 墙钟界
+//!
+//! - [`ExecutorMode::StaticWeightTier`]：按 `SubmitOptions.weight_tier`（`0..W`）入队。
+//!   高数字档位代表更高优先重选顺序，但重选时机由 [`StickyMode`] 决定：
+//!   - [`StickyMode::StickyFIFO`]：当前盆未排空时只从当前盆取（保留同盆连续局部性），
+//!     绝不宣称新到高档立即优先。
+//!   - [`StickyMode::BoundedStickyImmersion`]：最多连续消费当前盆 `max_batch_q` 个或
+//!     `max_slice_t` 时间片（每 16 次 pop 摊销读时钟一次）后重选最高非空档。
+//! - [`ExecutorMode::DynamicTierPlugin`]：可插拔零先验自动升降档插件。要求 `W == 4`
+//!   且 `fairness_dispatch_cap` 为 `Some(M >= 1)`。提交时 `weight_tier` 必须填 `0`
+//!   （非 `0` 返回 `SubmitErrorKind::InvalidTier`），实际入队层由该类当前
+//!   `next_enqueue_tier` 决定；已在队任务留在原物理层桶**绝不搬桶**。
+//! - [`Executor::builder` 的 `fairness_dispatch_cap`]（`M_aging`）：全局最老 Ready
+//!   任务在被 claim 前经历的**非自身 dispatch 次数上界严格 `≤ M`**。这是**服务机会界**
+//!   （次数上界），**不是墙钟时间上界**：若不可抢占闭包时长无上界，墙钟等待同样无上界。
+//!   同桶队列始终保持 `VecDeque` 尾部入队、`pop_front` 出队的 FIFO 顺序。
+//!
+//! # 取消、超时与终态语义（两本账）
+//!
+//! - `TaskOutcome` 是任务真实终态（五态吸收、只写一次）；`WaitOutcome` 是调用方观察结果。
+//! - `request_cancel` 只置协作标志（`cancellable == false` 时拒绝并返回 `false`），绝不强杀闭包。
+//!   闭包内部显式检查 [`CancelToken::is_cancelled`] 并返回 `TaskExit::Cancelled` 才落
+//!   `CancelledCooperative`；闭包忽略标志返回 `TaskExit::Completed` 则如实落 `Completed`。
+//! - `wait_timeout` 到期只置 `timed_out = true` 并返回 `WaitOutcome::TimedOut`，**绝不篡改**
+//!   真实执行终态；闭包之后正常完成仍落 `Completed`，若结果无人取走则在 `TaskSlot` 释放时
+//!   计入 `result_unobserved` 并析构结果。`live_bytes_used` 元数据预算退账唯一发生在
+//!   `TaskSlot::drop`（内存真实释放时才退，晚退偏严），与建槽扣账严格同额配对。
+//!
+//! # Panic 可恢复与不可恢复边界
+//!
+//! - 用户闭包 panic 在 worker 栈内由 `catch_unwind` 截停，落 `TaskOutcome::Panicked`；闭包栈帧
+//!   内的 `Owned` 在 unwind 中析构，按 `ObjectPool` 原生语义走 `panic_dropped`（销毁 + 回吐宇宙配额）。
+//! - **不可恢复边界**：若捕获句柄或闭包捕获的 `H` 的 `Drop` 在 unwind 途中**再次 panic**，Rust
+//!   语言直接 `std::process::abort()`，任何 `catch_unwind` 均无法拦截。若 `H` 的 `Drop` 在非
+//!   unwind 段 panic 导致 worker 线程退出，`WorkerExitGuard` 负责兜底清理 `inflight[w]`、补写
+//!   `WorkerExit` 终态、递减 `workers_alive`（唯一扣减点）并分块清理残留孤儿队列任务。
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::{Duration, Instant};
+
+use crate::objpool::{ObjectPool, Owned};
+
+mod auto_tier;
+mod core;
+mod handle;
+
+pub use handle::{PooledHandle, SharedPooled};
+
+use auto_tier::{AutoState, eval_all_fall_and_hygiene_locked, eval_class_rise_only_locked};
+use core::{CloseState, SharedCore, StickyParams};
+use handle::{PoolPolicyShared, PooledHandleCore};
+
+#[cfg(test)]
+mod it_a;
+#[cfg(test)]
+mod it_b;
+#[cfg(test)]
+mod it_c;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_extra;
+
+/// weight tier 最大档数（合法档位 `0..W`，`1 <= W <= 8`）。
+pub const W_MAX: usize = 8;
+/// class_id 最大槽位数（`1 <= K <= 64`）。
+pub const K_MAX: usize = 64;
+const SLOT_META_OVERHEAD_BYTES: usize = 128;
+const DEFAULT_METADATA_BUDGET: usize = 64 * 1024 * 1024;
+const DEFAULT_WORKERS: usize = 4;
+const DEFAULT_MAX_PENDING: usize = 65_536;
+const DEFAULT_INITIAL_BUCKET_CAP: usize = 16;
+
+static NEXT_REGISTRY_TAG: AtomicU64 = AtomicU64::new(1);
+
+/// 闭包执行结果：显式区分正常完成与协作取消。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskExit<R> {
+    /// 正常完成并携带结果 `R`。
+    Completed(R),
+    /// 闭包内部协作检查取消标志后主动放弃。
+    Cancelled,
+}
+
+/// 协作取消令牌（内部 `Arc<AtomicBool>`）。只是信号，绝不强杀闭包。
+#[derive(Clone, Debug)]
+pub struct CancelToken {
+    pub(crate) flag: Arc<AtomicBool>,
+}
+
+impl CancelToken {
+    pub(crate) fn new() -> Self {
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// 当前是否已被请求取消。
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+}
+
+/// 取消种类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelKind {
+    /// 闭包未开始执行即被取消跳过。
+    BeforeStart,
+    /// 闭包运行中协作返回 `TaskExit::Cancelled`。
+    Cooperative,
+}
+
+/// 任务真实终态（只写一次，存于 `TaskSlot`，吸收态不可覆盖）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskOutcome {
+    /// 闭包正常返回 `Completed`（包括超时之后完成）。
+    Completed,
+    /// 闭包未开始即被取消（`request_cancel` 后 pop 跳过或 `close(Cancel)` 摘除）。
+    CancelledBeforeStart,
+    /// 闭包运行中返回 `TaskExit::Cancelled`。
+    CancelledCooperative,
+    /// 闭包 panic（由 worker 内层 `catch_unwind` 捕获）。
+    Panicked,
+    /// 承载 worker 意外退出或孤儿清理兜底写入。
+    WorkerExit,
+}
+
+/// 等待者观察结果（与 `TaskOutcome` 严格两本账）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaitOutcome<R> {
+    /// 真实正常返回且结果已交付。
+    Completed(R),
+    /// 真实落账为取消。
+    Cancelled(CancelKind),
+    /// 闭包 panic。
+    Panicked,
+    /// worker 意外退出兜底。
+    WorkerExit,
+    /// 本次等待超时（**不代表任务已停止或已取消**，真实结果稍后可由 `outcome()` 观察）。
+    TimedOut,
+}
+
+/// 关闭模式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseMode {
+    /// 继续消费完所有已入队任务后退出；关闭后新提交返回 `Closed`。
+    Drain,
+    /// 立即摘除未开始且 `cancellable == true` 的任务并结算为 `CancelledBeforeStart`；
+    /// 不可取消任务和已运行任务继续执行至自然返回。
+    Cancel,
+}
+
+/// 池句柄归还策略（构造期必填，无默认）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClosePoolPolicy {
+    /// 执行器 close 后延迟回池的句柄不走 idle 留存，而是 `Owned::detach()` 释放一次宇宙配额后
+    /// 直接销毁对象 `T`（绝不进池 idle、绝不二次释放宇宙配额）。
+    DropOnReturn,
+    /// 执行器 close 后延迟回池句柄仍按 `ObjectPool` 既有 `drop_handle` 规则归还入池或按 idle_cap 溢出丢弃。
+    RetainIdle,
+}
+
+/// 粘滞模式（构造期必填，无默认）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StickyMode {
+    /// 当前盆未空只从当前盆 pop；配合 `fairness_dispatch_cap` 可显式开启最老任务机会兜底。
+    StickyFIFO,
+    /// 最多连续消费当前盆 `max_batch_q` 个任务或 `max_slice_t` 时间片后重选全局最高非空档。
+    BoundedStickyImmersion {
+        /// 连续消费当前盆的任务数上限（必须 `>= 1`）。
+        max_batch_q: u32,
+        /// 粘滞时间片上限（每 16 次 pop 摊销检查一次时钟）。
+        max_slice_t: Duration,
+    },
+}
+
+/// 自动升降档参数（仅 `ExecutorMode::DynamicTierPlugin` 使用）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoTierConfig {
+    /// 全部类初始入队层号（唯一合法值 `1`）。
+    pub initial_tier: u8,
+    /// 自动升档最高可达层号（`1 <= max_tier <= 3`，因动态模式固定 `W == 4`）。
+    pub max_tier: u8,
+    /// 类总排队深度严格 `>` 该阈值时触发升档计时。
+    pub rise_threshold: usize,
+    /// 类总排队深度严格 `<` 该阈值时触发降档计时（必须 `< rise_threshold`）。
+    pub fall_threshold: usize,
+    /// 升档条件需连续满足的最短持续时间。
+    pub hold_window: Duration,
+    /// 降档条件需连续满足的最短持续时间。
+    pub settle_window: Duration,
+    /// 一次变档后的最短驻留冷却期（必须 `>= max(hold_window, settle_window)` 且非 0）。
+    pub cooldown: Duration,
+}
+
+impl Default for AutoTierConfig {
+    fn default() -> Self {
+        Self {
+            initial_tier: 1,
+            max_tier: 3,
+            rise_threshold: 64,
+            fall_threshold: 16,
+            hold_window: Duration::from_millis(5),
+            settle_window: Duration::from_millis(5),
+            cooldown: Duration::from_millis(20),
+        }
+    }
+}
+
+/// 执行器模式（构造期二选一）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutorMode {
+    /// 静态二维权重档模式：任务自带 `weight_tier` 作为入队层。
+    StaticWeightTier,
+    /// 动态升降档插件模式：入队层由插件按类积压深度与假/真时钟驱动。
+    DynamicTierPlugin {
+        /// 插件参数。
+        cfg: AutoTierConfig,
+    },
+}
+
+/// 配置错误（构造期一次性返回）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigError {
+    /// `w` 不在 `1..=8`。
+    InvalidWeightTierCount,
+    /// `k` 不在 `1..=64`。
+    InvalidClassCount,
+    /// worker 数不在 `1..=1024`。
+    InvalidWorkerCount,
+    /// 未显式设置 `sticky_mode`。
+    StickyModeRequired,
+    /// 未显式调用 `fairness_dispatch_cap`（即使要 `None` 也须显式调用）。
+    FairnessCapRequired,
+    /// `fairness_dispatch_cap` 为 `Some(0)`（必须为 `None` 或 `Some(M >= 1)`）。
+    InvalidFairnessCap,
+    /// 未显式设置 `close_pool_policy`。
+    ClosePolicyRequired,
+    /// `BoundedStickyImmersion` 的 `max_batch_q == 0`。
+    InvalidStickyBatch,
+    /// 动态升降档模式要求 `w == 4`。
+    DynamicTierRequiresFourTiers,
+    /// 动态升降档模式要求 `fairness_dispatch_cap` 为 `Some(M)` 且 `M >= 1`。
+    DynamicTierRequiresFairnessCap,
+    /// `fall_threshold` 未严格小于 `rise_threshold`。
+    InvalidAutoTierThresholds,
+    /// 自动升降档 `initial_tier` / `max_tier` 越界。
+    InvalidAutoTierConfig,
+    /// `cooldown` 为 0 或小于 `max(hold_window, settle_window)`。
+    InvalidAutoTierCooldown,
+    /// 元数据预算小于初始桶容量字节。
+    MetadataBudgetSmallerThanBase {
+        /// 初始预分配桶容量字节。
+        base_bytes: usize,
+        /// 配置的预算上限。
+        budget: usize,
+    },
+    /// OS worker 线程创建失败（已回收已启动 worker）。
+    WorkerSpawnFailed,
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "class-basin config error: {self:?}")
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// 稠密类槽标识：字段全私有，只能由 `ClassRegistry` 产出。携带 `registry_tag` 防跨注册表串号。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ClassId {
+    pub(crate) slot: u32,
+    pub(crate) registry_tag: u64,
+}
+
+impl ClassId {
+    /// 槽位下标（`< K`）。
+    pub fn slot(&self) -> u32 {
+        self.slot
+    }
+}
+
+/// `ClassRegistry::id` 越界错误。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClassIdError {
+    /// 下标超出 `K`。
+    OutOfRange {
+        /// 请求的下标。
+        index: u32,
+        /// 注册表类数 `K`。
+        k: u32,
+    },
+}
+
+impl fmt::Display for ClassIdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OutOfRange { index, k } => write!(f, "class slot {index} out of range 0..{k}"),
+        }
+    }
+}
+
+impl std::error::Error for ClassIdError {}
+
+/// 类槽注册表（稠密槽位、冻结不复用，与所属执行器共享同一 `registry_tag`）。
+#[derive(Clone, Debug)]
+pub struct ClassRegistry {
+    k: u32,
+    registry_tag: u64,
+}
+
+impl ClassRegistry {
+    /// 创建独立注册表（仅接受 `1..=64`）。
+    pub fn new(k: u32) -> Result<Self, ConfigError> {
+        if !(1..=K_MAX as u32).contains(&k) {
+            return Err(ConfigError::InvalidClassCount);
+        }
+        Ok(Self {
+            k,
+            registry_tag: NEXT_REGISTRY_TAG.fetch_add(1, Ordering::Relaxed),
+        })
+    }
+
+    /// 类槽总数 `K`。
+    pub fn len(&self) -> u32 {
+        self.k
+    }
+
+    /// 是否为空（恒 `false`，因 `K >= 1`）。
+    pub fn is_empty(&self) -> bool {
+        self.k == 0
+    }
+
+    /// 产出稠密槽位 `ClassId`；`slot_index >= K` 返回 `OutOfRange`。
+    pub fn id(&self, slot_index: u32) -> Result<ClassId, ClassIdError> {
+        if slot_index >= self.k {
+            Err(ClassIdError::OutOfRange {
+                index: slot_index,
+                k: self.k,
+            })
+        } else {
+            Ok(ClassId {
+                slot: slot_index,
+                registry_tag: self.registry_tag,
+            })
+        }
+    }
+}
+
+/// 提交参数。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubmitOptions {
+    /// 静态模式：`0..W`；动态插件模式：必须填 `0`。
+    pub weight_tier: u8,
+    /// 本执行器注册表产出的类标识。
+    pub class_id: ClassId,
+    /// 是否允许协作/未开始取消（`false` 时 `request_cancel` 恒返回 `false`）。
+    pub cancellable: bool,
+}
+
+/// 单条提交单元（泛型闭包 `F` 在阶段 A/B0 失败时原封保留不拆箱）。
+pub struct SubmitItem<H, F> {
+    /// 提交选项。
+    pub options: SubmitOptions,
+    /// 随闭包捕获传递的句柄（例如 `()`、`PooledHandle<T>`、`SharedPooled<T>`）。
+    pub handle: H,
+    /// 任务闭包。
+    pub job: F,
+}
+
+impl<H, F> fmt::Debug for SubmitItem<H, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SubmitItem")
+            .field("options", &self.options)
+            .field("job", &"FnOnce(CancelToken, H) -> TaskExit<R>")
+            .finish()
+    }
+}
+
+/// 批次元素类型别名（与 `SubmitItem` 同一结构）。
+pub type BatchItem<H, F> = SubmitItem<H, F>;
+
+/// 提交拒绝原因（所有拒绝路径绝不丢弃或半执行调用方闭包/句柄）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmitErrorKind {
+    /// 执行器已进入 close（Drain 或 Cancel 均拒绝新提交）。
+    Closed,
+    /// `weight_tier` 越界。
+    InvalidTier {
+        /// 传入档位。
+        got: u8,
+        /// 最大合法上界（静态为 `W`，动态为 `1`）。
+        max_w: u8,
+    },
+    /// `class_id.slot >= K`。
+    InvalidClass {
+        /// 传入槽位。
+        got: u32,
+        /// 本执行器 `K`。
+        max_k: u32,
+    },
+    /// `ClassId` 的 `registry_tag` 与本执行器不匹配（跨注册表混号）。
+    ForeignClassRegistry,
+    /// 在途排队软容量已达 `max_pending_tasks`。
+    QueueSoftCapExceeded {
+        /// 配置的软容量上限。
+        cap: usize,
+    },
+    /// 元数据预算不足（含 B0 后真实 `capacity()` 复核失败）。
+    MetadataBudgetExhausted {
+        /// 本次需要的额外元数据字节。
+        need: usize,
+        /// 当前剩余可用预算字节。
+        avail: usize,
+    },
+    /// 阶段 B0 `VecDeque::try_reserve_exact` 分配失败（未入队任何元素）。
+    AllocFailed,
+}
+
+impl fmt::Display for SubmitErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "class-basin submit error: {self:?}")
+    }
+}
+
+impl std::error::Error for SubmitErrorKind {}
+
+/// 携带原始输入的提交错误：`into_item()` 原封取回 `SubmitItem` 或完整 `Vec<BatchItem>`。
+#[must_use = "错误内含未执行的原任务与句柄所有权，必须显式处理"]
+pub struct SubmitErrorOf<T> {
+    /// 拒绝原因。
+    pub kind: SubmitErrorKind,
+    pub(crate) item: T,
+}
+
+impl<T> SubmitErrorOf<T> {
+    /// 拒绝原因引用。
+    pub fn kind(&self) -> &SubmitErrorKind {
+        &self.kind
+    }
+
+    /// 原封取回未装箱、未 drop 的原始输入。
+    pub fn into_item(self) -> T {
+        self.item
+    }
+
+    /// 借用原始输入。
+    pub fn item_ref(&self) -> &T {
+        &self.item
+    }
+}
+
+impl<T> fmt::Debug for SubmitErrorOf<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SubmitErrorOf")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// 原子批次回执（通过公开字段 `handles` 直接访问句柄 Vec）。
+#[must_use = "包含已入队任务的 TaskHandle，丢弃将失去取结果与主动取消能力"]
+pub struct BatchReceipt<R> {
+    /// 按输入顺序排列的任务句柄。
+    pub handles: Vec<TaskHandle<R>>,
+}
+
+impl<R> fmt::Debug for BatchReceipt<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BatchReceipt")
+            .field("len", &self.handles.len())
+            .finish()
+    }
+}
+
+impl<R> BatchReceipt<R> {
+    /// 批内任务数。
+    pub fn len(&self) -> usize {
+        self.handles.len()
+    }
+
+    /// 是否为空批。
+    pub fn is_empty(&self) -> bool {
+        self.handles.is_empty()
+    }
+}
+
+/// 泛型阻塞调度接口。
+pub trait BlockingDispatcher {
+    /// 提交单任务；失败 `Err` 原封退回 `SubmitItem`。
+    fn submit<H, F, R>(
+        &self,
+        item: SubmitItem<H, F>,
+    ) -> Result<TaskHandle<R>, SubmitErrorOf<SubmitItem<H, F>>>
+    where
+        H: 'static + Send + Sync,
+        R: Send + 'static,
+        F: FnOnce(CancelToken, H) -> TaskExit<R> + Send + 'static;
+
+    /// 原子批次提交：全部接受或全部拒绝，拒绝时退回完整原 Vec。
+    fn submit_batch<H, F, R>(
+        &self,
+        items: Vec<BatchItem<H, F>>,
+    ) -> Result<BatchReceipt<R>, SubmitErrorOf<Vec<BatchItem<H, F>>>>
+    where
+        H: 'static + Send + Sync,
+        R: Send + 'static,
+        F: FnOnce(CancelToken, H) -> TaskExit<R> + Send + 'static;
+}
+
+/// `TaskHandle` 消费式等待句柄（唯一取结果权，不实现 `Clone`）。
+#[must_use = "丢弃 TaskHandle 不会取消任务，只会放弃取结果权（结果记 result_unobserved）"]
+pub struct TaskHandle<R> {
+    task_id: u64,
+    slot: Arc<core::TaskSlot>,
+    cancellable: bool,
+    marker: PhantomData<fn() -> R>,
+}
+
+impl<R> fmt::Debug for TaskHandle<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TaskHandle")
+            .field("task_id", &self.task_id)
+            .field("cancellable", &self.cancellable)
+            .finish()
+    }
+}
+
+impl<R: 'static> TaskHandle<R> {
+    pub(crate) fn new(task_id: u64, slot: Arc<core::TaskSlot>, cancellable: bool) -> Self {
+        Self {
+            task_id,
+            slot,
+            cancellable,
+            marker: PhantomData,
+        }
+    }
+
+    /// 任务诊断标识（等于入队 `enqueue_seq`，严格单调递增）。
+    pub fn task_id(&self) -> u64 {
+        self.task_id
+    }
+
+    /// 请求协作取消：`cancellable == false` 返回 `false`；否则置令牌并返回 `true`。
+    /// 只写旁路取消标志，不直接写任务终态。
+    pub fn request_cancel(&self) -> bool {
+        if !self.cancellable {
+            return false;
+        }
+        self.slot.cancel_token.flag.store(true, Ordering::Release);
+        true
+    }
+
+    /// 当前已落账的真实 `TaskOutcome`（未落终态返回 `None`；超时后后台补写的终态也会在此反映）。
+    ///
+    /// 冻结公开观察接口：只读 `TaskOutcome`，与结果 `R` 是否已被 `wait`/`wait_timeout` 取走无关。
+    pub fn outcome(&self) -> Option<TaskOutcome> {
+        self.slot.outcome()
+    }
+
+    fn extract_locked(inner: &mut core::SlotInner) -> WaitOutcome<R> {
+        match inner.phase {
+            core::SlotPhase::Done(TaskOutcome::Completed) => match inner.result.take() {
+                Some(boxed) => match boxed.downcast::<R>() {
+                    Ok(v) => WaitOutcome::Completed(*v),
+                    Err(_) => WaitOutcome::Panicked,
+                },
+                // 结果已被首次观察取走：固定返回 Panicked 作为非 Completed 哨兵（不改 slot 终态）
+                None => WaitOutcome::Panicked,
+            },
+            core::SlotPhase::Done(TaskOutcome::CancelledBeforeStart) => {
+                WaitOutcome::Cancelled(CancelKind::BeforeStart)
+            }
+            core::SlotPhase::Done(TaskOutcome::CancelledCooperative) => {
+                WaitOutcome::Cancelled(CancelKind::Cooperative)
+            }
+            core::SlotPhase::Done(TaskOutcome::Panicked) => WaitOutcome::Panicked,
+            core::SlotPhase::Done(TaskOutcome::WorkerExit) => WaitOutcome::WorkerExit,
+            core::SlotPhase::Queued | core::SlotPhase::Running => {
+                unreachable!("slot not terminal at extract; invariant violation")
+            }
+        }
+    }
+
+    /// 阻塞等待至终态并消费句柄取回结果（不带超时，调用方需自行保证任务有界返回）。
+    ///
+    /// 重复观察语义与 `wait_timeout` 一致：`Completed` 结果仅交付一次，已交付后再次观察恒返回
+    /// `WaitOutcome::Panicked` 哨兵而不改动 slot 真实终态。
+    pub fn wait(self) -> WaitOutcome<R> {
+        let out = {
+            let mut inner = self.slot.mu.lock().unwrap_or_else(PoisonError::into_inner);
+            while !inner.phase.is_terminal() {
+                inner = self
+                    .slot
+                    .cv
+                    .wait(inner)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            Self::extract_locked(&mut inner)
+        };
+        out
+    }
+
+    /// 有界等待 `dur`：到期未终态则只置 `timed_out = true` 并返回 `TimedOut`，不写 `TaskOutcome`。
+    ///
+    /// 重复等待冻结语义（一句话写死）：`Completed` 的 `R` 经 slot `Option::take` 恰好交付一次，
+    /// 结果已被首次 `wait`/`wait_timeout` 取走后再次调用 `wait` 或 `wait_timeout` 恒返回非 Completed 的
+    /// `WaitOutcome::Panicked` 哨兵（不覆盖 slot 真实终态，`outcome()` 仍为 `Some(TaskOutcome::Completed)`，
+    /// `panicked_total` 计数器不增加；非 `Completed` 终态重复观察则幂等返回对应 `Cancelled`/`Panicked`/`WorkerExit`）。
+    pub fn wait_timeout(&self, dur: Duration) -> WaitOutcome<R> {
+        let start = Instant::now();
+        let deadline = start.checked_add(dur);
+        let mut inner = self.slot.mu.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.phase.is_terminal() {
+            let out = Self::extract_locked(&mut inner);
+            drop(inner);
+            return out;
+        }
+        inner.wait_deadline = deadline;
+        loop {
+            if inner.phase.is_terminal() {
+                // 以终态真实落账时间对比等待截止线（而非唤醒时刻），消除 OS 定时器粒度 oversleep
+                // 把「截止线内已完成」误判为超时、或把「截止线后完成」误判为 Completed 的抖动。
+                let completed_before_deadline =
+                    deadline.is_none_or(|d| inner.terminal_at.is_none_or(|t| t < d));
+                if completed_before_deadline {
+                    let out = Self::extract_locked(&mut inner);
+                    drop(inner);
+                    return out;
+                }
+                inner.timed_out = true;
+                drop(inner);
+                return WaitOutcome::TimedOut;
+            }
+            let elapsed = start.elapsed();
+            let remaining = dur.saturating_sub(elapsed);
+            if remaining.is_zero() {
+                inner.timed_out = true;
+                drop(inner);
+                return WaitOutcome::TimedOut;
+            }
+            // why 50ms 帽：唤醒完全由终态写入的 notify_all 即时驱动；50ms 帽仅作虚假唤醒/OS 时钟粒度兜底，非轮询调度。
+            let (g, _) = self
+                .slot
+                .cv
+                .wait_timeout(inner, remaining.min(Duration::from_millis(50)))
+                .unwrap_or_else(PoisonError::into_inner);
+            inner = g;
+        }
+    }
+}
+
+/// `SliceHandle` 区间校验错误。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SliceError {
+    /// `start + len` 超出 `u64` 范围。
+    Overflow,
+    /// 区间超出 backing 长度（含 `len == 0` 但 `start > backing_len`）。
+    OutOfBounds {
+        /// 起点。
+        start: u64,
+        /// 长度。
+        len: u64,
+        /// backing 长度。
+        backing_len: u64,
+    },
+    /// 索引无法转换为平台 `usize`。
+    IndexTooLargeForUsize,
+}
+
+impl fmt::Display for SliceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "slice handle error: {self:?}")
+    }
+}
+
+impl std::error::Error for SliceError {}
+
+/// `u64` 宽区间描述符（支持 `> 4 GiB` backing）。payload 本身只通过句柄/切片引用传递，零 payload copy。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SliceHandle {
+    /// 起始偏移（字节或元素单位由调用方约定，与 `backing_len` 同单位）。
+    pub start: u64,
+    /// 区间长度。
+    pub len: u64,
+}
+
+impl SliceHandle {
+    /// 机械边界校验：checked_add 防溢出；`len == 0 && start <= backing_len` 合法（`s..s`）；
+    /// `start > backing_len` 即使 `len == 0` 也返回 `OutOfBounds`。
+    pub fn validate(self, backing_len: u64) -> Result<std::ops::Range<usize>, SliceError> {
+        let end = self
+            .start
+            .checked_add(self.len)
+            .ok_or(SliceError::Overflow)?;
+        if end > backing_len {
+            return Err(SliceError::OutOfBounds {
+                start: self.start,
+                len: self.len,
+                backing_len,
+            });
+        }
+        let s = usize::try_from(self.start).map_err(|_| SliceError::IndexTooLargeForUsize)?;
+        let e = usize::try_from(end).map_err(|_| SliceError::IndexTooLargeForUsize)?;
+        Ok(s..e)
+    }
+
+    /// 校验后直接切片只读视图（不拷贝 payload 字节）。
+    pub fn get<'a>(&self, backing: &'a [u8]) -> Result<&'a [u8], SliceError> {
+        let range = self.validate(backing.len() as u64)?;
+        Ok(&backing[range])
+    }
+}
+
+/// 池收敛独立观察结果（不由 `executor_join` 单独承诺外部句柄归零）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolConvergence {
+    /// 执行器已 join 且池 `borrowed == 0`：对象全在 idle 或已销毁。
+    ExecutorJoinedAndNoBorrowedOut,
+    /// 仍有外部句柄持有（`borrowed > 0`）或执行器尚未 join。
+    ExternalHandlesOutstanding {
+        /// 池外借出数。
+        borrowed: usize,
+        /// 池内空闲数。
+        idle: usize,
+    },
+    /// 所有外部强引用释放，`Weak<ObjectPool>::upgrade()` 为 `None`（池与剩余 idle 全销毁）。
+    PoolDestroyed,
+}
+
+/// 独立观察池收敛状态。注意：`Owned`/`SharedPooled` 内部持有池强引用，外部句柄未全释放时池不会销毁。
+pub fn observe_pool_convergence<T>(
+    pool_weak: &Weak<ObjectPool<T>>,
+    executor_joined: bool,
+) -> PoolConvergence {
+    match pool_weak.upgrade() {
+        None => PoolConvergence::PoolDestroyed,
+        Some(pool) => {
+            let m = pool.metrics();
+            drop(pool);
+            if executor_joined && m.core.borrowed == 0 {
+                PoolConvergence::ExecutorJoinedAndNoBorrowedOut
+            } else {
+                PoolConvergence::ExternalHandlesOutstanding {
+                    borrowed: m.core.borrowed,
+                    idle: m.core.idle,
+                }
+            }
+        }
+    }
+}
+
+/// 单调时钟抽象（测试可注入手动假时钟精确驱动时间片与升降档窗口，零真实 sleep 依赖）。
+pub trait BasinClock: Send + Sync {
+    /// 当前单调时刻。
+    fn now(&self) -> Instant;
+}
+
+/// 默认系统单调时钟（`Instant::now()`）。
+#[derive(Debug, Default)]
+pub struct SystemBasinClock;
+
+impl BasinClock for SystemBasinClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+/// 执行器快照指标（只读副本；`metadata_used_total = capacity_bytes_used + live_bytes_used`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutorMetrics {
+    /// 队列中未开始任务总数。
+    pub pending_total: usize,
+    /// 已 claim 未清理任务数。
+    pub running_total: usize,
+    /// `inflight` 非空槽位数（应等于 `running_total`）。
+    pub inflight_count: usize,
+    /// 存活 worker 数（只在 `WorkerExitGuard::drop` 扣减）。
+    pub workers_alive: usize,
+    /// 意外退出/未正常清理退出的 worker 累计数。
+    pub crashed_workers: u64,
+    /// 距上次 floor 兜底已发生的普通 dispatch 次数。
+    pub since_last_floor_pop: u64,
+    /// 切盆次数（pop 坐标 `(t, c)` 变化次数）。
+    pub basin_switches: u64,
+    /// 累计正常完成数（含超时后完成）。
+    pub completed_total: u64,
+    /// 超时之后才完成（`Completed` 且 `timed_out == true`）的任务数。
+    pub completed_after_timeout: u64,
+    /// 结果从未被句柄取走而在 `TaskSlot` 释放时析构的次数。
+    pub result_unobserved: u64,
+    /// 未开始即取消终态数。
+    pub cancelled_before_start_total: u64,
+    /// 协作取消终态数。
+    pub cancelled_coop_total: u64,
+    /// panic 终态数。
+    pub panicked_total: u64,
+    /// worker 退出终态数。
+    pub worker_exit_total: u64,
+    /// 桶环形数组已付账容量字节（单调不减，与真实 `capacity()` 严格对应）。
+    pub capacity_bytes_used: usize,
+    /// 在途任务元数据字节（仅 `TaskSlot::drop` 退还）。
+    pub live_bytes_used: usize,
+    /// 已用元数据总字节（`capacity_bytes_used + live_bytes_used <= metadata_budget`）。
+    pub metadata_used_total: usize,
+    /// 元数据预算上限。
+    pub metadata_budget: usize,
+    /// 固定桶基座字节 `W * K * size_of::<VecDeque<Envelope>>()`（不含桶内环形数组）。
+    pub base_metadata_bytes: usize,
+    /// 初始桶预分配真实容量字节。
+    pub initial_queue_capacity_bytes: usize,
+    /// 排队软容量上限。
+    pub max_pending_tasks: usize,
+    /// 各类在所有物理层中的排队总数 `class_queue_depth`。
+    pub class_queue_depth: Vec<usize>,
+}
+
+/// `join(self)` 收敛报告：仅在全部 worker OS 线程退出并 join 完毕后返回。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JoinReport {
+    /// 已调用 `JoinHandle::join` 的 worker 数。
+    pub workers_joined: usize,
+    /// 完成总数（含超时后完成）。
+    pub completed_total: u64,
+    /// 超时后完成数。
+    pub completed_after_timeout: u64,
+    /// 未开始取消总数。
+    pub cancelled_before_start_total: u64,
+    /// 协作取消总数。
+    pub cancelled_coop_total: u64,
+    /// panic 总数。
+    pub panicked_total: u64,
+    /// worker 退出终态总数。
+    pub worker_exit_total: u64,
+}
+
+/// `join_timeout` 非无限阻塞观察结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinObservation {
+    /// 执行器收敛（队列/在途/关闭结算均为 0，或 worker 已全部退出）。
+    Converged,
+    /// 到期仍在运行（真实快照，绝不谎称线程已终止）。
+    StillRunning {
+        /// 存活 worker 数。
+        active_workers: usize,
+        /// 排队未开始任务数。
+        pending_tasks: usize,
+        /// 已 claim 运行中任务数。
+        running_tasks: usize,
+    },
+}
+
+/// `ExecutorBuilder`：构造参数显式化。`sticky_mode`、`fairness_dispatch_cap`、
+/// `close_pool_policy` 三项不设默认，未显式调用对应 builder 方法则 `build` 报错。
+pub struct ExecutorBuilder {
+    k: u32,
+    w: u8,
+    mode: ExecutorMode,
+    sticky: Option<StickyMode>,
+    fairness_cap: Option<u64>,
+    fairness_cap_set: bool,
+    worker_count: usize,
+    metadata_budget: usize,
+    max_pending_tasks: usize,
+    initial_queue_capacity_per_bucket: usize,
+    close_pool_policy: Option<ClosePoolPolicy>,
+    clock: Option<Arc<dyn BasinClock>>,
+    #[cfg(test)]
+    test_worker_start_gate: Option<Arc<core::ParkGate>>,
+}
+
+impl ExecutorBuilder {
+    /// 新建 builder：`k` 为类槽数（`1..=64`），`w` 为权重档数（`1..=8`）。
+    pub fn new(k: u32, w: u8) -> Self {
+        Self {
+            k,
+            w,
+            mode: ExecutorMode::StaticWeightTier,
+            sticky: None,
+            fairness_cap: None,
+            fairness_cap_set: false,
+            worker_count: DEFAULT_WORKERS,
+            metadata_budget: DEFAULT_METADATA_BUDGET,
+            max_pending_tasks: DEFAULT_MAX_PENDING,
+            initial_queue_capacity_per_bucket: DEFAULT_INITIAL_BUCKET_CAP,
+            close_pool_policy: None,
+            clock: None,
+            #[cfg(test)]
+            test_worker_start_gate: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_worker_start_gate(mut self, gate: Arc<core::ParkGate>) -> Self {
+        self.test_worker_start_gate = Some(gate);
+        self
+    }
+
+    /// 设置静态/动态执行器模式（默认 `StaticWeightTier`）。
+    pub fn mode(mut self, mode: ExecutorMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// 设置粘滞模式（必填）。
+    pub fn sticky_mode(mut self, mode: StickyMode) -> Self {
+        self.sticky = Some(mode);
+        self
+    }
+
+    /// 显式设置全局最老任务兜底间隔 `M`（`Some(M >= 1)` 或 `None` 纯粘滞）。必填调用。
+    pub fn fairness_dispatch_cap(mut self, cap: Option<u64>) -> Self {
+        self.fairness_cap = cap;
+        self.fairness_cap_set = true;
+        self
+    }
+
+    /// 设置 worker 线程数（`1..=1024`，默认 4）。
+    pub fn worker_count(mut self, n: usize) -> Self {
+        self.worker_count = n;
+        self
+    }
+
+    /// 设置元数据预算字节（默认 64 MiB，须不小于初始桶容量字节）。
+    pub fn metadata_budget(mut self, bytes: usize) -> Self {
+        self.metadata_budget = bytes;
+        self
+    }
+
+    /// 设置排队软容量上限（默认 65536）。
+    pub fn max_pending_tasks(mut self, n: usize) -> Self {
+        self.max_pending_tasks = n;
+        self
+    }
+
+    /// 设置每桶初始预分配 `VecDeque` 槽数（默认 16）。
+    pub fn initial_queue_capacity_per_bucket(mut self, n: usize) -> Self {
+        self.initial_queue_capacity_per_bucket = n;
+        self
+    }
+
+    /// 设置池句柄归还策略（必填）。
+    pub fn close_pool_policy(mut self, policy: ClosePoolPolicy) -> Self {
+        self.close_pool_policy = Some(policy);
+        self
+    }
+
+    /// 注入时钟实现（默认 `SystemBasinClock`）。
+    pub fn with_clock(mut self, clock: impl BasinClock + 'static) -> Self {
+        self.clock = Some(Arc::new(clock));
+        self
+    }
+
+    /// 校验全部必填项与约束并启动 OS worker 线程。
+    pub fn build(self) -> Result<Executor, ConfigError> {
+        if !(1..=W_MAX as u8).contains(&self.w) {
+            return Err(ConfigError::InvalidWeightTierCount);
+        }
+        if !(1..=K_MAX as u32).contains(&self.k) {
+            return Err(ConfigError::InvalidClassCount);
+        }
+        if !(1..=core::MAX_WORKERS).contains(&self.worker_count) {
+            return Err(ConfigError::InvalidWorkerCount);
+        }
+        let sticky = self.sticky.ok_or(ConfigError::StickyModeRequired)?;
+        if matches!(
+            sticky,
+            StickyMode::BoundedStickyImmersion { max_batch_q: 0, .. }
+        ) {
+            return Err(ConfigError::InvalidStickyBatch);
+        }
+        if !self.fairness_cap_set {
+            return Err(ConfigError::FairnessCapRequired);
+        }
+        let close_policy = self
+            .close_pool_policy
+            .ok_or(ConfigError::ClosePolicyRequired)?;
+        if matches!(self.mode, ExecutorMode::DynamicTierPlugin { .. }) {
+            if self.w != 4 {
+                return Err(ConfigError::DynamicTierRequiresFourTiers);
+            }
+            if !matches!(self.fairness_cap, Some(m) if m >= 1) {
+                return Err(ConfigError::DynamicTierRequiresFairnessCap);
+            }
+        }
+        if self.fairness_cap == Some(0) {
+            return Err(ConfigError::InvalidFairnessCap);
+        }
+        if let ExecutorMode::DynamicTierPlugin { cfg } = self.mode {
+            if cfg.fall_threshold >= cfg.rise_threshold {
+                return Err(ConfigError::InvalidAutoTierThresholds);
+            }
+            if cfg.initial_tier != 1 || cfg.max_tier >= 4 || cfg.initial_tier > cfg.max_tier {
+                return Err(ConfigError::InvalidAutoTierConfig);
+            }
+            if cfg.cooldown.is_zero() || cfg.cooldown < cfg.hold_window.max(cfg.settle_window) {
+                return Err(ConfigError::InvalidAutoTierCooldown);
+            }
+        }
+
+        let w = self.w as usize;
+        let k = self.k as usize;
+        let mut queues = Vec::with_capacity(w);
+        let mut tag_len = Vec::with_capacity(w);
+        let mut accounted = Vec::with_capacity(w);
+        let mut initial_cap_bytes = 0usize;
+        for _ in 0..w {
+            let mut row = Vec::with_capacity(k);
+            let mut lens = Vec::with_capacity(k);
+            let mut acc_row = Vec::with_capacity(k);
+            for _ in 0..k {
+                let q: VecDeque<core::Envelope> =
+                    VecDeque::with_capacity(self.initial_queue_capacity_per_bucket);
+                let cap = q.capacity();
+                initial_cap_bytes = initial_cap_bytes
+                    .saturating_add(cap.saturating_mul(std::mem::size_of::<core::Envelope>()));
+                lens.push(0u32);
+                acc_row.push(cap);
+                row.push(q);
+            }
+            queues.push(row);
+            tag_len.push(lens);
+            accounted.push(acc_row);
+        }
+        if initial_cap_bytes > self.metadata_budget {
+            return Err(ConfigError::MetadataBudgetSmallerThanBase {
+                base_bytes: initial_cap_bytes,
+                budget: self.metadata_budget,
+            });
+        }
+
+        let auto_cfg = match self.mode {
+            ExecutorMode::StaticWeightTier => AutoTierConfig::default(),
+            ExecutorMode::DynamicTierPlugin { cfg } => cfg,
+        };
+        let auto_enabled = matches!(self.mode, ExecutorMode::DynamicTierPlugin { .. });
+        let inflight = (0..self.worker_count).map(|_| None).collect();
+        let registry_tag = NEXT_REGISTRY_TAG.fetch_add(1, Ordering::Relaxed);
+        let close_pool_policy_shared = Arc::new(PoolPolicyShared {
+            policy: close_policy,
+            pool_open: AtomicBool::new(true),
+        });
+        let base_metadata_bytes = w
+            .saturating_mul(k)
+            .saturating_mul(std::mem::size_of::<VecDeque<core::Envelope>>());
+        let clock: Arc<dyn BasinClock> = self.clock.unwrap_or_else(|| Arc::new(SystemBasinClock));
+        let core = Arc::new(SharedCore {
+            sched_mu: Mutex::new(core::SchedState {
+                k,
+                w,
+                mode: self.mode,
+                sticky: StickyParams::from(sticky),
+                fairness_cap: self.fairness_cap,
+                queues,
+                tag_len,
+                tag_mask: vec![0u64; w],
+                tier_mask: 0,
+                accounted_capacity: accounted,
+                capacity_bytes_used: initial_cap_bytes,
+                base_metadata_bytes,
+                initial_queue_capacity_bytes: initial_cap_bytes,
+                metadata_budget: self.metadata_budget,
+                max_pending_tasks: self.max_pending_tasks,
+                pending_total: 0,
+                running_total: 0,
+                settling_cancelled: 0,
+                close_state: CloseState::Open,
+                inflight,
+                workers_alive: 0,
+                crashed_workers: 0,
+                since_last_floor_pop: 0,
+                basin_switches: 0,
+                pops_since_tier_eval: 0,
+                next_enqueue_seq: 1,
+                registry_tag,
+                class_queue_depth: [0; K_MAX],
+                auto: AutoState::new(auto_enabled, auto_cfg),
+            }),
+            cv_sched: std::sync::Condvar::new(),
+            pool_policy: close_pool_policy_shared,
+            clock,
+            live_bytes_used: std::sync::atomic::AtomicUsize::new(0),
+            completed_total: AtomicU64::new(0),
+            completed_after_timeout: AtomicU64::new(0),
+            result_unobserved: AtomicU64::new(0),
+            cancelled_before_start_total: AtomicU64::new(0),
+            cancelled_coop_total: AtomicU64::new(0),
+            panicked_total: AtomicU64::new(0),
+            worker_exit_total: AtomicU64::new(0),
+            #[cfg(test)]
+            test_hooks: Mutex::new(core::TestHooks {
+                worker_start_gate: self.test_worker_start_gate.clone(),
+                ..core::TestHooks::default()
+            }),
+        });
+
+        let mut handles = Vec::with_capacity(self.worker_count);
+        for i in 0..self.worker_count {
+            {
+                let mut g = core.sched_mu.lock().unwrap_or_else(PoisonError::into_inner);
+                g.workers_alive += 1;
+            }
+            let thread_core = Arc::clone(&core);
+            match std::thread::Builder::new()
+                .name(format!("basin-gate1-{i}"))
+                .spawn(move || core::worker_main(i, thread_core))
+            {
+                Ok(h) => handles.push(h),
+                Err(_) => {
+                    {
+                        let mut g = core.sched_mu.lock().unwrap_or_else(PoisonError::into_inner);
+                        g.workers_alive -= 1;
+                    }
+                    core::close_core(&core, CloseMode::Cancel);
+                    for h in handles {
+                        let _ = h.join();
+                    }
+                    return Err(ConfigError::WorkerSpawnFailed);
+                }
+            }
+        }
+
+        Ok(Executor {
+            core,
+            join_handles: Mutex::new(Some(handles)),
+            registry: ClassRegistry {
+                k: self.k,
+                registry_tag,
+            },
+            joined: false,
+        })
+    }
+}
+
+/// 二维类盆执行器（外壳单所有者；内部共享状态在 `Arc<SharedCore>` 中由 worker 安全持有）。
+///
+/// `Drop` 外壳时若未 `join` 只触发 `close(CloseMode::Drain)` 不阻塞死等；仍在运行的
+/// worker 凭各自持有的 `Arc<SharedCore>` 跑完剩余任务后自行退出（未 join 的 OS 线程
+/// 句柄由标准库 detach 回收），绝不发生悬垂引用或强杀 OS 线程。
+pub struct Executor {
+    core: Arc<SharedCore>,
+    join_handles: Mutex<Option<Vec<std::thread::JoinHandle<()>>>>,
+    registry: ClassRegistry,
+    joined: bool,
+}
+
+impl fmt::Debug for Executor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let g = self
+            .core
+            .sched_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        f.debug_struct("Executor")
+            .field("k", &self.registry.k)
+            .field("w", &g.w)
+            .field("close_state", &g.close_state)
+            .field("pending_total", &g.pending_total)
+            .field("workers_alive", &g.workers_alive)
+            .finish()
+    }
+}
+
+impl Executor {
+    /// 新建 `ExecutorBuilder`。
+    pub fn builder(k: u32, w: u8) -> ExecutorBuilder {
+        ExecutorBuilder::new(k, w)
+    }
+
+    /// 本执行器绑定的类注册表（用外部独立 `ClassRegistry::new` 产出的 `ClassId` 会因
+    /// `registry_tag` 不匹配收到 `SubmitErrorKind::ForeignClassRegistry`）。
+    pub fn class_registry(&self) -> &ClassRegistry {
+        &self.registry
+    }
+
+    /// 取本执行器的第 `slot_index` 个类标识。
+    pub fn class_id(&self, slot_index: u32) -> Result<ClassId, ClassIdError> {
+        self.registry.id(slot_index)
+    }
+
+    /// 提交单任务（内部复用与批次完全一致的 A/B0/B1 原子核心，失败原封退回 `SubmitItem`）。
+    pub fn submit<H, F, R>(
+        &self,
+        item: SubmitItem<H, F>,
+    ) -> Result<TaskHandle<R>, SubmitErrorOf<SubmitItem<H, F>>>
+    where
+        H: 'static + Send + Sync,
+        R: Send + 'static,
+        F: FnOnce(CancelToken, H) -> TaskExit<R> + Send + 'static,
+    {
+        match core::submit_items_core(&self.core, vec![item]) {
+            Ok(mut handles) => match handles.pop() {
+                Some(h) => Ok(h),
+                None => unreachable!("exactly one task enqueued"),
+            },
+            Err(e) => {
+                let kind = e.kind;
+                let mut items = e.into_item();
+                match items.pop() {
+                    Some(single) => Err(SubmitErrorOf { kind, item: single }),
+                    None => unreachable!("exactly one item returned on error"),
+                }
+            }
+        }
+    }
+
+    /// 原子批次提交：全部接受或全部拒绝，绝无任何半批对 worker 可见。
+    pub fn submit_batch<H, F, R>(
+        &self,
+        items: Vec<BatchItem<H, F>>,
+    ) -> Result<BatchReceipt<R>, SubmitErrorOf<Vec<BatchItem<H, F>>>>
+    where
+        H: 'static + Send + Sync,
+        R: Send + 'static,
+        F: FnOnce(CancelToken, H) -> TaskExit<R> + Send + 'static,
+    {
+        core::submit_items_core(&self.core, items).map(|handles| BatchReceipt { handles })
+    }
+
+    /// 将池 `Owned` 包装成绑定本执行器 `ClosePoolPolicy` 的单所有者句柄。
+    pub fn wrap_owned<T>(&self, owned: Owned<T>) -> PooledHandle<T> {
+        PooledHandle::from_core(PooledHandleCore::new(
+            owned,
+            Arc::clone(&self.core.pool_policy),
+        ))
+    }
+
+    /// 将池 `Owned` 直接包装成共享句柄。
+    pub fn wrap_shared<T>(&self, owned: Owned<T>) -> SharedPooled<T> {
+        SharedPooled::from_owned(owned, Arc::clone(&self.core.pool_policy))
+    }
+
+    /// 首次调用原子切换 `Open -> Closing(mode)`、置 `pool_open = false` 并唤醒全部 worker，返回 `true`。
+    /// 重复或并发后续调用返回 `false` 且不修改已生效的 CloseMode。
+    pub fn close(&self, mode: CloseMode) -> bool {
+        core::close_core(&self.core, mode)
+    }
+
+    /// 触发 `close(Drain)`（若已 `close(Cancel)` 则保留原模式不篡改），join 全部 worker OS 线程后返回。
+    ///
+    /// 返回时严格保证：全部 worker 已退出；每个 accepted 任务终态已恰好一次写入；`running_total == 0`、
+    /// `pending_total == 0`、所有 `inflight` 为空；队列与闭包中未交付的句柄均已按策略释放。
+    /// **不承诺**外部调用方仍持有的 `SharedPooled`/`Owned` 已回池（请用 `observe_pool_convergence`）。
+    pub fn join(mut self) -> JoinReport {
+        self.close(CloseMode::Drain);
+        let handles = self
+            .join_handles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let mut workers_joined = 0usize;
+        if let Some(handles) = handles {
+            for h in handles {
+                let _ = h.join();
+                workers_joined += 1;
+            }
+        }
+        self.joined = true;
+        let m = self.metrics_snapshot();
+        JoinReport {
+            workers_joined,
+            completed_total: m.completed_total,
+            completed_after_timeout: m.completed_after_timeout,
+            cancelled_before_start_total: m.cancelled_before_start_total,
+            cancelled_coop_total: m.cancelled_coop_total,
+            panicked_total: m.panicked_total,
+            worker_exit_total: m.worker_exit_total,
+        }
+    }
+
+    /// 非无限阻塞等待收敛。到期未收敛返回真实快照 `StillRunning`；绝不强杀 OS 线程。
+    pub fn join_timeout(&mut self, dur: Duration) -> JoinObservation {
+        let start = Instant::now();
+        loop {
+            let g = self
+                .core
+                .sched_mu
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if g.workers_alive == 0 || core::quiescent_locked(&g) {
+                let mut handles_guard = self
+                    .join_handles
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(handles) = handles_guard.as_mut() {
+                    let mut still = Vec::new();
+                    for h in handles.drain(..) {
+                        if h.is_finished() {
+                            let _ = h.join();
+                        } else {
+                            still.push(h);
+                        }
+                    }
+                    *handles = still;
+                }
+                return JoinObservation::Converged;
+            }
+            let remaining = dur.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return JoinObservation::StillRunning {
+                    active_workers: g.workers_alive,
+                    pending_tasks: g.pending_total,
+                    running_tasks: g.running_total,
+                };
+            }
+            let (g2, _) = self
+                .core
+                .cv_sched
+                .wait_timeout(g, remaining.min(Duration::from_millis(20)))
+                .unwrap_or_else(PoisonError::into_inner);
+            drop(g2);
+        }
+    }
+
+    /// 诊断指标快照（读 `sched_mu` 下计数与无锁原子终态计数器）。
+    pub fn metrics_snapshot(&self) -> ExecutorMetrics {
+        let g = self
+            .core
+            .sched_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        core::metrics_snapshot_locked(&self.core, &g)
+    }
+
+    /// 当前在途任务快照：`(task_id, 已运行真实/注入时钟时长)`。
+    pub fn inflight_snapshot(&self) -> Vec<(u64, Duration)> {
+        let g = self
+            .core
+            .sched_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let now = self.core.clock.now();
+        g.inflight
+            .iter()
+            .filter_map(|rec| {
+                rec.as_ref()
+                    .map(|r| (r.task_id, now.saturating_duration_since(r.started_at)))
+            })
+            .collect()
+    }
+
+    /// 各类当前自动入队层 `next_enqueue_tier`（长度 `K`）。
+    pub fn auto_tier_snapshot(&self) -> Vec<u8> {
+        let g = self
+            .core
+            .sched_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        g.auto.next_enqueue_tier[..g.k].to_vec()
+    }
+
+    /// 各类 `(rise_count, fall_count)` 变档累计计数。
+    pub fn auto_tier_counts(&self) -> (Vec<u64>, Vec<u64>) {
+        let g = self
+            .core
+            .sched_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (
+            g.auto.rise_count[..g.k].to_vec(),
+            g.auto.fall_count[..g.k].to_vec(),
+        )
+    }
+
+    /// 测试/诊断同步评估入口（不经 32-pop 摊销）：在 `sched_mu` 内对所有类先跑升档评估再跑
+    /// 降档与计时器清理评估（动态模式外为无操作）。
+    #[doc(hidden)]
+    pub fn debug_evaluate_tiers_now(&self) {
+        let mut g = self
+            .core
+            .sched_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if g.auto.enabled {
+            let now = self.core.clock.now();
+            for c in 0..g.k {
+                eval_class_rise_only_locked(&mut g, c, now);
+            }
+            eval_all_fall_and_hygiene_locked(&mut g, now);
+        }
+    }
+}
+
+impl BlockingDispatcher for Executor {
+    fn submit<H, F, R>(
+        &self,
+        item: SubmitItem<H, F>,
+    ) -> Result<TaskHandle<R>, SubmitErrorOf<SubmitItem<H, F>>>
+    where
+        H: 'static + Send + Sync,
+        R: Send + 'static,
+        F: FnOnce(CancelToken, H) -> TaskExit<R> + Send + 'static,
+    {
+        Executor::submit(self, item)
+    }
+
+    fn submit_batch<H, F, R>(
+        &self,
+        items: Vec<BatchItem<H, F>>,
+    ) -> Result<BatchReceipt<R>, SubmitErrorOf<Vec<BatchItem<H, F>>>>
+    where
+        H: 'static + Send + Sync,
+        R: Send + 'static,
+        F: FnOnce(CancelToken, H) -> TaskExit<R> + Send + 'static,
+    {
+        Executor::submit_batch(self, items)
+    }
+}
+
+impl Drop for Executor {
+    fn drop(&mut self) {
+        if !self.joined {
+            self.close(CloseMode::Drain);
+        }
+    }
+}
