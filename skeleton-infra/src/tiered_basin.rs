@@ -72,15 +72,17 @@ use crate::objpool::{ObjectPool, Owned};
 
 #[cfg(feature = "adaptive-policy")]
 pub(crate) mod adaptive;
+#[cfg(feature = "adaptive-policy")]
+pub use adaptive::{
+    AdaptiveModeState, AdaptivePolicySnapshot, DecisionReason, DecisionRecord, FallbackReason,
+    SuggestedAction, TieredBasinAdaptivePolicy, WindowStatus,
+};
 mod auto_tier;
 mod core;
 mod handle;
 /// FP-1 预冻结纯 std 通知原语（V4.0 §2.5.3）：Wave 1 交付实现与单测，Wave 2A
-/// `async_bridge` 接线消费。FP-1 前向预留：Wave 2A 在 `async_bridge.rs` 消费
-/// `task_notify` 时**必须手动删除本 `#[allow(dead_code)]` 属性并同步验证
-/// 不带该属性编译**。
+/// `async_bridge` 事件唤醒路径消费。
 #[cfg(feature = "tokio")]
-#[allow(dead_code)]
 pub(crate) mod task_notify;
 
 pub use handle::{PooledHandle, SharedPooled};
@@ -296,13 +298,13 @@ pub enum ConfigError {
     StickyModeRequired,
     /// 未显式调用 `fairness_dispatch_cap`（即使要 `None` 也须显式调用）。
     FairnessCapRequired,
-    /// `fairness_dispatch_cap` 为 `Some(0)`（必须为 `None` 或 `Some(M >= 1)`；
-    /// Wave 2B/3 的自适应策略校验失败同样映射到本变体返回）。
+    /// `fairness_dispatch_cap` 为 `Some(0)`（必须为 `None` 或 `Some(M >= 1)`）；
+    /// 自适应策略启用时 `fairness_dispatch_cap` 非 `Some(M >= 1)` 同样映射到本变体返回。
     InvalidFairnessCap,
     /// 未显式设置 `close_pool_policy`。
     ClosePolicyRequired,
-    /// `BoundedStickyImmersion` 的 `max_batch_q == 0`（Wave 2B/3 的自适应策略校验
-    /// 失败同样映射到本变体返回）。
+    /// `BoundedStickyImmersion` 的 `max_batch_q == 0`；自适应策略要求
+    /// `BoundedStickyImmersion` 或 `q_ladder` 阶梯/q_base 校验失败同样映射到本变体返回。
     InvalidStickyBatch,
     /// 动态升降档模式要求 `w == 4`。
     DynamicTierRequiresFourTiers,
@@ -310,8 +312,8 @@ pub enum ConfigError {
     DynamicTierRequiresFairnessCap,
     /// `fall_threshold` 未严格小于 `rise_threshold`。
     InvalidAutoTierThresholds,
-    /// 自动升降档 `initial_tier` / `max_tier` 越界（Wave 2B/3 的自适应策略配置
-    /// 字段校验失败同样映射到本变体返回）。
+    /// 自动升降档 `initial_tier` / `max_tier` 越界；自适应策略与 legacy
+    /// `DynamicTierPlugin` 互斥冲突或非阶梯类数值域字段校验失败同样映射到本变体返回。
     InvalidAutoTierConfig,
     /// `cooldown` 为 0 或小于 `max(hold_window, settle_window)`。
     InvalidAutoTierCooldown,
@@ -713,9 +715,8 @@ impl<R: 'static> TaskHandle<R> {
     /// 观察返回 `Panicked` 哨兵不改 `phase`，且**绝不修改 `wait_deadline`**（不污染
     /// `wait_timeout` 计时指标）。
     ///
-    /// FP-1 前向预留：Wave 2A 在 `async_bridge.rs` 消费 `try_extract` 时
-    /// **必须手动删除下方 `#[allow(dead_code)]` 属性并同步验证不带该属性编译**。
-    #[allow(dead_code)] // FP-1 预冻结：Wave 2A async future 轮询挂点
+    /// `tokio` feature 或单测下编译（`async_bridge` 与 T-03 消费）。
+    #[cfg(any(test, feature = "tokio"))]
     pub(crate) fn try_extract(&self) -> Option<WaitOutcome<R>> {
         let mut inner = self.slot.mu.lock().unwrap_or_else(PoisonError::into_inner);
         if !inner.phase.is_terminal() {
@@ -1040,6 +1041,8 @@ pub struct ExecutorBuilder {
     initial_queue_capacity_per_bucket: usize,
     close_pool_policy: Option<ClosePoolPolicy>,
     clock: Option<Arc<dyn BasinClock>>,
+    #[cfg(feature = "adaptive-policy")]
+    adaptive_policy_cfg: Option<TieredBasinAdaptivePolicy>,
     #[cfg(test)]
     test_worker_start_gate: Option<Arc<core::ParkGate>>,
 }
@@ -1071,6 +1074,8 @@ impl ExecutorBuilder {
             initial_queue_capacity_per_bucket: DEFAULT_INITIAL_BUCKET_CAP,
             close_pool_policy: None,
             clock: None,
+            #[cfg(feature = "adaptive-policy")]
+            adaptive_policy_cfg: None,
             #[cfg(test)]
             test_worker_start_gate: None,
         }
@@ -1159,6 +1164,64 @@ impl ExecutorBuilder {
         self
     }
 
+    /// 配置 Tiered Basin 专属的 ADP-A 自适应策略（**仅 shadow 观察**，绝不修改调度行为）。
+    ///
+    /// 本策略只观测窗口指标并记录建议游标/建议批次，绝不改写 `sticky.q_limit`、
+    /// 队列顺序、认领逻辑或公平计数；与 legacy `DynamicTierPlugin` 互斥。
+    ///
+    /// 本方法只保存配置（保持 `build` 幂等与构造期报错模式），实际校验在
+    /// [`Self::build`] 执行：未指定 `fairness_dispatch_cap` 或指定 `Some(0)` 按原规则
+    /// 返回 `InvalidFairnessCap`；以下自适应校验失败复用既有 [`ConfigError`] 变体返回
+    /// （精确字段级原因可先经 [`TieredBasinAdaptivePolicy::validate`] 查询）：
+    /// - 与 legacy `DynamicTierPlugin` 冲突 ⇒ [`ConfigError::InvalidAutoTierConfig`]；
+    /// - `sticky_mode` 非 `BoundedStickyImmersion` 或 `q_ladder`/`q_base` 阶梯非法 ⇒
+    ///   [`ConfigError::InvalidStickyBatch`]；
+    /// - `fairness_dispatch_cap` 非 `Some(M >= 1)` ⇒ [`ConfigError::InvalidFairnessCap`]；
+    /// - 其余数值域字段非法 ⇒ [`ConfigError::InvalidAutoTierConfig`]。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use skeleton_infra::tiered_basin::{
+    ///     ClosePoolPolicy, Executor, StickyMode, TieredBasinAdaptivePolicy,
+    /// };
+    ///
+    /// let policy = TieredBasinAdaptivePolicy {
+    ///     q_ladder: vec![4, 8, 16],
+    ///     window_ns: 50_000_000,
+    ///     min_samples: 4,
+    ///     rise_backlog_permille: 600,
+    ///     down_backlog_permille: 200,
+    ///     min_idle_ratio_permille: 800,
+    ///     rise_streak: 2,
+    ///     down_streak: 2,
+    ///     cooldown_windows: 1,
+    ///     switch_budget_per_epoch: 4,
+    ///     epoch_windows: 16,
+    ///     ring_cap: 64,
+    /// };
+    /// let ex = Executor::builder(2, 2)
+    ///     .sticky_mode(StickyMode::BoundedStickyImmersion {
+    ///         max_batch_q: 4,
+    ///         max_slice_t: Duration::from_secs(1),
+    ///     })
+    ///     .fairness_dispatch_cap(Some(16))
+    ///     .close_pool_policy(ClosePoolPolicy::DropOnReturn)
+    ///     .adaptive_policy(policy)
+    ///     .build()?;
+    /// assert_eq!(ex.adaptive_policy_snapshot().cur_idx, 0);
+    /// assert!(ex.adaptive_policy_decisions(4).is_empty());
+    /// assert_eq!(ex.adaptive_policy_log_stats(), (0, 0));
+    /// ex.join();
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[cfg(feature = "adaptive-policy")]
+    pub fn adaptive_policy(mut self, policy: TieredBasinAdaptivePolicy) -> Self {
+        self.adaptive_policy_cfg = Some(policy);
+        self
+    }
+
     /// 校验全部必填项与约束并启动 OS worker 线程。
     pub fn build(self) -> Result<Executor, ConfigError> {
         if !(1..=W_MAX as u8).contains(&self.w) {
@@ -1205,6 +1268,32 @@ impl ExecutorBuilder {
             }
             if cfg.cooldown.is_zero() || cfg.cooldown < cfg.hold_window.max(cfg.settle_window) {
                 return Err(ConfigError::InvalidAutoTierCooldown);
+            }
+        }
+
+        #[cfg(feature = "adaptive-policy")]
+        if let Some(policy) = &self.adaptive_policy_cfg {
+            #[allow(deprecated)] // legacy 变体检查（gh-346，语句级最小豁免）
+            let legacy_enabled = matches!(self.mode, ExecutorMode::DynamicTierPlugin { .. });
+            let (sticky_bounded, q_base) = match sticky {
+                StickyMode::BoundedStickyImmersion { max_batch_q, .. } => (true, max_batch_q),
+                StickyMode::StickyFIFO => (false, 0),
+            };
+            if let Err(err) =
+                policy.validate(q_base, legacy_enabled, sticky_bounded, self.fairness_cap)
+            {
+                use AdaptiveConfigError as E;
+                return Err(match err {
+                    E::ConflictWithLegacy => ConfigError::InvalidAutoTierConfig,
+                    E::RequiresBoundedSticky => ConfigError::InvalidStickyBatch,
+                    E::RequiresFairnessCap => ConfigError::InvalidFairnessCap,
+                    E::Invalid(what)
+                        if what.starts_with("q_ladder") || what.starts_with("q_base") =>
+                    {
+                        ConfigError::InvalidStickyBatch
+                    }
+                    E::Invalid(_) => ConfigError::InvalidAutoTierConfig,
+                });
             }
         }
 
@@ -1292,6 +1381,8 @@ impl ExecutorBuilder {
                 next_enqueue_seq: 1,
                 registry_tag,
                 legacy_auto,
+                #[cfg(feature = "adaptive-policy")]
+                adp: None,
             }),
             cv_sched: std::sync::Condvar::new(),
             pool_policy: close_pool_policy_shared,
@@ -1310,6 +1401,19 @@ impl ExecutorBuilder {
                 ..core::TestHooks::default()
             }),
         });
+
+        // ADP-A shadow 账本在 sched_mu 内、workers_alive 仍为 0 且 worker 未启动前一次性初始化。
+        #[cfg(feature = "adaptive-policy")]
+        if let Some(policy) = self.adaptive_policy_cfg {
+            let mut g = core.sched_mu.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = core.clock.now();
+            let initial_backlog = g.pending_total as u64;
+            g.adp = Some(Box::new(adaptive::AdaptiveState::new(
+                now,
+                policy,
+                initial_backlog,
+            )));
+        }
 
         let mut handles = Vec::with_capacity(self.worker_count);
         for i in 0..self.worker_count {
@@ -1552,6 +1656,68 @@ impl Executor {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         core::metrics_snapshot_locked(&self.core, &g)
+    }
+
+    /// 读取当前 ADP-A shadow 策略只读快照（Copy；不暴露内部引用、不改调度）。
+    ///
+    /// 未配置 [`ExecutorBuilder::adaptive_policy`] 时返回全零默认快照（`q_suggested == 0`、
+    /// `mode_state == Observing`）。`FallbackLatched` 状态在 Executor 生命周期内锁存，
+    /// 恢复只能新建 `Executor`。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use skeleton_infra::tiered_basin::{ClosePoolPolicy, Executor, StickyMode};
+    ///
+    /// let ex = Executor::builder(2, 2)
+    ///     .sticky_mode(StickyMode::BoundedStickyImmersion {
+    ///         max_batch_q: 4,
+    ///         max_slice_t: Duration::from_secs(1),
+    ///     })
+    ///     .fairness_dispatch_cap(Some(16))
+    ///     .close_pool_policy(ClosePoolPolicy::DropOnReturn)
+    ///     .build()?;
+    /// assert_eq!(ex.adaptive_policy_snapshot().q_suggested, 0);
+    /// ex.join();
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[cfg(feature = "adaptive-policy")]
+    pub fn adaptive_policy_snapshot(&self) -> AdaptivePolicySnapshot {
+        let g = self
+            .core
+            .sched_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        g.adp
+            .as_ref()
+            .map_or_else(AdaptivePolicySnapshot::default, |a| a.snapshot())
+    }
+
+    /// 读取 shadow 决策日志最新 `min(max_n, 存活条数)` 条记录（按 `seq` 从老到新）。
+    ///
+    /// 锁内仅复制固定尺寸 POD 记录到新建 `Vec`，释放锁后返回；不修改控制状态或调度。
+    #[cfg(feature = "adaptive-policy")]
+    pub fn adaptive_policy_decisions(&self, max_n: usize) -> Vec<DecisionRecord> {
+        let g = self
+            .core
+            .sched_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        g.adp
+            .as_ref()
+            .map_or_else(Vec::new, |a| a.ring.read_latest(max_n))
+    }
+
+    /// 返回决策日志统计 `(total_written, dropped_log_count)`（累计写入数与被覆盖丢弃数）。
+    #[cfg(feature = "adaptive-policy")]
+    pub fn adaptive_policy_log_stats(&self) -> (u64, u64) {
+        let g = self
+            .core
+            .sched_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        g.adp.as_ref().map_or((0, 0), |a| a.ring.log_stats())
     }
 
     /// 当前在途任务快照：`(task_id, 已运行真实/注入时钟时长)`。

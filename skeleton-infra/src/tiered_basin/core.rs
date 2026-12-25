@@ -16,6 +16,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "adaptive-policy")]
+use super::adaptive::{
+    AdaptiveState, DecisionRecord, FallbackReason, NetTrend, WindowInputs, WindowStatus,
+    checked_add_window_count, evaluate_window, latch_fallback_from_signals,
+};
 #[cfg(feature = "tokio")]
 use super::task_notify;
 
@@ -287,6 +292,9 @@ pub(crate) struct SchedState {
     /// 4.2KB）与 `class_queue_depth`（512B）合计约 4.7KB 移出热路径内联字段。
     /// 仅 `ExecutorMode::DynamicTierPlugin` 时 `Some`，静态模式恒 `None`。
     pub(crate) legacy_auto: Option<Box<LegacyAutoState>>,
+    /// ADP-A shadow 状态（V4.0 §5.2）：未开 feature 零字节增量；开了但未配策略恒 `None`。
+    #[cfg(feature = "adaptive-policy")]
+    pub(crate) adp: Option<Box<AdaptiveState>>,
 }
 
 impl SchedState {
@@ -473,12 +481,24 @@ fn pop_bucket_and_account_locked(
     let env = s.queues[t][c].pop_front()?;
     s.tag_len[t][c] -= 1;
     s.pending_total -= 1;
-    s.running_total += 1;
     refresh_masks_locked(s, t, c);
+    let now = core.clock.now();
+    #[cfg(feature = "adaptive-policy")]
+    if s.adp.is_some() {
+        let workers_alive = s.workers_alive;
+        let busy = busy_workers_locked(s);
+        if let Some(a) = s.adp.as_mut() {
+            // 认领写入 inflight 前先结算旧区间积分（复用本次 now，零额外读钟）
+            let _ = a.ledger.settle(now, workers_alive, busy);
+            checked_add_window_count(&mut a.controller, &mut a.win_pops, 1);
+            a.pops_since_window_check = a.pops_since_window_check.saturating_add(1);
+        }
+    }
+    s.running_total += 1;
     s.inflight[w] = CacheLine(Some(InflightRecord {
         task_id: env.task_id,
         slot: Arc::clone(&env.slot),
-        started_at: core.clock.now(),
+        started_at: now,
     }));
     Some(env)
 }
@@ -515,6 +535,199 @@ fn after_successful_claim(core: &SharedCore, s: &mut SchedState, t: usize, c: us
     if let Some(cb) = cb {
         cb(t, c, seq);
     }
+    #[cfg(feature = "adaptive-policy")]
+    if s.adp
+        .as_ref()
+        .is_some_and(|a| a.pops_since_window_check >= 16)
+    {
+        if let Some(a) = s.adp.as_mut() {
+            a.pops_since_window_check = 0;
+        }
+        let now = core.clock.now();
+        adp_check_window_locked(s, now);
+    }
+}
+
+#[cfg(feature = "adaptive-policy")]
+fn busy_workers_locked(s: &SchedState) -> usize {
+    // running_total 与 inflight 占用在本锁内严格同步（+= 1 已移至 inflight 写入处），
+    // 避免每次 pop O(W) 扫缓存行干扰 shadow 观测。
+    s.running_total
+}
+
+#[cfg(feature = "adaptive-policy")]
+fn settle_adp_now(s: &mut SchedState, now: Instant) {
+    if s.adp.is_none() {
+        return;
+    }
+    let workers_alive = s.workers_alive;
+    let busy = busy_workers_locked(s);
+    if let Some(a) = s.adp.as_mut() {
+        let _ = a.ledger.settle(now, workers_alive, busy);
+    }
+}
+
+/// 窗口到期或进入关闭态时在同一 `sched_mu` 临界区闭合；返回是否写入了一条记录。
+#[cfg(feature = "adaptive-policy")]
+fn adp_check_window_locked(s: &mut SchedState, now: Instant) -> bool {
+    let Some(a) = s.adp.as_ref() else {
+        return false;
+    };
+    if s.close_state != CloseState::Open {
+        if a.close_flushed {
+            return false;
+        }
+        adp_close_window_locked(s, now, true);
+        return true;
+    }
+    let window_ns = u128::from(a.policy.window_ns);
+    let due = now
+        .checked_duration_since(a.win_open_at)
+        .is_none_or(|d| d.as_nanos() >= window_ns);
+    if due {
+        adp_close_window_locked(s, now, false);
+        true
+    } else {
+        false
+    }
+}
+
+/// 窗口闭合严格五步（`now` 由调用方在同一 `sched_mu` 临界区只读一次传入）。
+#[cfg(feature = "adaptive-policy")]
+fn adp_close_window_locked(s: &mut SchedState, now: Instant, close_flush: bool) {
+    if s.adp.is_none() {
+        return;
+    }
+    let workers_alive = s.workers_alive;
+    let busy = busy_workers_locked(s);
+    let next_seq = s.next_enqueue_seq;
+    let backlog_now = s.pending_total as u64;
+    let queue_ref = s.max_pending_tasks.max(s.pending_total).max(1) as u64;
+    #[cfg(debug_assertions)]
+    {
+        let tag_len_sum: usize = s
+            .tag_len
+            .iter()
+            .flat_map(|row| row.iter())
+            .map(|&v| v as usize)
+            .sum();
+        debug_assert_eq!(
+            s.pending_total, tag_len_sum,
+            "pending_total == sum(tag_len)"
+        );
+    }
+
+    let Some(a) = s.adp.as_mut() else {
+        return;
+    };
+    // ② 积分结算（锁内只读一次 now 并复用）
+    let clock_rollback = now
+        .checked_duration_since(a.ledger.last_settle_at)
+        .is_none()
+        || now.checked_duration_since(a.win_open_at).is_none();
+    let _ = a.ledger.settle(now, workers_alive, busy);
+    let util_opt = a.ledger.util_permille();
+    let util_invalid = a.ledger.util_invalid;
+
+    // ③ 计算利用率与指标，先正确归类 WindowStatus 再求值写环
+    let elapsed_ns = now
+        .checked_duration_since(a.win_open_at)
+        .map_or(0, |d| d.as_nanos());
+    let window_ns = u128::from(a.policy.window_ns);
+    let status = if clock_rollback || util_invalid {
+        WindowStatus::Stale
+    } else if elapsed_ns >= window_ns.saturating_mul(2) {
+        WindowStatus::Coalesced
+    } else if util_opt.is_none() {
+        WindowStatus::Stale
+    } else if a.win_pops >= u64::from(a.policy.min_samples) {
+        WindowStatus::Valid
+    } else {
+        WindowStatus::Sparse
+    };
+    let backlog_level_permille = match backlog_now
+        .checked_mul(1000)
+        .and_then(|v| v.checked_div(queue_ref))
+    {
+        Some(p) => p.min(1000) as u32,
+        None => {
+            a.controller.enter_fallback(FallbackReason::CounterOverflow);
+            0
+        }
+    };
+    let net = i128::from(a.win_arrivals) - i128::from(a.win_pops);
+    let denom = i128::from(a.win_arrivals.max(a.win_pops).max(1));
+    let net_trend = if net > 0 {
+        NetTrend::Growing {
+            permille: ((net * 1000) / denom).min(1000) as u32,
+        }
+    } else if net < 0 {
+        NetTrend::Shrinking {
+            permille: ((-net * 1000) / denom).min(1000) as u32,
+        }
+    } else {
+        NetTrend::Flat
+    };
+    let enqueue_seq_lag = a
+        .win_first_seq
+        .map_or(0, |first| a.win_last_seq.saturating_sub(first));
+    if !close_flush {
+        debug_assert_eq!(
+            i128::from(backlog_now),
+            i128::from(a.win_start_backlog) + i128::from(a.win_arrivals) - i128::from(a.win_pops),
+            "Open window backlog conservation: backlog_now == backlog_start + arrivals - pops"
+        );
+    }
+    latch_fallback_from_signals(&mut a.controller, next_seq, false, false);
+    let input = WindowInputs {
+        status,
+        win_pops: a.win_pops,
+        win_arrivals: a.win_arrivals,
+        backlog_now,
+        backlog_level_permille,
+        net_trend,
+        util_permille: util_opt,
+        close_flush,
+        clock_rollback,
+        util_invalid,
+        enqueue_seq_lag,
+    };
+    let decision = evaluate_window(&input, &mut a.controller, &a.policy);
+    let rec = DecisionRecord::from_window(0, a.win_index, &input, &decision, &a.controller);
+    a.ring.push(rec);
+    if a.ring.overflow_latched {
+        a.controller.enter_fallback(FallbackReason::CounterOverflow);
+    }
+
+    // ④ 滚动积分基线
+    a.ledger.roll_window_baseline();
+    // ⑤ 清零窗口计数、置窗口起点（CloseFlush 不开启新窗）
+    a.win_arrivals = 0;
+    a.win_pops = 0;
+    a.win_first_seq = None;
+    a.win_last_seq = 0;
+    a.pops_since_window_check = 0;
+    a.win_start_backlog = backlog_now;
+    a.win_open_at = now;
+    if close_flush {
+        a.close_flushed = true;
+    } else {
+        a.win_index = a.win_index.saturating_add(1);
+    }
+}
+
+#[cfg(feature = "adaptive-policy")]
+fn adp_window_rem(s: &SchedState, now: Instant) -> Duration {
+    let Some(a) = s.adp.as_ref() else {
+        return Duration::from_millis(1);
+    };
+    let elapsed_ns = now
+        .checked_duration_since(a.win_open_at)
+        .map_or(0, |d| d.as_nanos());
+    let rem_ns = u128::from(a.policy.window_ns)
+        .saturating_sub(elapsed_ns)
+        .min(u128::from(u64::MAX)) as u64;
+    Duration::from_nanos(rem_ns.max(1))
 }
 
 /// 环形轮转选桶（锁内调用）：从 `rr_cursor` 起环形扫描 tier `t` 内长度最大的桶
@@ -903,11 +1116,27 @@ where
         });
         g.tag_len[t][c] += 1;
         g.pending_total += 1;
+        #[cfg(feature = "adaptive-policy")]
+        if let Some(a) = g.adp.as_mut() {
+            if a.win_first_seq.is_none() {
+                a.win_first_seq = Some(enqueue_seq);
+            }
+            a.win_last_seq = enqueue_seq;
+        }
         refresh_masks_locked(&mut g, t, c);
         core.live_bytes_used
             .fetch_add(meta_charge, Ordering::Relaxed);
         handles.push(TaskHandle::new(task_id, slot, options.cancellable));
         touched_classes[c] = true;
+    }
+
+    #[cfg(feature = "adaptive-policy")]
+    {
+        let next_seq = g.next_enqueue_seq;
+        if let Some(a) = g.adp.as_mut() {
+            checked_add_window_count(&mut a.controller, &mut a.win_arrivals, n as u64);
+            latch_fallback_from_signals(&mut a.controller, next_seq, false, false);
+        }
     }
 
     if g.legacy_auto.is_some() {
@@ -1123,6 +1352,18 @@ where
     });
     g.tag_len[t][c] += 1;
     g.pending_total += 1;
+    #[cfg(feature = "adaptive-policy")]
+    {
+        let next_seq = g.next_enqueue_seq;
+        if let Some(a) = g.adp.as_mut() {
+            if a.win_first_seq.is_none() {
+                a.win_first_seq = Some(enqueue_seq);
+            }
+            a.win_last_seq = enqueue_seq;
+            checked_add_window_count(&mut a.controller, &mut a.win_arrivals, 1);
+            latch_fallback_from_signals(&mut a.controller, next_seq, false, false);
+        }
+    }
     refresh_masks_locked(&mut g, t, c);
     core.live_bytes_used.fetch_add(meta_cost, Ordering::Relaxed);
     let handle = TaskHandle::new(task_id, slot, options.cancellable);
@@ -1232,6 +1473,12 @@ pub(crate) fn worker_main(w: usize, core: Arc<SharedCore>) {
                 g = lock(&core.sched_mu);
                 // 结算本次任务：take 到栈局部并立即扣账，析构推迟到下一轮锁外（热路径
                 // 「结算上一任务 + 认领下一任务」合并为单次持锁临界区）
+                #[cfg(feature = "adaptive-policy")]
+                if g.adp.is_some() {
+                    let now = core.clock.now();
+                    settle_adp_now(&mut g, now);
+                    adp_check_window_locked(&mut g, now);
+                }
                 prev_done = g.inflight[w].0.take();
                 g.running_total = g.running_total.saturating_sub(1);
                 maybe_notify_all_done(&core, &g);
@@ -1260,6 +1507,23 @@ pub(crate) fn worker_main(w: usize, core: Arc<SharedCore>) {
             if let Some(cb) = before_wait_cb {
                 cb();
             }
+            #[cfg(feature = "adaptive-policy")]
+            if g.adp.is_some() {
+                let now = core.clock.now();
+                if adp_check_window_locked(&mut g, now) {
+                    continue;
+                }
+                let rem = adp_window_rem(&g, now);
+                let (g2, _) = core
+                    .cv_sched
+                    .wait_timeout(g, rem)
+                    .unwrap_or_else(PoisonError::into_inner);
+                g = g2;
+                // 醒来后无论是否 timeout 都先检查窗口闭合；未到期则回循环顶重查谓词
+                let now_after = core.clock.now();
+                adp_check_window_locked(&mut g, now_after);
+                continue;
+            }
             // MUT-02-ANCHOR: cv_sched.wait 必须与上面的判空检查在同一次持锁内原子衔接
             g = core
                 .cv_sched
@@ -1280,6 +1544,12 @@ impl Drop for WorkerExitGuard {
         let mut need_orphan_drain = false;
         let taken_rec = {
             let mut s = lock(&self.core.sched_mu);
+            #[cfg(feature = "adaptive-policy")]
+            if s.adp.is_some() {
+                // 统一退出结算：改 inflight / workers_alive 前先积分当前持有区间
+                let now = self.core.clock.now();
+                settle_adp_now(&mut s, now);
+            }
             let rec = s.inflight[self.w].0.take();
             if rec.is_some() {
                 s.running_total = s.running_total.saturating_sub(1);
@@ -1304,6 +1574,11 @@ impl Drop for WorkerExitGuard {
                 if s.pending_total > 0 {
                     need_orphan_drain = true;
                 }
+            }
+            #[cfg(feature = "adaptive-policy")]
+            if s.adp.is_some() {
+                let now = self.core.clock.now();
+                adp_check_window_locked(&mut s, now);
             }
             self.core.cv_sched.notify_all();
             rec
@@ -1366,6 +1641,12 @@ pub(crate) fn close_core(core: &Arc<SharedCore>, mode: CloseMode) -> bool {
             return false;
         }
         g.close_state = CloseState::Closing(mode);
+        #[cfg(feature = "adaptive-policy")]
+        if g.adp.is_some() {
+            // 关闭态立即产出唯一一条收尾观测窗，随后不再开启新窗
+            let now = core.clock.now();
+            adp_check_window_locked(&mut g, now);
+        }
         core.pool_policy.pool_open.store(false, Ordering::Release);
 
         if mode == CloseMode::Cancel {
@@ -1632,5 +1913,707 @@ mod pr_a_tests {
             .worker_count(workers)
             .build()
             .expect("config valid")
+    }
+}
+
+#[cfg(all(test, feature = "adaptive-policy"))]
+mod adp_wiring_tests {
+    use super::super::tests::ManualClock;
+    use super::*;
+    use crate::tiered_basin::{
+        AdaptiveConfigError, AdaptiveModeState, BasinClock, ClassId, ClosePoolPolicy, ConfigError,
+        DecisionReason, Executor, ExecutorBuilder, FallbackReason, StickyMode, SubmitItem,
+        SubmitOptions, SuggestedAction, TieredBasinAdaptivePolicy, WaitOutcome,
+    };
+
+    struct ClockProxy(Arc<ManualClock>);
+
+    impl BasinClock for ClockProxy {
+        fn now(&self) -> Instant {
+            self.0.current()
+        }
+    }
+
+    fn policy(q_base: u32) -> TieredBasinAdaptivePolicy {
+        TieredBasinAdaptivePolicy {
+            q_ladder: vec![q_base, q_base * 2, q_base * 4],
+            window_ns: 50_000_000,
+            min_samples: 4,
+            rise_backlog_permille: 600,
+            down_backlog_permille: 200,
+            min_idle_ratio_permille: 800,
+            rise_streak: 1,
+            down_streak: 1,
+            cooldown_windows: 0,
+            switch_budget_per_epoch: 4,
+            epoch_windows: 16,
+            ring_cap: 128,
+        }
+    }
+
+    fn bounded_builder(workers: usize, q_base: u32) -> ExecutorBuilder {
+        Executor::builder(2, 3)
+            .sticky_mode(StickyMode::BoundedStickyImmersion {
+                max_batch_q: q_base,
+                max_slice_t: Duration::from_secs(60),
+            })
+            .fairness_dispatch_cap(Some(16))
+            .close_pool_policy(ClosePoolPolicy::RetainIdle)
+            .worker_count(workers)
+    }
+
+    fn unit_item(
+        c: ClassId,
+        tier: u8,
+        job_id: u64,
+    ) -> SubmitItem<(), impl FnOnce(CancelToken, ()) -> TaskExit<u64>> {
+        SubmitItem {
+            options: SubmitOptions {
+                weight_tier: tier,
+                class_id: c,
+                cancellable: true,
+            },
+            handle: (),
+            job: move |_, _| TaskExit::Completed(job_id),
+        }
+    }
+
+    fn poll_until(what: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            assert!(Instant::now() < deadline, "bounded poll timed out: {what}");
+            std::thread::yield_now();
+        }
+    }
+
+    fn assert_open_window_conservation(records: &[crate::tiered_basin::DecisionRecord]) {
+        let mut prev_backlog = 0i128;
+        let mut non_flush = 0usize;
+        for rec in records.iter().filter(|r| !r.close_flush) {
+            non_flush += 1;
+            let expected = prev_backlog + i128::from(rec.win_arrivals) - i128::from(rec.win_pops);
+            assert_eq!(
+                i128::from(rec.backlog_now),
+                expected,
+                "T-32 conservation failed at seq {}: backlog_end == backlog_start + arrivals - pops",
+                rec.seq
+            );
+            assert!(rec.backlog_now as i128 >= 0);
+            prev_backlog = expected;
+        }
+        assert!(non_flush > 0, "expected at least one closed Open window");
+    }
+
+    // T-39
+    #[test]
+    fn prb_builder_rejects_adaptive_with_legacy_or_bad_cap() {
+        let p = policy(4);
+        assert_eq!(p.validate(4, false, true, Some(16)), Ok(()));
+        assert_eq!(
+            p.validate(4, true, true, Some(16)),
+            Err(AdaptiveConfigError::ConflictWithLegacy)
+        );
+        assert_eq!(
+            p.validate(4, false, false, Some(16)),
+            Err(AdaptiveConfigError::RequiresBoundedSticky)
+        );
+        assert_eq!(
+            p.validate(4, false, true, None),
+            Err(AdaptiveConfigError::RequiresFairnessCap)
+        );
+
+        // 正面对照：合法配置可 build
+        let ok = bounded_builder(1, 4)
+            .adaptive_policy(p.clone())
+            .build()
+            .expect("valid adaptive policy must build");
+        ok.join();
+
+        // legacy DynamicTierPlugin 冲突 -> InvalidAutoTierConfig
+        #[allow(deprecated)]
+        let legacy = Executor::builder(2, 4)
+            .mode(ExecutorMode::DynamicTierPlugin {
+                cfg: crate::tiered_basin::AutoTierConfig::default(),
+            })
+            .sticky_mode(StickyMode::BoundedStickyImmersion {
+                max_batch_q: 4,
+                max_slice_t: Duration::from_secs(60),
+            })
+            .fairness_dispatch_cap(Some(16))
+            .close_pool_policy(ClosePoolPolicy::RetainIdle)
+            .worker_count(1)
+            .adaptive_policy(p.clone())
+            .build()
+            .unwrap_err();
+        assert_eq!(legacy, ConfigError::InvalidAutoTierConfig);
+
+        // 非 BoundedStickyImmersion -> InvalidStickyBatch
+        let non_sticky = bounded_builder(1, 4)
+            .sticky_mode(StickyMode::StickyFIFO)
+            .adaptive_policy(p.clone())
+            .build()
+            .unwrap_err();
+        assert_eq!(non_sticky, ConfigError::InvalidStickyBatch);
+
+        // fairness cap None / Some(0) -> InvalidFairnessCap
+        let no_cap = bounded_builder(1, 4)
+            .fairness_dispatch_cap(None)
+            .adaptive_policy(p.clone())
+            .build()
+            .unwrap_err();
+        assert_eq!(no_cap, ConfigError::InvalidFairnessCap);
+        let zero_cap = bounded_builder(1, 4)
+            .fairness_dispatch_cap(Some(0))
+            .adaptive_policy(p.clone())
+            .build()
+            .unwrap_err();
+        assert_eq!(zero_cap, ConfigError::InvalidFairnessCap);
+
+        // 阶梯非法（首项 != q_base、非严格递增、超 q_base*64）-> InvalidStickyBatch
+        for ladder in [
+            vec![8, 16],
+            vec![4, 4, 8],
+            vec![4, 16, 8],
+            vec![4, 4 * 64 + 1],
+        ] {
+            let mut bad = p.clone();
+            bad.q_ladder = ladder;
+            assert!(matches!(
+                bad.validate(4, false, true, Some(16)),
+                Err(AdaptiveConfigError::Invalid(msg)) if !msg.is_empty()
+            ));
+            let err = bounded_builder(1, 4)
+                .adaptive_policy(bad)
+                .build()
+                .unwrap_err();
+            assert_eq!(err, ConfigError::InvalidStickyBatch);
+        }
+
+        // 其它数值域非法 -> InvalidAutoTierConfig
+        let mut bad_window = p.clone();
+        bad_window.window_ns = 0;
+        assert!(matches!(
+            bad_window.validate(4, false, true, Some(16)),
+            Err(AdaptiveConfigError::Invalid(_))
+        ));
+        let err = bounded_builder(1, 4)
+            .adaptive_policy(bad_window)
+            .build()
+            .unwrap_err();
+        assert_eq!(err, ConfigError::InvalidAutoTierConfig);
+
+        let mut bad_permille = p;
+        bad_permille.down_backlog_permille = 600;
+        bad_permille.rise_backlog_permille = 600;
+        assert_eq!(
+            bounded_builder(1, 4)
+                .adaptive_policy(bad_permille)
+                .build()
+                .unwrap_err(),
+            ConfigError::InvalidAutoTierConfig
+        );
+    }
+
+    // T-40
+    #[test]
+    fn shadow_w1_deterministic_trace_identical_sequence_outcome_and_budget() {
+        type MetricSummary = (
+            usize,
+            usize,
+            usize,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            usize,
+            u64,
+            u64,
+            Vec<usize>,
+        );
+        struct RunOut {
+            order: Vec<u64>,
+            outcomes: Vec<Option<TaskOutcome>>,
+            metrics_tuple: MetricSummary,
+            sticky: (u32, Duration, Option<u64>),
+            shadow_q_suggestions_seen: bool,
+        }
+
+        let run = |with_shadow: bool| -> RunOut {
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let gate_job = Arc::clone(&gate);
+            let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+            let order = Arc::new(Mutex::new(Vec::<u64>::new()));
+            let order_job = Arc::clone(&order);
+
+            let mut builder = bounded_builder(1, 4).fairness_dispatch_cap(Some(8));
+            if with_shadow {
+                let mut p = policy(4);
+                p.window_ns = 2_000_000; // 2ms：让 shadow 在跑批期间真实闭合多个窗口
+                p.ring_cap = 512;
+                builder = builder.adaptive_policy(p);
+            }
+            let ex = builder.build().expect("build");
+            let c0 = ex.class_id(0).expect("class 0");
+            let c1 = ex.class_id(1).expect("class 1");
+            let classes = [c0, c1];
+
+            // 先导阻塞任务：占住唯一 worker 的 inflight，直到外部 Condvar 闸门放行
+            let blocker = ex
+                .submit(SubmitItem {
+                    options: SubmitOptions {
+                        weight_tier: 0,
+                        class_id: c0,
+                        cancellable: false,
+                    },
+                    handle: 0u64,
+                    job: move |_, id: u64| {
+                        started_tx.send(()).ok();
+                        let (m, cv) = &*gate_job;
+                        let mut g = m.lock().unwrap_or_else(PoisonError::into_inner);
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while !*g {
+                            let (g2, _) = cv
+                                .wait_timeout(g, Duration::from_millis(50))
+                                .unwrap_or_else(PoisonError::into_inner);
+                            g = g2;
+                            assert!(Instant::now() < deadline, "lead gate timeout");
+                        }
+                        TaskExit::Completed(id)
+                    },
+                })
+                .expect("submit blocker");
+            started_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("blocker claimed by worker");
+
+            let mut handles = vec![blocker];
+            for i in 1..=40u64 {
+                let c = classes[(i as usize * 5) % 2];
+                let tier = ((i * 7) % 3) as u8;
+                let order_iter = Arc::clone(&order_job);
+                let h = ex
+                    .submit(SubmitItem {
+                        options: SubmitOptions {
+                            weight_tier: tier,
+                            class_id: c,
+                            cancellable: true,
+                        },
+                        handle: i,
+                        job: move |_, id: u64| {
+                            order_iter
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .push(id);
+                            TaskExit::Completed(id)
+                        },
+                    })
+                    .expect("submit trace item");
+                handles.push(h);
+            }
+            // 确定性取消其中 3 个未开始任务（终态与完成序列更有区分度）
+            for idx in [3usize, 17, 29] {
+                assert!(handles[idx].request_cancel());
+            }
+            // 闸门未开前队列积压必须恰为 40（shadow 未干扰入队）
+            assert_eq!(ex.metrics_snapshot().pending_total, 40);
+            assert_eq!(ex.metrics_snapshot().inflight_count, 1);
+
+            let mid_sticky = {
+                let g = lock(&ex.core.sched_mu);
+                (g.sticky.q_limit, g.sticky.t_limit, g.fairness_cap)
+            };
+            assert_eq!(mid_sticky, (4, Duration::from_secs(60), Some(8)));
+
+            // 放开先导 Condvar 闸门
+            {
+                let mut g = gate.0.lock().unwrap_or_else(PoisonError::into_inner);
+                *g = true;
+                gate.1.notify_all();
+            }
+
+            // 有界等待调度账本静止（终态可见 ≠ running_total 已扣）
+            {
+                let mut g = lock(&ex.core.sched_mu);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !quiescent_locked(&g) {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    assert!(!rem.is_zero(), "quiescence timeout");
+                    let (g2, _) = ex
+                        .core
+                        .cv_sched
+                        .wait_timeout(g, rem)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    g = g2;
+                }
+            }
+
+            let metrics_tuple = {
+                let m = ex.metrics_snapshot();
+                (
+                    m.pending_total,
+                    m.running_total,
+                    m.inflight_count,
+                    m.completed_total,
+                    m.completed_after_timeout,
+                    m.cancelled_before_start_total,
+                    m.cancelled_coop_total,
+                    m.panicked_total,
+                    m.capacity_bytes_used,
+                    m.basin_switches,
+                    m.since_last_floor_pop,
+                    m.class_queue_depth.clone(),
+                )
+            };
+            let end_sticky = {
+                let g = lock(&ex.core.sched_mu);
+                (g.sticky.q_limit, g.sticky.t_limit, g.fairness_cap)
+            };
+            assert_eq!(end_sticky, (4, Duration::from_secs(60), Some(8)));
+
+            let outcomes: Vec<Option<TaskOutcome>> = handles.iter().map(|h| h.outcome()).collect();
+            // 先 close 保证 close_flush 落账再取日志
+            assert!(ex.close(CloseMode::Drain));
+            let shadow_q_suggestions_seen = ex.adaptive_policy_log_stats().0 > 0;
+            if with_shadow {
+                let snap = ex.adaptive_policy_snapshot();
+                assert!(
+                    [4, 8, 16].contains(&snap.q_suggested),
+                    "shadow 建议档位仍基于 q_ladder"
+                );
+            } else {
+                assert_eq!(ex.adaptive_policy_snapshot().q_suggested, 0);
+                assert_eq!(ex.adaptive_policy_log_stats(), (0, 0));
+            }
+            let report = ex.join();
+            assert_eq!(report.panicked_total, 0);
+            assert_eq!(report.worker_exit_total, 0);
+
+            // 用 handles 的 task_id 与 closure 记录对照（blocker 的 order 单独记录验证）
+            let mut full_order = Vec::new();
+            full_order.push(0u64);
+            full_order.extend_from_slice(&order.lock().unwrap_or_else(PoisonError::into_inner));
+            assert_eq!(
+                full_order.len(),
+                38,
+                "1 blocker + 37 non-cancelled trace tasks"
+            );
+            let mut sorted = full_order.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            assert_eq!(sorted.len(), 38, "零丢零重");
+
+            // 从 slot outcome 复核 handle outcome 未丢（handles 未消费，outcome 仍为 Completed）
+            assert_eq!(
+                outcomes
+                    .iter()
+                    .filter(|o| **o == Some(TaskOutcome::Completed))
+                    .count(),
+                38
+            );
+            assert_eq!(
+                outcomes
+                    .iter()
+                    .filter(|o| **o == Some(TaskOutcome::CancelledBeforeStart))
+                    .count(),
+                3
+            );
+
+            RunOut {
+                order: full_order,
+                outcomes,
+                metrics_tuple,
+                sticky: end_sticky,
+                shadow_q_suggestions_seen,
+            }
+        };
+
+        let static_out = run(false);
+        let shadow_out = run(true);
+        assert_eq!(static_out.sticky, shadow_out.sticky);
+        assert_eq!(
+            static_out.order, shadow_out.order,
+            "W=1 选中 task_id 顺序必须逐项相等"
+        );
+        assert_eq!(
+            static_out.outcomes, shadow_out.outcomes,
+            "outcome() 序列必须逐项相等"
+        );
+        assert_eq!(
+            static_out.metrics_tuple, shadow_out.metrics_tuple,
+            "预算/统计账本必须逐项相等"
+        );
+        assert!(shadow_out.shadow_q_suggestions_seen);
+        assert!(!static_out.shadow_q_suggestions_seen);
+    }
+
+    // T-44
+    #[test]
+    fn shadow_counter_saturation_and_overflow_enter_latched_fallback() {
+        let clock = ManualClock::new();
+        let mut p = policy(4);
+        p.window_ns = 1_000_000_000; // 1s 手动时钟控制
+        p.ring_cap = 32;
+        let ex = bounded_builder(1, 4)
+            .with_clock(ClockProxy(Arc::clone(&clock)))
+            .adaptive_policy(p)
+            .build()
+            .expect("build");
+        let c0 = ex.class_id(0).expect("class 0");
+
+        assert_eq!(
+            ex.adaptive_policy_snapshot().mode_state,
+            AdaptiveModeState::Observing
+        );
+        {
+            let mut g = lock(&ex.core.sched_mu);
+            g.next_enqueue_seq = u64::MAX;
+        }
+        let h = ex
+            .submit(unit_item(c0, 0, 1))
+            .expect("submit at saturation boundary");
+        let snap = ex.adaptive_policy_snapshot();
+        assert_eq!(snap.mode_state, AdaptiveModeState::FallbackLatched);
+        assert_eq!(
+            snap.first_fallback_reason,
+            Some(FallbackReason::SeqSaturated)
+        );
+
+        // 后续多窗推进：全部 Hold/FallbackLatched，首因不变、计数器不推进、序号不回绕
+        for i in 0..3u32 {
+            clock.advance(Duration::from_secs(1));
+            let _extra = ex
+                .submit(unit_item(c0, 0, 100 + u64::from(i)))
+                .expect("submit");
+            let expected_total = u64::from(i + 1);
+            poll_until("window closes after fallback", || {
+                ex.adaptive_policy_log_stats().0 >= expected_total
+            });
+            let recs = ex.adaptive_policy_decisions(32);
+            let non_flush: Vec<_> = recs.iter().filter(|r| !r.close_flush).collect();
+            assert_eq!(non_flush.len() as u64, expected_total.min(32));
+            for r in &non_flush {
+                assert_eq!(r.action, SuggestedAction::Hold);
+                assert_eq!(r.reason, DecisionReason::FallbackLatched);
+                assert_eq!(r.cur_idx, 0);
+                assert_eq!(r.q_suggested, 4);
+            }
+            let s = ex.adaptive_policy_snapshot();
+            assert_eq!(s.mode_state, AdaptiveModeState::FallbackLatched);
+            assert_eq!(s.first_fallback_reason, Some(FallbackReason::SeqSaturated));
+            assert_eq!(s.cur_idx, 0);
+        }
+        {
+            let g = lock(&ex.core.sched_mu);
+            assert_eq!(g.next_enqueue_seq, u64::MAX, "序号饱和不得回绕");
+            assert!(g.adp.as_ref().is_some());
+        }
+        let _ = h.wait_timeout(Duration::from_secs(3));
+        ex.join();
+
+        // 窗口计数 checked_add 溢出独立触发 CounterOverflow 首因
+        let clock2 = ManualClock::new();
+        let mut p2 = policy(4);
+        p2.window_ns = 60_000_000_000;
+        let ex2 = bounded_builder(1, 4)
+            .with_clock(ClockProxy(Arc::clone(&clock2)))
+            .adaptive_policy(p2)
+            .build()
+            .expect("build 2");
+        {
+            let mut g = lock(&ex2.core.sched_mu);
+            g.adp.as_mut().expect("adp configured").win_arrivals = u64::MAX;
+        }
+        let c0_2 = ex2.class_id(0).expect("class 0");
+        let _h2 = ex2.submit(unit_item(c0_2, 0, 1)).expect("submit overflow");
+        let s2 = ex2.adaptive_policy_snapshot();
+        assert_eq!(s2.mode_state, AdaptiveModeState::FallbackLatched);
+        assert_eq!(
+            s2.first_fallback_reason,
+            Some(FallbackReason::CounterOverflow)
+        );
+        ex2.join();
+    }
+
+    // T-32 真实积压守恒补强 + sticky.q_limit 运行期恒不变（内部字段显式断言）
+    #[test]
+    fn shadow_sticky_q_limit_invariant_and_real_backlog_conservation() {
+        let clock = ManualClock::new();
+        let mut p = policy(4);
+        p.window_ns = 20_000_000; // 20ms
+        p.ring_cap = 256;
+        p.q_ladder = vec![4, 8, 16];
+        let ex = bounded_builder(4, 4)
+            .max_pending_tasks(128)
+            .with_clock(ClockProxy(Arc::clone(&clock)))
+            .adaptive_policy(p)
+            .build()
+            .expect("build");
+        let c0 = ex.class_id(0).expect("class 0");
+        let c1 = ex.class_id(1).expect("class 1");
+        let classes = [c0, c1];
+        let mut handles = Vec::new();
+
+        for round in 0..12u64 {
+            clock.advance(Duration::from_millis(20));
+            for j in 0..12u64 {
+                let i = round * 12 + j;
+                let h = ex
+                    .submit(SubmitItem {
+                        options: SubmitOptions {
+                            weight_tier: ((i % 3) as u8),
+                            class_id: classes[(i % 2) as usize],
+                            cancellable: false,
+                        },
+                        handle: i,
+                        job: |_, v: u64| {
+                            std::thread::sleep(Duration::from_micros(200));
+                            TaskExit::Completed(v * 3)
+                        },
+                    })
+                    .expect("submit load");
+                handles.push(h);
+            }
+            // 每次推进后让 worker 有机会闭合窗口，同时核对内部 sticky 不变
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                {
+                    let g = lock(&ex.core.sched_mu);
+                    assert_eq!(g.sticky.q_limit, 4, "shadow 绝不改 sticky.q_limit");
+                    assert_eq!(g.sticky.t_limit, Duration::from_secs(60));
+                    assert_eq!(g.fairness_cap, Some(16));
+                    assert!(g.adp.is_some());
+                }
+                if ex.adaptive_policy_log_stats().0 > round {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "window did not close in round {round}"
+                );
+                std::thread::yield_now();
+            }
+        }
+        for (idx, h) in handles.into_iter().enumerate() {
+            assert_eq!(
+                h.wait_timeout(Duration::from_secs(5)),
+                WaitOutcome::Completed(idx as u64 * 3)
+            );
+        }
+        // 等待积分/窗口收尾：关闭前再推进 20ms 使最后一个窗口也在 Open 态闭合
+        clock.advance(Duration::from_millis(20));
+        poll_until("open windows closed", || {
+            ex.adaptive_policy_log_stats().0 >= 12
+        });
+        {
+            let g = lock(&ex.core.sched_mu);
+            assert_eq!(g.sticky.q_limit, 4);
+            assert_eq!(g.sticky.t_limit, Duration::from_secs(60));
+        }
+        let recs = ex.adaptive_policy_decisions(256);
+        assert_open_window_conservation(&recs);
+        ex.join();
+    }
+
+    // T-43 内部精确账本佐证：WorkerExitGuard 在改 inflight/workers_alive 前积分（含 panic unwind）
+    #[test]
+    fn shadow_worker_exit_guard_panic_unwind_settles_before_ledger_drop() {
+        let clock = ManualClock::new();
+        let mut p = policy(4);
+        p.window_ns = 10_000_000_000; // 10s：测试期间不自动闭窗，纯看积分账本
+        p.q_ladder = vec![4];
+        let init_parks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let hook_gate_inner = Arc::clone(&hook_gate);
+        let (hook_hit_tx, hook_hit_rx) = std::sync::mpsc::channel::<u64>();
+
+        let ex = bounded_builder(2, 4)
+            .with_clock(ClockProxy(Arc::clone(&clock)))
+            .adaptive_policy(p)
+            .build()
+            .expect("build");
+        {
+            let mut hooks = lock(&ex.core.test_hooks);
+            let cnt = Arc::clone(&init_parks);
+            hooks.before_cv_wait = Some(Arc::new(move || {
+                cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+            hooks.after_claim_before_job = Some(Arc::new(move |task_id| {
+                // 只对首任务在 inflight 已写入后触发 worker 级 unwind（非闭包内 catch_unwind）
+                if task_id == 1 {
+                    hook_hit_tx.send(task_id).ok();
+                    let (m, cv) = &*hook_gate_inner;
+                    let mut g = m.lock().unwrap_or_else(PoisonError::into_inner);
+                    while !*g {
+                        let (g2, _) = cv
+                            .wait_timeout(g, Duration::from_millis(50))
+                            .unwrap_or_else(PoisonError::into_inner);
+                        g = g2;
+                    }
+                    panic!("inject worker_main unwind for WorkerExitGuard");
+                }
+            }));
+        }
+
+        // 等两个 worker 都进入过 cv 等待区（账本在 t0 已结算过一次）
+        poll_until("two workers parked at t0", || {
+            init_parks.load(std::sync::atomic::Ordering::SeqCst) >= 2
+        });
+        assert_eq!(ex.metrics_snapshot().workers_alive, 2);
+
+        let c0 = ex.class_id(0).expect("class 0");
+        let h = ex.submit(unit_item(c0, 0, 1)).expect("submit target task");
+        assert_eq!(
+            hook_hit_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("hook reached on task 1"),
+            1
+        );
+
+        // 手动时钟推进 400ms：worker 0 仍持 inflight（busy 含它、workers_alive 仍含它）
+        clock.advance(Duration::from_millis(400));
+        {
+            let mut g = hook_gate.0.lock().unwrap_or_else(PoisonError::into_inner);
+            *g = true;
+            hook_gate.1.notify_all();
+        }
+
+        // 等 worker 0 完成 WorkerExitGuard 退出且账本扣减完成
+        poll_until("worker 0 exit guard completed", || {
+            let m = ex.metrics_snapshot();
+            m.workers_alive == 1 && m.crashed_workers >= 1 && m.inflight_count == 0
+        });
+        assert_eq!(h.outcome(), Some(TaskOutcome::WorkerExit));
+        {
+            let g = lock(&ex.core.sched_mu);
+            let a = g.adp.as_ref().expect("adp");
+            assert!(
+                !a.ledger.util_invalid,
+                "busy/live 账本必须一致（先结算后改账本）"
+            );
+            assert_eq!(
+                a.ledger.live_ns_total, 800_000_000,
+                "dt=0.4s × workers_alive(2)：退出 worker 在本次退出积分窗口内仍计 live"
+            );
+            assert_eq!(
+                a.ledger.busy_ns_total, 400_000_000,
+                "dt=0.4s × busy(1)：退出前仍持有 inflight 的 worker 计 busy"
+            );
+        }
+
+        // 再推进 100ms 后正常 Drain 关闭：余下 1 个 worker 经 WorkerExitGuard 正常退出结算
+        clock.advance(Duration::from_millis(100));
+        ex.close(CloseMode::Drain);
+        let core_ref = Arc::clone(&ex.core);
+        ex.join();
+        let g_guard = lock(&core_ref.sched_mu);
+        let a = g_guard.adp.as_ref().expect("adp");
+        assert_eq!(g_guard.workers_alive, 0);
+        assert_eq!(
+            a.ledger.live_ns_total, 900_000_000,
+            "第二段 dt=0.1s × workers_alive(1)，绝无退出后虚增 live"
+        );
+        assert_eq!(a.ledger.busy_ns_total, 400_000_000);
+        assert!(!a.ledger.util_invalid);
     }
 }
