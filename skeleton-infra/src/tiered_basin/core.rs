@@ -2698,9 +2698,20 @@ mod adp_wiring_tests {
         }
 
         // 等两个 worker 都进入过 cv 等待区（账本在 t0 已结算过一次）
-        poll_until("two workers parked at t0", || {
-            init_parks.load(std::sync::atomic::Ordering::SeqCst) >= 2
-        });
+        // worker 在 build() 时已启动，可能在本测试后装的 before_cv_wait hook 生效前
+        // 就已睡进 cv；周期 cv_sched.notify_all() 唤醒它们在空队列下回环顶再进 cv
+        // （clock 为手动时钟未推进，dt=0 不改变窗口与账本），使其必然调到 hook。
+        {
+            let start = Instant::now();
+            while init_parks.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+                assert!(
+                    start.elapsed() < Duration::from_secs(20),
+                    "two workers parked at t0 timed out"
+                );
+                ex.core.cv_sched.notify_all();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
         assert_eq!(ex.metrics_snapshot().workers_alive, 2);
 
         let c0 = ex.class_id(0).expect("class 0");
