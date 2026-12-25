@@ -111,6 +111,8 @@ mod tests_extra;
 pub const W_MAX: usize = 8;
 /// class_id 最大槽位数（`1 <= K <= 64`）。
 pub const K_MAX: usize = 64;
+/// Min-Active Floor 保底最大组数（合法组号 `0..MAX_FLOOR_GROUPS`，即 `0..8`）。
+pub const MAX_FLOOR_GROUPS: usize = 8;
 /// 每槽位元数据计费帽（除闭包句柄 `F` 外的槽位常驻结构预算）：非 `tokio` = 128B；
 /// `tokio` = 144B（`OnceLock<Arc<TaskNotifyInner>>` 64 位实测 16B 增量，FP-1 预冻结，
 /// V4.0 §2.5.3；T-47 以 `size_of::<TaskSlot>()` 实测断言兜底）。
@@ -292,7 +294,8 @@ pub enum ExecutorMode {
 pub enum ConfigError {
     /// `w` 不在 `1..=8`。
     InvalidWeightTierCount,
-    /// `k` 不在 `1..=64`。
+    /// `k` 不在 `1..=64`；或 `min_active_floor` 分组映射长度与 `k` 不符 /
+    /// 组号越界（`>= MAX_FLOOR_GROUPS`）。
     InvalidClassCount,
     /// worker 数不在 `1..=1024`。
     InvalidWorkerCount,
@@ -984,6 +987,18 @@ pub struct ExecutorMetrics {
     pub class_queue_depth: Vec<usize>,
 }
 
+/// Min-Active Floor 保底只读统计快照（opt-in；additive semver——独立新公开类型，
+/// 绝不向既有 `ExecutorMetrics` 增补字段）。`ExecutorBuilder::min_active_floor`
+/// 未开启时 [`Executor::min_active_floor_stats`] 返回 `None`。
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MinActiveFloorStats {
+    /// 累计通过保底分支认领的次数（公平抽样步骤 0 的认领不计入）。
+    pub floor_claims: u64,
+    /// 当前各组在途任务数快照（长度 = 映射中最大组号 + 1，`<= MAX_FLOOR_GROUPS`）。
+    pub active_by_group: Vec<u32>,
+}
+
 /// `join(self)` 收敛报告：仅在全部 worker OS 线程退出并 join 完毕后返回。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JoinReport {
@@ -1042,6 +1057,9 @@ pub struct ExecutorBuilder {
     max_pending_tasks: usize,
     initial_queue_capacity_per_bucket: usize,
     close_pool_policy: Option<ClosePoolPolicy>,
+    /// Min-Active Floor 保底分组映射（`Some` 即开启；见
+    /// [`Self::min_active_floor`](#method.min_active_floor)）。
+    min_active_floor_groups: Option<Vec<u8>>,
     clock: Option<Arc<dyn BasinClock>>,
     #[cfg(feature = "adaptive-policy")]
     adaptive_policy_cfg: Option<TieredBasinAdaptivePolicy>,
@@ -1075,6 +1093,7 @@ impl ExecutorBuilder {
             max_pending_tasks: DEFAULT_MAX_PENDING,
             initial_queue_capacity_per_bucket: DEFAULT_INITIAL_BUCKET_CAP,
             close_pool_policy: None,
+            min_active_floor_groups: None,
             clock: None,
             #[cfg(feature = "adaptive-policy")]
             adaptive_policy_cfg: None,
@@ -1127,6 +1146,74 @@ impl ExecutorBuilder {
     pub fn fairness_dispatch_cap(mut self, cap: Option<u64>) -> Self {
         self.fairness_cap = cap;
         self.fairness_cap_set = true;
+        self
+    }
+
+    /// 开启「最小驻留执行槽保底（Min-Active Floor）」（opt-in，默认关闭）。
+    ///
+    /// # 语义
+    ///
+    /// `group_of_class` 是长度恒等于 `k` 的类→组映射表（下标即类槽位
+    /// `c`，与 [`SubmitOptions::class_id`](struct.SubmitOptions.html) 同一索引域，
+    /// 元素为组号 `0..MAX_FLOOR_GROUPS`）。开启后，只要某个组 `g` 的队列里有未
+    /// 认领任务、且当前正在执行/在途持有该组任务的 worker 数为 0
+    /// （`active_by_group[g] == 0`），下一个进入认领的 worker 就会优先从组 `g`
+    /// 取走至少 1 个任务执行——保证任何被保底的组都至少有 1 个执行资源在服务
+    /// 它，防止重活洪峰抢占全部 worker 让轻活饿死；判据对任何组双向对称（轻活
+    /// 洪峰同样能保住会饿死的重活组）。
+    ///
+    /// # 与其它机制的关系
+    ///
+    /// - **work-conserving 不空睡**：所有组在途均非零、或挨饿组队列已空时保底
+    ///   不触发，worker 照常按粘滞/重量层认领，绝不因固定分组而空睡；
+    /// - **不打断正在跑的任务**：保底只影响「下一个认领」的选桶决策，绝不抢占
+    ///   或中断已开始执行的任务；
+    /// - **优先级**：保底认领分支在公平抽样（`fairness_dispatch_cap` 全局最老
+    ///   兜底）之后、粘滞重选与重量层选择之前执行——优先于粘滞 `q_limit` 与
+    ///   重量层高低；每次保底触发按普通 dispatch 递增公平计数，`M` 服务机会界
+    ///   对全局最老任务仍然成立；
+    /// - 多个组同时满足保底条件时，选「组内最老 `enqueue_seq`」最小的组公平轮流
+    ///   （不会永久饿死某个组）；组内选「剩余任务最多（`tag_len` 最大）」的桶，
+    ///   平局取最小 `(tier, class)`。
+    ///
+    /// # 参数与错误
+    ///
+    /// - 组号上限 [`MAX_FLOOR_GROUPS`]（8），合法组号 `0..8`；映射中出现的最大
+    ///   组号 + 1 为组数（`n_groups`）。
+    /// - `group_of_class.len() != k` 或存在越界组号 ⇒
+    ///   [`ConfigError::InvalidClassCount`](enum.ConfigError.html)。
+    /// - 组数超过 `worker_count` 不报错（允许超配）：多组同时 `active == 0` 时按
+    ///   组最老入队任务公平轮流触发，不会永久饿死某个组；但推荐「保底非空组数
+    ///   `<= worker_count`」以获得最快保底响应（每个挨饿组立刻能分到一个空闲/
+    ///   轮换 worker）。
+    /// - 重复调用以后者覆盖；关闭（不调用本方法）时热路径行为与原产品完全一致
+    ///   （`floor` 为 `None`，认领/结算路径零开销直通）。保底统计快照见
+    ///   [`Executor::min_active_floor_stats`](struct.Executor.html#method.min_active_floor_stats)。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use skeleton_infra::tiered_basin::{ClosePoolPolicy, Executor, StickyMode};
+    ///
+    /// // k=4 类：类 0、1 归「轻」组 0，类 2、3 归「重」组 1（组号 0..8）。
+    /// let ex = Executor::builder(4, 3)
+    ///     .sticky_mode(StickyMode::BoundedStickyImmersion {
+    ///         max_batch_q: 64,
+    ///         max_slice_t: Duration::from_secs(1),
+    ///     })
+    ///     .fairness_dispatch_cap(None) // 关掉全局最老抽样，保底独立生效
+    ///     .min_active_floor(vec![0, 0, 1, 1])
+    ///     .close_pool_policy(ClosePoolPolicy::DropOnReturn)
+    ///     .build()
+    ///     .expect("config valid");
+    /// let stats = ex.min_active_floor_stats().expect("floor enabled");
+    /// assert_eq!(stats.floor_claims, 0);
+    /// assert_eq!(stats.active_by_group, vec![0, 0]);
+    /// ex.join();
+    /// ```
+    pub fn min_active_floor(mut self, group_of_class: Vec<u8>) -> Self {
+        self.min_active_floor_groups = Some(group_of_class);
         self
     }
 
@@ -1231,6 +1318,14 @@ impl ExecutorBuilder {
         }
         if !(1..=K_MAX as u32).contains(&self.k) {
             return Err(ConfigError::InvalidClassCount);
+        }
+        // Min-Active Floor 保底映射校验（严禁新增 ConfigError 变体，复用 InvalidClassCount）
+        if let Some(map) = &self.min_active_floor_groups {
+            if map.len() != self.k as usize
+                || map.iter().any(|&g| usize::from(g) >= MAX_FLOOR_GROUPS)
+            {
+                return Err(ConfigError::InvalidClassCount);
+            }
         }
         if !(1..=core::MAX_WORKERS).contains(&self.worker_count) {
             return Err(ConfigError::InvalidWorkerCount);
@@ -1383,6 +1478,15 @@ impl ExecutorBuilder {
                 next_enqueue_seq: 1,
                 registry_tag,
                 legacy_auto,
+                floor: self.min_active_floor_groups.map(|map| {
+                    let n_groups = map.iter().copied().max().map_or(0, |g| usize::from(g) + 1);
+                    Box::new(core::FloorState {
+                        group_of_class: map.into_boxed_slice(),
+                        n_groups,
+                        active_by_group: [0; MAX_FLOOR_GROUPS],
+                        floor_claims: 0,
+                    })
+                }),
                 #[cfg(feature = "adaptive-policy")]
                 adp: None,
             }),
@@ -1648,6 +1752,23 @@ impl Executor {
                 .unwrap_or_else(PoisonError::into_inner);
             drop(g2);
         }
+    }
+
+    /// Min-Active Floor 保底只读统计快照（`sched_mu` 锁内读取，保证快照一致）。
+    ///
+    /// 未调用 [`ExecutorBuilder::min_active_floor`](struct.ExecutorBuilder.html#method.min_active_floor)
+    /// 时返回 `None`；开启时返回 `Some`。`floor_claims` 为累计通过保底分支认领的
+    /// 次数，`active_by_group` 为当前各组在途任务数快照。
+    pub fn min_active_floor_stats(&self) -> Option<MinActiveFloorStats> {
+        let g = self
+            .core
+            .sched_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        g.floor.as_ref().map(|f| MinActiveFloorStats {
+            floor_claims: f.floor_claims,
+            active_by_group: f.active_by_group[..f.n_groups].to_vec(),
+        })
     }
 
     /// 诊断指标快照（读 `sched_mu` 下计数与无锁原子终态计数器）。

@@ -168,6 +168,46 @@ metrics: completed=4 pending=0 running=0 workers_alive=4
 任务闭包签名是 `FnOnce(CancelToken, H) -> TaskExit<R>`——第二个参数 `H` 就是
 `SubmitItem.handle`（第 4 步用它传池句柄）。
 
+### Min-Active 轻重保底（opt-in）
+
+重量档 + 粘滞能保证「高档优先、老任务有服务机会界」，但压不住一种饿死：某组任务
+持续被其它组的洪峰抢走全部 worker，该组「队列非空却在途为 0」长达整个洪峰。
+`min_active_floor(vec![...])`（默认关闭）专治这个：传入长度等于 `k` 的类→组映射
+（组号 `0..8`），只要某组队列里有未认领任务且该组在途 worker 数为 0，下一个认领
+的 worker 就优先帮该组干至少 1 个任务——保证每个被保底的组至少有 1 个执行资源
+在服务它；判据对任何组双向对称（轻活洪峰同样保不住会饿死的重活组）。保底不触发
+时 worker 照常按粘滞/重量层认领（work-conserving 不空睡），也绝不打断正在跑的
+任务；关闭时热路径行为与不配完全一致。
+
+```rust
+use std::time::Duration;
+use skeleton_infra::tiered_basin::{ClosePoolPolicy, ExecutorBuilder, StickyMode};
+
+// k=4 类：类 0、1 归「轻」组 0，类 2、3 归「重」组 1（组号 0..8，上限 8 组）。
+let exec = ExecutorBuilder::with_shape(4, 3)
+    .sticky_mode(StickyMode::BoundedStickyImmersion {
+        max_batch_q: 64,
+        max_slice_t: Duration::from_millis(2),
+    })
+    .fairness_dispatch_cap(None) // 关掉全局最老抽样，保底独立生效
+    .min_active_floor(vec![0, 0, 1, 1]) // 长度必须 == k，否则 InvalidClassCount
+    .close_pool_policy(ClosePoolPolicy::RetainIdle)
+    .worker_count(4)
+    .build()
+    .expect("config valid");
+
+// 只读观察：未开启返回 None；开启后看保底真实触发次数与各组在途快照。
+let stats = exec.min_active_floor_stats().expect("floor enabled");
+assert_eq!(stats.active_by_group, vec![0, 0]);
+```
+
+选型纪律：推荐「保底非空组数 `<= worker_count`」（组数可超配 worker 数，多组同时
+挨饿时按组内最老入队公平轮流，不会永久饿死，只是响应变慢）。诚实说明：legacy
+`DynamicTierPlugin` 自动升降档已 `#[deprecated]` 保留作负例对照，实测不适用于双向
+互助或防饥饿保底——轻重互助用本节 `min_active_floor`，全局最老兜底用
+`fairness_dispatch_cap`，两者正交可同开（保底触发也按普通 dispatch 递增公平计数，
+`M` 服务机会界不受影响）。
+
 ## 第 4 步：第 4 层——池句柄（`wrap_owned` 绑定 close 策略）
 
 `pool.acquire_owned()` 借出 `'static` 句柄（`Owned<T>`），再用
@@ -340,8 +380,9 @@ close_drain + join: workers_joined=4 completed_total=73 其他终态=取消0+0 p
 | `new(k, w)` / `with_shape(k_tags, weight_tiers)` | `k` = tag 类别桶数（1..=64）；`w` = 重量/高度档位层数（1..=8）——**不是 worker 数**；两形等价，别名自解释 |
 | `worker_count(n)` | OS worker 线程数（1..=1024，默认 4），与 `k`/`w` 完全独立 |
 | `StickyMode::StickyFIFO` | 当前盆未空只从当前盆取（保留同盆局部性）；配 `fairness_dispatch_cap` 开最老任务机会兜底 |
-| `StickyMode::BoundedStickyImmersion { max_batch_q, max_slice_t }` | 最多连续消费当前盆 `max_batch_q` 个或 `max_slice_t` 时间片后重选全局最高非空档（防高档饿死） |
+| `StickyMode::BoundedStickyImmersion { max_batch_q, max_slice_t }` | 最多连续消费当前盆 `max_batch_q` 个或 `max_slice_t` 时间片后重选全局最高非空档（防高档饿死；legacy `DynamicTierPlugin` 自动升降档已废弃保留作负例对照，实测不适用于双向互助或防饥饿保底——那两类诉求用 `min_active_floor` / 本行配 `fairness_dispatch_cap`） |
 | `fairness_dispatch_cap(Some(M))` | 全局最老 Ready 任务在 claim 前经历的非自身 dispatch 次数上界 `≤ M`；**服务机会界，不是墙钟界**；`Some(0)` 非法，`None` 也要显式传 |
+| `min_active_floor(Vec<u8>)` | Min-Active 轻重保底（opt-in，默认关闭）：某组队列非空且在途为 0 ⇒ 下一个认领优先服务该组至少 1 个任务；组号 `0..8`，长度必须 `== k`（否则 `InvalidClassCount`）；`min_active_floor_stats()` 观察触发计数与各组在途 |
 | `TierSpec { reserved_bytes, elastic_enabled }` | 静态保底（闲时不外借，他人不可占用）+ 是否参与弹性竞争；纪律 `Σreserved ≤ total`（超出构造期 panic），建议 ≤ 50% total |
 | `ObjectPool::new(max, idle_cap, …)` | `max` = 宇宙上界（idle + 正常借出，降级直构除外）；`idle_cap` = 闲置留存件数——`idle_cap ≤ max`，归还超 idle_cap 即丢弃计数 |
 | 桥接 `BasinAsyncResult::TimedOut { task }` | 外层截止已到且已 best-effort 请求取消；**任务未停**，`task` 可继续 `outcome()` 观察或 `into_inner()` 同步等待 |

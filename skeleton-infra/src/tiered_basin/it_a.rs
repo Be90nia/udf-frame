@@ -99,6 +99,12 @@ fn it01_claim_before_unlock_serializes_two_workers() {
         let mut s = core::lock(&ex.core.sched_mu);
         let r0 = s.inflight[0].0.take();
         let r1 = s.inflight[1].0.take();
+        if let Some(rec) = r0.as_ref() {
+            core::note_floor_release_locked(&mut s, rec.floor_group);
+        }
+        if let Some(rec) = r1.as_ref() {
+            core::note_floor_release_locked(&mut s, rec.floor_group);
+        }
         s.running_total = s.running_total.saturating_sub(2);
         drop(s);
         drop(r0);
