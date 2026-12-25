@@ -831,7 +831,7 @@ pub struct ExecutorMetrics {
 /// `join(self)` 收敛报告：仅在全部 worker OS 线程退出并 join 完毕后返回。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JoinReport {
-    /// 已调用 `JoinHandle::join` 的 worker 数。
+    /// 已调用 `JoinHandle::join` 的 worker 数（含 `join_timeout` 预 join 的部分）。
     pub workers_joined: usize,
     /// 完成总数（含超时后完成）。
     pub completed_total: u64,
@@ -1047,7 +1047,9 @@ impl ExecutorBuilder {
             ExecutorMode::DynamicTierPlugin { cfg } => cfg,
         };
         let auto_enabled = matches!(self.mode, ExecutorMode::DynamicTierPlugin { .. });
-        let inflight = (0..self.worker_count).map(|_| None).collect();
+        let inflight = (0..self.worker_count)
+            .map(|_| core::CacheLine(None))
+            .collect();
         let registry_tag = NEXT_REGISTRY_TAG.fetch_add(1, Ordering::Relaxed);
         let close_pool_policy_shared = Arc::new(PoolPolicyShared {
             policy: close_policy,
@@ -1081,9 +1083,12 @@ impl ExecutorBuilder {
                 inflight,
                 workers_alive: 0,
                 crashed_workers: 0,
-                since_last_floor_pop: 0,
-                basin_switches: 0,
-                pops_since_tier_eval: 0,
+                hot: core::CacheLine(core::ClaimHot {
+                    since_last_floor_pop: 0,
+                    basin_switches: 0,
+                    pops_since_tier_eval: 0,
+                    rr_cursor: 0,
+                }),
                 next_enqueue_seq: 1,
                 registry_tag,
                 class_queue_depth: [0; K_MAX],
@@ -1141,6 +1146,7 @@ impl ExecutorBuilder {
                 registry_tag,
             },
             joined: false,
+            prejoined_workers: 0,
         })
     }
 }
@@ -1155,6 +1161,9 @@ pub struct Executor {
     join_handles: Mutex<Option<Vec<std::thread::JoinHandle<()>>>>,
     registry: ClassRegistry,
     joined: bool,
+    /// `join_timeout` 已提前 join 掉的 worker 数（`join()` 的 `workers_joined` 必须并入计数，
+    /// 否则预 join 后再 `join()` 会少报已 join worker 总数）。
+    prejoined_workers: usize,
 }
 
 impl fmt::Debug for Executor {
@@ -1191,7 +1200,8 @@ impl Executor {
         self.registry.id(slot_index)
     }
 
-    /// 提交单任务（内部复用与批次完全一致的 A/B0/B1 原子核心，失败原封退回 `SubmitItem`）。
+    /// 提交单任务（单任务专用 A/B0/B1 原子核心，与批次语义逐分支等价，失败原封退回
+    /// `SubmitItem`；热路径零 `Vec` 中间分配）。
     pub fn submit<H, F, R>(
         &self,
         item: SubmitItem<H, F>,
@@ -1201,20 +1211,8 @@ impl Executor {
         R: Send + 'static,
         F: FnOnce(CancelToken, H) -> TaskExit<R> + Send + 'static,
     {
-        match core::submit_items_core(&self.core, vec![item]) {
-            Ok(mut handles) => match handles.pop() {
-                Some(h) => Ok(h),
-                None => unreachable!("exactly one task enqueued"),
-            },
-            Err(e) => {
-                let kind = e.kind;
-                let mut items = e.into_item();
-                match items.pop() {
-                    Some(single) => Err(SubmitErrorOf { kind, item: single }),
-                    None => unreachable!("exactly one item returned on error"),
-                }
-            }
-        }
+        // 单任务热路径：不经 Vec 中间分配（与批次 A/B0/B1 语义逐分支等价）
+        core::submit_one_core(&self.core, item)
     }
 
     /// 原子批次提交：全部接受或全部拒绝，绝无任何半批对 worker 可见。
@@ -1254,6 +1252,9 @@ impl Executor {
     /// 返回时严格保证：全部 worker 已退出；每个 accepted 任务终态已恰好一次写入；`running_total == 0`、
     /// `pending_total == 0`、所有 `inflight` 为空；队列与闭包中未交付的句柄均已按策略释放。
     /// **不承诺**外部调用方仍持有的 `SharedPooled`/`Owned` 已回池（请用 `observe_pool_convergence`）。
+    ///
+    /// `workers_joined` = 本调用实际 join 的句柄数 + 此前 `join_timeout` 已预 join 的句柄数
+    /// （`prejoined_workers`），保证先 `join_timeout` 后 `join()` 仍报告全部 worker 总数。
     pub fn join(mut self) -> JoinReport {
         self.close(CloseMode::Drain);
         let handles = self
@@ -1261,7 +1262,7 @@ impl Executor {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        let mut workers_joined = 0usize;
+        let mut workers_joined = self.prejoined_workers;
         if let Some(handles) = handles {
             for h in handles {
                 let _ = h.join();
@@ -1282,6 +1283,14 @@ impl Executor {
     }
 
     /// 非无限阻塞等待收敛。到期未收敛返回真实快照 `StillRunning`；绝不强杀 OS 线程。
+    ///
+    /// 收敛判定（返回 [`JoinObservation::Converged`]）：`workers_alive == 0`（全部 worker OS
+    /// 线程已退出，通常此前已 `close`）**或**执行器已 quiescent（`pending_total == 0` 且
+    /// `running_total == 0` 且 `settling_cancelled == 0`，即便尚未调用 `close`）即返回
+    /// `Converged`。`Converged` 分支会对已 finish 的 worker 句柄先行 join 并计入
+    /// `prejoined_workers`；这些句柄随后不再出现在 `join()` 的剩余列表中，因此 `join()`
+    /// 的 `workers_joined` 必须并入该预 join 计数，才能如实报告全部已 join worker 总数。
+    /// 本调用**不改变关闭状态**（不代替 `close`，也不写任何任务终态）。
     pub fn join_timeout(&mut self, dur: Duration) -> JoinObservation {
         let start = Instant::now();
         loop {
@@ -1300,6 +1309,8 @@ impl Executor {
                     for h in handles.drain(..) {
                         if h.is_finished() {
                             let _ = h.join();
+                            // 预 join 落账：join() 的 workers_joined 必须并入，否则少报
+                            self.prejoined_workers += 1;
                         } else {
                             still.push(h);
                         }
@@ -1346,7 +1357,8 @@ impl Executor {
         g.inflight
             .iter()
             .filter_map(|rec| {
-                rec.as_ref()
+                rec.0
+                    .as_ref()
                     .map(|r| (r.task_id, now.saturating_duration_since(r.started_at)))
             })
             .collect()

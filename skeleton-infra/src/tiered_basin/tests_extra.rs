@@ -836,3 +836,115 @@ fn completed_result_delivered_once_repeat_wait_fixed_sentinel() {
     assert_eq!(hc.outcome(), Some(TaskOutcome::CancelledCooperative));
     let _ = ex2.join();
 }
+
+// 有界粘滞上限耗尽重选：必须切到「非旧 tag」的非空桶（洪泛公平修复），且全局只有
+// 旧 tag 有活时回落旧盆（work-conserving 不空睡）。
+#[test]
+fn bounded_sticky_limit_reselect_switches_off_old_basin() {
+    let (ex, gate) = park_gate_ex(base_builder(2, 1, 1).sticky_mode(
+        StickyMode::BoundedStickyImmersion {
+            max_batch_q: 2,
+            max_slice_t: Duration::from_secs(60),
+        },
+    ));
+    let c0 = ex.class_id(0).expect("c0");
+    let c1 = ex.class_id(1).expect("c1");
+    let mut ids0 = std::collections::HashSet::new();
+    let mut ids1 = std::collections::HashSet::new();
+    let mut handles = Vec::new();
+    for _ in 0..5 {
+        let h = ex
+            .submit(SubmitItem {
+                options: opts(0, c0, true),
+                handle: (),
+                job: |_, _| TaskExit::Completed(()),
+            })
+            .expect("submit c0");
+        ids0.insert(h.task_id());
+        handles.push(h);
+    }
+    let h1 = ex
+        .submit(SubmitItem {
+            options: opts(0, c1, true),
+            handle: (),
+            job: |_, _| TaskExit::Completed(()),
+        })
+        .expect("submit c1");
+    ids1.insert(h1.task_id());
+    handles.push(h1);
+
+    let mut local = fresh_local();
+    let first = unit_claim_and_dispose(&ex.core, &mut local).expect("claim 1");
+    assert!(ids0.contains(&first), "first claim lands in old basin c0");
+    assert_eq!(local.cur_basin, Some((0, 0)));
+    // claim 2：粘滞窗口内（consumed=1 < Q=2）留在 c0
+    let second = unit_claim_and_dispose(&ex.core, &mut local).expect("claim 2");
+    assert!(ids0.contains(&second));
+    // claim 3：consumed=2 == Q 触发上限耗尽重选 → 必须切到非空旧盆之外的同档 tag c1
+    let third = unit_claim_and_dispose(&ex.core, &mut local).expect("claim 3");
+    assert!(
+        ids1.contains(&third),
+        "q_limit exhaustion must switch to the other non-empty tag, got {third}"
+    );
+    assert_eq!(local.cur_basin, Some((0, 1)));
+    // claim 4：c1 已空 → 自然重选回 c0；此后每 2 次 pop 重复上限耗尽重选，
+    // 但全局只有 c0 有活 → 必须回落 c0（work-conserving，绝不空睡）
+    for step in 0..3 {
+        let id = unit_claim_and_dispose(&ex.core, &mut local)
+            .unwrap_or_else(|| panic!("work-conserving fallback claim {step}"));
+        assert!(
+            ids0.contains(&id),
+            "fallback must stay on sole live basin c0"
+        );
+    }
+    // 队列已全部排空
+    assert_eq!(ex.metrics_snapshot().pending_total, 0);
+    gate.open();
+    drop(handles);
+    let _ = ex.join();
+}
+
+// 羊群效应修复：多个空闲 worker（fresh local）自然重选时平局扫描按 rr_cursor 轮转，
+// 连续 4 个空闲 worker 落到 4 个不同非空 tag，而不是全部挤进最小索引桶串行清。
+#[test]
+fn natural_reselect_rotates_across_equal_buckets() {
+    const K: u32 = 4;
+    let (ex, gate) = park_gate_ex(base_builder(K, 1, 1));
+    let mut ids_by_class: Vec<std::collections::HashSet<u64>> =
+        vec![Default::default(); K as usize];
+    let mut handles = Vec::new();
+    for c in 0..K {
+        let cid = ex.class_id(c).expect("class id");
+        for _ in 0..2 {
+            let h = ex
+                .submit(SubmitItem {
+                    options: opts(0, cid, true),
+                    handle: (),
+                    job: |_, _| TaskExit::Completed(()),
+                })
+                .expect("submit equal-depth task");
+            ids_by_class[c as usize].insert(h.task_id());
+            handles.push(h);
+        }
+    }
+    // 四个「新空闲 worker」各自首次认领：平局（各桶深度相等）按轮转起始扫，互不挤同桶
+    let mut hit = Vec::new();
+    for _ in 0..K {
+        let mut local = fresh_local();
+        let id = unit_claim_and_dispose(&ex.core, &mut local).expect("claim");
+        let cls = ids_by_class
+            .iter()
+            .position(|ids| ids.contains(&id))
+            .expect("claimed id belongs to a seeded class");
+        hit.push(cls);
+    }
+    hit.sort_unstable();
+    assert_eq!(
+        hit,
+        vec![0, 1, 2, 3],
+        "four idle workers must spread across all four non-empty tags, got {hit:?}"
+    );
+    gate.open();
+    drop(handles);
+    let _ = ex.join();
+}
