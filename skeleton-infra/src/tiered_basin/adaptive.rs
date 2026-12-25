@@ -657,7 +657,7 @@ impl Default for DecisionRecord {
 
 impl DecisionRecord {
     /// 由本窗输入、决策与状态组装快照记录（`util_known` 显式区分利用率 Unknown）。
-    pub fn from_window(
+    pub(crate) fn from_window(
         seq: u64,
         win_index: u64,
         input: &WindowInputs,

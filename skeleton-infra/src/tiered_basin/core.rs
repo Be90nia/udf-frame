@@ -481,7 +481,6 @@ fn pop_bucket_and_account_locked(
     let env = s.queues[t][c].pop_front()?;
     s.tag_len[t][c] -= 1;
     s.pending_total -= 1;
-    s.running_total += 1;
     refresh_masks_locked(s, t, c);
     let now = core.clock.now();
     #[cfg(feature = "adaptive-policy")]
@@ -495,6 +494,7 @@ fn pop_bucket_and_account_locked(
             a.pops_since_window_check = a.pops_since_window_check.saturating_add(1);
         }
     }
+    s.running_total += 1;
     s.inflight[w] = CacheLine(Some(InflightRecord {
         task_id: env.task_id,
         slot: Arc::clone(&env.slot),
@@ -550,7 +550,9 @@ fn after_successful_claim(core: &SharedCore, s: &mut SchedState, t: usize, c: us
 
 #[cfg(feature = "adaptive-policy")]
 fn busy_workers_locked(s: &SchedState) -> usize {
-    s.inflight.iter().filter(|cell| cell.0.is_some()).count()
+    // running_total 与 inflight 占用在本锁内严格同步（+= 1 已移至 inflight 写入处），
+    // 避免每次 pop O(W) 扫缓存行干扰 shadow 观测。
+    s.running_total
 }
 
 #[cfg(feature = "adaptive-policy")]
