@@ -217,7 +217,14 @@ fn fl02_floor_serves_light_group_under_heavy_flood() {
     );
     let stats = ex.min_active_floor_stats().expect("floor on");
     assert!(stats.floor_claims >= 1, "floor_claims 必须真实触发");
-    assert_eq!(stats.active_by_group[0], 0, "轻活组在途必须已全部结算");
+    // 效果可见（job 计数）≠ 簿记已落账（结算在回到 sched_mu 后才扣 active）：
+    // 组 0 已无排队轻活 ⇒ 结算后 active[0] 必然归零且永不回弹，用有界等待收口。
+    wait_until(5, "group-0 active settled back to zero", || {
+        ex.min_active_floor_stats()
+            .expect("floor on")
+            .active_by_group[0]
+            == 0
+    });
     wait_until(120, "flood fully drained", || {
         heavy_done.load(Ordering::Relaxed) == FLOOD
     });
@@ -484,10 +491,8 @@ fn fl04_cancel_panic_close_floor_accounting_zeroed() {
         "close(Cancel) 摘除数"
     );
     assert_eq!(report2.completed_total, 2, "仅两个阻塞任务完成");
-    // ex2 已被 join 消费——账目断言在 join 前补做：
-    // （close(Cancel) 未触发任何认领 ⇒ floor_claims 保持 0；用 join 前快照核）
-    // 注：join 消费 self，因此 floor_claims==0 的断言放在 ex2 存活期间不行——
-    // 这里改为以终态守恒间接证明：cancel_before_start==4 且 completed==2。
+    // floor_claims 断言（==1）见下方 fl04b：阻塞期无 close 认领，fl04b 不消费
+    // 执行器可直接断言；本段只留终态守恒证据。
 }
 
 /// 4b：close(Cancel) 场景下 floor_claims==0 与 stats 归零的直接断言（不消费执行器）。
@@ -536,12 +541,12 @@ fn fl04b_close_cancel_floor_claims_untouched() {
     assert_eq!(m.inflight_count, 0);
     assert_eq!(m.crashed_workers, 0, "正常退出不得计 crash");
     let stats = ex.min_active_floor_stats().expect("floor on");
-    // 初始阻塞任务认领可能经保底分支（开局两组 active==0，组 1 队列非空 ⇒ 合法触发），
-    // 但被 close(Cancel) 摘除的 4 个轻活绝不能产生任何保底认领 ⇒ 上界 = 阻塞任务数。
-    assert!(
-        stats.floor_claims <= 2,
-        "摘除的轻活不得触发保底（floor_claims={}）",
-        stats.floor_claims
+    // 确定性 ==1：唯一 worker 只在「开局两组 active==0 且组 1 队列非空」时认领第 1 个
+    // 阻塞任务（经保底分支，floor_claims=1）；此后组 1 active==1 ⇒ 其余认领全走
+    // 正常路径；被 close(Cancel) 摘除的 4 个轻活绝不能产生保底认领。
+    assert_eq!(
+        stats.floor_claims, 1,
+        "close(Cancel) 场景保底触发必须恰为开局 1 次"
     );
     assert!(stats.active_by_group.iter().all(|&x| x == 0));
     let report = ex.join();
@@ -595,4 +600,233 @@ fn fl05_work_conserving_empty_starved_group() {
     assert_eq!(stats.active_by_group, vec![0, 0]);
     let report = ex.join();
     assert_eq!(report.completed_total as usize, N);
+}
+/// 6（PR #358 审查 C-1 回归）：组间选组序号必须与实际弹出桶一致——防 min_seq 钉死。
+///
+/// Reviewer 复现（k=3、w=1、workers=1、map=[0,0,1]、fairness None）：旧实现组间比
+/// 各组最小 `enqueue_seq`、组内却弹 `tag_len` 最大的桶 ⇒ 组 0 的小桶（类 0）贡献
+/// 最小 seq 却永不出队，其 seq 永久钉住组 0 的保底优先权 ⇒ 持续灌类 1 洪峰时组 1
+/// 预排任务 0/10 被服务（比不开保底更饿死）。正确实现：每组直接选「队首
+/// `enqueue_seq` 最小的非空桶」且组间选该最小 seq 最小的组，选与弹同一个桶——
+/// 每次 pop 后该组队首 seq 严格递增（seq 全局唯一单调），组间必然轮流。
+///
+/// 确定性：1 worker + cancellable=false 阻塞任务先占住 worker，全部任务在阻塞期
+/// 入队（`enqueue_seq` == 提交顺序），再放行——零提交竞态。1 worker 下两组在途
+/// 在每次认领时恒同时为 0 ⇒ 保底分支每次认领都触发 ⇒ 完成序完全确定。
+#[test]
+fn fl06_floor_interleave_no_min_seq_pin() {
+    // ---- 场景 A（reviewer 原始排列）：入队 c0×1 → c1×9 → c2×4 ----
+    // 修复后期望完成序 [0, 1×9, 2×4]：最老的类 0 必须第 1 个出队（buggy 版类 0
+    // 被钉到类 1 桶排空之后，首完成是类 1 且类 0 排第 10 ⇒ 判别红）。
+    {
+        let ex = floor_builder(3, 1, 1, vec![0, 0, 1]);
+        let c = |i: u32| ex.class_id(i).expect("slot");
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let blocker_started = Arc::new(AtomicUsize::new(0));
+        let order = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let bs = Arc::clone(&blocker_started);
+        let rel = Arc::clone(&release);
+        let _ = ex
+            .submit(SubmitItem {
+                options: opts(0, c(2), false),
+                handle: 0usize,
+                job: move |_tok: CancelToken, _h: usize| {
+                    bs.fetch_add(1, Ordering::Relaxed);
+                    while !rel.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    TaskExit::Completed(())
+                },
+            })
+            .expect("blocker submit");
+        wait_until(15, "blocker occupied the only worker", || {
+            blocker_started.load(Ordering::Relaxed) == 1
+        });
+        let enqueue = |tag: u8, class: u32, n: usize| {
+            for _ in 0..n {
+                let od = Arc::clone(&order);
+                let _ = ex
+                    .submit(SubmitItem {
+                        options: opts(0, c(class), false),
+                        handle: 0usize,
+                        job: move |_tok: CancelToken, _h: usize| {
+                            od.lock().expect("order mutex").push(tag);
+                            TaskExit::Completed(())
+                        },
+                    })
+                    .expect("scenario A submit");
+            }
+        };
+        enqueue(0, 0, 1);
+        enqueue(1, 1, 9);
+        enqueue(2, 2, 4);
+        release.store(true, Ordering::Release);
+        wait_until(20, "scenario A fully drained", || {
+            order.lock().expect("order mutex").len() == 14
+        });
+        assert_eq!(
+            *order.lock().expect("order mutex"),
+            [vec![0u8], vec![1u8; 9], vec![2u8; 4]].concat(),
+            "完成序必须全局最老优先（类 0 老任务第 1 个，组 1 排组 0 积压之后）"
+        );
+        let report = ex.join();
+        assert_eq!(report.completed_total, 15);
+    }
+
+    // ---- 场景 A2：组 1 更老 ⇒ 组 1 首任务在第 2 位即被服务（交错前缀）----
+    // 入队 c0×1 → c2×2 → c1×9；期望 [0, 2, 2, 1×9]——非「连续 9 个组 0」。
+    {
+        let ex = floor_builder(3, 1, 1, vec![0, 0, 1]);
+        let c = |i: u32| ex.class_id(i).expect("slot");
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let blocker_started = Arc::new(AtomicUsize::new(0));
+        let order = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let bs = Arc::clone(&blocker_started);
+        let rel = Arc::clone(&release);
+        let _ = ex
+            .submit(SubmitItem {
+                options: opts(0, c(2), false),
+                handle: 0usize,
+                job: move |_tok: CancelToken, _h: usize| {
+                    bs.fetch_add(1, Ordering::Relaxed);
+                    while !rel.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    TaskExit::Completed(())
+                },
+            })
+            .expect("blocker submit");
+        wait_until(15, "blocker (A2) occupied the only worker", || {
+            blocker_started.load(Ordering::Relaxed) == 1
+        });
+        let enqueue = |tag: u8, class: u32, n: usize| {
+            for _ in 0..n {
+                let od = Arc::clone(&order);
+                let _ = ex
+                    .submit(SubmitItem {
+                        options: opts(0, c(class), false),
+                        handle: 0usize,
+                        job: move |_tok: CancelToken, _h: usize| {
+                            od.lock().expect("order mutex").push(tag);
+                            TaskExit::Completed(())
+                        },
+                    })
+                    .expect("scenario A2 submit");
+            }
+        };
+        enqueue(0, 0, 1);
+        enqueue(2, 2, 2);
+        enqueue(1, 1, 9);
+        release.store(true, Ordering::Release);
+        wait_until(20, "scenario A2 fully drained", || {
+            order.lock().expect("order mutex").len() == 12
+        });
+        assert_eq!(
+            *order.lock().expect("order mutex"),
+            [vec![0u8], vec![2u8; 2], vec![1u8; 9]].concat(),
+            "组 1 预排更老时必须在前几位交错服务（第 2 位起），不得连续吃组 0 积压"
+        );
+        let report = ex.join();
+        assert_eq!(report.completed_total, 13);
+    }
+
+    // ---- 场景 B：持续洪峰下组 1 预排任务 100% 被服务 ----
+    // 入队 c0×1（seq2，组 0 小桶）→ c2×10（组 1 预排）→ c1×3000（spin 300µs 洪峰，
+    // 组 0 大桶）。修复后组 1 的 10 个预排任务全部在洪峰进行中完成（它们的 seq 均
+    // 老于洪峰）；buggy 版被钉死的 seq2 抢占 ⇒ 组 1 卡在 1/10，只等洪峰排空后才补
+    // ⇒ 此时 c1_done==3000 ⇒ 判别红。
+    {
+        let ex = floor_builder(3, 1, 1, vec![0, 0, 1]);
+        let c = |i: u32| ex.class_id(i).expect("slot");
+        const FLOOD: usize = 3000;
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let blocker_started = Arc::new(AtomicUsize::new(0));
+        let c2_done = Arc::new(AtomicUsize::new(0));
+        let c1_done = Arc::new(AtomicUsize::new(0));
+        let c0_done = Arc::new(AtomicUsize::new(0));
+        let bs = Arc::clone(&blocker_started);
+        let rel = Arc::clone(&release);
+        let _ = ex
+            .submit(SubmitItem {
+                options: opts(0, c(2), false),
+                handle: 0usize,
+                job: move |_tok: CancelToken, _h: usize| {
+                    bs.fetch_add(1, Ordering::Relaxed);
+                    while !rel.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    TaskExit::Completed(())
+                },
+            })
+            .expect("blocker submit");
+        wait_until(15, "blocker (B) occupied the only worker", || {
+            blocker_started.load(Ordering::Relaxed) == 1
+        });
+        // 类 0 ×1（组 0 小桶，贡献最小 seq——钉死源头）
+        {
+            let cd = Arc::clone(&c0_done);
+            let _ = ex
+                .submit(SubmitItem {
+                    options: opts(0, c(0), false),
+                    handle: 0usize,
+                    job: move |_tok: CancelToken, _h: usize| {
+                        cd.fetch_add(1, Ordering::Relaxed);
+                        TaskExit::Completed(())
+                    },
+                })
+                .expect("c0 submit");
+        }
+        // 类 2 ×10（组 1 预排）
+        for _ in 0..10 {
+            let cd = Arc::clone(&c2_done);
+            let _ = ex
+                .submit(SubmitItem {
+                    options: opts(0, c(2), false),
+                    handle: 0usize,
+                    job: move |_tok: CancelToken, _h: usize| {
+                        cd.fetch_add(1, Ordering::Relaxed);
+                        TaskExit::Completed(())
+                    },
+                })
+                .expect("c2 submit");
+        }
+        // 类 1 ×3000 持续洪峰（组 0 大桶）
+        for _ in 0..FLOOD {
+            let cd = Arc::clone(&c1_done);
+            let _ = ex
+                .submit(SubmitItem {
+                    options: opts(0, c(1), false),
+                    handle: 0usize,
+                    job: move |_tok: CancelToken, _h: usize| {
+                        spin_us(300);
+                        cd.fetch_add(1, Ordering::Relaxed);
+                        TaskExit::Completed(())
+                    },
+                })
+                .expect("flood submit");
+        }
+        release.store(true, Ordering::Release);
+        wait_until(60, "all pre-queued group-1 tasks served", || {
+            c2_done.load(Ordering::Relaxed) == 10
+        });
+        assert_eq!(
+            c0_done.load(Ordering::Relaxed),
+            1,
+            "最小 seq 老任务必须已出队"
+        );
+        assert!(
+            c1_done.load(Ordering::Relaxed) <= FLOOD / 2,
+            "组 1 的 10 个任务必须全部在洪峰进行中完成（buggy 版钉死 1/10，此处 \
+             c1_done={} 表示洪峰已排空才补）",
+            c1_done.load(Ordering::Relaxed)
+        );
+        wait_until(180, "flood fully drained", || {
+            c1_done.load(Ordering::Relaxed) == FLOOD
+        });
+        let stats = ex.min_active_floor_stats().expect("floor on");
+        assert!(stats.active_by_group.iter().all(|&x| x == 0));
+        let report = ex.join();
+        // 守恒 = 阻塞 1 + 类 0 ×1 + 类 2 ×10 + 洪峰 3000
+        assert_eq!(report.completed_total as usize, FLOOD + 12, "全部任务守恒");
+    }
 }

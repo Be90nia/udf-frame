@@ -843,15 +843,17 @@ fn rotated_best_bucket_locked(
 }
 
 /// floor 保底选桶（仅 floor 开启时调用，O(W·K) 单遍扫描）：返回 `(t, c)`。
-/// 判据：`active_by_group[g] == 0`（组内零在途）且组内存在非空桶 ⇒ 该组候选；
-/// 组间选「组内最老 `enqueue_seq`」最小者（平局取小组号，多组同时挨饿时公平轮流，
-/// 不永久饿死任何组）；组内选「`tag_len` 最大（剩余最多）」的桶（平局取最小
-/// `(t, c)`，确定性写死）。无候选组返回 `None`，调用方回落原认领路径——
-/// work-conserving：挨饿组队列已空或各组在途均非零时绝不空睡。
+///
+/// 判据（PR #358 审查 C-1 修正）：候选桶 = `active_by_group[group_of_class[c]] == 0`
+/// （该组零在途）且 `tag_len[t][c] > 0` 的桶；**组间与组内统一按「队首 `enqueue_seq`
+/// 最小（最老未派发任务）」选桶，选与弹同一个桶**——被选组弹出的就是贡献该组最小
+/// seq 的桶，每次 pop 后该组队首 seq 严格递增（`enqueue_seq` 全局唯一单调），组间
+/// 最小序号严格递增 ⇒ 必然轮流服务，绝不出现「小桶贡献 min_seq 却弹大桶」的钉死。
+/// 平局（seq 相同不可能，仅防御）取最小 `(t, c)`。无候选组返回 `None`，调用方回落
+/// 原认领路径——work-conserving：挨饿组队列已空或各组在途均非零时绝不空睡。
 fn floor_pick_bucket_locked(s: &SchedState) -> Option<(usize, usize)> {
     let f = s.floor.as_ref()?;
-    let mut min_seq = [u64::MAX; MAX_FLOOR_GROUPS];
-    let mut best_bucket = [None; MAX_FLOOR_GROUPS];
+    let mut best: Option<(u64, usize, usize)> = None;
     for t in 0..s.w {
         let row_mask = s.tag_mask[t];
         if row_mask == 0 {
@@ -861,37 +863,19 @@ fn floor_pick_bucket_locked(s: &SchedState) -> Option<(usize, usize)> {
             if row_mask & (1u64 << c) == 0 {
                 continue;
             }
-            let g = f.group_of_class[c] as usize;
-            let len = s.tag_len[t][c];
+            if f.active_by_group[f.group_of_class[c] as usize] != 0 {
+                continue;
+            }
             let seq = s.queues[t][c]
                 .front()
                 .map_or(u64::MAX, |env: &Envelope| env.enqueue_seq);
-            if seq < min_seq[g] {
-                min_seq[g] = seq;
-            }
-            if best_bucket[g].is_none_or(|(bl, _, _)| len > bl) {
-                best_bucket[g] = Some((len, t, c));
+            if best.is_none_or(|(bseq, _, _)| seq < bseq) {
+                best = Some((seq, t, c));
             }
         }
     }
-    let mut pick: Option<(u64, usize)> = None;
-    for (g, (&seq_g, &act_g)) in min_seq
-        .iter()
-        .zip(f.active_by_group.iter())
-        .enumerate()
-        .take(f.n_groups)
-    {
-        if act_g != 0 || seq_g == u64::MAX {
-            continue;
-        }
-        if pick.is_none_or(|(seq0, _)| seq_g < seq0) {
-            pick = Some((seq_g, g));
-        }
-    }
-    pick.map(|(_, g)| {
-        let (_, t, c) = best_bucket[g].expect("候选组必含非空桶");
-        (t, c)
-    })
+    best.filter(|(seq, _, _)| *seq != u64::MAX)
+        .map(|(_, t, c)| (t, c))
 }
 
 /// 锁内选盆认领（契约 §3.3）：调用方必须持有 `sched_mu` 且 `inflight[w]` 为 `None`。
@@ -2997,6 +2981,21 @@ mod basefix_tests {
         done
     }
 
+    /// 终态可见 ≠ 调度账本已落账（bf04 同款末窗，6d49590 预注册修法）：worker 写
+    /// 终态（wait 返回 Completed）后仍可能在锁外短暂持有末个槽位，live 账要等
+    /// `TaskSlot::drop` 才退——紧跟 wait 的立即断言在负载下假红（实测 144 = 1 个
+    /// ZST 槽位残留）。用有界轮询替代，与 `tests/tiered_basin_basefix.rs` 的
+    /// `wait_live_zero` 同一窗口语义。
+    fn wait_live_zero(ex: &crate::tiered_basin::Executor) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ex.metrics_snapshot().live_bytes_used != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "live 账未在 5s 内归零（预算泄漏）"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
     fn make_item(
         c0: crate::tiered_basin::ClassId,
         handle: usize,
@@ -3028,6 +3027,10 @@ mod basefix_tests {
             let m_mid = ex.metrics_snapshot();
             assert!(m_mid.metadata_used_total <= m_mid.metadata_budget);
             assert_eq!(wait_all_completed(receipt.handles), n);
+            // 终态可见 ≠ 调度账本已落账（bf04 同款末窗）：worker 写终态后仍可能在
+            // 锁外短暂持有末个槽位，live 账在 TaskSlot::drop 才退——立即断言在负载
+            // 下假红（实测 144 = 1 个 ZST 槽位残留），改有界轮询与 bf04 对齐。
+            wait_live_zero(&ex);
             let m = ex.metrics_snapshot();
             assert_eq!(m.live_bytes_used, 0, "live 账必须全额退回");
             assert_eq!(m.pending_total, 0);
@@ -3286,7 +3289,12 @@ mod basefix_tests {
             WaitOutcome::Completed(9)
         ));
         drop(h);
-        assert_eq!(ex.metrics_snapshot().live_bytes_used, 0);
+        wait_live_zero(&ex);
+        assert_eq!(
+            ex.metrics_snapshot().live_bytes_used,
+            0,
+            "live 账必须全额退回"
+        );
         let _ = ex.join();
     }
 }
