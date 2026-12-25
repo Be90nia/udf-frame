@@ -50,7 +50,9 @@
 //! - `wait_timeout` 到期只置 `timed_out = true` 并返回 `WaitOutcome::TimedOut`，**绝不篡改**
 //!   真实执行终态；闭包之后正常完成仍落 `Completed`，若结果无人取走则在 `TaskSlot` 释放时
 //!   计入 `result_unobserved` 并析构结果。`live_bytes_used` 元数据预算退账唯一发生在
-//!   `TaskSlot::drop`（内存真实释放时才退，晚退偏严），与建槽扣账严格同额配对。
+//!   `TaskSlot::drop`（内存真实释放时才退，晚退偏严），且仅对已激活 `budget_charged`
+//!   标志的槽位生效：锁外预构建、从未入账的骨架槽位（如被拒绝提交的预分配对象）
+//!   drop 时零预算副作用，与建槽扣账严格「一扣一退」同额配对。
 //!
 //! # Panic 可恢复与不可恢复边界
 //!
