@@ -195,6 +195,9 @@ pub mod pooled_thread_pool;
 #[cfg(feature = "pool")]
 pub mod size_class_pool;
 
+#[cfg(feature = "class-basin")]
+pub mod tiered_basin;
+
 #[cfg(feature = "compose")]
 pub mod compose;
 

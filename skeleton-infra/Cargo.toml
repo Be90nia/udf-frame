@@ -35,6 +35,7 @@ runtime = []
 # 需 CountingAllocator 域 + PoolManaged 契约域），验收命令免 --features 直跑；
 # memgov 纯 std 零三方增量不变（--no-default-features --features memgov 仍独立）。
 pool = ["memgov"]
+class-basin = ["pool"]
 memgov = []
 # unsafe-evidence：DrainExclusive 的差分对照变体（Mutex 版）与不变量证据门（蓝图
 # §9 / bd udf-frame-83c）。默认关、**不在 `full` 并集内**——采用方开 `full` 不应
