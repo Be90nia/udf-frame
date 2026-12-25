@@ -386,6 +386,7 @@ impl BasinClock for ClockArc {
 }
 
 #[test]
+#[allow(deprecated)] // legacy 动态档插件观察口（gh-346，函数级最小豁免）
 fn it15_public_auto_tier_with_manual_clock() {
     let clock = ManualClock::new();
     let cfg = skeleton_infra::tiered_basin::AutoTierConfig {

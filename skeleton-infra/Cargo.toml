@@ -36,6 +36,11 @@ runtime = []
 # memgov 纯 std 零三方增量不变（--no-default-features --features memgov 仍独立）。
 pool = ["memgov"]
 class-basin = ["pool"]
+# adaptive-policy：ADP-A shadow 接口预留（FP-1 冻结，V4.0 §2.5.2）。非默认、不附带
+# tokio；Wave 2/3 一律不再改本表。tiered_basin::adaptive 模块自身 gated 于
+# class-basin（本 feature 单开而 class-basin 关闭时为静默空面，与 [[test]]
+# adaptive_shadow 的 required-features 组合使用）。
+adaptive-policy = []
 memgov = []
 # unsafe-evidence：DrainExclusive 的差分对照变体（Mutex 版）与不变量证据门（蓝图
 # §9 / bd udf-frame-83c）。默认关、**不在 `full` 并集内**——采用方开 `full` 不应
@@ -44,7 +49,9 @@ memgov = []
 # 不编译（`strings` 符号级证明）。
 unsafe-evidence = []
 journal = ["dep:serde", "dep:serde_json"]
-tokio = ["dep:tokio"]
+# tokio/time：FP-1 冻结显式面——--no-default-features --features class-basin,tokio 下
+# timer API 可用（V4.0 §2.5.2；Wave 2A 独立 Tokio timer 的前置）。
+tokio = ["dep:tokio", "tokio/time"]
 # testing：测试替身（TestStore 走 SyncStore + fx 底座）。
 testing = ["tokio", "runtime"]
 # log-fs：文件落盘面（纯 std 零三方）：mask_secrets + DefaultPathResolver（契约
@@ -489,3 +496,17 @@ required-features = ["memgov"]
 [[example]]
 name = "five_layer_basin"
 required-features = ["class-basin", "tokio", "pool"]
+
+# ADP-A shadow 集成测试占位（FP-1 冻结目标名；Wave 3 落地 T-40～T-46，V4.0 §2.5.2）。
+[[test]]
+name = "adaptive_shadow"
+path = "tests/adaptive_shadow.rs"
+required-features = ["class-basin", "tokio", "adaptive-policy"]
+
+# T-05 零分配面专用（FP-1/3A）：harness=false 独占进程，杜绝共享测试二进制内
+# 并行测试的分配污染（lib 测试二进制按 memgov 不变量禁装 CountingAllocator）。
+[[test]]
+name = "tiered_budget_snapshot_allocs"
+path = "tests/tiered_budget_snapshot_allocs.rs"
+harness = false
+required-features = ["pool"]

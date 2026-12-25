@@ -101,6 +101,30 @@ impl fmt::Display for RetentionDenied {
 
 impl std::error::Error for RetentionDenied {}
 
+/// 某一时刻的「近似」预算快照（FP-1/3A，V4.0 §2.4）。字段来自多次独立的 `Relaxed`
+/// 原子读取（非同一线性化点）。
+///
+/// 注意：本类型**不是同步事务快照**；并发借还时各字段不可做精确交叉加减，只有
+/// 静息期才满足精确守恒（`global_total_held == Σ_p reserved_held(p) +
+/// global_elastic_held`）。读取顺序固定为 reserve → elastic → 全局 held。
+///
+/// 语义边界（rustdoc 契约）：
+/// ① 只计池内 **idle 驻留字节**（非 RSS、非借出中对象——借出对象不占本预算）；
+/// ② elastic **无按参与者拆分计数**：禁把 `global_elastic_held` 归给单池、禁用
+///    `global_total_held - participant_reserved_held` 推单池 elastic（某参与者的
+///    idle 占用只能近似为其 `participant_reserved_held` + 未观测 elastic 份额）；
+/// ③ 热路径 `try_take_for`/`give_back_for` 为本快照**新增 0 计数、0 原子写**——
+///    三个字段全部复用既有原子读数，不引入任何新原子变量。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApproximateBudgetSnapshot {
+    /// 指定参与者的 reserve 子账占用字节（取自 `reserved_held(participant)`）。
+    pub participant_reserved_held: usize,
+    /// 预算全局总占用字节 `held()`（含全部参与者的 reserve 与 elastic，含 idle 驻留）。
+    pub global_total_held: usize,
+    /// 预算全局 elastic 占用字节（内部 `elastic_held()` 全局原子值；无按参与者拆分）。
+    pub global_elastic_held: usize,
+}
+
 /// 静态保底 + 共享弹性的三账本字节预算器（ADR 0013 §2.1 S / §3.2）。
 ///
 /// 硬保证：参与者 `p` 认领 `n <= reserved_bytes(p) - reserved_held(p)` 且 `n > 0`
@@ -382,6 +406,29 @@ impl TieredByteBudget {
             .saturating_sub(self.reserved_held(participant))
     }
 
+    /// 「近似」预算快照（FP-1/3A，零热路径增量：0 新计数、0 新原子写）。
+    ///
+    /// 读取顺序固定：先 `reserved_held(participant)`，再 `elastic_held()`，最后
+    /// `held()`——多次独立 `Relaxed` 读数，**非同一线性化点**；并发借还窗口内可能
+    /// 不满足瞬时相加恒等式（`global_total_held == Σ_p reserved_held(p) +
+    /// global_elastic_held` 只在无并发静息窗保证）。字段语义与禁做推论见
+    /// [`ApproximateBudgetSnapshot`] 类型文档。
+    ///
+    /// # Panics
+    ///
+    /// `participant >= participant_count()`：与 [`Self::reserved_held`] 保持同一
+    /// 越界 panic 行为（直接委托，不另造错误类型）。
+    pub fn approximate_snapshot_for(&self, participant: usize) -> ApproximateBudgetSnapshot {
+        let participant_reserved_held = self.reserved_held(participant);
+        let global_elastic_held = self.elastic_held();
+        let global_total_held = self.held();
+        ApproximateBudgetSnapshot {
+            participant_reserved_held,
+            global_total_held,
+            global_elastic_held,
+        }
+    }
+
     /// 累计认领尝试次数（含 `n == 0`）。静息/所有操作线程停止后恒等于
     /// `granted() + rejected()`；并发下它是多个独立 `Relaxed` 原子读数的组合，
     /// 非同一原子快照，可能不满足与单次瞬态计数读数的交叉恒等。
@@ -510,6 +557,112 @@ impl fmt::Debug for TieredByteBudget {
             .field("elastic_capacity", &self.elastic_capacity)
             .field("elastic_held", &self.elastic_held())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod pr_a_snapshot_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+
+    /// T-05：静息期 `global_total == Σ reserve + global_elastic`；越界与
+    /// `reserved_held` 同 panic。零分配断言在本 crate 的
+    /// `tests/tiered_pool_budget.rs` 独立测试二进制内用 CountingAllocator 钉死
+    /// （lib 测试二进制按 memgov 不变量禁装 CountingAllocator 全局分配器）。
+    #[test]
+    fn approximate_snapshot_static_identity_and_bounds() {
+        let budget = TieredByteBudget::new(
+            100,
+            &[
+                TierSpec {
+                    reserved_bytes: 20,
+                    elastic_enabled: true,
+                },
+                TierSpec {
+                    reserved_bytes: 30,
+                    elastic_enabled: false,
+                },
+            ],
+        );
+        assert_eq!(budget.try_take_for(0, 15), Ok(ClaimSource::Reserve));
+        assert_eq!(budget.try_take_for(1, 30), Ok(ClaimSource::Reserve));
+        assert_eq!(budget.try_take_for(0, 10), Ok(ClaimSource::Elastic));
+
+        // 静息态恒等式（无并发静止窗）
+        let s0 = budget.approximate_snapshot_for(0);
+        let s1 = budget.approximate_snapshot_for(1);
+        assert_eq!(s0.participant_reserved_held, 15);
+        assert_eq!(s1.participant_reserved_held, 30);
+        assert_eq!(s0.global_elastic_held, 10);
+        assert_eq!(s0.global_total_held, 55);
+        assert_eq!(s1.global_total_held, 55);
+        let sum_reserved = s0.participant_reserved_held + s1.participant_reserved_held;
+        assert_eq!(
+            s0.global_total_held,
+            sum_reserved + s0.global_elastic_held,
+            "静息期恒等式 global_total == Σ reserve + global_elastic"
+        );
+    }
+
+    /// T-05（越界面）：`approximate_snapshot_for` 越界与 `reserved_held` 同 panic
+    /// （直接委托 `[participant]` 索引 panic，不另造错误类型）。
+    #[test]
+    #[should_panic(expected = "index out of bounds")]
+    fn approximate_snapshot_out_of_bounds_matches_reserved_held_panic() {
+        let budget = TieredByteBudget::new(
+            100,
+            &[TierSpec {
+                reserved_bytes: 10,
+                elastic_enabled: false,
+            }],
+        );
+        let _ = budget.approximate_snapshot_for(1);
+    }
+
+    /// T-06：并发借还时字段均为真实原子读值且非负（近似快照不承诺静息恒等式）；
+    /// `try_take_for`/`give_back_for` 函数体零改动由 PR 的 `git diff` 单独核对。
+    #[test]
+    fn approximate_snapshot_concurrent_relaxation_documented() {
+        let budget = TieredByteBudget::new(
+            4096,
+            &[TierSpec {
+                reserved_bytes: 512,
+                elastic_enabled: true,
+            }; 4],
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut js = Vec::new();
+        for p in 0..4usize {
+            let (b, st) = (Arc::clone(&budget), Arc::clone(&stop));
+            js.push(thread::spawn(move || {
+                let mut i = 0usize;
+                while !st.load(Ordering::Relaxed) {
+                    let n = 16 + (i % 5) * 32;
+                    if let Ok(src) = b.try_take_for(p, n) {
+                        b.give_back_for(p, src, n);
+                    }
+                    let s = b.approximate_snapshot_for(p);
+                    assert!(s.participant_reserved_held <= 512);
+                    assert!(s.global_total_held <= b.total());
+                    assert!(s.global_elastic_held <= b.elastic_capacity());
+                    i += 1;
+                }
+            }));
+        }
+        for _ in 0..2000 {
+            let _ = budget.approximate_snapshot_for(0);
+        }
+        stop.store(true, Ordering::Relaxed);
+        for j in js {
+            j.join().unwrap();
+        }
+        // 静息后恢复精确恒等式
+        let mut sum = 0usize;
+        for p in 0..4 {
+            sum += budget.reserved_held(p);
+        }
+        assert_eq!(budget.held(), sum + budget.elastic_held());
     }
 }
 

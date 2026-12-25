@@ -30,8 +30,10 @@
 //!     绝不宣称新到高档立即优先。
 //!   - [`StickyMode::BoundedStickyImmersion`]：最多连续消费当前盆 `max_batch_q` 个或
 //!     `max_slice_t` 时间片（每 16 次 pop 摊销读时钟一次）后重选最高非空档。
-//! - [`ExecutorMode::DynamicTierPlugin`]：可插拔零先验自动升降档插件。要求 `W == 4`
-//!   且 `fairness_dispatch_cap` 为 `Some(M >= 1)`。提交时 `weight_tier` 必须填 `0`
+//! - [`ExecutorMode::DynamicTierPlugin`]：可插拔零先验自动升降档插件（Legacy /
+//!   Experimental，默认关闭，已 `#[deprecated]` + `#[doc(hidden)]`，gh-346）。
+//!   要求 `W == 4` 且 `fairness_dispatch_cap` 为 `Some(M >= 1)`。提交时 `weight_tier`
+//!   必须填 `0`
 //!   （非 `0` 返回 `SubmitErrorKind::InvalidTier`），实际入队层由该类当前
 //!   `next_enqueue_tier` 决定；已在队任务留在原物理层桶**绝不搬桶**。
 //! - [`Executor::builder` 的 `fairness_dispatch_cap`]（`M_aging`）：全局最老 Ready
@@ -68,13 +70,24 @@ use std::time::{Duration, Instant};
 
 use crate::objpool::{ObjectPool, Owned};
 
+#[cfg(feature = "adaptive-policy")]
+pub(crate) mod adaptive;
 mod auto_tier;
 mod core;
 mod handle;
+/// FP-1 预冻结纯 std 通知原语（V4.0 §2.5.3）：Wave 1 交付实现与单测，Wave 2A
+/// `async_bridge` 接线消费——模块级 `allow(dead_code)` 仅覆盖「未接线」窗口，
+/// Wave 2A 合入后接线点自然归零（非行为豁免）。
+#[cfg(feature = "tokio")]
+#[allow(dead_code)]
+pub(crate) mod task_notify;
 
 pub use handle::{PooledHandle, SharedPooled};
 
-use auto_tier::{AutoState, eval_all_fall_and_hygiene_locked, eval_class_rise_only_locked};
+use auto_tier::{
+    LegacyAutoState, class_depths_locked, eval_all_fall_and_hygiene_locked,
+    eval_class_rise_only_locked,
+};
 use core::{CloseState, SharedCore, StickyParams};
 use handle::{PoolPolicyShared, PooledHandleCore};
 
@@ -93,7 +106,13 @@ mod tests_extra;
 pub const W_MAX: usize = 8;
 /// class_id 最大槽位数（`1 <= K <= 64`）。
 pub const K_MAX: usize = 64;
+/// 每槽位元数据计费帽（除闭包句柄 `F` 外的槽位常驻结构预算）：非 `tokio` = 128B；
+/// `tokio` = 144B（`OnceLock<Arc<TaskNotifyInner>>` 64 位实测 16B 增量，FP-1 预冻结，
+/// V4.0 §2.5.3；T-47 以 `size_of::<TaskSlot>()` 实测断言兜底）。
+#[cfg(not(feature = "tokio"))]
 const SLOT_META_OVERHEAD_BYTES: usize = 128;
+#[cfg(feature = "tokio")]
+const SLOT_META_OVERHEAD_BYTES: usize = 144;
 const DEFAULT_METADATA_BUDGET: usize = 64 * 1024 * 1024;
 const DEFAULT_WORKERS: usize = 4;
 const DEFAULT_MAX_PENDING: usize = 65_536;
@@ -203,6 +222,14 @@ pub enum StickyMode {
 }
 
 /// 自动升降档参数（仅 `ExecutorMode::DynamicTierPlugin` 使用）。
+///
+/// # Legacy / Experimental（默认关闭）
+///
+/// legacy 实验插件参数（gh-346），已随插件整体 `#[deprecated]` + `#[doc(hidden)]`；
+/// 默认 `ExecutorMode::StaticWeightTier` 路径完全不使用本类型。
+#[doc(hidden)]
+#[deprecated(note = "Legacy experimental plugin (gh-346); use StaticWeightTier or adaptive-policy")]
+#[allow(deprecated)] // 本类型自身已 deprecated：derive 展开内的自引用不再重复告警
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AutoTierConfig {
     /// 全部类初始入队层号（唯一合法值 `1`）。
@@ -221,6 +248,7 @@ pub struct AutoTierConfig {
     pub cooldown: Duration,
 }
 
+#[allow(deprecated)]
 impl Default for AutoTierConfig {
     fn default() -> Self {
         Self {
@@ -237,10 +265,20 @@ impl Default for AutoTierConfig {
 
 /// 执行器模式（构造期二选一）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(deprecated)] // 枚举体字段引用 deprecated AutoTierConfig（gh-346 最小豁免）
 pub enum ExecutorMode {
     /// 静态二维权重档模式：任务自带 `weight_tier` 作为入队层。
     StaticWeightTier,
     /// 动态升降档插件模式：入队层由插件按类积压深度与假/真时钟驱动。
+    ///
+    /// # Legacy / Experimental（默认关闭）
+    ///
+    /// legacy 实验插件变体（gh-346），已 `#[deprecated]` + `#[doc(hidden)]`；
+    /// 新负载请用 [`ExecutorMode::StaticWeightTier`]（或等待 `adaptive-policy` 面）。
+    #[deprecated(
+        note = "Legacy experimental plugin (gh-346); use StaticWeightTier or adaptive-policy"
+    )]
+    #[doc(hidden)]
     DynamicTierPlugin {
         /// 插件参数。
         cfg: AutoTierConfig,
@@ -285,11 +323,37 @@ pub enum ConfigError {
     },
     /// OS worker 线程创建失败（已回收已启动 worker）。
     WorkerSpawnFailed,
+    // ── FP-1 前向预留（V4.0 §2.3/§2.5）：ADP-A（Wave 2B/3）专用，PR-A 仅冻结
+    // 定义与 Display 文本；不触发任何校验路径，不受 dead_code 审查。
+    /// 自适应调度策略（`TieredBasinAdaptivePolicy`）与 legacy `DynamicTierPlugin`
+    /// 同时开启：两套调度策略互斥，只能二选一。
+    AdaptivePolicyConflict,
+    /// 开启自适应策略但 `sticky_mode` 不是 `BoundedStickyImmersion`。
+    AdaptiveRequiresBoundedSticky,
+    /// 开启自适应策略但 `fairness_dispatch_cap` 不是 `Some(M >= 1)`。
+    AdaptiveRequiresFairnessCap,
+    /// 自适应策略配置字段校验失败（详细字段错误由校验方法返回静态说明文本）。
+    InvalidAdaptiveConfig,
 }
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "class-basin config error: {self:?}")
+        match self {
+            // FP-1 冻结文本（T-08 钉死非空稳定；Wave 2B 校验路径消费）
+            ConfigError::AdaptivePolicyConflict => f.write_str(
+                "class-basin config error: adaptive policy conflicts with legacy DynamicTierPlugin (only one scheduling policy may be enabled)",
+            ),
+            ConfigError::AdaptiveRequiresBoundedSticky => f.write_str(
+                "class-basin config error: adaptive policy requires sticky_mode == BoundedStickyImmersion",
+            ),
+            ConfigError::AdaptiveRequiresFairnessCap => f.write_str(
+                "class-basin config error: adaptive policy requires fairness_dispatch_cap == Some(M >= 1)",
+            ),
+            ConfigError::InvalidAdaptiveConfig => {
+                f.write_str("class-basin config error: invalid adaptive policy config")
+            }
+            other => write!(f, "class-basin config error: {other:?}"),
+        }
     }
 }
 
@@ -379,7 +443,8 @@ impl ClassRegistry {
 /// 提交参数。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SubmitOptions {
-    /// 静态模式：`0..W`；动态插件模式：必须填 `0`。
+    /// 静态模式：`0..W`，由调用方显式指定恒生效（执行器不改写）；动态插件模式：
+    /// 必须填 `0`。映射辅助见 [`weight_tier_from_band`]。
     pub weight_tier: u8,
     /// 本执行器注册表产出的类标识。
     pub class_id: ClassId,
@@ -408,6 +473,39 @@ impl<H, F> fmt::Debug for SubmitItem<H, F> {
 
 /// 批次元素类型别名（与 `SubmitItem` 同一结构）。
 pub type BatchItem<H, F> = SubmitItem<H, F>;
+/// tag/业务带 → 重量档位的纯整数映射辅助（2A 调用侧）。
+///
+/// 语义：`min(band, tier_count - 1)`——`band` 超出调用方业务档位先验时截断到最高档；
+/// `tier_count == 0`（配置防御位）直接返回调用方给定的中性 `fallback_tier`，绝不
+/// `tier_count - 1` 下溢 panic。调用方应先写自己的显式映射封装（如
+/// `fn tier_for_task(kind: TaskKind) -> u8 { match kind { ... } }`）再以本函数兜底；
+/// 框架**不维护任何隐藏 tag→tier 粘性状态，不做墙钟运行时长自动分档学习**——
+/// [`SubmitOptions::weight_tier`] 由调用方显式指定恒生效，执行器不改写它。
+///
+/// # Examples
+///
+/// ```
+/// use skeleton_infra::tiered_basin::weight_tier_from_band;
+///
+/// // ① 已知业务 tag → 档位（w = 3 层）：调用方显式映射后再换算。
+/// fn tier_for_task(kind: u32) -> u8 {
+///     match kind {
+///         0 => 2, // 关键路径
+///         1 => 1, // 常规批
+///         _ => 0, // 后台
+///     }
+/// }
+/// assert_eq!(weight_tier_from_band(tier_for_task(0), 0, 3), 2);
+/// // ② 未知/超先验 band → 截断到最高档；tier_count == 0 → 中性 fallback。
+/// assert_eq!(weight_tier_from_band(9, 0, 3), 2);
+/// assert_eq!(weight_tier_from_band(5, 0, 0), 0);
+/// ```
+pub fn weight_tier_from_band(band: u32, fallback_tier: u8, tier_count: u8) -> u8 {
+    if tier_count == 0 {
+        return fallback_tier;
+    }
+    (band as usize).min((tier_count - 1) as usize) as u8
+}
 
 /// 提交拒绝原因（所有拒绝路径绝不丢弃或半执行调用方闭包/句柄）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -585,6 +683,24 @@ impl<R: 'static> TaskHandle<R> {
     /// 冻结公开观察接口：只读 `TaskOutcome`，与结果 `R` 是否已被 `wait`/`wait_timeout` 取走无关。
     pub fn outcome(&self) -> Option<TaskOutcome> {
         self.slot.outcome()
+    }
+
+    /// 非阻塞提取（FP-1 预冻结，V4.0 §2.5.3；Wave 2A async future 的轮询挂点）：
+    /// 非终态返回 `None`；终态复用 [`Self::extract_locked`] 映射并交付。
+    ///
+    /// **为什么返回 `Option<WaitOutcome<R>>` 而不是 `Option<R>`**：`Cancelled` /
+    /// `Panicked` / `WorkerExit` 也是终态，必须立即完成 future 并经
+    /// `BasinAsyncResult::from_wait` 映射交付；若返回 `Option<R>`，这些终态会永远
+    /// 返回 `None` 把 future 挂死。复用 `extract_locked` 保证 `R` 仅交付一次、重复
+    /// 观察返回 `Panicked` 哨兵不改 `phase`，且**绝不修改 `wait_deadline`**（不污染
+    /// `wait_timeout` 计时指标）。
+    #[allow(dead_code)] // FP-1 预冻结：Wave 2A async future 轮询挂点（接线前 dead_code 窗口）
+    pub(crate) fn try_extract(&self) -> Option<WaitOutcome<R>> {
+        let mut inner = self.slot.mu.lock().unwrap_or_else(PoisonError::into_inner);
+        if !inner.phase.is_terminal() {
+            return None;
+        }
+        Some(Self::extract_locked(&mut inner))
     }
 
     fn extract_locked(inner: &mut core::SlotInner) -> WaitOutcome<R> {
@@ -881,6 +997,15 @@ pub enum JoinObservation {
 
 /// `ExecutorBuilder`：构造参数显式化。`sticky_mode`、`fairness_dispatch_cap`、
 /// `close_pool_policy` 三项不设默认，未显式调用对应 builder 方法则 `build` 报错。
+///
+/// # 适用范围（Important）
+///
+/// `tiered_basin` 面向 **K ≥ 2 的多类别混合、重量档优先级/公平兜底与类别上下文
+/// 粘性负载**。纯 **K=1 单类别极短微任务**（拼极限 QPS）不属于本执行器推荐适用
+/// 范围，产品层已正式撤回早期『K=1 直通 `<1.03`』吞吐承诺；此类负载请直接使用
+/// 默认 `ThreadPool`。静态模式下 [`SubmitOptions::weight_tier`] 由调用方显式指定
+/// 恒生效，执行器不改写它；业务侧可用纯函数 [`weight_tier_from_band`] 做
+/// tag→档位映射（框架不做任何隐藏 tag→tier 粘性状态，不做墙钟时长学习）。
 pub struct ExecutorBuilder {
     k: u32,
     w: u8,
@@ -1037,6 +1162,7 @@ impl ExecutorBuilder {
         let close_policy = self
             .close_pool_policy
             .ok_or(ConfigError::ClosePolicyRequired)?;
+        #[allow(deprecated)] // legacy 变体校验（gh-346，语句级最小豁免）
         if matches!(self.mode, ExecutorMode::DynamicTierPlugin { .. }) {
             if self.w != 4 {
                 return Err(ConfigError::DynamicTierRequiresFourTiers);
@@ -1048,6 +1174,7 @@ impl ExecutorBuilder {
         if self.fairness_cap == Some(0) {
             return Err(ConfigError::InvalidFairnessCap);
         }
+        #[allow(deprecated)]
         if let ExecutorMode::DynamicTierPlugin { cfg } = self.mode {
             if cfg.fall_threshold >= cfg.rise_threshold {
                 return Err(ConfigError::InvalidAutoTierThresholds);
@@ -1091,11 +1218,14 @@ impl ExecutorBuilder {
             });
         }
 
-        let auto_cfg = match self.mode {
-            ExecutorMode::StaticWeightTier => AutoTierConfig::default(),
-            ExecutorMode::DynamicTierPlugin { cfg } => cfg,
+        // V4.0 §2.1：legacy 状态整体堆装箱，仅 DynamicTierPlugin 模式 Some
+        #[allow(deprecated)]
+        let legacy_auto = match self.mode {
+            ExecutorMode::DynamicTierPlugin { cfg } => {
+                Some(Box::new(LegacyAutoState::new(true, cfg)))
+            }
+            ExecutorMode::StaticWeightTier => None,
         };
-        let auto_enabled = matches!(self.mode, ExecutorMode::DynamicTierPlugin { .. });
         let inflight = (0..self.worker_count)
             .map(|_| core::CacheLine(None))
             .collect();
@@ -1140,8 +1270,7 @@ impl ExecutorBuilder {
                 }),
                 next_enqueue_seq: 1,
                 registry_tag,
-                class_queue_depth: [0; K_MAX],
-                auto: AutoState::new(auto_enabled, auto_cfg),
+                legacy_auto,
             }),
             cv_sched: std::sync::Condvar::new(),
             pool_policy: close_pool_policy_shared,
@@ -1251,6 +1380,15 @@ impl Executor {
 
     /// 提交单任务（单任务专用 A/B0/B1 原子核心，与批次语义逐分支等价，失败原封退回
     /// `SubmitItem`；热路径零 `Vec` 中间分配）。
+    ///
+    /// # 适用范围（Important）
+    ///
+    /// `tiered_basin` 面向 **K ≥ 2 的多类别混合、重量档优先级/公平兜底与类别上下文
+    /// 粘性负载**。纯 **K=1 单类别极短微任务**（拼极限 QPS）不属于本执行器推荐适用
+    /// 范围，产品层已正式撤回早期『K=1 直通 `<1.03`』吞吐承诺；此类负载请直接使用
+    /// 默认 `ThreadPool`。静态模式下 [`SubmitOptions::weight_tier`] 由调用方显式
+    /// 指定恒生效，执行器不改写它；业务侧可用纯函数 [`weight_tier_from_band`]
+    /// 做 tag→档位映射。
     pub fn submit<H, F, R>(
         &self,
         item: SubmitItem<H, F>,
@@ -1414,26 +1552,50 @@ impl Executor {
     }
 
     /// 各类当前自动入队层 `next_enqueue_tier`（长度 `K`）。
+    ///
+    /// # Legacy / Experimental（默认关闭）
+    ///
+    /// legacy 动态档插件专用观察口（gh-346，已 `#[deprecated]` + `#[doc(hidden)]`）。
+    /// 静态模式（`legacy_auto == None`）返回空 `Vec`。
+    #[deprecated(
+        note = "Legacy experimental plugin (gh-346); use StaticWeightTier or adaptive-policy"
+    )]
+    #[doc(hidden)]
     pub fn auto_tier_snapshot(&self) -> Vec<u8> {
         let g = self
             .core
             .sched_mu
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        g.auto.next_enqueue_tier[..g.k].to_vec()
+        match g.legacy_auto.as_ref() {
+            Some(la) => la.state.next_enqueue_tier[..g.k].to_vec(),
+            None => Vec::new(),
+        }
     }
 
     /// 各类 `(rise_count, fall_count)` 变档累计计数。
+    ///
+    /// # Legacy / Experimental（默认关闭）
+    ///
+    /// legacy 动态档插件专用观察口（gh-346，已 `#[deprecated]` + `#[doc(hidden)]`）。
+    /// 静态模式（`legacy_auto == None`）返回 `(0, 0)`（两个空 `Vec`）。
+    #[deprecated(
+        note = "Legacy experimental plugin (gh-346); use StaticWeightTier or adaptive-policy"
+    )]
+    #[doc(hidden)]
     pub fn auto_tier_counts(&self) -> (Vec<u64>, Vec<u64>) {
         let g = self
             .core
             .sched_mu
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        (
-            g.auto.rise_count[..g.k].to_vec(),
-            g.auto.fall_count[..g.k].to_vec(),
-        )
+        match g.legacy_auto.as_ref() {
+            Some(la) => (
+                la.state.rise_count[..g.k].to_vec(),
+                la.state.fall_count[..g.k].to_vec(),
+            ),
+            None => (Vec::new(), Vec::new()),
+        }
     }
 
     /// 测试/诊断同步评估入口（不经 32-pop 摊销）：在 `sched_mu` 内对所有类先跑升档评估再跑
@@ -1445,12 +1607,17 @@ impl Executor {
             .sched_mu
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if g.auto.enabled {
-            let now = self.core.clock.now();
-            for c in 0..g.k {
-                eval_class_rise_only_locked(&mut g, c, now);
+        // depths 先取（求值不触碰队列，恒等）；装箱可变借用期间不再读 g
+        let depths = class_depths_locked(&g);
+        let k = g.k;
+        let now = self.core.clock.now();
+        if let Some(la) = g.legacy_auto.as_mut() {
+            if la.state.enabled {
+                for (c, &depth) in depths.iter().enumerate().take(k) {
+                    eval_class_rise_only_locked(&mut la.state, c, depth, now);
+                }
+                eval_all_fall_and_hygiene_locked(&mut la.state, k, &depths, now);
             }
-            eval_all_fall_and_hygiene_locked(&mut g, now);
         }
     }
 }
@@ -1491,3 +1658,75 @@ impl Drop for Executor {
 
 #[cfg(feature = "tokio")]
 pub mod async_bridge;
+
+#[cfg(test)]
+mod pr_a_tests {
+    use super::*;
+
+    /// T-47：槽位布局与元数据计费常量矩阵（非 tokio = 128；tokio = 144）。
+    ///
+    /// 四种 feature 组合（class-basin × tokio）的实测表由各编译面各跑一次本测试
+    /// 聚合；本测试断言当前编译面的 `SLOT_META_OVERHEAD_BYTES >= size_of::<TaskSlot>()`
+    /// 并打印实测值。紧预算槽数公式：单槽账面 = `size_of::<F>() + SLOT_META_OVERHEAD_BYTES`。
+    #[test]
+    fn static_cost_layout_and_metadata_budget_matrix() {
+        #[cfg(feature = "tokio")]
+        let expected = 144usize;
+        #[cfg(not(feature = "tokio"))]
+        let expected = 128usize;
+        assert_eq!(SLOT_META_OVERHEAD_BYTES, expected);
+        let slot = std::mem::size_of::<core::TaskSlot>();
+        assert!(
+            SLOT_META_OVERHEAD_BYTES >= slot,
+            "TaskSlot 实测 {slot}B 超出每槽元数据计费帽 {expected}B"
+        );
+        assert_eq!(
+            core::live_charge::<u8>(),
+            std::mem::size_of::<u8>() + SLOT_META_OVERHEAD_BYTES,
+            "紧预算槽数公式：单槽位账面 = size_of::<F>() + SLOT_META_OVERHEAD_BYTES"
+        );
+        println!(
+            "size_of::<TaskSlot>() = {slot}B; SLOT_META_OVERHEAD_BYTES = {expected}B (tokio={}); live_charge::<u8>() = {}B",
+            cfg!(feature = "tokio"),
+            core::live_charge::<u8>()
+        );
+    }
+
+    /// T-07：纯整数映射截断与 `tier_count == 0` 防下溢（不 panic）。
+    #[test]
+    fn weight_tier_from_band_mapping_and_zero_tier_guard() {
+        assert_eq!(weight_tier_from_band(0, 0, 8), 0);
+        assert_eq!(weight_tier_from_band(7, 0, 8), 7);
+        assert_eq!(weight_tier_from_band(9, 4, 8), 7, "band 超档截断到最高档");
+        assert_eq!(weight_tier_from_band(u32::MAX, 0, 1), 0);
+        assert_eq!(
+            weight_tier_from_band(3, 5, 0),
+            5,
+            "tier_count == 0 返回 fallback_tier 不 panic"
+        );
+        assert_eq!(weight_tier_from_band(u32::MAX, 6, 0), 6);
+    }
+
+    /// T-08：FP-1 预留 `ConfigError` 变体 `Display` 文本冻结（非空稳定）。
+    #[test]
+    fn pr_a_config_error_variants_display_frozen() {
+        assert_eq!(
+            ConfigError::AdaptivePolicyConflict.to_string(),
+            "class-basin config error: adaptive policy conflicts with legacy DynamicTierPlugin (only one scheduling policy may be enabled)"
+        );
+        assert_eq!(
+            ConfigError::AdaptiveRequiresBoundedSticky.to_string(),
+            "class-basin config error: adaptive policy requires sticky_mode == BoundedStickyImmersion"
+        );
+        assert_eq!(
+            ConfigError::AdaptiveRequiresFairnessCap.to_string(),
+            "class-basin config error: adaptive policy requires fairness_dispatch_cap == Some(M >= 1)"
+        );
+        assert_eq!(
+            ConfigError::InvalidAdaptiveConfig.to_string(),
+            "class-basin config error: invalid adaptive policy config"
+        );
+        // 旧变体兜底臂非空保持
+        assert!(!ConfigError::StickyModeRequired.to_string().is_empty());
+    }
+}

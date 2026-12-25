@@ -171,6 +171,7 @@ impl BasinClock for ClockProxy {
 }
 
 #[test]
+#[allow(deprecated)] // legacy 动态档插件观察口（gh-346，函数级最小豁免）
 fn it15_auto_tier_hysteresis_manual_clock() {
     let clock = ManualClock::new();
     let t_start = clock.current();
