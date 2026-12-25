@@ -9,8 +9,8 @@
 //! - `PollingFallback`（默认，线上默认零变化）：先查 `TaskHandle::try_extract`
 //!   终态，前 3 轮 `wake_by_ref` 快查，之后用复用的 `tokio::time::Sleep`（1ms 起
 //!   2 倍退避、8ms 帽，`Sleep::reset` 复用不重复分配）挂起等待终态；
-//! - `EventDriven`（经 [`AsyncBasinClient::enable_event_driven`] 或
-//!   [`AsyncBasinClient::with_event_driven`] 开启）：槽位终态写成的锁外挂钩经
+//! - `EventDriven`（经 [`AsyncBasinClient::enable_event_driven`] 切换或
+//!   [`AsyncBasinClient::with_event_driven`] 构造）：槽位终态写成的锁外挂钩经
 //!   `task_notify` 直接唤醒本任务注册的 `Waker`；受预算名额与 `gen`/`reg_id` 状态机
 //!   约束，名额满 / `gen` 耗尽 / 槽位被其它登记占用时本任务安全降级回退轮询。
 //!
@@ -430,10 +430,9 @@ impl<R: 'static> BasinTask<R> {
             return Poll::Pending;
         }
         let dur = backoff_dur(self.backoff_idx);
+        // 仅首轮创建 Sleep；同一档位未到期时收到伪 poll 不 reset 后推截止线
         if self.poll_sleep.is_none() {
             self.poll_sleep = Some(Box::pin(tokio::time::sleep(dur)));
-        } else if let Some(s) = self.poll_sleep.as_mut() {
-            s.as_mut().reset(tokio::time::Instant::now() + dur);
         }
         let sleep_ready = self
             .poll_sleep
@@ -640,14 +639,27 @@ impl AsyncBasinClient {
         }
     }
 
-    /// 在共享同一预算账本的基础上以 `EventDriven` 模式返回一个克隆客户端。
+    /// 构造一个默认开启 EventDriven 模式的新客户端（拥有独立配置与预算账本，不影响其他已存在的客户端；若要在既有客户端组上切换模式请用 `enable_event_driven`）。
     ///
-    /// 原 client 与返回的 client 共享同一 `Arc<BridgeClientConfig>`（因此本方法
-    /// 同时使该 client group 进入 `EventDriven` 模式）；`cap == 0` 返回
-    /// `BridgeConfigError::ZeroBudgetCap`，与既有 `cap` 冲突返回 `CapConflict`。
-    pub fn with_event_driven(&self, cap: usize) -> Result<Self, BridgeConfigError> {
-        self.enable_event_driven(cap)?;
-        Ok(self.clone())
+    /// `cap == 0` 返回 `BridgeConfigError::ZeroBudgetCap`（不创建客户端或配置）。
+    pub fn with_event_driven(exec: Executor, cap: usize) -> Result<Self, BridgeConfigError> {
+        if cap == 0 {
+            return Err(BridgeConfigError::ZeroBudgetCap);
+        }
+        Ok(Self {
+            exec: Arc::new(exec),
+            cfg: Arc::new(BridgeClientConfig {
+                cfg_mu: Mutex::new(ClientCfgInner {
+                    mode: CompletionMode::EventDriven {
+                        max_live_notify_blocks: cap,
+                    },
+                    budget: Some(Arc::new(NotifyBudget {
+                        cap,
+                        held: AtomicUsize::new(0),
+                    })),
+                }),
+            }),
+        })
     }
 
     /// 开启 `EventDriven` 模式（所有 `Clone` 出的 client 共享同一配置与预算账本）。
@@ -829,8 +841,8 @@ mod tests {
 
     // ---- Wave 2A 内部状态机单测（需要读取 task_notify / BasinTask 私有字段）----
 
-    use std::sync::Weak;
     use std::sync::atomic::AtomicBool;
+    use std::sync::{PoisonError, Weak};
     use std::task::{RawWaker, RawWakerVTable, Waker};
     use std::time::Instant;
 
@@ -1219,5 +1231,160 @@ mod tests {
             task.into_timeout_result(),
             BasinAsyncResult::Completed(777)
         ));
+    }
+
+    /// M-3：同一档位 Sleep 未到期时外部伪 poll 不得 `reset` 后推截止线；
+    /// 只有 sleep 被 poll 到 `Ready` 消费后才推进 `backoff_idx` 并重置。
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn pr_b_backoff_spurious_poll_does_not_push_sleep_deadline() {
+        let exec = Executor::builder(2, 2)
+            .sticky_mode(StickyMode::StickyFIFO)
+            .fairness_dispatch_cap(Some(64))
+            .close_pool_policy(ClosePoolPolicy::DropOnReturn)
+            .worker_count(2)
+            .build()
+            .expect("executor builds");
+        let cid = exec.class_id(0).expect("class slot 0");
+        let client = AsyncBasinClient::new(exec); // 默认 PollingFallback
+        let release = Arc::new(AtomicBool::new(false));
+        let task = client
+            .submit_async(gated_item(cid, release.clone(), 88))
+            .expect("submit");
+        let mut task = task;
+        let p = UnitProbe::new();
+        let w = unit_waker(&p);
+        let mut cx = Context::from_waker(&w);
+
+        // 3 次快查进入退避，第 4 次 poll 创建 1ms 档位的 Sleep（截止线 t0+1ms）
+        for _ in 0..4 {
+            assert!(Pin::new(&mut task).poll(&mut cx).is_pending());
+        }
+        assert_eq!(task.backoff_idx, 0);
+
+        // 虚拟时钟前进 0.5ms（未到期），再发 10 次伪 poll：若每次都 reset 会把截止线推到 1.5ms
+        tokio::time::advance(Duration::from_micros(500)).await;
+        for _ in 0..10 {
+            assert!(Pin::new(&mut task).poll(&mut cx).is_pending());
+            assert_eq!(task.backoff_idx, 0, "未到期 Sleep 不得推进档位");
+        }
+
+        // 推进到 t0+1.1ms（越过原 1ms 截止线但未及 1.5ms）：正确实现应已完成 1ms 档位
+        tokio::time::advance(Duration::from_micros(600)).await;
+        assert!(Pin::new(&mut task).poll(&mut cx).is_pending());
+        assert_eq!(
+            task.backoff_idx, 1,
+            "Sleep 必须在原截止线触发并推进档位，不能被伪 poll 推后"
+        );
+
+        release.store(true, Ordering::Release);
+        assert!(matches!(
+            task.join_async().await,
+            BasinAsyncResult::Completed(88)
+        ));
+    }
+
+    struct BlockWakeProbe {
+        entered_tx: std::sync::mpsc::Sender<()>,
+        calls: AtomicUsize,
+        finished: AtomicUsize,
+        gate: Mutex<bool>,
+        cv: std::sync::Condvar,
+    }
+
+    unsafe fn bw_clone(data: *const ()) -> RawWaker {
+        let state = unsafe { Arc::from_raw(data as *const BlockWakeProbe) };
+        std::mem::forget(Arc::clone(&state));
+        RawWaker::new(Arc::into_raw(state) as *const (), &BW_VTABLE)
+    }
+
+    unsafe fn bw_wake(data: *const ()) {
+        let state = unsafe { Arc::from_raw(data as *const BlockWakeProbe) };
+        if state.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            let _ = state.entered_tx.send(());
+            let mut released = state.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !*released {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (g, _) = state
+                    .cv
+                    .wait_timeout(released, deadline - now)
+                    .unwrap_or_else(PoisonError::into_inner);
+                released = g;
+            }
+            drop(released);
+            state.finished.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    unsafe fn bw_wake_by_ref(data: *const ()) {
+        let state = unsafe { Arc::from_raw(data as *const BlockWakeProbe) };
+        std::mem::forget(state);
+    }
+
+    unsafe fn bw_drop(data: *const ()) {
+        let _state = unsafe { Arc::from_raw(data as *const BlockWakeProbe) };
+    }
+
+    static BW_VTABLE: RawWakerVTable =
+        RawWakerVTable::new(bw_clone, bw_wake, bw_wake_by_ref, bw_drop);
+
+    /// M-2 内部直调：终态线程已锁内 take 走 Waker 且卡在锁外 `wake` 回调里未返回时，
+    /// `into_timeout_result` 正常清理（匹配摘除对空槽位幂等）并交付 `Completed`，
+    /// 随后放行 `wake` 回调正常返回，引用计数恰好归零（无泄漏/无二次释放）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pr_b_into_timeout_result_during_inflight_committed_wake() {
+        let (client, cid) = setup_event_client(4);
+        let release = Arc::new(AtomicBool::new(false));
+        let mut task = client
+            .submit_async(gated_item(cid, release.clone(), 555))
+            .expect("submit");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let state = Arc::new(BlockWakeProbe {
+            entered_tx: tx,
+            calls: AtomicUsize::new(0),
+            finished: AtomicUsize::new(0),
+            gate: Mutex::new(false),
+            cv: std::sync::Condvar::new(),
+        });
+        let raw = RawWaker::new(Arc::into_raw(Arc::clone(&state)) as *const (), &BW_VTABLE);
+        // SAFETY：BW_VTABLE 满足 RawWaker 引用计数所有权契约
+        let waker = unsafe { Waker::from_raw(raw) };
+        {
+            let mut cx = Context::from_waker(&waker);
+            assert!(Pin::new(&mut task).poll(&mut cx).is_pending());
+        }
+
+        release.store(true, Ordering::Release);
+        // 返回时 worker 已在 wake_registered 锁内 take 走 waker，且正卡在锁外 wake 回调内
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("committed wake callback entered");
+        assert_eq!(state.finished.load(Ordering::SeqCst), 0);
+
+        let res = task.into_timeout_result();
+        assert!(matches!(res, BasinAsyncResult::Completed(555)));
+        assert_eq!(
+            state.finished.load(Ordering::SeqCst),
+            0,
+            "into_timeout_result 必须在 committed wake 回调返回前完成"
+        );
+
+        {
+            let mut g = state.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            *g = true;
+            state.cv.notify_all();
+        }
+        drop(waker);
+        let start = Instant::now();
+        while state.finished.load(Ordering::SeqCst) != 1 || Arc::strong_count(&state) != 1 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "wake cleanup never settled"
+            );
+            std::thread::yield_now();
+        }
     }
 }

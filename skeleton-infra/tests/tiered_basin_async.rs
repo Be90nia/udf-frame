@@ -414,7 +414,6 @@ struct TaProbe {
     drops: AtomicUsize,
     wake_value: AtomicUsize,
     wake_ref: AtomicUsize,
-    wake_tx: Mutex<Option<mpsc::Sender<()>>>,
 }
 
 impl TaProbe {
@@ -423,14 +422,7 @@ impl TaProbe {
             drops: AtomicUsize::new(0),
             wake_value: AtomicUsize::new(0),
             wake_ref: AtomicUsize::new(0),
-            wake_tx: Mutex::new(None),
         })
-    }
-
-    fn attach_wake_tx(&self) -> mpsc::Receiver<()> {
-        let (tx, rx) = mpsc::channel();
-        *self.wake_tx.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
-        rx
     }
 
     fn value_wakes(&self) -> usize {
@@ -455,12 +447,6 @@ unsafe fn ta_clone(data: *const ()) -> RawWaker {
 unsafe fn ta_wake(data: *const ()) {
     let state = unsafe { Arc::from_raw(data as *const TaProbe) };
     state.wake_value.fetch_add(1, Ordering::SeqCst);
-    {
-        let guard = state.wake_tx.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(tx) = guard.as_ref() {
-            let _ = tx.send(());
-        }
-    }
 }
 
 unsafe fn ta_wake_by_ref(data: *const ()) {
@@ -829,32 +815,124 @@ async fn pr_b_timeout_vs_terminal_linearization_two_controlled_interleavings() {
         drop(task);
     }
 
-    // 交错 ②：终态先 take 走 waker（committed wake），timeout 后检查仍交付 Completed
+    // 交错 ②（M-2 补强）：终态线程已锁内 take 走 waker，锁外 wake 回调被 Condvar 闸门
+    // 卡住未返回；随后 timeout/等待 future 完成清理并返回，最后放行 wake 回调执行完毕。
     {
         let (client, cid) = setup(1);
         client.enable_event_driven(8).expect("enable ed");
         let release = Arc::new(AtomicBool::new(false));
         let started = Arc::new(AtomicBool::new(false));
-        let task = submit_gated(&client, cid, release.clone(), started, 42);
-        let (w, probe) = ta_waker();
-        let rx = probe.attach_wake_tx();
+        let task = submit_gated(&client, cid, release.clone(), started.clone(), 42);
+        let (w, probe, entered_rx) = blocking_wake_waker();
         let mut cx = Context::from_waker(&w);
         let mut fut = Box::pin(task.with_timeout(Duration::from_millis(50)));
         assert!(fut.as_mut().poll(&mut cx).is_pending());
+        wait_flag_sync(&started, "job 2 started");
 
         release.store(true, Ordering::Release);
-        // 阻塞接收真实 by-value wake 回调：返回时终态已写且 wake_registered 已 take waker
-        rx.recv_timeout(Duration::from_secs(2))
-            .expect("committed terminal wake must fire");
-        assert_eq!(probe.value_wakes(), 1, "终态先 take ⇒ 恰好 1 次已提交 wake");
+        // 返回时：终态已写入，wake_registered 已在锁内 take 走 waker（账面 waker 为 None），
+        // 且 committed wake 回调正在锁外被闸门卡住未返回
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("committed wake callback entered");
+        assert_eq!(probe.wake_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.first_wake_done.load(Ordering::SeqCst), 0);
 
+        // 不放开 wake 闸门：推进 timer 后驱动 with_timeout，必须同步完成并交付 Completed
         tokio::time::advance(Duration::from_millis(50)).await;
         let out = fut.as_mut().poll(&mut cx);
         assert!(
             matches!(out, Poll::Ready(BasinAsyncResult::Completed(42))),
             "已落终态由 try_extract 结果决定交付 Completed，got {out:?}"
         );
+        assert_eq!(
+            probe.first_wake_done.load(Ordering::SeqCst),
+            0,
+            "committed wake 回调实际晚于 with_timeout future 返回"
+        );
+        drop(fut); // 完成后再次析构 future/task：reg 已清，不二次摘除或释放 waker
+
+        // 放行 wake 回调执行完毕：正常返回且全部 waker Arc 强引用恰好释放（仅剩测试持有）
+        {
+            let mut g = probe.gate_mu.lock().unwrap_or_else(PoisonError::into_inner);
+            *g = true;
+            probe.gate_cv.notify_all();
+        }
+        drop(w);
+        let start = Instant::now();
+        while probe.first_wake_done.load(Ordering::SeqCst) != 1 || Arc::strong_count(&probe) != 1 {
+            assert!(
+                start.elapsed() < BOUND,
+                "committed wake never settled cleanly"
+            );
+            std::thread::yield_now();
+        }
     }
+}
+
+/// 阻塞型 by-value wake 探针：第 1 次 `wake` 回调先通知主线程再卡在 Condvar 闸门上
+/// （带 5s 超时兜底防 CI 死锁，且超时不在用户回调内 panic）；后续 wake（如 timer wheel）
+/// 不阻塞直接返回；`wake_by_ref` 不阻塞也不改引用计数。
+struct BlockingWakeProbe {
+    entered_tx: mpsc::Sender<()>,
+    wake_calls: AtomicUsize,
+    first_wake_done: AtomicUsize,
+    gate_mu: Mutex<bool>,
+    gate_cv: std::sync::Condvar,
+}
+
+unsafe fn bwp_clone(data: *const ()) -> RawWaker {
+    let state = unsafe { Arc::from_raw(data as *const BlockingWakeProbe) };
+    std::mem::forget(Arc::clone(&state));
+    RawWaker::new(Arc::into_raw(state) as *const (), &BWP_VTABLE)
+}
+
+unsafe fn bwp_wake(data: *const ()) {
+    let state = unsafe { Arc::from_raw(data as *const BlockingWakeProbe) };
+    if state.wake_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+        let _ = state.entered_tx.send(());
+        let mut released = state.gate_mu.lock().unwrap_or_else(PoisonError::into_inner);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !*released {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (g, _) = state
+                .gate_cv
+                .wait_timeout(released, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner);
+            released = g;
+        }
+        drop(released);
+        state.first_wake_done.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+unsafe fn bwp_wake_by_ref(data: *const ()) {
+    let state = unsafe { Arc::from_raw(data as *const BlockingWakeProbe) };
+    std::mem::forget(state);
+}
+
+unsafe fn bwp_drop(data: *const ()) {
+    let _state = unsafe { Arc::from_raw(data as *const BlockingWakeProbe) };
+}
+
+static BWP_VTABLE: RawWakerVTable =
+    RawWakerVTable::new(bwp_clone, bwp_wake, bwp_wake_by_ref, bwp_drop);
+
+fn blocking_wake_waker() -> (Waker, Arc<BlockingWakeProbe>, mpsc::Receiver<()>) {
+    let (tx, rx) = mpsc::channel();
+    let state = Arc::new(BlockingWakeProbe {
+        entered_tx: tx,
+        wake_calls: AtomicUsize::new(0),
+        first_wake_done: AtomicUsize::new(0),
+        gate_mu: Mutex::new(false),
+        gate_cv: std::sync::Condvar::new(),
+    });
+    let raw = RawWaker::new(Arc::into_raw(Arc::clone(&state)) as *const (), &BWP_VTABLE);
+    // SAFETY：BWP_VTABLE 满足 RawWaker 引用计数契约（clone +1，drop/wake 各 -1，wake_by_ref 不变）
+    (unsafe { Waker::from_raw(raw) }, state, rx)
 }
 
 /// T-16：EventDriven 完成（含 Completed / Cooperative / BeforeStart / Panicked 各
@@ -1024,15 +1102,55 @@ fn pr_b_client_clone_shares_single_budget_and_cap_conflict_atomic() {
         assert!(!err.to_string().is_empty());
     }
 
-    let (client, _cid) = setup(2);
+    let (client, cid) = setup(2);
     assert_eq!(
         client.enable_event_driven(0),
         Err(BridgeConfigError::ZeroBudgetCap)
     );
+
+    // I-1 真关联构造器：cap=0 报 ZeroBudgetCap；新 client 独立预算账本且不影响原 client
+    let build_exec = || {
+        Executor::builder(2, 2)
+            .sticky_mode(StickyMode::StickyFIFO)
+            .fairness_dispatch_cap(Some(64))
+            .close_pool_policy(ClosePoolPolicy::DropOnReturn)
+            .worker_count(2)
+            .build()
+            .expect("exec builds")
+    };
     assert_eq!(
-        client.with_event_driven(0).expect_err("cap=0"),
+        AsyncBasinClient::with_event_driven(build_exec(), 0).expect_err("cap=0"),
         BridgeConfigError::ZeroBudgetCap
     );
+    let ed_client = AsyncBasinClient::with_event_driven(build_exec(), 64).expect("cap 64 valid");
+    assert!(ed_client.enable_event_driven(64).is_ok());
+    assert!(matches!(
+        ed_client.enable_event_driven(16),
+        Err(BridgeConfigError::CapConflict {
+            existing: 64,
+            requested: 16
+        })
+    ));
+
+    // 原 client 未被关联构造器或独立预算账本改动：后续 submit 仍是默认 PollingFallback
+    let rel_d = Arc::new(AtomicBool::new(false));
+    let st_d = Arc::new(AtomicBool::new(false));
+    let mut default_task = submit_gated(&client, cid, rel_d.clone(), st_d, 88);
+    {
+        let (w, p) = ta_waker();
+        let mut cx = Context::from_waker(&w);
+        assert!(Pin::new(&mut default_task).poll(&mut cx).is_pending());
+        assert_eq!(
+            p.ref_wakes(),
+            1,
+            "原 client 后续 submit 仍按 PollingFallback 快照执行"
+        );
+    }
+    rel_d.store(true, Ordering::Release);
+    assert!(matches!(
+        default_task.into_inner().wait(),
+        WaitOutcome::Completed(88)
+    ));
 
     // 同 cap 并发幂等
     let barrier = Arc::new(Barrier::new(8));
@@ -1071,6 +1189,15 @@ fn pr_b_client_clone_shares_single_budget_and_cap_conflict_atomic() {
             requested: 31
         })
     ));
+    // ed_client 与 client 账本独立：client 现为 cap=16，ed_client 仍为 cap=64
+    assert!(matches!(
+        ed_client.enable_event_driven(16),
+        Err(BridgeConfigError::CapConflict {
+            existing: 64,
+            requested: 16
+        })
+    ));
+    assert!(ed_client.enable_event_driven(64).is_ok());
 
     // 异 cap 多线程 Barrier 起跑：恰一个 cap 先赢
     let (client2, _cid2) = setup(2);
