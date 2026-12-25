@@ -20,6 +20,9 @@ use std::sync::mpsc;
 struct CountingAlloc;
 
 static LARGE_ALLOCS: AtomicUsize = AtomicUsize::new(0);
+// why cfg_attr：ALLOC_SERIAL 仅被下方 #[cfg(windows)] 只读页测试使用，
+// Linux 交叉编译（--all-features 全目标 clippy -D warnings）下为合法死代码。
+#[cfg_attr(not(windows), allow(dead_code))]
 static ALLOC_SERIAL: Mutex<()> = Mutex::new(());
 const LARGE_THRESHOLD: usize = 16 * 1024;
 
