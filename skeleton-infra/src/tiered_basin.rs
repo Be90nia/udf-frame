@@ -6,6 +6,22 @@
 //! 集合**不包含**它。未开启 `class-basin` 时本模块零编译、零符号导出，默认 `FIFO`、
 //! `ByteBudget`、`ThreadPool`、`ObjectPool` 行为零改动。纯 `std` 实现，零新增三方依赖。
 //!
+//! # 五层总览（外层 async 收派 × 任务调度 × 线程调度 × 池句柄 × 内存预算）
+//!
+//! 统一模型的五层在本仓库对应三个 opt-in 模块，本模块承担中间三层：
+//!
+//! | 层 | 归属模块（feature） | 入口 |
+//! |---|---|---|
+//! | ① 外层 async 收派（提交/等待/超时/取消联动） | [`async_bridge`]（`class-basin` + `tokio`） | [`async_bridge::AsyncBasinClient`] |
+//! | ② 任务调度（`k`×`w` 类盆矩阵、粘滞、公平兜底） | 本模块 | [`ExecutorBuilder`] → [`Executor`] |
+//! | ③ 线程调度（OS worker 粘滞消费、零自旋退出） | 本模块 | [`ExecutorBuilder::worker_count`] |
+//! | ④ 池句柄（close 策略绑定、单所有/共享） | 本模块 | [`Executor::wrap_owned`] / [`Executor::wrap_shared`] → [`PooledHandle`] / [`SharedPooled`] |
+//! | ⑤ 池调度 + 内存保底（idle 驻留分层字节预算） | `objpool` + `tiered_budget`（`pool`） | [`crate::objpool::ObjectPool`] + [`crate::tiered_budget::TieredByteBudget`] |
+//!
+//! 五层逐级叠加的可运行教程见 `docs/tutorials/five-layer-basin.md`；完整串联示例
+//! `examples/five_layer_basin.rs`（`cargo run -p udf-skeleton-infra --example
+//! five_layer_basin --features class-basin,tokio,pool`）。
+//!
 //! # 优先级、粘滞/浸没与服务机会界 vs 墙钟界
 //!
 //! - [`ExecutorMode::StaticWeightTier`]：按 `SubmitOptions.weight_tier`（`0..W`）入队。
@@ -883,7 +899,18 @@ pub struct ExecutorBuilder {
 }
 
 impl ExecutorBuilder {
-    /// 新建 builder：`k` 为类槽数（`1..=64`），`w` 为权重档数（`1..=8`）。
+    /// 新建 builder。
+    ///
+    /// **三个数各管一层，新手最易混淆**：
+    ///
+    /// - `k`：**tag 类别桶数**（`1..=64`）——任务按 [`SubmitOptions::class_id`] 落进
+    ///   哪个类别盆；类别是业务分片（如「图像任务 / 音频任务」），不是并发度。
+    /// - `w`：**重量/高度档位层数**（`1..=8`）——每类内部按 [`SubmitOptions::weight_tier`]
+    ///   分几层优先级；`w` **不是 worker 线程数**。
+    /// - OS 线程数由 [`ExecutorBuilder::worker_count`] 显式设置（默认 4），与
+    ///   `k` / `w` 完全独立。
+    ///
+    /// 参数名不表意的场合可用自解释别名 [`ExecutorBuilder::with_shape`]（等价委托）。
     pub fn new(k: u32, w: u8) -> Self {
         Self {
             k,
@@ -901,6 +928,28 @@ impl ExecutorBuilder {
             #[cfg(test)]
             test_worker_start_gate: None,
         }
+    }
+
+    /// [`Self::new`] 的自解释别名：`k_tags` = tag 类别桶数，`weight_tiers` =
+    /// 重量/高度档位层数（OS 线程数仍由 [`Self::worker_count`] 显式设置，不在本
+    /// 签名内）。内部委托 [`Self::new`]，行为完全等价。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use skeleton_infra::tiered_basin::{ClosePoolPolicy, ExecutorBuilder, StickyMode};
+    ///
+    /// let exec = ExecutorBuilder::with_shape(4, 3) // 4 类别桶 × 3 重量档（不是 4 线程！）
+    ///     .sticky_mode(StickyMode::StickyFIFO)
+    ///     .fairness_dispatch_cap(Some(64))
+    ///     .close_pool_policy(ClosePoolPolicy::DropOnReturn)
+    ///     .worker_count(4) // OS 线程数在这里
+    ///     .build()
+    ///     .expect("config valid");
+    /// assert_eq!(exec.class_registry().len(), 4);
+    /// ```
+    pub fn with_shape(k_tags: u32, weight_tiers: u8) -> Self {
+        Self::new(k_tags, weight_tiers)
     }
 
     #[cfg(test)]

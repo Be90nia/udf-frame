@@ -13,8 +13,72 @@
 //! - 不为每个任务钉死一个 Tokio 阻塞池 OS 线程去干等内层 Condvar
 //!   （`spawn_blocking(move || handle.wait())` 的形态）；
 //! - 不包装用户闭包注入通知 channel——内层闭包 `F` 原样提交，零额外间接层；
-//! - 代价：完成检测延迟 ≤ 一个轮询间隔（≤ 8ms）。批处理型盆负载可接受；
-//!   需要亚毫秒完成通知的场景应在调用方自有线程上下文用内层同步 `wait()`。
+//! - 快任务零毫秒税：每轮先查终态，前 3 轮以 `yield_now` 让渡重查（亚毫秒完成
+//!   即返回）；仍未终态才进入 1ms 起 2 倍退避、8ms 帽的 `sleep` 轮询——完成检测
+//!   延迟为「快任务亚毫秒、慢任务 ≤ 8ms」。批处理型盆负载可接受；需要亚毫秒
+//!   完成通知的场景应在调用方自有线程上下文用内层同步 `wait()`。
+//!
+//! # Examples
+//!
+//! 外层 async 收派最小环（提交 + 有界等待一步到位；快任务在前几轮 `yield_now`
+//! 重查即完成，不付毫秒级 `sleep` 税）：
+//!
+//! ```
+//! use std::time::Duration;
+//!
+//! use skeleton_infra::tiered_basin::async_bridge::{AsyncBasinClient, BasinAsyncResult};
+//! use skeleton_infra::tiered_basin::{
+//!     CancelToken, ClosePoolPolicy, Executor, StickyMode, SubmitItem, SubmitOptions, TaskExit,
+//! };
+//!
+//! # fn main() {
+//! # let rt = tokio::runtime::Builder::new_current_thread()
+//! #     .enable_all()
+//! #     .build()
+//! #     .expect("tokio runtime");
+//! # rt.block_on(async {
+//! // 内层执行器：2 类别桶 × 2 重量档 × 2 OS worker（构造期必填三项显式给齐）。
+//! let exec = Executor::builder(2, 2)
+//!     .sticky_mode(StickyMode::StickyFIFO)
+//!     .fairness_dispatch_cap(Some(64))
+//!     .close_pool_policy(ClosePoolPolicy::DropOnReturn)
+//!     .worker_count(2)
+//!     .build()
+//!     .expect("config valid");
+//! let cid = exec.class_id(0).expect("slot 0 < k");
+//!
+//! // 外层客户端：Clone 仅增引用计数，可共享给任意多 async 任务。
+//! let client = AsyncBasinClient::new(exec);
+//!
+//! let item = SubmitItem {
+//!     options: SubmitOptions { weight_tier: 0, class_id: cid, cancellable: true },
+//!     handle: (),
+//!     job: |token: CancelToken, _: ()| {
+//!         if token.is_cancelled() {
+//!             TaskExit::Cancelled
+//!         } else {
+//!             TaskExit::Completed(42u64)
+//!         }
+//!     },
+//! };
+//!
+//! match client
+//!     .run_async(item, Some(Duration::from_secs(1)))
+//!     .await
+//!     .expect("executor open")
+//! {
+//!     BasinAsyncResult::Completed(v) => assert_eq!(v, 42),
+//!     other => panic!("trivial task must complete, got {other:?}"),
+//! }
+//! # });
+//! # }
+//! ```
+//!
+//! [`BasinTask`] 持有内层 [`TaskHandle`]（唯一取结果权）：[`BasinTask::outcome`] /
+//! [`BasinTask::request_cancel`] 透传观察与取消；[`BasinTask::into_inner`] 是同步侧
+//! 逃生口（要在自有线程上下文 `wait` / `wait_timeout` 时取回内层句柄）。
+//! [`BasinAsyncResult`] 是扁平结果枚举：`Completed` / `Inner`（内层五态终态透传）/
+//! `TimedOut`（附保留句柄）。丢弃 `BasinTask` 只放弃等待与观察权，绝不取消内层任务。
 //!
 //! # 禁止死等铁律
 //!
@@ -62,6 +126,8 @@ use super::{
 const POLL_BASE: Duration = Duration::from_millis(1);
 /// 终态轮询间隔帽（完成检测延迟上界）。
 const POLL_CAP: Duration = Duration::from_millis(8);
+/// 进退避 `sleep` 前的 `yield_now` 快查轮数（快任务亚毫秒完成检测）。
+const FAST_POLLS: u32 = 3;
 
 /// 下一轮轮询间隔：2 倍退避，[`POLL_CAP`] 封顶。
 fn next_backoff(cur: Duration) -> Duration {
@@ -158,36 +224,66 @@ impl<R: 'static> BasinTask<R> {
         self.handle.outcome()
     }
 
+    /// 取回内层同步 [`TaskHandle`]（逃生口）：要在自有线程上下文做 `wait` /
+    /// `wait_timeout` 等同步观察时，不被桥接包装挡住。所有权恰好移交一次，本
+    /// `BasinTask` 随之消失（此后丢弃句柄即按句柄规则放弃观察权）。
+    pub fn into_inner(self) -> TaskHandle<R> {
+        self.handle
+    }
+
     /// 无外层超时等待终态。内层闭包无界则本 future 无界——有界性属调用方契约。
+    ///
+    /// 前 `FAST_POLLS` 轮以 `yield_now` 让渡重查（亚毫秒完成的快任务在此返回，
+    /// 不付毫秒级 `sleep` 税）；仍未终态才进入 `POLL_BASE` 起 2 倍退避、
+    /// `POLL_CAP` 封顶的 `sleep` 轮询。
     pub async fn join_async(self) -> BasinAsyncResult<R> {
+        let mut fast_polls = FAST_POLLS;
         let mut backoff = POLL_BASE;
         loop {
             if self.handle.outcome().is_some() {
                 return BasinAsyncResult::from_wait(self.handle.wait());
             }
-            sleep(backoff).await;
-            backoff = next_backoff(backoff);
+            if fast_polls > 0 {
+                fast_polls -= 1;
+                tokio::task::yield_now().await;
+            } else {
+                sleep(backoff).await;
+                backoff = next_backoff(backoff);
+            }
         }
     }
 
     /// 有界等待：到期先 best-effort [`BasinTask::request_cancel`]，再返回
     /// [`BasinAsyncResult::TimedOut`]（附保留句柄）。与内层 `wait_timeout` 同序的
     /// 完成优先：同一轮先查终态后查截止线，截止线前已落终态的任务如实交付结果。
+    ///
+    /// 前 `FAST_POLLS` 轮以 `yield_now` 快查（同 [`BasinTask::join_async`]），
+    /// 每轮仍核对截止线；`timeout` 大到 `Instant + timeout` 溢出时视为无截止线
+    /// （永不超时，绝不 panic 溢出）。
     pub async fn with_timeout(self, timeout: Duration) -> BasinAsyncResult<R> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
+        let mut fast_polls = FAST_POLLS;
         let mut backoff = POLL_BASE;
         loop {
             if self.handle.outcome().is_some() {
                 return BasinAsyncResult::from_wait(self.handle.wait());
             }
             let now = Instant::now();
-            if now >= deadline {
+            if deadline.is_some_and(|d| now >= d) {
                 let _ = self.handle.request_cancel();
                 return BasinAsyncResult::TimedOut { task: self };
             }
-            // 截止线之前最多睡到截止线：到期检测不被退避间隔拖过截止线
-            sleep(backoff.min(deadline - now)).await;
-            backoff = next_backoff(backoff);
+            if fast_polls > 0 {
+                fast_polls -= 1;
+                tokio::task::yield_now().await;
+            } else {
+                match deadline {
+                    // 截止线之前最多睡到截止线：到期检测不被退避间隔拖过截止线
+                    Some(d) => sleep(backoff.min(d - now)).await,
+                    None => sleep(backoff).await,
+                }
+                backoff = next_backoff(backoff);
+            }
         }
     }
 }

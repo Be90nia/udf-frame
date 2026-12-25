@@ -40,7 +40,25 @@ pub(crate) fn park_gate_ex(builder: ExecutorBuilder) -> (Executor, Arc<ParkGate>
 }
 
 pub(crate) fn assert_masks_zero_and_queues_empty(core: &Arc<SharedCore>) {
-    let s = core::lock(&core.sched_mu);
+    // 终态可见 ≠ 调度账本已结算：任务先写终态再回到 sched_mu 扣 running_total。
+    // 用 cv_sched 有界等待 quiescent（超时即红），既不睡固定时长又对账本真泄漏保持判别力。
+    let mut g = core::lock(&core.sched_mu);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !core::quiescent_locked(&g) {
+        let now = std::time::Instant::now();
+        assert!(
+            now < deadline,
+            "scheduler did not reach quiescence in 5s: pending={}, running={}",
+            g.pending_total,
+            g.running_total
+        );
+        let (next, _) = core
+            .cv_sched
+            .wait_timeout(g, deadline - now)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g = next;
+    }
+    let s = g;
     assert_eq!(s.tier_mask, 0, "tier_mask must be 0 after drain");
     assert!(
         s.tag_mask[..s.w].iter().all(|&m| m == 0),

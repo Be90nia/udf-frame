@@ -1043,7 +1043,46 @@ impl<T> ObjectPool<T> {
     ///   自身保底 + 全部弹性区后，B 池仍能保住自身保底驻留。
     /// - [`Self::metrics`] 的 `byte_budget` / `idle_bytes` 在本构造路读**全局
     ///   三账本总账**（`total()` / `held()`，含其他池认领）——按池归因看
-    ///   [`TieredByteBudget::reserved_held(participant)`] 与池自身 `metrics()`。
+    ///   [`TieredByteBudget::reserved_held`]`(participant)` 与池自身 `metrics()`。
+    ///
+    /// # Examples
+    ///
+    /// 两个池共享一份分层预算，各自绑定自己的参与者槽；归还的缓冲按其
+    /// `weight`（`capacity()`）认领，先落自身保底（Reserve），超出再进共享
+    /// 弹性区（Elastic）；池析构回卷全部 idle 认领：
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use skeleton_infra::objpool::ObjectPool;
+    /// use skeleton_infra::tiered_budget::{TierSpec, TieredByteBudget};
+    ///
+    /// // 1KiB 总预算：A 保底 512B、B 保底 256B，共享弹性 256B。
+    /// let budget = TieredByteBudget::new(
+    ///     1024,
+    ///     &[
+    ///         TierSpec { reserved_bytes: 512, elastic_enabled: true },
+    ///         TierSpec { reserved_bytes: 256, elastic_enabled: true },
+    ///     ],
+    /// );
+    /// let a = ObjectPool::with_tiered_byte_quota(
+    ///     8, 4, Vec::<u8>::new, Arc::clone(&budget), 0, |v: &Vec<u8>| v.capacity(),
+    /// );
+    /// let b = ObjectPool::with_shared_tiered_byte_quota(
+    ///     8, 4, Vec::<u8>::new, Arc::clone(&budget), 1, |v: &Vec<u8>| v.capacity(),
+    /// );
+    /// // A 归还 512B 缓冲：恰落自身保底（Reserve 来源认领）。
+    /// assert_eq!(a.insert(Vec::<u8>::with_capacity(512)), None);
+    /// assert_eq!(budget.reserved_held(0), 512);
+    /// // B 归还 256B：动用的是 B 自己的保底，不被 A 的占用挤掉。
+    /// assert_eq!(b.insert(Vec::<u8>::with_capacity(256)), None);
+    /// assert_eq!(budget.reserved_held(1), 256);
+    /// assert_eq!(budget.held(), 768);
+    /// // 池析构回卷全部 idle 认领：三账本清零（无泄漏）。
+    /// drop(a);
+    /// drop(b);
+    /// assert_eq!(budget.held(), 0);
+    /// ```
     pub fn with_tiered_byte_quota(
         max: usize,
         idle_cap: usize,
@@ -1072,6 +1111,32 @@ impl<T> ObjectPool<T> {
     /// 绑定自己的 `participant`），本别名只为与 [`Self::with_byte_quota`] /
     /// [`Self::with_shared_byte_quota`] 的「私有 / 共享」命名对仗保留。
     /// Panics / 预算语义同上。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use skeleton_infra::objpool::ObjectPool;
+    /// use skeleton_infra::tiered_budget::{TierSpec, TieredByteBudget};
+    ///
+    /// let budget = TieredByteBudget::new(
+    ///     1024,
+    ///     &[
+    ///         TierSpec { reserved_bytes: 512, elastic_enabled: true },
+    ///         TierSpec { reserved_bytes: 512, elastic_enabled: true },
+    ///     ],
+    /// );
+    /// // 与 with_tiered_byte_quota 同一构造路：多池传同一份 Arc、各绑各的参与者槽。
+    /// let a = ObjectPool::with_shared_tiered_byte_quota(
+    ///     8, 4, Vec::<u8>::new, Arc::clone(&budget), 0, |v: &Vec<u8>| v.capacity(),
+    /// );
+    /// let b = ObjectPool::with_shared_tiered_byte_quota(
+    ///     8, 4, Vec::<u8>::new, Arc::clone(&budget), 1, |v: &Vec<u8>| v.capacity(),
+    /// );
+    /// drop((a, b));
+    /// assert_eq!(budget.held(), 0);
+    /// ```
     pub fn with_shared_tiered_byte_quota(
         max: usize,
         idle_cap: usize,
