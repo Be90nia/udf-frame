@@ -199,7 +199,8 @@ fn warm_acquire_return_cycle_is_zero_alloc() {
 ///
 /// 窗一（冷首借，严格 2）：SCAN_HINT 首访 + AFFINITY 首访发号 + 工厂构造 +
 /// 归还首推 idle + 审计投递（未订阅 gate 即返）。事件恰 2 = 工厂本体 64 B +
-/// idle 槽首推（IdleSlot Vec 空表首推 4 容量，实测 192 B）——TLS 亲和表与
+/// idle 槽首推（IdleSlot Vec 空表首推 4 容量，≈224 B：含多 participant
+/// 支持的 participant 字段 +8B/槽）——TLS 亲和表与
 /// SCAN_HINT 是 const `Cell` 数组，结构性零分配（发号行为由
 /// `affinity_issuances` 独立断言）。
 #[test]
@@ -223,10 +224,11 @@ fn cold_path_and_first_acquire_affinity_issuance() {
         cold_events, 2,
         "冷首借 = 工厂本体 1 + idle 首推 1（TLS 亲和/SCAN_HINT 首访/审计投递零分配；平台 Mutex 惰性已点火窗外）"
     );
-    // 峰值上界：对象本体 64 B + idle 首推（实现细节尺寸，实测 ≈192 B）。
+    // 峰值上界：对象本体 64 B + idle 首推（实现细节尺寸，≈224 B：IdleSlot
+    // 含 participant 字段 +8B/槽 × 首推 4 容量）。
     assert!(
-        cold_peak <= 256,
-        "冷路径窗内 live 峰值越界: {cold_peak}（上界 64 + idle 首推 ≤256）"
+        cold_peak <= 288,
+        "冷路径窗内 live 峰值越界: {cold_peak}（上界 64 + idle 首推 ≤288）"
     );
 
     // 首借行为（独立断言）：每 (线程, 池) 首借恰发一号、账本收敛。
