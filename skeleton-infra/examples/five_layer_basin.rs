@@ -11,7 +11,7 @@
 //!     --features class-basin,tokio,pool --release
 //! ```
 
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
@@ -19,7 +19,7 @@ use skeleton_infra::fx::{FxScope, Spawned};
 use skeleton_infra::objpool::ObjectPool;
 use skeleton_infra::tiered_basin::async_bridge::{AsyncBasinClient, BasinAsyncResult};
 use skeleton_infra::tiered_basin::{
-    CancelToken, ClosePoolPolicy, ExecutorBuilder, PooledHandle, StickyMode, SubmitItem,
+    CancelToken, CloseMode, ClosePoolPolicy, ExecutorBuilder, PooledHandle, StickyMode, SubmitItem,
     SubmitOptions, TaskExit, TaskOutcome, WaitOutcome,
 };
 use skeleton_infra::tiered_budget::{TierSpec, TieredByteBudget};
@@ -457,5 +457,97 @@ fn main() {
     assert_eq!(budget.reserved_held(0), 0);
     assert_eq!(budget.reserved_held(1), 0);
     assert_eq!(budget.elastic_held(), 0);
+    // ── 阶段 6：Min-Active 轻重保底（opt-in）× 池句柄联动───────────────────
+    println!("=== 阶段 6：Min-Active 轻重保底（opt-in）× 池句柄联动 ===");
+    let pool_floor = Arc::new(ObjectPool::with_tiered_byte_quota(
+        32,
+        32,
+        Vec::<u8>::new,
+        Arc::clone(&budget),
+        0,
+        weight,
+    ));
+    // k=4 类映射为 2 组：类 0/1 → 轻活组 0，类 2/3 → 重活组 1。
+    let exec_floor = ExecutorBuilder::with_shape(4, 2)
+        .sticky_mode(StickyMode::BoundedStickyImmersion {
+            max_batch_q: 64,
+            max_slice_t: Duration::from_millis(5),
+        })
+        .fairness_dispatch_cap(None) // 关掉最老任务抽样，观察纯 Min-Active 保底
+        .min_active_floor(vec![0, 0, 1, 1])
+        .close_pool_policy(ClosePoolPolicy::RetainIdle)
+        .worker_count(4)
+        .build()
+        .expect("floor config valid");
+
+    // 双 Barrier 确定性构造：先让重活组占满 4 个 worker，再排入轻活组。
+    let entered_barrier = Arc::new(Barrier::new(5)); // 4 worker + 主线程
+    let release_barrier = Arc::new(Barrier::new(5));
+    let mut handles = Vec::new();
+    for i in 0..4u64 {
+        let cid = exec_floor.class_id(2 + (i % 2) as u32).expect("slot < k");
+        let b_in = Arc::clone(&entered_barrier);
+        let b_out = Arc::clone(&release_barrier);
+        let owned = pool_floor.acquire_owned();
+        let handle = exec_floor.wrap_owned(owned);
+        handles.push(
+            exec_floor
+                .submit(SubmitItem {
+                    options: SubmitOptions {
+                        weight_tier: 1,
+                        class_id: cid,
+                        cancellable: true,
+                    },
+                    handle,
+                    job: move |_t: CancelToken, mut buf: PooledHandle<Vec<u8>>| {
+                        b_in.wait();
+                        b_out.wait();
+                        TaskExit::Completed(fill_and_sum(&mut buf, 100 + i))
+                    },
+                })
+                .expect("executor open"),
+        );
+    }
+    entered_barrier.wait(); // 此刻确认 4 个 worker 全在跑重活组
+    // 12 个轻活：峰值 4+12=16 件 × 1024B = 16384B == budget.total()，零溢出丢弃。
+    for i in 0..12u64 {
+        let cid = exec_floor.class_id((i % 2) as u32).expect("slot < k");
+        let owned = pool_floor.acquire_owned();
+        let handle = exec_floor.wrap_owned(owned);
+        handles.push(
+            exec_floor
+                .submit(SubmitItem {
+                    options: SubmitOptions {
+                        weight_tier: 0,
+                        class_id: cid,
+                        cancellable: true,
+                    },
+                    handle,
+                    job: move |_t: CancelToken, mut buf: PooledHandle<Vec<u8>>| {
+                        TaskExit::Completed(fill_and_sum(&mut buf, 200 + i))
+                    },
+                })
+                .expect("executor open"),
+        );
+    }
+    release_barrier.wait(); // 放行 4 个 worker，空出的资源立即帮排队轻活组
+    for h in handles {
+        assert!(
+            matches!(h.wait(), WaitOutcome::Completed(_)),
+            "stage 6 task completed"
+        );
+    }
+    let stats = exec_floor.min_active_floor_stats().expect("floor enabled");
+    assert!(stats.floor_claims > 0, "floor branch must have fired");
+    exec_floor.close(CloseMode::Drain);
+    exec_floor.join();
+    println!(
+        "min_active_floor: 保底触发={} 收尾后各组在途={:?}",
+        stats.floor_claims > 0,
+        stats.active_by_group
+    );
+    drop(pool_floor);
+    assert_eq!(budget.held(), 0, "stage 6 pool drop releases budget");
+
     println!("全部断言通过：任务守恒 ✔ 结果唯一 ✔ 池归还 ✔ 预算清零 ✔");
 }

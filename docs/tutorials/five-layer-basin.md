@@ -201,6 +201,10 @@ let stats = exec.min_active_floor_stats().expect("floor enabled");
 assert_eq!(stats.active_by_group, vec![0, 0]);
 ```
 
+示例 [`five_layer_basin.rs`](../../skeleton-infra/examples/five_layer_basin.rs) 的
+「阶段 6」用双 `Barrier` 确定性演示了这段：先让重活组占满全部 4 个 worker、再排入
+12 个轻活任务，放行后保底必触发（断言 `floor_claims > 0`），输出见下方真实运行捕获。
+
 选型纪律：推荐「保底非空组数 `<= worker_count`」（组数可超配 worker 数，多组同时
 挨饿时按组内最老入队公平轮流，不会永久饿死，只是响应变慢）。诚实说明：legacy
 `DynamicTierPlugin` 自动升降档已 `#[deprecated]` 保留作负例对照，实测不适用于双向
@@ -352,6 +356,8 @@ close_drain + join: workers_joined=4 completed_total=73 其他终态=取消0+0 p
 池回收 A: 构造=4 复用=30 降级=0 借出=0 idle=4
 池回收 B: 构造=4 复用=30 降级=0 借出=0 idle=4
 预算终态: held=8192（idle 驻留） reserve(A)=4096 reserve(B)=4096 elastic=0
+=== 阶段 6：Min-Active 轻重保底（opt-in）× 池句柄联动 ===
+min_active_floor: 保底触发=true 收尾后各组在途=[0, 0]
 全部断言通过：任务守恒 ✔ 结果唯一 ✔ 池归还 ✔ 预算清零 ✔
 ```
 
