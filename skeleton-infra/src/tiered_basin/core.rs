@@ -3204,6 +3204,8 @@ mod basefix_tests {
             .expect("多桶小批次必须被接纳（C-1 误拒回归：真实需求在预算内）");
         assert_eq!(receipt.len(), 2);
         assert_eq!(wait_all_completed(receipt.handles), 2);
+        // 终态可观察 ≠ 结算落账：与兄弟测试同款有界轮询（CI flake，PR #357 同族）。
+        wait_live_zero(&ex);
         let m = ex.metrics_snapshot();
         assert_eq!(m.live_bytes_used, 0, "live 账必须全额退回");
         assert!(m.metadata_used_total <= m.metadata_budget, "账面不得超预算");
