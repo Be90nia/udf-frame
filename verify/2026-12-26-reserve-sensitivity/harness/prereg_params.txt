@@ -1,0 +1,52 @@
+# Wave 2 reserve 比例敏感性（FLAT / TIERED-0 / TIERED-20 / TIERED-50）harness 冻结参数
+# （PREREG.md §1/§2/§3 镜像 + harness 侧确定性细则）。bench 正式模式启动时与本文件
+# 逐项核对编译期常量，不一致拒绝采数。冻结后禁改。
+# 负载/池布局/spin 档逐行照抄 verify/2026-12-26-ledger-ablation/harness/prereg_params.txt
+# （Phase 3 产品形态 C0P0B1 口径）；差异仅在臂集（4 臂：reserve_pct 0/20/50 + FLAT）
+# 与新增 rss_poll_ms。账本模式冻结 LedgerMode::GlobalCap（Wave 1 裁决 KEEP_T0）。
+# 基线源码树：verify/2026-12-26-wavelab/wt @ a77f76d3794ab6fbb16509c9e84f345f8435b130
+# （branch feature/tiered-ledger-modes）。
+classes_k=3
+size0_kib=16
+size1_kib=64
+size2_kib=256
+arms=4
+reserve_pct_tiered0=0
+reserve_pct_tiered20=20
+reserve_pct_tiered50=50
+rss_poll_ms=10
+spin_light_us=20
+spin_mid_us=80
+spin_heavy_us=300
+# L3 持续超额申领：每任务按本类字节目标借满并持有至任务末（P0 单池按 256KiB 折算件数，
+# 件数 = 9MiB/256KiB = 36，与 Phase 3 P0 折算一致）。9MiB > 8MiB 总预算 ⇒ 单任务归还波
+# 必然越过总账上限，dropped_overflow 确定性触发（不依赖归还重叠时机）。
+l3_batch_bytes0=9437184
+l3_batch_bytes1=9437184
+l3_batch_bytes2=9437184
+l3_budget_mib=8
+l4_budget_mib=8
+n_l3=18000
+n_l4=12000
+# 类配额千分比（Σ==1000），与 plan::class_permille 逐项核对。
+l3_class_pct0=700
+l3_class_pct1=200
+l3_class_pct2=100
+l4_class_pct0=600
+l4_class_pct1=300
+l4_class_pct2=100
+l3_touch_bytes=1024
+l4_touch_bytes=1024
+workers_a=16
+workers_b=4
+rounds=16
+l3_min_valid=16
+l3_max_rounds=24
+max_attempts_nonl3=32
+bootstrap_iters=2000
+ci_faster_high_pm=970
+ci_slower_low_pm=1030
+held_read_iters=100000
+seed=20261226
+producers=2
+submit_batch=256

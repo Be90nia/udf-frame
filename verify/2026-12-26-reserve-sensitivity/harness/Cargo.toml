@@ -1,0 +1,17 @@
+[package]
+name = "reserve-sensitivity-harness"
+version = "0.1.0"
+edition = "2021"
+
+# 独立 [workspace]：path 依赖钉死 wavelab 工作树（a77f76d，含 LedgerMode 三形态），
+# 不并入主仓 workspace、不污染主仓 Cargo.lock。范式照抄 verify/2026-12-26-phase3-factorial/harness。
+[workspace]
+
+[profile.release]
+opt-level = 3
+
+[dependencies]
+# reserve 敏感性 harness：FLAT 臂走 ByteBudget（with_shared_byte_quota），
+# 三 TIERED 臂走 TieredByteBudget（LedgerMode::GlobalCap 冻结，仅 reserve_pct 分叉）。
+# 不开 class-basin（无 tiered_basin 臂）、不开 testing。
+udf-skeleton-infra = { path = "../../2026-12-26-wavelab/wt/skeleton-infra", default-features = false, features = ["pool"] }

@@ -1,0 +1,2195 @@
+{
+  "results_dir": "results-smoke",
+  "smoke": true,
+  "thresholds": {
+    "faster_high": 0.97,
+    "slower_low": 1.03,
+    "bootstrap_iters": 2000,
+    "l3_min_valid": 16
+  },
+  "cells": {
+    "L3_W16": {
+      "rounds_total": 2,
+      "rounds_used": 2,
+      "unclean_fallback": false,
+      "pairs": {
+        "TIERED-0 vs FLAT": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9487270957871408,
+            "ci_lo": 0.9164585368631037,
+            "ci_hi": 0.982131832566641,
+            "verdict": "NO_DIFF"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.0540438815057123,
+            "ci_lo": 1.0181932447272346,
+            "ci_hi": 1.0911568210583225,
+            "verdict": "NO_DIFF"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 2,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 0.9228681317186307,
+            "ci_lo": 0.8965877157767964,
+            "ci_hi": 0.9499188685670786,
+            "verdict": "S_FASTER"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9229163257839597,
+            "ci_lo": 0.8966520230286253,
+            "ci_hi": 0.94994994994995,
+            "verdict": "S_FASTER"
+          },
+          "c0_p95_ns": {
+            "metric": "c0_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9588257290023783,
+            "ci_lo": 0.9425744204603077,
+            "ci_hi": 0.975357232957773,
+            "verdict": "REPORT"
+          },
+          "c1_p95_ns": {
+            "metric": "c1_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.958847520615199,
+            "ci_lo": 0.9426132989076844,
+            "ci_hi": 0.975361337311193,
+            "verdict": "REPORT"
+          },
+          "c2_p95_ns": {
+            "metric": "c2_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9614162142092616,
+            "ci_lo": 0.9476708748523189,
+            "ci_hi": 0.9753609206239573,
+            "verdict": "REPORT"
+          },
+          "oldest_ready_ns": {
+            "metric": "oldest_ready_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9463891902489299,
+            "ci_lo": 0.9149602457012471,
+            "ci_hi": 0.978897721106534,
+            "verdict": "REPORT"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "REPORT"
+          },
+          "rss_peak_kb": {
+            "metric": "rss_peak_kb",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9981047532328299,
+            "ci_lo": 0.9297563842988701,
+            "ci_hi": 1.0714775561097256,
+            "verdict": "REPORT"
+          }
+        },
+        "TIERED-20 vs TIERED-0": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.1047412309954474,
+            "ci_lo": 1.084629055564727,
+            "ci_hi": 1.1252263446196273,
+            "verdict": "S_SLOWER"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9051893535361853,
+            "ci_lo": 0.8887101008249312,
+            "ci_hi": 0.9219741792004974,
+            "verdict": "S_SLOWER"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 2,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 1.0539643332529476,
+            "ci_lo": 1.0486513844661423,
+            "ci_hi": 1.0593041998746306,
+            "verdict": "S_SLOWER"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.0539278993892156,
+            "ci_lo": 1.0486195995785037,
+            "ci_hi": 1.0592630707622095,
+            "verdict": "S_SLOWER"
+          },
+          "c0_p95_ns": {
+            "metric": "c0_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.1070600032383968,
+            "ci_lo": 1.0716092446721128,
+            "ci_hi": 1.1436835365723244,
+            "verdict": "REPORT"
+          },
+          "c1_p95_ns": {
+            "metric": "c1_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.1070987962866246,
+            "ci_lo": 1.0716407318478514,
+            "ci_hi": 1.1437300844526967,
+            "verdict": "REPORT"
+          },
+          "c2_p95_ns": {
+            "metric": "c2_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.1070961723497024,
+            "ci_lo": 1.071626859049594,
+            "ci_hi": 1.1437394690894354,
+            "verdict": "REPORT"
+          },
+          "oldest_ready_ns": {
+            "metric": "oldest_ready_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.108709302698256,
+            "ci_lo": 1.0853575962569564,
+            "ci_hi": 1.132563426219052,
+            "verdict": "REPORT"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "REPORT"
+          },
+          "rss_peak_kb": {
+            "metric": "rss_peak_kb",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0594644068422383,
+            "ci_lo": 0.9613650248741745,
+            "ci_hi": 1.1675740226897544,
+            "verdict": "REPORT"
+          }
+        },
+        "TIERED-20 vs FLAT": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.0480979396786216,
+            "ci_lo": 1.0312232894299223,
+            "ci_hi": 1.0652487219968105,
+            "verdict": "S_SLOWER"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9541092996989273,
+            "ci_lo": 0.9387478810748834,
+            "ci_hi": 0.9697220884585532,
+            "verdict": "S_SLOWER"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 2,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 0.9726700951272201,
+            "ci_lo": 0.9497591328783621,
+            "ci_hi": 0.9961337366533785,
+            "verdict": "NO_DIFF"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9726872645455015,
+            "ci_lo": 0.949790375318449,
+            "ci_hi": 0.9961361361361362,
+            "verdict": "NO_DIFF"
+          },
+          "c0_p95_ns": {
+            "metric": "c0_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0614776146544311,
+            "ci_lo": 1.0452018276953612,
+            "ci_hi": 1.0780068466746537,
+            "verdict": "REPORT"
+          },
+          "c1_p95_ns": {
+            "metric": "c1_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.061538935895501,
+            "ci_lo": 1.0452369373322659,
+            "ci_hi": 1.0780951879659209,
+            "verdict": "REPORT"
+          },
+          "c2_p95_ns": {
+            "metric": "c2_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0643802107860152,
+            "ci_lo": 1.0452229598079719,
+            "ci_hi": 1.083888583275112,
+            "verdict": "REPORT"
+          },
+          "oldest_ready_ns": {
+            "metric": "oldest_ready_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0492704992020583,
+            "ci_lo": 1.0362505107256301,
+            "ci_hi": 1.0624540775616003,
+            "verdict": "REPORT"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "REPORT"
+          },
+          "rss_peak_kb": {
+            "metric": "rss_peak_kb",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0574564603502388,
+            "ci_lo": 1.030081047381546,
+            "ci_hi": 1.0855594017373131,
+            "verdict": "REPORT"
+          }
+        },
+        "TIERED-50 vs TIERED-0": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9984024374895191,
+            "ci_lo": 0.934295578690905,
+            "ci_hi": 1.0669079999090834,
+            "verdict": "NO_DIFF"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.0016001290528818,
+            "ci_lo": 0.9372879560036663,
+            "ci_hi": 1.07032509283073,
+            "verdict": "NO_DIFF"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 2,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 0.9815244056082856,
+            "ci_lo": 0.9044475843016513,
+            "ci_hi": 1.0651696964269723,
+            "verdict": "NO_DIFF"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9815374532857338,
+            "ci_lo": 0.9045100105374078,
+            "ci_hi": 1.0651244994295175,
+            "verdict": "NO_DIFF"
+          },
+          "c0_p95_ns": {
+            "metric": "c0_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0002491195901762,
+            "ci_lo": 0.9339366344905355,
+            "ci_hi": 1.0712700030090332,
+            "verdict": "REPORT"
+          },
+          "c1_p95_ns": {
+            "metric": "c1_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.000280015896143,
+            "ci_lo": 0.9339791163319501,
+            "ci_hi": 1.0712874546175333,
+            "verdict": "REPORT"
+          },
+          "c2_p95_ns": {
+            "metric": "c2_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.000291376757782,
+            "ci_lo": 0.9339765559846621,
+            "ci_hi": 1.0713147262685794,
+            "verdict": "REPORT"
+          },
+          "oldest_ready_ns": {
+            "metric": "oldest_ready_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0017275777886292,
+            "ci_lo": 0.9394246966126281,
+            "ci_hi": 1.0681624016491558,
+            "verdict": "REPORT"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "REPORT"
+          },
+          "rss_peak_kb": {
+            "metric": "rss_peak_kb",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9664583741445045,
+            "ci_lo": 0.876676461175923,
+            "ci_hi": 1.0654350040391978,
+            "verdict": "REPORT"
+          }
+        },
+        "TIERED-50 vs FLAT": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9472114449462338,
+            "ci_lo": 0.9176014288586088,
+            "ci_hi": 0.9777769445642189,
+            "verdict": "NO_DIFF"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.0557304877435219,
+            "ci_lo": 1.0227281464892135,
+            "ci_hi": 1.0897977791822995,
+            "verdict": "NO_DIFF"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 2,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 0.905817594439958,
+            "ci_lo": 0.8591518259580521,
+            "ci_hi": 0.9550180650341228,
+            "verdict": "S_FASTER"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9058769400058144,
+            "ci_lo": 0.8592392392392393,
+            "ci_hi": 0.9550460371908287,
+            "verdict": "S_FASTER"
+          },
+          "c0_p95_ns": {
+            "metric": "c0_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9590645912750377,
+            "ci_lo": 0.9109218515745838,
+            "ci_hi": 1.0097517022427516,
+            "verdict": "REPORT"
+          },
+          "c1_p95_ns": {
+            "metric": "c1_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9591160131629484,
+            "ci_lo": 0.9109671199262571,
+            "ci_hi": 1.0098098016754493,
+            "verdict": "REPORT"
+          },
+          "c2_p95_ns": {
+            "metric": "c2_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9616963485486368,
+            "ci_lo": 0.910964233486393,
+            "ci_hi": 1.0152537638851171,
+            "verdict": "REPORT"
+          },
+          "oldest_ready_ns": {
+            "metric": "oldest_ready_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9480241511934027,
+            "ci_lo": 0.9196006946652986,
+            "ci_hi": 0.9773261334617457,
+            "verdict": "REPORT"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "REPORT"
+          },
+          "rss_peak_kb": {
+            "metric": "rss_peak_kb",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9646266970353027,
+            "ci_lo": 0.9393391521197008,
+            "ci_hi": 0.9905949970609366,
+            "verdict": "REPORT"
+          }
+        }
+      },
+      "l3_valid_rounds": 2,
+      "status": "INCONCLUSIVE",
+      "guard": {
+        "FLAT": {
+          "max_peak_held_over_total": 1.0,
+          "median_cache_hit_rate": 0.922993,
+          "rss_peak_kb_all_zero": false
+        },
+        "TIERED-0": {
+          "max_peak_held_over_total": 1.0,
+          "median_cache_hit_rate": 0.9288974999999999,
+          "rss_peak_kb_all_zero": false
+        },
+        "TIERED-20": {
+          "max_peak_held_over_total": 1.0,
+          "median_cache_hit_rate": 0.9250735,
+          "rss_peak_kb_all_zero": false
+        },
+        "TIERED-50": {
+          "max_peak_held_over_total": 1.0,
+          "median_cache_hit_rate": 0.9301475,
+          "rss_peak_kb_all_zero": false
+        }
+      }
+    },
+    "L3_W4": {
+      "rounds_total": 2,
+      "rounds_used": 2,
+      "unclean_fallback": false,
+      "pairs": {
+        "TIERED-0 vs FLAT": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9963568823543318,
+            "ci_lo": 0.9922104429307004,
+            "ci_hi": 1.00052064971481,
+            "verdict": "NO_DIFF"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.0036564752198585,
+            "ci_lo": 0.999479649706312,
+            "ci_hi": 1.0078507556874658,
+            "verdict": "NO_DIFF"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 2,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 1.0454109845612067,
+            "ci_lo": 0.9921600774639363,
+            "ci_hi": 1.1015199577821722,
+            "verdict": "NO_DIFF"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.0454030299114105,
+            "ci_lo": 0.9921614143558883,
+            "ci_hi": 1.1015017104423959,
+            "verdict": "NO_DIFF"
+          },
+          "c0_p95_ns": {
+            "metric": "c0_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9964698546331238,
+            "ci_lo": 0.9923321611466185,
+            "ci_hi": 1.0006248009187004,
+            "verdict": "REPORT"
+          },
+          "c1_p95_ns": {
+            "metric": "c1_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9964593189575911,
+            "ci_lo": 0.9923234637124683,
+            "ci_hi": 1.0006124118265676,
+            "verdict": "REPORT"
+          },
+          "c2_p95_ns": {
+            "metric": "c2_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9961783767902964,
+            "ci_lo": 0.9918336699628324,
+            "ci_hi": 1.0005421155159389,
+            "verdict": "REPORT"
+          },
+          "oldest_ready_ns": {
+            "metric": "oldest_ready_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9966398297153998,
+            "ci_lo": 0.9922439959712648,
+            "ci_hi": 1.0010551378573487,
+            "verdict": "REPORT"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "REPORT"
+          },
+          "rss_peak_kb": {
+            "metric": "rss_peak_kb",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.006759110656354,
+            "ci_lo": 0.9635204348280547,
+            "ci_hi": 1.0519381533101044,
+            "verdict": "REPORT"
+          }
+        },
+        "TIERED-20 vs TIERED-0": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9617727683963164,
+            "ci_lo": 0.8924424066368463,
+            "ci_hi": 1.0364891349287029,
+            "verdict": "NO_DIFF"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.039746619336894,
+            "ci_lo": 0.964795429428692,
+            "ci_hi": 1.120520474545223,
+            "verdict": "NO_DIFF"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 2,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 0.8842871997873816,
+            "ci_lo": 0.842149043144068,
+            "ci_hi": 0.928533800606642,
+            "verdict": "S_FASTER"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.8843065719359472,
+            "ci_lo": 0.8421748010274982,
+            "ci_hi": 0.9285460835624945,
+            "verdict": "S_FASTER"
+          },
+          "c0_p95_ns": {
+            "metric": "c0_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9589886663172729,
+            "ci_lo": 0.8935720903570504,
+            "ci_hi": 1.0291942553370343,
+            "verdict": "REPORT"
+          },
+          "c1_p95_ns": {
+            "metric": "c1_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9589917176386946,
+            "ci_lo": 0.8935855833149554,
+            "ci_hi": 1.029185264032473,
+            "verdict": "REPORT"
+          },
+          "c2_p95_ns": {
+            "metric": "c2_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9589066031680207,
+            "ci_lo": 0.8937921453418558,
+            "ci_hi": 1.0287647730978242,
+            "verdict": "REPORT"
+          },
+          "oldest_ready_ns": {
+            "metric": "oldest_ready_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9614927025908475,
+            "ci_lo": 0.8918426933252764,
+            "ci_hi": 1.0365821507025301,
+            "verdict": "REPORT"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "REPORT"
+          },
+          "rss_peak_kb": {
+            "metric": "rss_peak_kb",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9937809153539,
+            "ci_lo": 0.9783666287133838,
+            "ci_hi": 1.0094380559774354,
+            "verdict": "REPORT"
+          }
+        },
+        "TIERED-20 vs FLAT": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9582689170526486,
+            "ci_lo": 0.8929070565213462,
+            "ci_hi": 1.0284153436604666,
+            "verdict": "NO_DIFF"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.043548427085431,
+            "ci_lo": 0.9723698026335205,
+            "ci_hi": 1.1199374113872098,
+            "verdict": "NO_DIFF"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 2,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 0.9244435521645992,
+            "ci_lo": 0.9212541675377691,
+            "ci_hi": 0.9276439784503505,
+            "verdict": "S_FASTER"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.924456769672412,
+            "ci_lo": 0.9212675955619853,
+            "ci_hi": 0.9276569838232737,
+            "verdict": "S_FASTER"
+          },
+          "c0_p95_ns": {
+            "metric": "c0_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9556032969199861,
+            "ci_lo": 0.8941303950200306,
+            "ci_hi": 1.021302559638284,
+            "verdict": "REPORT"
+          },
+          "c1_p95_ns": {
+            "metric": "c1_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9555962338442242,
+            "ci_lo": 0.8941328256942278,
+            "ci_hi": 1.0212846860065348,
+            "verdict": "REPORT"
+          },
+          "c2_p95_ns": {
+            "metric": "c2_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9552420234374158,
+            "ci_lo": 0.8942766839318699,
+            "ci_hi": 1.0203635404300957,
+            "verdict": "REPORT"
+          },
+          "oldest_ready_ns": {
+            "metric": "oldest_ready_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9582619233827419,
+            "ci_lo": 0.8927837103138037,
+            "ci_hi": 1.0285424153655665,
+            "verdict": "REPORT"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "REPORT"
+          },
+          "rss_peak_kb": {
+            "metric": "rss_peak_kb",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0004979905289497,
+            "ci_lo": 0.9726141946273649,
+            "ci_hi": 1.0291811846689896,
+            "verdict": "REPORT"
+          }
+        },
+        "TIERED-50 vs TIERED-0": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.0080959508369642,
+            "ci_lo": 0.9998103167676644,
+            "ci_hi": 1.0164502496627474,
+            "verdict": "NO_DIFF"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9919690875878147,
+            "ci_lo": 0.9838160079441772,
+            "ci_hi": 1.0001897334299472,
+            "verdict": "NO_DIFF"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 2,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 1.0638995055050267,
+            "ci_lo": 1.019647792782121,
+            "ci_hi": 1.1100716990966912,
+            "verdict": "NO_DIFF"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.0638887672410153,
+            "ci_lo": 1.0196445866846338,
+            "ci_hi": 1.1100527809811054,
+            "verdict": "NO_DIFF"
+          },
+          "c0_p95_ns": {
+            "metric": "c0_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0065998636912112,
+            "ci_lo": 0.998194396391005,
+            "ci_hi": 1.0150761106719988,
+            "verdict": "REPORT"
+          },
+          "c1_p95_ns": {
+            "metric": "c1_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0066255504892543,
+            "ci_lo": 0.9982180775652941,
+            "ci_hi": 1.0151038351952846,
+            "verdict": "REPORT"
+          },
+          "c2_p95_ns": {
+            "metric": "c2_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0067344272804362,
+            "ci_lo": 0.9983581476319755,
+            "ci_hi": 1.0151809843748372,
+            "verdict": "REPORT"
+          },
+          "oldest_ready_ns": {
+            "metric": "oldest_ready_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0079630525700438,
+            "ci_lo": 0.9995648695413555,
+            "ci_hi": 1.0164317957797995,
+            "verdict": "REPORT"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "REPORT"
+          },
+          "rss_peak_kb": {
+            "metric": "rss_peak_kb",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.015752803420626,
+            "ci_lo": 0.9827140047614119,
+            "ci_hi": 1.0499023649381645,
+            "verdict": "REPORT"
+          }
+        },
+        "TIERED-50 vs FLAT": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.0044233386899435,
+            "ci_lo": 1.0003308677239535,
+            "ci_hi": 1.0085325524348958,
+            "verdict": "NO_DIFF"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.995596197975445,
+            "ci_lo": 0.991539707063965,
+            "ci_hi": 0.9996692844084131,
+            "verdict": "NO_DIFF"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 2,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 1.112212229524191,
+            "ci_lo": 1.1013688229662966,
+            "ci_hi": 1.1231623936580473,
+            "verdict": "S_SLOWER"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.1121925407624729,
+            "ci_lo": 1.1013515371879006,
+            "ci_hi": 1.1231402562764539,
+            "verdict": "S_SLOWER"
+          },
+          "c0_p95_ns": {
+            "metric": "c0_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0030464198461033,
+            "ci_lo": 0.9988180691669118,
+            "ci_hi": 1.0072926706314485,
+            "verdict": "REPORT"
+          },
+          "c1_p95_ns": {
+            "metric": "c1_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0030614104858326,
+            "ci_lo": 0.9988293981214887,
+            "ci_hi": 1.0073113537687954,
+            "verdict": "REPORT"
+          },
+          "c2_p95_ns": {
+            "metric": "c2_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0028870676271338,
+            "ci_lo": 0.9988993730742708,
+            "ci_hi": 1.0068906814089755,
+            "verdict": "REPORT"
+          },
+          "oldest_ready_ns": {
+            "metric": "oldest_ready_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0045761250728231,
+            "ci_lo": 1.0006195482760845,
+            "ci_hi": 1.0085483466767968,
+            "verdict": "REPORT"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "REPORT"
+          },
+          "rss_peak_kb": {
+            "metric": "rss_peak_kb",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.022618389018448,
+            "ci_lo": 1.0116023831922232,
+            "ci_hi": 1.033754355400697,
+            "verdict": "REPORT"
+          }
+        }
+      },
+      "l3_valid_rounds": 2,
+      "status": "INCONCLUSIVE",
+      "guard": {
+        "FLAT": {
+          "max_peak_held_over_total": 1.0,
+          "median_cache_hit_rate": 0.726649,
+          "rss_peak_kb_all_zero": false
+        },
+        "TIERED-0": {
+          "max_peak_held_over_total": 1.0,
+          "median_cache_hit_rate": 0.7142405000000001,
+          "rss_peak_kb_all_zero": false
+        },
+        "TIERED-20": {
+          "max_peak_held_over_total": 1.0,
+          "median_cache_hit_rate": 0.74732,
+          "rss_peak_kb_all_zero": false
+        },
+        "TIERED-50": {
+          "max_peak_held_over_total": 1.0,
+          "median_cache_hit_rate": 0.696045,
+          "rss_peak_kb_all_zero": false
+        }
+      }
+    },
+    "L4_W16": {
+      "rounds_total": 2,
+      "rounds_used": 2,
+      "unclean_fallback": false,
+      "pairs": {
+        "TIERED-0 vs FLAT": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.1406980143000185,
+            "ci_lo": 0.8980479920427701,
+            "ci_hi": 1.4489113848673192,
+            "verdict": "NO_DIFF"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.8766562109597698,
+            "ci_lo": 0.6901733326243052,
+            "ci_hi": 1.113526234478095,
+            "verdict": "NO_DIFF"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 2,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "NO_DIFF"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "NO_DIFF"
+          },
+          "c0_p95_ns": {
+            "metric": "c0_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.8375944433487765,
+            "ci_lo": 0.8064934585874484,
+            "ci_hi": 4.186956883866848,
+            "verdict": "REPORT"
+          },
+          "c1_p95_ns": {
+            "metric": "c1_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.8374910303466865,
+            "ci_lo": 0.8066489590634646,
+            "ci_hi": 4.185678601165695,
+            "verdict": "REPORT"
+          },
+          "c2_p95_ns": {
+            "metric": "c2_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.8395054652678458,
+            "ci_lo": 0.8074004787603921,
+            "ci_hi": 4.190956589405814,
+            "verdict": "REPORT"
+          },
+          "oldest_ready_ns": {
+            "metric": "oldest_ready_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.5255046151520397,
+            "ci_lo": 0.8085867725518445,
+            "ci_hi": 2.878063814358231,
+            "verdict": "REPORT"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.7071067811865476,
+            "ci_lo": 0.5,
+            "ci_hi": 1.0,
+            "verdict": "REPORT"
+          },
+          "rss_peak_kb": {
+            "metric": "rss_peak_kb",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0071888279648493,
+            "ci_lo": 1.0032908268202385,
+            "ci_hi": 1.0111019736842106,
+            "verdict": "REPORT"
+          }
+        },
+        "TIERED-20 vs TIERED-0": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.937772074727219,
+            "ci_lo": 0.7634315246540014,
+            "ci_hi": 1.15192579260695,
+            "verdict": "NO_DIFF"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.066357196937489,
+            "ci_lo": 0.8681114764354034,
+            "ci_hi": 1.309875174245542,
+            "verdict": "NO_DIFF"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 2,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "NO_DIFF"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.7905694150420948,
+            "ci_lo": 0.625,
+            "ci_hi": 1.0,
+            "verdict": "NO_DIFF"
+          },
+          "c0_p95_ns": {
+            "metric": "c0_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.8967827938716412,
+            "ci_lo": 0.6454943306146808,
+            "ci_hi": 1.245896890555797,
+            "verdict": "REPORT"
+          },
+          "c1_p95_ns": {
+            "metric": "c1_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.89671838310602,
+            "ci_lo": 0.6454744380346131,
+            "ci_hi": 1.2457563169328099,
+            "verdict": "REPORT"
+          },
+          "c2_p95_ns": {
+            "metric": "c2_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.8963118402045691,
+            "ci_lo": 0.6453491070895696,
+            "ci_hi": 1.2448687168934112,
+            "verdict": "REPORT"
+          },
+          "oldest_ready_ns": {
+            "metric": "oldest_ready_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.8902386600808556,
+            "ci_lo": 0.6390138201242174,
+            "ci_hi": 1.240231192102385,
+            "verdict": "REPORT"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.414213562373095,
+            "ci_lo": 1.0,
+            "ci_hi": 2.0,
+            "verdict": "REPORT"
+          },
+          "rss_peak_kb": {
+            "metric": "rss_peak_kb",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9822205224328501,
+            "ci_lo": 0.965149651496515,
+            "ci_hi": 0.9995933306222041,
+            "verdict": "REPORT"
+          }
+        },
+        "TIERED-20 vs FLAT": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.0697147435073473,
+            "ci_lo": 1.034484645032948,
+            "ci_hi": 1.1061446276377982,
+            "verdict": "S_SLOWER"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9348286597969001,
+            "ci_lo": 0.9040409143308882,
+            "ci_hi": 0.9666649034623342,
+            "verdict": "S_SLOWER"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 2,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "NO_DIFF"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.7905694150420948,
+            "ci_lo": 0.625,
+            "ci_hi": 1.0,
+            "verdict": "NO_DIFF"
+          },
+          "c0_p95_ns": {
+            "metric": "c0_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.6479230789093189,
+            "ci_lo": 1.0048076923076923,
+            "ci_hi": 2.7026569310641606,
+            "verdict": "REPORT"
+          },
+          "c1_p95_ns": {
+            "metric": "c1_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.6477119857042952,
+            "ci_lo": 1.0048880363005865,
+            "ci_hi": 2.7017485428809325,
+            "verdict": "REPORT"
+          },
+          "c2_p95_ns": {
+            "metric": "c2_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.6487705286405852,
+            "ci_lo": 1.005107598013575,
+            "ci_hi": 2.70463009282419,
+            "verdict": "REPORT"
+          },
+          "oldest_ready_ns": {
+            "metric": "oldest_ready_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.3580631845401132,
+            "ci_lo": 1.0028345368401943,
+            "ci_hi": 1.8391225525743293,
+            "verdict": "REPORT"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "REPORT"
+          },
+          "rss_peak_kb": {
+            "metric": "rss_peak_kb",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9892815367921642,
+            "ci_lo": 0.9683257918552036,
+            "ci_hi": 1.0106907894736843,
+            "verdict": "REPORT"
+          }
+        },
+        "TIERED-50 vs TIERED-0": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.7920965715553185,
+            "ci_lo": 0.6233531773501315,
+            "ci_hi": 1.006519259814851,
+            "verdict": "NO_DIFF"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.2624723253966252,
+            "ci_lo": 0.9935229660064575,
+            "ci_hi": 1.6042270052386522,
+            "verdict": "NO_DIFF"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 2,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "NO_DIFF"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "NO_DIFF"
+          },
+          "c0_p95_ns": {
+            "metric": "c0_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.6789927920466968,
+            "ci_lo": 0.4645489819409823,
+            "ci_hi": 0.9924275578542537,
+            "verdict": "REPORT"
+          },
+          "c1_p95_ns": {
+            "metric": "c1_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.6789767771763731,
+            "ci_lo": 0.4645146537596707,
+            "ci_hi": 0.9924540812943439,
+            "verdict": "REPORT"
+          },
+          "c2_p95_ns": {
+            "metric": "c2_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.6790583881641997,
+            "ci_lo": 0.4645707099576998,
+            "ci_hi": 0.9925728950457231,
+            "verdict": "REPORT"
+          },
+          "oldest_ready_ns": {
+            "metric": "oldest_ready_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.6793101554473875,
+            "ci_lo": 0.46578110627448993,
+            "ci_hi": 0.9907277926855387,
+            "verdict": "REPORT"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.414213562373095,
+            "ci_lo": 1.0,
+            "ci_hi": 2.0,
+            "verdict": "REPORT"
+          },
+          "rss_peak_kb": {
+            "metric": "rss_peak_kb",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9968344231858213,
+            "ci_lo": 0.978039853599024,
+            "ci_hi": 1.015990159901599,
+            "verdict": "REPORT"
+          }
+        },
+        "TIERED-50 vs FLAT": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9035429863070045,
+            "ci_lo": 0.5598010692527664,
+            "ci_hi": 1.4583572146339647,
+            "verdict": "NO_DIFF"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.106754205223775,
+            "ci_lo": 0.6857030564874611,
+            "ci_hi": 1.7863488563914676,
+            "verdict": "NO_DIFF"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 2,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "NO_DIFF"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "NO_DIFF"
+          },
+          "c0_p95_ns": {
+            "metric": "c0_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.2477133817388815,
+            "ci_lo": 0.3746557151288609,
+            "ci_hi": 4.155251395097032,
+            "verdict": "REPORT"
+          },
+          "c1_p95_ns": {
+            "metric": "c1_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.247613737875286,
+            "ci_lo": 0.37470026192496403,
+            "ci_hi": 4.154093810713293,
+            "verdict": "REPORT"
+          },
+          "c2_p95_ns": {
+            "metric": "c2_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.2491316162640198,
+            "ci_lo": 0.3750946136379021,
+            "ci_hi": 4.159829914957479,
+            "verdict": "REPORT"
+          },
+          "oldest_ready_ns": {
+            "metric": "oldest_ready_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.036290777254639,
+            "ci_lo": 0.3766244414381175,
+            "ci_hi": 2.8513778100072518,
+            "verdict": "REPORT"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0,
+            "ci_lo": 0.5,
+            "ci_hi": 2.0,
+            "verdict": "REPORT"
+          },
+          "rss_peak_kb": {
+            "metric": "rss_peak_kb",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0040004943635439,
+            "ci_lo": 0.9888980263157895,
+            "ci_hi": 1.0193336075689017,
+            "verdict": "REPORT"
+          }
+        }
+      },
+      "l3_valid_rounds": null,
+      "status": "OK(PARTIAL)",
+      "guard": {
+        "FLAT": {
+          "max_peak_held_over_total": 0.5,
+          "median_cache_hit_rate": 0.998667,
+          "rss_peak_kb_all_zero": false
+        },
+        "TIERED-0": {
+          "max_peak_held_over_total": 0.5,
+          "median_cache_hit_rate": 0.998667,
+          "rss_peak_kb_all_zero": false
+        },
+        "TIERED-20": {
+          "max_peak_held_over_total": 0.5,
+          "median_cache_hit_rate": 0.998917,
+          "rss_peak_kb_all_zero": false
+        },
+        "TIERED-50": {
+          "max_peak_held_over_total": 0.5,
+          "median_cache_hit_rate": 0.998667,
+          "rss_peak_kb_all_zero": false
+        }
+      }
+    },
+    "L4_W4": {
+      "rounds_total": 2,
+      "rounds_used": 2,
+      "unclean_fallback": false,
+      "pairs": {
+        "TIERED-0 vs FLAT": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.1299823577901322,
+            "ci_lo": 1.0146727951368415,
+            "ci_hi": 1.2583959430436344,
+            "verdict": "NO_DIFF"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.8849695699798905,
+            "ci_lo": 0.794662449633152,
+            "ci_hi": 0.9855393823527655,
+            "verdict": "NO_DIFF"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 2,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "NO_DIFF"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "NO_DIFF"
+          },
+          "c0_p95_ns": {
+            "metric": "c0_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.1373935469687646,
+            "ci_lo": 1.0143561774329612,
+            "ci_hi": 1.2753548600256694,
+            "verdict": "REPORT"
+          },
+          "c1_p95_ns": {
+            "metric": "c1_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.13741310801976,
+            "ci_lo": 1.014514584196498,
+            "ci_hi": 1.2751995865291537,
+            "verdict": "REPORT"
+          },
+          "c2_p95_ns": {
+            "metric": "c2_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.1369651461498833,
+            "ci_lo": 1.0135826391859812,
+            "ci_hi": 1.2753668951924808,
+            "verdict": "REPORT"
+          },
+          "oldest_ready_ns": {
+            "metric": "oldest_ready_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.1399937833709994,
+            "ci_lo": 1.0133798284629207,
+            "ci_hi": 1.282427170566161,
+            "verdict": "REPORT"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "REPORT"
+          },
+          "rss_peak_kb": {
+            "metric": "rss_peak_kb",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9990589840030308,
+            "ci_lo": 0.9913205207687539,
+            "ci_hi": 1.006857855361596,
+            "verdict": "REPORT"
+          }
+        },
+        "TIERED-20 vs TIERED-0": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9790639479865871,
+            "ci_lo": 0.9752330396201518,
+            "ci_hi": 0.9829099049191761,
+            "verdict": "NO_DIFF"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.0213837411729554,
+            "ci_lo": 1.0173872446344365,
+            "ci_hi": 1.0253959367333232,
+            "verdict": "NO_DIFF"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 2,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "NO_DIFF"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "NO_DIFF"
+          },
+          "c0_p95_ns": {
+            "metric": "c0_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9833611462643224,
+            "ci_lo": 0.9804573134784421,
+            "ci_hi": 0.986273579368373,
+            "verdict": "REPORT"
+          },
+          "c1_p95_ns": {
+            "metric": "c1_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9834227597453888,
+            "ci_lo": 0.9805671876323662,
+            "ci_hi": 0.986286647751698,
+            "verdict": "REPORT"
+          },
+          "c2_p95_ns": {
+            "metric": "c2_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9837557016321077,
+            "ci_lo": 0.9807145551436438,
+            "ci_hi": 0.9868062785628097,
+            "verdict": "REPORT"
+          },
+          "oldest_ready_ns": {
+            "metric": "oldest_ready_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9820324119644588,
+            "ci_lo": 0.9766313406081952,
+            "ci_hi": 0.9874633529046507,
+            "verdict": "REPORT"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "REPORT"
+          },
+          "rss_peak_kb": {
+            "metric": "rss_peak_kb",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0158287751671158,
+            "ci_lo": 1.0106316447779862,
+            "ci_hi": 1.0210526315789474,
+            "verdict": "REPORT"
+          }
+        },
+        "TIERED-20 vs FLAT": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.106324988373199,
+            "ci_lo": 0.9973319405920273,
+            "ci_hi": 1.2272293005801111,
+            "verdict": "NO_DIFF"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9038935302102821,
+            "ci_lo": 0.8148436469283832,
+            "ci_hi": 1.0026751966906045,
+            "verdict": "NO_DIFF"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 2,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "NO_DIFF"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "NO_DIFF"
+          },
+          "c0_p95_ns": {
+            "metric": "c0_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.1184686221008477,
+            "ci_lo": 1.000432697871227,
+            "ci_hi": 1.2504309997924423,
+            "verdict": "REPORT"
+          },
+          "c1_p95_ns": {
+            "metric": "c1_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.1185579376593724,
+            "ci_lo": 1.0006021883423717,
+            "ci_hi": 1.2504188722328484,
+            "verdict": "REPORT"
+          },
+          "c2_p95_ns": {
+            "metric": "c2_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.1184959450819303,
+            "ci_lo": 1.0002097121909892,
+            "ci_hi": 1.2507708772636241,
+            "verdict": "REPORT"
+          },
+          "oldest_ready_ns": {
+            "metric": "oldest_ready_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.1195108447083113,
+            "ci_lo": 1.0006754431799356,
+            "ci_hi": 1.2524585668224044,
+            "verdict": "REPORT"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "REPORT"
+          },
+          "rss_peak_kb": {
+            "metric": "rss_peak_kb",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.014872864039502,
+            "ci_lo": 1.0018598884066956,
+            "ci_hi": 1.0280548628428927,
+            "verdict": "REPORT"
+          }
+        },
+        "TIERED-50 vs TIERED-0": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.8340284723122564,
+            "ci_lo": 0.6929624491878356,
+            "ci_hi": 1.0038112360096512,
+            "verdict": "NO_DIFF"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.1989998327596518,
+            "ci_lo": 0.996203231705319,
+            "ci_hi": 1.4430796379738318,
+            "verdict": "NO_DIFF"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 2,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "NO_DIFF"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.8660254037844387,
+            "ci_lo": 0.75,
+            "ci_hi": 1.0,
+            "verdict": "NO_DIFF"
+          },
+          "c0_p95_ns": {
+            "metric": "c0_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.828911803565386,
+            "ci_lo": 0.6823446353371835,
+            "ci_hi": 1.006961500841126,
+            "verdict": "REPORT"
+          },
+          "c1_p95_ns": {
+            "metric": "c1_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.8289880744844343,
+            "ci_lo": 0.6823508792814957,
+            "ci_hi": 1.0071376010551092,
+            "verdict": "REPORT"
+          },
+          "c2_p95_ns": {
+            "metric": "c2_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.8291756474221827,
+            "ci_lo": 0.6825925968838916,
+            "ci_hi": 1.0072366114380003,
+            "verdict": "REPORT"
+          },
+          "oldest_ready_ns": {
+            "metric": "oldest_ready_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.8283642899611151,
+            "ci_lo": 0.6838186862851439,
+            "ci_hi": 1.0034639454070882,
+            "verdict": "REPORT"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.414213562373095,
+            "ci_lo": 1.0,
+            "ci_hi": 2.0,
+            "verdict": "REPORT"
+          },
+          "rss_peak_kb": {
+            "metric": "rss_peak_kb",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9853874602036361,
+            "ci_lo": 0.9820433436532507,
+            "ci_hi": 0.9887429643527205,
+            "verdict": "REPORT"
+          }
+        },
+        "TIERED-50 vs FLAT": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9424374596075054,
+            "ci_lo": 0.7031301452422926,
+            "ci_hi": 1.2631919869761612,
+            "verdict": "NO_DIFF"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.0610783664032697,
+            "ci_lo": 0.7916453004394113,
+            "ci_hi": 1.4222118150945826,
+            "verdict": "NO_DIFF"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 2,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "NO_DIFF"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.8660254037844387,
+            "ci_lo": 0.75,
+            "ci_hi": 1.0,
+            "verdict": "NO_DIFF"
+          },
+          "c0_p95_ns": {
+            "metric": "c0_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9427989363815102,
+            "ci_lo": 0.6921404959925134,
+            "ci_hi": 1.284233243956472,
+            "verdict": "REPORT"
+          },
+          "c1_p95_ns": {
+            "metric": "c1_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9429019023106568,
+            "ci_lo": 0.6922549185703814,
+            "ci_hi": 1.284301452443439,
+            "verdict": "REPORT"
+          },
+          "c2_p95_ns": {
+            "metric": "c2_p95_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.942743811155286,
+            "ci_lo": 0.6918640058383874,
+            "ci_hi": 1.2845962298538778,
+            "verdict": "REPORT"
+          },
+          "oldest_ready_ns": {
+            "metric": "oldest_ready_ns",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9443301409222031,
+            "ci_lo": 0.6929680630073789,
+            "ci_hi": 1.2868694282735689,
+            "verdict": "REPORT"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.414213562373095,
+            "ci_lo": 1.0,
+            "ci_hi": 2.0,
+            "verdict": "REPORT"
+          },
+          "rss_peak_kb": {
+            "metric": "rss_peak_kb",
+            "n_pairs": 2,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9844601948403715,
+            "ci_lo": 0.9801611903285803,
+            "ci_hi": 0.9887780548628429,
+            "verdict": "REPORT"
+          }
+        }
+      },
+      "l3_valid_rounds": null,
+      "status": "OK(PARTIAL)",
+      "guard": {
+        "FLAT": {
+          "max_peak_held_over_total": 0.125,
+          "median_cache_hit_rate": 0.999667,
+          "rss_peak_kb_all_zero": false
+        },
+        "TIERED-0": {
+          "max_peak_held_over_total": 0.125,
+          "median_cache_hit_rate": 0.999667,
+          "rss_peak_kb_all_zero": false
+        },
+        "TIERED-20": {
+          "max_peak_held_over_total": 0.125,
+          "median_cache_hit_rate": 0.999667,
+          "rss_peak_kb_all_zero": false
+        },
+        "TIERED-50": {
+          "max_peak_held_over_total": 0.125,
+          "median_cache_hit_rate": 0.9997085,
+          "rss_peak_kb_all_zero": false
+        }
+      }
+    }
+  },
+  "ruling": {
+    "implementation_overhead_pairs": [
+      "TIERED-0 vs FLAT"
+    ],
+    "semantic_cost_pairs": [
+      "TIERED-20 vs TIERED-0",
+      "TIERED-50 vs TIERED-0"
+    ],
+    "report_only": [
+      "c0_p95_ns",
+      "c1_p95_ns",
+      "c2_p95_ns",
+      "oldest_ready_ns",
+      "held_read_ns_per_op",
+      "rss_peak_kb"
+    ],
+    "no_cross_arm_mixing_gate": true,
+    "separate_ruling_per_worker_count": true
+  }
+}
