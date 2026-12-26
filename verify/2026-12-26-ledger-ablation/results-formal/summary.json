@@ -1,0 +1,527 @@
+{
+  "results_dir": "results-formal",
+  "smoke": false,
+  "thresholds": {
+    "faster_high": 0.97,
+    "slower_low": 1.03,
+    "bootstrap_iters": 2000,
+    "l3_min_valid": 16
+  },
+  "cells": {
+    "L3_W16": {
+      "rounds_total": 16,
+      "rounds_used": 16,
+      "unclean_fallback": false,
+      "arms": {
+        "M1": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.022246000199898,
+            "ci_lo": 0.974425816229418,
+            "ci_hi": 1.0945243770958553,
+            "verdict": "NO_DIFF"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9782381153060068,
+            "ci_lo": 0.9171799387091665,
+            "ci_hi": 1.0258021447516503,
+            "verdict": "NO_DIFF"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 16,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 1.045301415234857,
+            "ci_lo": 0.9774605271179796,
+            "ci_hi": 1.1649172355448119,
+            "verdict": "NO_DIFF"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.0452522826394544,
+            "ci_lo": 0.9758034667220007,
+            "ci_hi": 1.1675467581511045,
+            "verdict": "NO_DIFF"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9576032806985737,
+            "ci_lo": 0.7711054127039705,
+            "ci_hi": 1.241857812073484,
+            "verdict": "REPORT"
+          }
+        },
+        "M2": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.1017626745360012,
+            "ci_lo": 1.0536200186945572,
+            "ci_hi": 1.1812392367630298,
+            "verdict": "S_SLOWER"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9076364846690932,
+            "ci_lo": 0.8486127023624155,
+            "ci_hi": 0.9491166018836267,
+            "verdict": "S_SLOWER"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 16,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 1.1362515966766389,
+            "ci_lo": 1.0725023866231769,
+            "ci_hi": 1.253902487694801,
+            "verdict": "S_SLOWER"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.1361355856448907,
+            "ci_lo": 1.071811890235823,
+            "ci_hi": 1.2552284746753803,
+            "verdict": "S_SLOWER"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.8781260801866497,
+            "ci_lo": 0.7071067811865476,
+            "ci_hi": 1.0905077326652577,
+            "verdict": "REPORT"
+          }
+        }
+      },
+      "l3_valid_last": true,
+      "l3_valid_rounds": 16,
+      "status": "OK",
+      "guard": {
+        "M0": {
+          "max_peak_held_over_total": 1.0,
+          "median_cache_hit_rate": 0.9313345
+        },
+        "M1": {
+          "max_peak_held_over_total": 1.0,
+          "median_cache_hit_rate": 0.93116
+        },
+        "M2": {
+          "max_peak_held_over_total": 1.0,
+          "median_cache_hit_rate": 0.9236125
+        }
+      }
+    },
+    "L3_W4": {
+      "rounds_total": 16,
+      "rounds_used": 16,
+      "unclean_fallback": false,
+      "arms": {
+        "M1": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9960713297155632,
+            "ci_lo": 0.989897064515052,
+            "ci_hi": 1.0020284525616157,
+            "verdict": "NO_DIFF"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.0039441569355114,
+            "ci_lo": 0.9981167134049351,
+            "ci_hi": 1.010183869279581,
+            "verdict": "NO_DIFF"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 16,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 1.0256636349260642,
+            "ci_lo": 0.9970134243122327,
+            "ci_hi": 1.0515349278852222,
+            "verdict": "NO_DIFF"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.0256591506887207,
+            "ci_lo": 0.997752366024551,
+            "ci_hi": 1.0512237368991169,
+            "verdict": "NO_DIFF"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9576032806985737,
+            "ci_lo": 0.8781260801866497,
+            "ci_hi": 1.0,
+            "verdict": "REPORT"
+          }
+        },
+        "M2": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9756883380754523,
+            "ci_lo": 0.9678583682794204,
+            "ci_hi": 0.9846554540968507,
+            "verdict": "NO_DIFF"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.0249174455444348,
+            "ci_lo": 1.015362273956633,
+            "ci_hi": 1.0339656738780774,
+            "verdict": "NO_DIFF"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 16,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 0.9978392788274679,
+            "ci_lo": 0.9727941621699433,
+            "ci_hi": 1.0255993110922708,
+            "verdict": "NO_DIFF"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9978395861841755,
+            "ci_lo": 0.9721775360691076,
+            "ci_hi": 1.0248862175632187,
+            "verdict": "NO_DIFF"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9576032806985737,
+            "ci_lo": 0.8781260801866497,
+            "ci_hi": 1.0,
+            "verdict": "REPORT"
+          }
+        }
+      },
+      "l3_valid_last": true,
+      "l3_valid_rounds": 16,
+      "status": "OK",
+      "guard": {
+        "M0": {
+          "max_peak_held_over_total": 1.0,
+          "median_cache_hit_rate": 0.7184665
+        },
+        "M1": {
+          "max_peak_held_over_total": 1.0,
+          "median_cache_hit_rate": 0.7104355
+        },
+        "M2": {
+          "max_peak_held_over_total": 1.0,
+          "median_cache_hit_rate": 0.7205485
+        }
+      }
+    },
+    "L4_W16": {
+      "rounds_total": 16,
+      "rounds_used": 16,
+      "unclean_fallback": false,
+      "arms": {
+        "M1": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9696499377540784,
+            "ci_lo": 0.912838433686819,
+            "ci_hi": 1.0133681815613835,
+            "verdict": "NO_DIFF"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.0313000200739715,
+            "ci_lo": 0.9872797439306118,
+            "ci_hi": 1.0970185536325505,
+            "verdict": "NO_DIFF"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 16,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "NO_DIFF"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.05035722806527,
+            "ci_lo": 0.8671140682521878,
+            "ci_hi": 1.2633181146052699,
+            "verdict": "NO_DIFF"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9576032806985737,
+            "ci_lo": 0.8781260801866497,
+            "ci_hi": 1.0,
+            "verdict": "REPORT"
+          }
+        },
+        "M2": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9944424017511887,
+            "ci_lo": 0.9792765707215841,
+            "ci_hi": 1.0103516970719364,
+            "verdict": "NO_DIFF"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.005588657865089,
+            "ci_lo": 0.9900022257305369,
+            "ci_hi": 1.0217423592793196,
+            "verdict": "NO_DIFF"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 16,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "NO_DIFF"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.107873670585298,
+            "ci_lo": 0.9041345693528646,
+            "ci_hi": 1.3428386647807449,
+            "verdict": "NO_DIFF"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 0.9576032806985737,
+            "ci_lo": 0.8781260801866497,
+            "ci_hi": 1.0,
+            "verdict": "REPORT"
+          }
+        }
+      },
+      "l3_valid_rounds": null,
+      "status": "OK",
+      "guard": {
+        "M0": {
+          "max_peak_held_over_total": 0.5,
+          "median_cache_hit_rate": 0.9991665000000001
+        },
+        "M1": {
+          "max_peak_held_over_total": 0.5,
+          "median_cache_hit_rate": 0.9990415
+        },
+        "M2": {
+          "max_peak_held_over_total": 0.5,
+          "median_cache_hit_rate": 0.998667
+        }
+      }
+    },
+    "L4_W4": {
+      "rounds_total": 16,
+      "rounds_used": 16,
+      "unclean_fallback": false,
+      "arms": {
+        "M1": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9941675786576517,
+            "ci_lo": 0.9867647108715144,
+            "ci_hi": 1.0028356100062827,
+            "verdict": "NO_DIFF"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.005866636599526,
+            "ci_lo": 0.9968030338745801,
+            "ci_hi": 1.013559429296008,
+            "verdict": "NO_DIFF"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 16,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "NO_DIFF"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9894374894609357,
+            "ci_lo": 0.8977346205130202,
+            "ci_hi": 1.1102925366108531,
+            "verdict": "NO_DIFF"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "REPORT"
+          }
+        },
+        "M2": {
+          "makespan_ns": {
+            "metric": "makespan_ns",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.004086145968416,
+            "ci_lo": 0.9940401127898927,
+            "ci_hi": 1.0138350378935297,
+            "verdict": "NO_DIFF"
+          },
+          "tp": {
+            "metric": "tp",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 0.9959304819704249,
+            "ci_lo": 0.9855343824219757,
+            "ci_hi": 1.005787106002948,
+            "verdict": "NO_DIFF"
+          },
+          "dropped_overflow": {
+            "metric": "dropped_overflow",
+            "n_pairs": 16,
+            "kind": "ratio_smooth",
+            "gated": true,
+            "gm_ratio": 1.0,
+            "ci_lo": 1.0,
+            "ci_hi": 1.0,
+            "verdict": "NO_DIFF"
+          },
+          "constructed": {
+            "metric": "constructed",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": true,
+            "gm_ratio": 1.063219775593694,
+            "ci_lo": 0.9646786299603094,
+            "ci_hi": 1.2019022198669909,
+            "verdict": "NO_DIFF"
+          },
+          "held_read_ns_per_op": {
+            "metric": "held_read_ns_per_op",
+            "n_pairs": 16,
+            "kind": "ratio",
+            "gated": false,
+            "gm_ratio": 1.0442737824274138,
+            "ci_lo": 1.0,
+            "ci_hi": 1.1387886347566916,
+            "verdict": "REPORT"
+          }
+        }
+      },
+      "l3_valid_rounds": null,
+      "status": "OK",
+      "guard": {
+        "M0": {
+          "max_peak_held_over_total": 0.125,
+          "median_cache_hit_rate": 0.999667
+        },
+        "M1": {
+          "max_peak_held_over_total": 0.125,
+          "median_cache_hit_rate": 0.999667
+        },
+        "M2": {
+          "max_peak_held_over_total": 0.125,
+          "median_cache_hit_rate": 0.999667
+        }
+      }
+    }
+  },
+  "decision": {
+    "decision": "ESCALATE_GATE2",
+    "reason": "M2 shows repeatable net benefit (throughput S_FASTER or held_read CI excludes 1)",
+    "rule": "PREREG §4"
+  }
+}

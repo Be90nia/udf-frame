@@ -1,0 +1,16 @@
+[package]
+name = "ledger-ablation-harness"
+version = "0.1.0"
+edition = "2021"
+
+# 独立 [workspace]：path 依赖钉死 wavelab 工作树（a77f76d，含 LedgerMode 三形态），
+# 不并入主仓 workspace、不污染主仓 Cargo.lock。范式照抄 verify/2026-12-26-phase3-factorial/harness。
+[workspace]
+
+[profile.release]
+opt-level = 3
+
+[dependencies]
+# 本消融只走 C0 产品 ThreadPool + TieredByteBudget（P0 单池单参与者），
+# 不开 class-basin（无 tiered_basin 臂）、不开 testing。
+udf-skeleton-infra = { path = "../../2026-12-26-wavelab/wt/skeleton-infra", default-features = false, features = ["pool"] }
