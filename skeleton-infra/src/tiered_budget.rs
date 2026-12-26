@@ -19,6 +19,23 @@
 //!   `held == Σ reserved_held + elastic_held` 且 `held <= total`；瞬态读数是多原子
 //!   非原子快照，不要求逐次相等。所有认领/回卷均为无锁 CAS（零 `Mutex`）。
 //!
+//! # 账本模式（T0/T1/T2，opt-in）
+//!
+//! [`LedgerMode`] 选择全局 `held` 总账的维护形态（默认 [`LedgerMode::GlobalCap`]，
+//! 经 [`TieredByteBudget::new`] 构造即为 T0，语义与本模块既有行为逐位一致）：
+//!
+//! - **T0 `GlobalCap`**：admit 源账本 CAS 后再以 `held <= total` 现值过滤 CAS
+//!   确认，全局拒绝回滚源账——上文「承重顺序不变量」即为此模式而写。
+//! - **T1 `CounterOnly`**：源账本 CAS 即准入（线性化点 = 源 CAS），`held` 退化为
+//!   无条件 `fetch_add`（认领）/checked `fetch_sub`（回卷）维护的观测计数；无
+//!   过滤、无回滚路径，admit 恒成功。
+//! - **T2 `Aggregated`**：热路径零全局 RMW（认领单 CAS、回卷单 checked_sub），
+//!   `held()` 改为 Σ源账本聚合读数（静息精确、并发近似，仅显式读数 O(P)）。
+//!
+//! T1/T2 下 [`RejectReason::GlobalCapFull`] 结构性不可达（Σ源账本静态容量 ==
+//! total 逐点封顶，C1 证明 §3），[`TieredByteBudget::rejected_global_cap`] 恒 0；
+//! 计数恒等式、回卷对称契约与来源判别语义三形态一致。
+//!
 //! # 已知限制：参与者源账槽未做缓存行隔离（伪共享）
 //!
 //! `reserved_held` 采用 ADR §3.2 伪码的 `Vec<AtomicUsize>` 裸槽，未做 cache-line 对齐：
@@ -101,6 +118,27 @@ impl fmt::Display for RetentionDenied {
 
 impl std::error::Error for RetentionDenied {}
 
+/// 全局 `held` 总账的维护模式（ADR 0013 账本三形态；opt-in，默认 T0 零变化）。
+///
+/// 总量硬顶的结构性论证见 C1 证明（reports/2026-12-26-b-ledger-c1-proof.md §3）：
+/// 各来源账本由自身 CAS 现值硬顶（`reserved_held[p] <= reserved_bytes[p]`、
+/// `elastic_held <= elastic_capacity`）且 Σ静态容量 == total，故任意交织下
+/// Σ源账本 ≤ total 恒成立——T1/T2 据此移除全局过滤 CAS。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LedgerMode {
+    /// T0（默认，`new` 路径）：源账本 CAS 过顶后，再以 `held <= total` 现值过滤
+    /// CAS 确认；全局拒绝时回滚源账并返回 [`RejectReason::GlobalCapFull`]。
+    GlobalCap,
+    /// T1（诊断对照）：源账本 CAS 即准入（线性化点 = 源 CAS），`held` 仅以
+    /// 无条件 `fetch_add`（认领）/checked `fetch_sub`（回卷）维护 O(1) 观测计数；
+    /// 无准入过滤、无回滚路径；正确调用下 [`RejectReason::GlobalCapFull`] 不可达
+    /// （[`crate::tiered_budget::TieredByteBudget::rejected_global_cap`] 恒 0）。
+    CounterOnly,
+    /// T2（目标候选）：热路径零全局 RMW——认领只写成功来源账本（单 CAS admit、
+    /// 单 checked_sub 回卷），`held()` 改为 Σ源账本聚合读数（O(P)，仅显式读数）；
+    /// 静息精确、并发近似（非线性化快照，禁用于准入），`GlobalCapFull` 不可达。
+    Aggregated,
+}
 /// 某一时刻的「近似」预算快照（FP-1/3A，V4.0 §2.4）。字段来自多次独立的 `Relaxed`
 /// 原子读取（非同一线性化点）。
 ///
@@ -165,6 +203,10 @@ pub struct TieredByteBudget {
     elastic_capacity: usize,
     tiers: Vec<TierSpec>,
     held: AtomicUsize,
+    // 全局 held 总账原子：GlobalCap 下为准入硬顶账、CounterOnly 下为纯观测计数；
+    // Aggregated 下热路径零写、恒保持构造初值 0（读数一律走聚合 Self::held，
+    // Debug 亦然）。保留字段避免三形态结构布局分叉；T2 下读它恒 0，勿当真值。
+    mode: LedgerMode,
     // 注意（已知限制）：相邻 AtomicUsize 槽未做 cache-line 隔离，伪共享开销归票③评估。
     reserved_held: Vec<AtomicUsize>,
     elastic_held: AtomicUsize,
@@ -175,7 +217,8 @@ pub struct TieredByteBudget {
 }
 
 impl TieredByteBudget {
-    /// 构造三账本预算器（fail-fast，纪律同 [`crate::objpool::ByteBudget::new`]）。
+    /// 构造 T0（[`LedgerMode::GlobalCap`]）形态预算器（fail-fast，纪律同
+    /// [`crate::objpool::ByteBudget::new`]）；其余模式经 [`Self::with_ledger_mode`]。
     ///
     /// 与对象池接线的语义（认领/回卷发生点、idle 驻留口径）见
     /// [`crate::objpool::ObjectPool::with_tiered_byte_quota`]；本类型只提供认领
@@ -190,8 +233,49 @@ impl TieredByteBudget {
     ///
     /// - `total == 0`；
     /// - `tiers` 为空，或 `tiers.len() > MAX_PARTICIPANTS`；
-    /// - `Σreserved_bytes` `checked_add` 溢出，或 `Σreserved_bytes > total`（含 `total + 1`）。
     pub fn new(total: usize, tiers: &[TierSpec]) -> Arc<Self> {
+        Self::with_ledger_mode(total, tiers, LedgerMode::GlobalCap)
+    }
+
+    /// 构造三账本预算器并选定全局账本维护模式（fail-fast，校验纪律同 [`Self::new`]）。
+    ///
+    /// [`LedgerMode::GlobalCap`] 即 [`Self::new`] 的既有语义（T0，零变化）；
+    /// [`LedgerMode::CounterOnly`] / [`LedgerMode::Aggregated`] 为 opt-in 诊断对照
+    /// 与目标候选形态。T1/T2 的正确性论证见 C1 证明（reports/
+    /// 2026-12-26-b-ledger-c1-proof.md）：源账本 CAS 即线性化点，
+    /// [`RejectReason::GlobalCapFull`] 结构性不可达（[`Self::rejected_global_cap`]
+    /// 恒 0），观测面差异见 [`Self::held`] 文档。模式选型由消融基准裁决
+    /// （ADR 0013 §8），本构造器只提供形态本身，不改变任何认领/回卷契约。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use skeleton_infra::tiered_budget::{ClaimSource, LedgerMode, TierSpec, TieredByteBudget};
+    ///
+    /// // T2：热路径零全局 RMW；held() 改为源账本聚合读数。
+    /// let budget = TieredByteBudget::with_ledger_mode(
+    ///     100,
+    ///     &[TierSpec { reserved_bytes: 40, elastic_enabled: true }],
+    ///     LedgerMode::Aggregated,
+    /// );
+    /// assert_eq!(budget.try_take_for(0, 40), Ok(ClaimSource::Reserve));
+    /// assert_eq!(budget.try_take_for(0, 30), Ok(ClaimSource::Elastic));
+    /// // 静息态聚合读数精确守恒：
+    /// assert_eq!(budget.held(), 70);
+    /// assert_eq!(budget.available(), 30);
+    /// budget.give_back_for(0, ClaimSource::Elastic, 30);
+    /// budget.give_back_for(0, ClaimSource::Reserve, 40);
+    /// assert_eq!(budget.held(), 0);
+    /// // T1/T2 下全局顶满拒收结构性不可达：
+    /// assert_eq!(budget.rejected_global_cap(), 0);
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// - `total == 0`；
+    /// - `tiers` 为空，或 `tiers.len() > MAX_PARTICIPANTS`；
+    /// - `Σreserved_bytes` `checked_add` 溢出，或 `Σreserved_bytes > total`（含 `total + 1`）。
+    pub fn with_ledger_mode(total: usize, tiers: &[TierSpec], mode: LedgerMode) -> Arc<Self> {
         assert!(total > 0, "TieredByteBudget::new: total must be non-zero");
         assert!(
             !tiers.is_empty(),
@@ -215,6 +299,7 @@ impl TieredByteBudget {
             total,
             elastic_capacity: total - reserved_sum,
             tiers: tiers.to_vec(),
+            mode,
             held: AtomicUsize::new(0),
             reserved_held: (0..tiers.len()).map(|_| AtomicUsize::new(0)).collect(),
             elastic_held: AtomicUsize::new(0),
@@ -238,6 +323,10 @@ impl TieredByteBudget {
     ///    elastic 禁用或弹性源 CAS 未成功（两源均未占成）返回
     ///    [`RejectReason::SourceQuotaUnavailable`]。`held` 拒收时转其它源语义等价
     ///    且回滚已保证账本干净，故各源回滚后直接以对应原因拒收。
+    ///
+    /// 各 [`LedgerMode`] 的差异只在源账本 CAS 成功后的全局确认步：T0（默认）做
+    /// `held <= total` 过滤 CAS（失败回滚源账）；T1/T2 跳过全局过滤（恒成功），
+    /// [`RejectReason::GlobalCapFull`] 不可达，且 admit 线性化点 = 源账本 CAS。
     ///
     /// # Examples
     ///
@@ -290,12 +379,14 @@ impl TieredByteBudget {
     /// 对称回卷先前由 [`Self::try_take_for`] 成功认领的 `n` 字节。
     ///
     /// 顺序与 admit 相反：**先减 `held`、再按 `source` 减源账本**（减少期间源账本
-    /// 偏高 ⇒ 后续同源认领更严，只影响瞬态余量不影响安全）。两本减账均用
-    /// `checked_sub` CAS：闭包返回 `None` 时该原子不写盘、绝不 wrap 成巨值；若第二步
-    /// 源账下溢，**先将刚减的 `held` 用 `fetch_add(n, AcqRel)` 回补到调用前数值、再
-    /// fail-fast panic**，故即使 `catch_unwind` 后继续调用也不会留下半修改状态
-    /// （回补量恰为本步刚减且未写进任何源账的量，必恢复原值）。但调用方契约仍要求
-    /// 对称配对——本补偿只保证账本不被破坏，不替调用方修正错账来源。
+    /// 偏高 ⇒ 后续同源认领更严，只影响瞬态余量不影响安全）。各 [`LedgerMode`]
+    /// 差异：T0/T1 都先减全局 `held`（前者是准入硬顶账、后者是纯观测计数），再减
+    /// 源账本；T2 无全局步，只减**一个**源账本（单 checked_sub CAS，无回补路径）。
+    /// 减账均用 `checked_sub` CAS：闭包返回 `None` 时该原子不写盘、绝不 wrap 成
+    /// 巨值；T0/T1 下源账下溢时**先将刚减的 `held` 回补到调用前数值、再 fail-fast
+    /// panic**，故即使 `catch_unwind` 后继续调用也不会留下半修改状态（回补量恰为
+    /// 本步刚减且未写进任何源账的量，必恢复原值）。但调用方契约仍要求对称配对——
+    /// 本补偿只保证账本不被破坏，不替调用方修正错账来源。
     ///
     /// # 调用方契约（非对称属违约）
     ///
@@ -308,7 +399,7 @@ impl TieredByteBudget {
     /// # Panics
     ///
     /// - `participant >= participant_count()`（含 `n == 0`）；
-    /// - 减账将致 `held` 或对应源账本下溢（记账 bug，fail-fast）。
+    /// - 减账将致 `held`（仅 T0/T1）或对应源账本下溢（记账 bug，fail-fast）。
     pub fn give_back_for(&self, participant: usize, source: ClaimSource, n: usize) {
         assert!(
             participant < self.tiers.len(),
@@ -317,9 +408,13 @@ impl TieredByteBudget {
         if n == 0 {
             return;
         }
-        self.held
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |h| h.checked_sub(n))
-            .expect("TieredByteBudget::give_back_for: held underflow (bookkeeping bug)");
+        // 回卷序（ADR §3.2）：先全局后源账本。GlobalCap/CounterOnly 都维护 held
+        // （硬顶账/观测计数）；Aggregated 无全局热路径账，单步源账 checked_sub 即完成。
+        if self.mode != LedgerMode::Aggregated {
+            self.held
+                .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |h| h.checked_sub(n))
+                .expect("TieredByteBudget::give_back_for: held underflow (bookkeeping bug)");
+        }
         let source_result = match source {
             ClaimSource::Reserve => self.reserved_held[participant].fetch_update(
                 Ordering::AcqRel,
@@ -332,8 +427,11 @@ impl TieredByteBudget {
             }
         };
         if source_result.is_err() {
-            // 先回补 held 再 panic：源账未扣减，held 必须恢复，不留半修改状态。
-            self.held.fetch_add(n, Ordering::AcqRel);
+            // 先回补 held 再 panic（Aggregated 从未写过 held，无需回补）：源账未扣减，
+            // held 必须恢复，不留半修改状态。
+            if self.mode != LedgerMode::Aggregated {
+                self.held.fetch_add(n, Ordering::AcqRel);
+            }
             panic!("TieredByteBudget::give_back_for: source ledger underflow (bookkeeping bug)");
         }
     }
@@ -343,18 +441,40 @@ impl TieredByteBudget {
         self.total
     }
 
-    /// 当前全局已认领逻辑字节（reserve + elastic 合计；`Relaxed` 快照）。
+    /// 当前全局已认领逻辑字节（reserve + elastic 合计）。
     ///
-    /// 本模块只对 `held` 做 `<= total` 的 CAS 现值过滤，故任何时刻读到的 `held()`
-    /// 恒满足 `held() <= total()`。并发下与逐源读数之和可能处于瞬态窗口中点，
-    /// 精确相等只在静息/结算态保证。
+    /// - [`LedgerMode::GlobalCap`] / [`LedgerMode::CounterOnly`]：单原子 `Relaxed`
+    ///   读（O(1)）。CounterOnly 的计数增量在源 CAS 之后落地，并发窗内读数是
+    ///   非线性化近似，静息精确。
+    /// - [`LedgerMode::Aggregated`]：Σ_p reserved_held(p) + elastic_held 聚合读数
+    ///   （O(P)，P ≤ [`MAX_PARTICIPANTS`]，checked_add 组装——账本坏账 panic，绝不
+    ///   saturating 掩盖）。**静息精确**；**并发近似**（多次独立原子读数，非线性化
+    ///   快照，禁用于准入/正确性判断）；值域恒 `[0, total]`（C1 定理 T1：各源账本
+    ///   逐点 ≤ 自身静态容量，Σ静态容量 == total）。
     pub fn held(&self) -> usize {
-        self.held.load(Ordering::Relaxed)
+        if self.mode == LedgerMode::Aggregated {
+            self.aggregated_held()
+        } else {
+            self.held.load(Ordering::Relaxed)
+        }
     }
 
     /// 全局剩余可认领字节（`total - held()`，非负由 `held <= total` 不变量保证）。
+    /// Aggregated 模式下 `held()` 为聚合读数（静息精确、并发近似），聚合值恒
+    /// `<= total`（C1 定理 T1），减法不下溢。
     pub fn available(&self) -> usize {
         self.total - self.held()
+    }
+    /// T2 聚合读数：Σ reserved_held + elastic_held（checked_add 组装；禁
+    /// saturating——坏账必须在读数面 fail-fast，而非被饱和值掩盖）。
+    fn aggregated_held(&self) -> usize {
+        let mut sum = self.elastic_held.load(Ordering::Relaxed);
+        for slot in &self.reserved_held {
+            sum = sum
+                .checked_add(slot.load(Ordering::Relaxed))
+                .expect("TieredByteBudget: aggregated held overflow (bookkeeping bug)");
+        }
+        sum
     }
 
     /// 共享弹性区总容量（`total - Σreserved_bytes`，构造期定死；恒可能为 0）。
@@ -412,7 +532,8 @@ impl TieredByteBudget {
     /// `held()`——多次独立 `Relaxed` 读数，**非同一线性化点**；并发借还窗口内可能
     /// 不满足瞬时相加恒等式（`global_total_held == Σ_p reserved_held(p) +
     /// global_elastic_held` 只在无并发静息窗保证）。字段语义与禁做推论见
-    /// [`ApproximateBudgetSnapshot`] 类型文档。
+    /// [`ApproximateBudgetSnapshot`] 类型文档。Aggregated 模式下
+    /// `global_total_held` 为源账本聚合读数（语义同 [`Self::held`]）。
     ///
     /// # Panics
     ///
@@ -452,7 +573,8 @@ impl TieredByteBudget {
     }
 
     /// 累计因全局 `held` 顶满被拒次数（对应 [`RejectReason::GlobalCapFull`]，
-    /// 源账已回滚）；`Relaxed` 单调累计读数。
+    /// 源账已回滚）；`Relaxed` 单调累计读数。仅 [`LedgerMode::GlobalCap`] 可能
+    /// 非零：T1/T2 下该拒收结构性不可达（C1 推论 T3），读数恒 0。
     pub fn rejected_global_cap(&self) -> usize {
         self.rejected_global_cap.load(Ordering::Relaxed)
     }
@@ -502,21 +624,10 @@ impl TieredByteBudget {
             })
             .is_ok()
         {
-            if self
-                .held
-                .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |h| {
-                    h.checked_add(n).filter(|&end| end <= self.total)
-                })
-                .is_ok()
-            {
+            if self.confirm_global_cap(n) {
                 return Ok(ClaimSource::Reserve);
             }
-            let reverted = reserved_slot
-                .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |r| r.checked_sub(n));
-            assert!(
-                reverted.is_ok(),
-                "TieredByteBudget: reserve rollback underflow (bookkeeping bug)"
-            );
+            self.rollback_source(reserved_slot, n, "reserve");
             return Err(RetentionDenied::new(RejectReason::GlobalCapFull));
         }
         if self.tiers[participant].elastic_enabled
@@ -527,25 +638,45 @@ impl TieredByteBudget {
                 })
                 .is_ok()
         {
-            if self
+            if self.confirm_global_cap(n) {
+                return Ok(ClaimSource::Elastic);
+            }
+            self.rollback_source(&self.elastic_held, n, "elastic");
+            return Err(RetentionDenied::new(RejectReason::GlobalCapFull));
+        }
+        Err(RetentionDenied::new(RejectReason::SourceQuotaUnavailable))
+    }
+
+    /// 源账本 CAS 成功后的全局确认步（只裁决 admit 是否继续，不改变来源归属）。
+    ///
+    /// - [`LedgerMode::GlobalCap`]：`held <= total` 现值过滤 CAS；`false` = 全局
+    ///   顶满，调用方必须回滚源账（T0 既有语义）。
+    /// - [`LedgerMode::CounterOnly`]：无条件 `fetch_add` 维护观测计数——admit 已在
+    ///   源 CAS 线性化，正确调用下过滤永不为拒（C1 推论 T2），恒 `true`。
+    /// - [`LedgerMode::Aggregated`]：热路径零全局写（C1 定理 T1 结构封顶），恒 `true`。
+    fn confirm_global_cap(&self, n: usize) -> bool {
+        match self.mode {
+            LedgerMode::GlobalCap => self
                 .held
                 .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |h| {
                     h.checked_add(n).filter(|&end| end <= self.total)
                 })
-                .is_ok()
-            {
-                return Ok(ClaimSource::Elastic);
+                .is_ok(),
+            LedgerMode::CounterOnly => {
+                self.held.fetch_add(n, Ordering::Relaxed);
+                true
             }
-            let reverted =
-                self.elastic_held
-                    .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |e| e.checked_sub(n));
-            assert!(
-                reverted.is_ok(),
-                "TieredByteBudget: elastic rollback underflow (bookkeeping bug)"
-            );
-            return Err(RetentionDenied::new(RejectReason::GlobalCapFull));
+            LedgerMode::Aggregated => true,
         }
-        Err(RetentionDenied::new(RejectReason::SourceQuotaUnavailable))
+    }
+
+    /// 全局拒绝后的源账回滚（checked：下溢 = 记账 bug，fail-fast panic）。
+    fn rollback_source(&self, slot: &AtomicUsize, n: usize, what: &'static str) {
+        let reverted = slot.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |r| r.checked_sub(n));
+        assert!(
+            reverted.is_ok(),
+            "TieredByteBudget: {what} rollback underflow (bookkeeping bug)"
+        );
     }
 }
 
@@ -553,6 +684,7 @@ impl fmt::Debug for TieredByteBudget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TieredByteBudget")
             .field("total", &self.total)
+            .field("ledger_mode", &self.mode)
             .field("held", &self.held())
             .field("elastic_capacity", &self.elastic_capacity)
             .field("elastic_held", &self.elastic_held())
@@ -949,5 +1081,369 @@ mod tests {
         assert_eq!(fresh.granted(), 0);
         assert_eq!(fresh.rejected(), 0);
         assert_eq!(fresh.attempts(), 0);
+    }
+}
+
+// ═══ 账本模式（T1/T2）验收：C1 证明 §7 七组判别测试中的 1-6 组 ═══
+// （第 7 组池接线闭环在 tests/tiered_ledger_modes.rs——需要 pool feature 的
+// ObjectPool 面。）
+
+#[cfg(test)]
+mod ledger_mode_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+
+    fn spec(reserved_bytes: usize, elastic_enabled: bool) -> TierSpec {
+        TierSpec {
+            reserved_bytes,
+            elastic_enabled,
+        }
+    }
+
+    const DIAG_MODES: [LedgerMode; 2] = [LedgerMode::CounterOnly, LedgerMode::Aggregated];
+
+    /// 无外部依赖的确定性 SplitMix64 PRNG（同 tests/tiered_budget.rs 惯例，固定
+    /// seed 可复现）。
+    struct Rng(u64);
+
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, upper: usize) -> usize {
+            (self.next_u64() % (upper as u64)) as usize
+        }
+    }
+
+    /// 静息守恒三查：`held() == Σ源账本`（聚合读数精确性）、逐账本不超静态顶、
+    /// 全局不超 total。单线程驱动的每一步都是静息点。
+    fn assert_quiescent_conservation(budget: &TieredByteBudget) {
+        let sum_reserved: usize = (0..budget.participant_count())
+            .map(|p| budget.reserved_held(p))
+            .sum();
+        assert_eq!(
+            budget.held(),
+            sum_reserved + budget.elastic_held(),
+            "quiescent held must equal the sum of source ledgers"
+        );
+        assert!(budget.held() <= budget.total());
+        for p in 0..budget.participant_count() {
+            assert!(budget.reserved_held(p) <= budget.reserved_bytes(p));
+        }
+        assert!(budget.elastic_held() <= budget.elastic_capacity());
+    }
+
+    /// 证明 §7-①：静息守恒——随机认领/回卷序列周期采样，`held()` 每步精确等于
+    /// Σ源账本；结算后三账本精确归零，计数恒等式保持。
+    #[test]
+    fn ledger_mode_resting_conservation_exact_under_random_claim_give() {
+        for mode in DIAG_MODES {
+            let budget = TieredByteBudget::with_ledger_mode(
+                1000,
+                &[spec(200, true), spec(150, true), spec(50, false)],
+                mode,
+            );
+            let mut rng = Rng(0x0DDE1E5EED5E);
+            let mut in_flight: Vec<(usize, ClaimSource, usize)> = Vec::new();
+            for step in 0..2000usize {
+                let participant = rng.below(3);
+                let n = rng.below(120);
+                if rng.below(2) == 0 || in_flight.is_empty() {
+                    if let Ok(source) = budget.try_take_for(participant, n) {
+                        in_flight.push((participant, source, n));
+                    }
+                } else {
+                    let idx = rng.below(in_flight.len());
+                    let (p, source, n) = in_flight.swap_remove(idx);
+                    budget.give_back_for(p, source, n);
+                }
+                if step % 50 == 0 {
+                    assert_quiescent_conservation(&budget);
+                }
+            }
+            for (p, source, n) in in_flight {
+                budget.give_back_for(p, source, n);
+            }
+            assert_quiescent_conservation(&budget);
+            assert_eq!(budget.held(), 0, "{mode:?}: must reconcile to exactly zero");
+            for p in 0..3 {
+                assert_eq!(budget.reserved_held(p), 0);
+            }
+            assert_eq!(budget.elastic_held(), 0);
+            assert_eq!(budget.attempts(), budget.granted() + budget.rejected());
+            assert_eq!(
+                budget.rejected(),
+                budget.rejected_global_cap() + budget.rejected_source_quota()
+            );
+        }
+    }
+
+    /// 证明 §7-②：并发压力——8 线程 × 4 participant 混合认领/回卷（认领暂存
+    /// 线程内、停止后统一回卷），主线程全程采样全局读数恒 ≤ total；结束后三账本
+    /// 归零、GlobalCapFull 计数为零。
+    #[test]
+    fn ledger_mode_concurrent_pressure_respects_cap_and_reconciles() {
+        for mode in DIAG_MODES {
+            let budget = TieredByteBudget::with_ledger_mode(
+                4096,
+                &[
+                    spec(512, true),
+                    spec(512, true),
+                    spec(512, true),
+                    spec(512, true),
+                ],
+                mode,
+            );
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut workers = Vec::new();
+            for p in 0..4usize {
+                for _ in 0..2 {
+                    let (b, st) = (Arc::clone(&budget), Arc::clone(&stop));
+                    workers.push(thread::spawn(move || {
+                        let mut in_flight: Vec<(ClaimSource, usize)> = Vec::new();
+                        let mut i = 0usize;
+                        while !st.load(Ordering::Relaxed) {
+                            let n = 16 + (i % 8) * 64;
+                            if in_flight.len() < 8 {
+                                if let Ok(source) = b.try_take_for(p, n) {
+                                    in_flight.push((source, n));
+                                }
+                            } else {
+                                let (source, n) = in_flight.swap_remove(i % in_flight.len());
+                                b.give_back_for(p, source, n);
+                            }
+                            i += 1;
+                        }
+                        for (source, n) in in_flight {
+                            b.give_back_for(p, source, n);
+                        }
+                    }));
+                }
+            }
+            for _ in 0..4000 {
+                let held = budget.held();
+                assert!(
+                    held <= budget.total(),
+                    "{mode:?}: global read {held} must never exceed total"
+                );
+                assert!(budget.elastic_held() <= budget.elastic_capacity());
+                std::thread::yield_now();
+            }
+            stop.store(true, Ordering::Relaxed);
+            for w in workers {
+                w.join()
+                    .expect("worker must not panic (ledger underflow = bookkeeping bug)");
+            }
+            assert_quiescent_conservation(&budget);
+            assert_eq!(budget.held(), 0);
+            assert_eq!(budget.elastic_held(), 0);
+            assert_eq!(
+                budget.rejected_global_cap(),
+                0,
+                "{mode:?}: GlobalCapFull unreachable"
+            );
+        }
+    }
+
+    /// 证明 §7-③：源顶判别不变——reserved_bytes 恰顶可领、+1 超顶拒；
+    /// elastic_capacity == 0 死区；reserve 不足 + elastic 满拒收分类
+    /// SourceQuotaUnavailable，拒收零写盘、分类计数正确。
+    #[test]
+    fn ledger_mode_source_quota_boundary_classification_unchanged() {
+        for mode in DIAG_MODES {
+            // reserved_bytes[p] 恰顶 vs +1（禁 elastic：超顶必拒）。
+            let b = TieredByteBudget::with_ledger_mode(100, &[spec(30, false)], mode);
+            assert_eq!(b.try_take_for(0, 29), Ok(ClaimSource::Reserve));
+            assert_eq!(b.try_take_for(0, 1), Ok(ClaimSource::Reserve));
+            let err = b.try_take_for(0, 1).unwrap_err();
+            assert_eq!(err.reason(), RejectReason::SourceQuotaUnavailable);
+            assert_eq!(b.held(), 30);
+            assert_eq!(b.rejected_source_quota(), 1);
+            assert_eq!(b.rejected_global_cap(), 0);
+
+            // elastic_capacity == 0 死区（Σreserve == total）。
+            let dead = TieredByteBudget::with_ledger_mode(40, &[spec(40, true)], mode);
+            assert_eq!(dead.elastic_capacity(), 0);
+            assert_eq!(dead.try_take_for(0, 40), Ok(ClaimSource::Reserve));
+            let err = dead.try_take_for(0, 1).unwrap_err();
+            assert_eq!(err.reason(), RejectReason::SourceQuotaUnavailable);
+            assert_eq!(dead.held(), 40, "rejection must not touch any ledger");
+
+            // reserve 不足 + elastic 满 → SourceQuotaUnavailable。
+            let mix = TieredByteBudget::with_ledger_mode(40, &[spec(10, true)], mode);
+            assert_eq!(mix.try_take_for(0, 10), Ok(ClaimSource::Reserve));
+            assert_eq!(mix.try_take_for(0, 30), Ok(ClaimSource::Elastic));
+            let err = mix.try_take_for(0, 1).unwrap_err();
+            assert_eq!(err.reason(), RejectReason::SourceQuotaUnavailable);
+            assert_eq!(mix.reserved_held(0), 10);
+            assert_eq!(mix.elastic_held(), 30);
+            assert_eq!(mix.held(), 40);
+            assert_eq!(mix.rejected(), mix.rejected_source_quota());
+            assert_eq!(mix.attempts(), mix.granted() + mix.rejected());
+        }
+    }
+
+    /// 证明 §7-④：GlobalCapFull 不可达钉——T1/T2 满压（单线程灌满 + 并发抢压）
+    /// 下 `rejected_global_cap()` 恒 0，拒收分类恒 SourceQuotaUnavailable。
+    #[test]
+    fn ledger_mode_global_cap_full_never_recorded() {
+        for mode in DIAG_MODES {
+            // 单线程：Σreserve 60 + elastic 60 全灌满（held == total）。
+            let budget =
+                TieredByteBudget::with_ledger_mode(120, &[spec(30, true), spec(30, true)], mode);
+            assert_eq!(budget.try_take_for(0, 30), Ok(ClaimSource::Reserve));
+            assert_eq!(budget.try_take_for(1, 30), Ok(ClaimSource::Reserve));
+            assert_eq!(budget.try_take_for(0, 30), Ok(ClaimSource::Elastic));
+            assert_eq!(budget.try_take_for(1, 30), Ok(ClaimSource::Elastic));
+            assert_eq!(budget.held(), 120);
+            for p in 0..2 {
+                for _ in 0..8 {
+                    let err = budget.try_take_for(p, 1).unwrap_err();
+                    assert_eq!(err.reason(), RejectReason::SourceQuotaUnavailable);
+                }
+            }
+            assert_eq!(budget.rejected_global_cap(), 0);
+            assert_eq!(budget.rejected(), budget.rejected_source_quota());
+            let claims = [
+                (0, ClaimSource::Reserve, 30),
+                (1, ClaimSource::Reserve, 30),
+                (0, ClaimSource::Elastic, 30),
+                (1, ClaimSource::Elastic, 30),
+            ];
+            for (p, source, n) in claims {
+                budget.give_back_for(p, source, n);
+            }
+            assert_eq!(budget.held(), 0);
+
+            // 并发臂：4 线程抢压同一预算，全部拒收必为源顶因。
+            let budget = TieredByteBudget::with_ledger_mode(
+                256,
+                &[
+                    spec(32, true),
+                    spec(32, true),
+                    spec(32, true),
+                    spec(32, true),
+                ],
+                mode,
+            );
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut workers = Vec::new();
+            for p in 0..4usize {
+                let (b, st) = (Arc::clone(&budget), Arc::clone(&stop));
+                workers.push(thread::spawn(move || {
+                    let mut in_flight: Vec<(ClaimSource, usize)> = Vec::new();
+                    let mut i = 0usize;
+                    while !st.load(Ordering::Relaxed) {
+                        let n = 8 + (i % 4) * 24;
+                        if in_flight.len() < 4 {
+                            if let Ok(source) = b.try_take_for(p, n) {
+                                in_flight.push((source, n));
+                            }
+                        } else {
+                            let (source, n) = in_flight.swap_remove(i % in_flight.len());
+                            b.give_back_for(p, source, n);
+                        }
+                        i += 1;
+                    }
+                    for (source, n) in in_flight {
+                        b.give_back_for(p, source, n);
+                    }
+                }));
+            }
+            for _ in 0..2000 {
+                std::thread::yield_now();
+            }
+            stop.store(true, Ordering::Relaxed);
+            for w in workers {
+                w.join().expect("pressure worker must not panic");
+            }
+            assert_eq!(
+                budget.rejected_global_cap(),
+                0,
+                "{mode:?}: concurrent full pressure must never classify GlobalCapFull"
+            );
+            assert_eq!(budget.rejected(), budget.rejected_source_quota());
+            assert_eq!(budget.held(), 0);
+        }
+    }
+
+    /// 证明 §7-⑤：回卷错配 fail-fast——错误来源/跨参与者回卷下溢 panic，账本
+    /// 完全未破坏（T1 的 held 已回补；T2 无全局步），计数器不被 panic 污染，
+    /// catch_unwind 后实例继续可用。
+    #[test]
+    fn ledger_mode_give_back_mismatch_fails_fast_without_corruption() {
+        for mode in DIAG_MODES {
+            let budget =
+                TieredByteBudget::with_ledger_mode(100, &[spec(10, true), spec(10, false)], mode);
+            assert_eq!(budget.try_take_for(0, 10), Ok(ClaimSource::Reserve));
+            // 错源回卷 → Elastic 源下溢 panic。
+            assert!(
+                std::panic::catch_unwind(|| budget.give_back_for(0, ClaimSource::Elastic, 10))
+                    .is_err()
+            );
+            assert_eq!(
+                budget.held(),
+                10,
+                "held must be intact after mismatch panic"
+            );
+            assert_eq!(budget.reserved_held(0), 10);
+            assert_eq!(budget.elastic_held(), 0);
+            // 跨参与者错账 → p1 reserve 下溢 panic。
+            assert!(
+                std::panic::catch_unwind(|| budget.give_back_for(1, ClaimSource::Reserve, 1))
+                    .is_err()
+            );
+            assert_eq!(budget.reserved_held(1), 0);
+            assert_eq!(budget.held(), 10);
+            // T2 钉：热路径从未触碰全局 held 原子（恒为构造初值 0）。
+            if mode == LedgerMode::Aggregated {
+                assert_eq!(
+                    budget.held.load(Ordering::Relaxed),
+                    0,
+                    "T2 admit/give_back must never write the global held atomic"
+                );
+            }
+            assert_eq!(budget.granted(), 1);
+            assert_eq!(budget.rejected(), 0);
+            assert_eq!(budget.attempts(), 1);
+            // 实例仍可用：对称归还精确归零。
+            budget.give_back_for(0, ClaimSource::Reserve, 10);
+            assert_eq!(budget.held(), 0);
+            assert_eq!(budget.reserved_held(0), 0);
+        }
+    }
+
+    /// 证明 §7-⑥：n == 0 全分支零触碰——不写任何账本原子（含 T1 计数、T2 聚合
+    /// 各源），仅按 m-E 口径计入 reserve 成功计数；越界断言先于零操作短路。
+    #[test]
+    fn ledger_mode_zero_byte_claim_touches_no_ledger() {
+        for mode in DIAG_MODES {
+            let budget = TieredByteBudget::with_ledger_mode(100, &[spec(10, true)], mode);
+            assert_eq!(budget.try_take_for(0, 0), Ok(ClaimSource::Reserve));
+            assert_eq!(budget.held(), 0);
+            assert_eq!(budget.reserved_held(0), 0);
+            assert_eq!(budget.elastic_held(), 0);
+            assert_eq!(
+                budget.held.load(Ordering::Relaxed),
+                0,
+                "n==0 must not touch the global held ledger"
+            );
+            assert_eq!(
+                budget.granted_reserve(),
+                1,
+                "n==0 counts as reserve-granted (m-E)"
+            );
+            assert_eq!(budget.attempts(), 1);
+            budget.give_back_for(0, ClaimSource::Reserve, 0);
+            assert_eq!(budget.held(), 0);
+            assert_eq!(budget.attempts(), 1, "give_back is not an attempt");
+            assert!(std::panic::catch_unwind(|| budget.try_take_for(1, 0)).is_err());
+        }
     }
 }
