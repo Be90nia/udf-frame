@@ -35,7 +35,7 @@
    | acquire 未命中（新建） | 零动作（认领发生在归还入池时） |
    | 归还入池（reset 成功后的正常 Drop 路径） | 按本次 lease participant 重认领；失败 = 丢弃 + `dropped_overflow` |
    | detach / panic-drop（unwind）/ 归还期 reset-panic / factory-panic / degraded | **零账目动作**（认领在 reset 成功后才发生；`drop_handle` 现序保持） |
-   | idle 槽销毁（prune / resize 裁剪 / 池析构 / close 清理） | 按**槽上三元组**回卷 |
+   | idle 槽销毁（prune `prune_idle_impl` / resize 冷端裁剪 / `impl Drop` 池析构） | 按**槽上三元组**回卷（momus N1：池本体无 close 方法——宿主/basin close 经句柄归还或溢出丢弃，已由上方对应行覆盖） |
    | insert（多 participant 池） | 按 `insert_for(participant)` 显式认领，失败 = 不入池 |
 
    句柄只携带 **participant**（`Pooled<'p,T>`/`Owned` 各加一个 usize 成员，momus 已核无结构冲突）；**不携带来源**——来源由归还时 `try_take_for` 现场决定，携带旧来源会诱导错源回卷。断言面参照池侧真实模式：槽上三元组按槽回卷 + `give_back_for` 下溢 fail-fast（momus Minor-8：`budget_charged` 属 tiered_basin TaskSlot、`note_scan_hint` 是扫片 TLS 提示，均非本池审计面，原引用已删）。
@@ -57,7 +57,7 @@ PoC 全绿后才扩展分片、owned handle、insert、resize/prune 等路径，
 ## 5. 隔离实验设计（复审 §3 口径，防「假隔离」误区）
 
 - 对照臂：FLAT / 单 participant T0 / **单池多 participant T0** / **Σreserve=0 多 participant 纯 elastic**（第四臂 momus Major-4：与第三臂同账本结构无保护，两者之差 = **纯 reserve 保护效应**，剥离「多 claimant 账本结构差」混杂）；同一物理池、相同对象大小/预算/到达序列/worker 数；
-- 负载必须制造跨 participant 竞争：B/C 持续消耗共享 elastic，同时 A 保有未用 reserve；测 A 的 admission/拒收率/命中率/p95 是否真受保护；
+- 负载必须制造跨 participant 竞争：B/C 持续消耗共享 elastic，同时 A 保有未用 reserve；主判据按第 3 条口径（`reserved_held(p)` 轨迹 + 命中率推断 + p95 由 harness 侧计时）——「拒收率」per-participant 拆分 Wave-3 延后（momus N2：admission 在池语义下无失败形态，acquire 永不失败）；
 - 观测面收窄（momus Major-4：池级/账级计数无 participant 词汇）：主判据 = `reserved_held(p)` 轨迹（账本唯一现成 per-participant 读数）+ 命中率推断；如需 per-participant 拒收/命中计数另立 Wave 3 票（注明放置层与 cache-line 纪律），本轮不扩；
 - 已知混杂变量：账本 `reserved_held` 裸槽伪共享（`tiered_budget.rs:42-44` 已备案）对 W16 的影响记入预注册；
 - W4/W16 分开裁决；保留 L4 非争抢负对照；预注册先冻结（阈值/轮数/停止规则），PM 独占窗口采数；
