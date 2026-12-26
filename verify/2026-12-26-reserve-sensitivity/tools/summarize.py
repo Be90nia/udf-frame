@@ -158,8 +158,11 @@ def load_cell(cell: str) -> tuple[dict[int, dict[str, dict]], int, bool]:
         if r["clean"] == "1":
             by_round_clean.setdefault(rnd, {})[r["arm"]] = r
     rounds_total = len(by_round_all)
-    if by_round_clean:
-        return by_round_clean, rounds_total, False
+    # P1-4 修复（#344 联合复审）：只接受完整四臂 clean 轮，缺臂轮不得混入配对统计。
+    by_round_full = {rnd: arms for rnd, arms in by_round_clean.items()
+                     if len(arms) == len(ARMS)}
+    if by_round_full:
+        return by_round_full, rounds_total, False
     return by_round_all, rounds_total, True
 
 
@@ -181,18 +184,28 @@ def cell_report(cell: str) -> dict:
         out["status"] = "OK" if len(valid) >= L3_MIN_VALID else "INCONCLUSIVE"
     else:
         out["l3_valid_rounds"] = None
-        full = [rnd for rnd, arms in rounds_map.items() if len(arms) == len(ARMS)]
-        out["status"] = "OK" if len(full) >= P["rounds"] else (
-            "OK(PARTIAL)" if out["rounds_used"] > 0 else "NO_DATA")
+        # P1-4 修复：rounds_map 现已只含完整四臂 clean 轮；不足预注册轮数即
+        # INCONCLUSIVE（不再有 OK(PARTIAL) 中间态）。
+        out["status"] = ("OK" if out["rounds_used"] >= P["rounds"]
+                         else "INCONCLUSIVE" if out["rounds_used"] > 0 else "NO_DATA")
     if not out["rounds_used"]:
         out["status"] = "NO_DATA"
         return out
+    # L3 配对/护栏只使用有效轮（完整 clean 且 FLAT dropped>0，PREREG §3）；
+    # 其余格使用全部完整四臂 clean 轮。
+    if cell.startswith("L3"):
+        used = {rnd: arms for rnd, arms in rounds_map.items()
+                if len(arms) == len(ARMS)
+                and float(arms[BASE]["dropped_overflow"]) > 0}
+    else:
+        used = rounds_map
+    out["rounds_used"] = len(used)
     for num_arm, den_arm, label in PAIRS:
         res: dict = {}
         for metric, kind, better, gated in METRICS:
             nums, dens = [], []
-            for rnd in sorted(rounds_map):
-                arms = rounds_map[rnd]
+            for rnd in sorted(used):
+                arms = used[rnd]
                 if num_arm in arms and den_arm in arms:
                     nums.append(_num(arms[num_arm], metric))
                     dens.append(_num(arms[den_arm], metric))
@@ -204,7 +217,7 @@ def cell_report(cell: str) -> dict:
     guard: dict = {}
     for arm in ARMS:
         peaks, hits = [], []
-        for arms in rounds_map.values():
+        for arms in used.values():
             if arm in arms:
                 r = arms[arm]
                 total = float(r["total_bytes"])
@@ -215,8 +228,8 @@ def cell_report(cell: str) -> dict:
             "max_peak_held_over_total": max(peaks) if peaks else float("nan"),
             "median_cache_hit_rate": statistics.median(hits) if hits else float("nan"),
             "rss_peak_kb_all_zero": all(v == 0 for v in (
-                float(arms[arm]["rss_peak_kb"]) for arms in rounds_map.values()
-                if arm in arms)) if any(arm in arms for arms in rounds_map.values()) else True,
+                float(arms[arm]["rss_peak_kb"]) for arms in used.values()
+                if arm in arms)) if any(arm in arms for arms in used.values()) else True,
         }
     out["guard"] = guard
     return out
