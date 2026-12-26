@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Added(infra): opt-in TieredByteBudget 账本三形态（`LedgerMode` T0 GlobalCap / T1 CounterOnly / T2 Aggregated，ADR 0013 Wave 1 消融）
+- **纯增量（公开默认面零变化）**：新公开枚举 `skeleton_infra::tiered_budget::LedgerMode` 与构造器 `TieredByteBudget::with_ledger_mode(total, tiers, mode) -> Arc<Self>`；`new` 保持 T0 `GlobalCap` 语义逐位不变。T1（counter-only）：全局确认步恒成功（admit 线性化点 = 源账本 CAS；源配额拒收 `SourceQuotaUnavailable` 仍可能），`held` 退化为无条件 `fetch_add`（认领）/checked `fetch_sub`（回卷）维护的 O(1) 观测计数，无回滚路径；T2（no-global-RMW）：热路径只写成功来源账本（认领单 CAS、回卷单 checked_sub）。
+- **T2 观测面语义**：`held()` / `available()` / `ApproximateBudgetSnapshot.global_total_held` 改为 Σ源账本聚合读数（O(P) ≤ MAX_PARTICIPANTS，仅显式读数；checked_add 组装、坏账读数面 fail-fast 禁 saturating）——**静息精确、并发近似（非线性化快照，禁用于准入/正确性判断）**，值域恒 `[0, total]`（C1 定理 T1）。T1/T2 下 `RejectReason::GlobalCapFull` 结构性不可达 ⇒ `rejected_global_cap()` 恒 0；`rejected()` / `attempts()` 恒等式、回卷对称契约与来源判别语义三形态一致。
+- **池接线零改动**：`ObjectPool::with_tiered_byte_quota` 本就接受预构建 `Arc<TieredByteBudget>`（T1/T2 实例直接注入采数）；`budget_snapshot`/`metrics` 经 `held()` 透明读到聚合口径。
+- **测试**：`ledger_mode` 过滤子串 10 条（静息守恒 / 并发压力封顶 / 源顶判别 / GlobalCapFull 不可达钉 / 回卷错配 fail-fast / n==0 零触碰 / 坏账聚合 panic 判别 / 池 T2 全路径闭环 / 池 T2 metrics 一致性 / 双模式多池并发）；T0 既有面（lib 111 + 集成 40 + doctest 30 + 双面 clippy）全绿。
+
 ### Changed(scheduler): #337 post-merge hardening — `generation` 纪元与 `WorkerId` 身份耗尽闭合（公开 API 签名零变更）
 - **`generation` fail-stop**：Wake Gate 四个通知站点统一经私有 `advance_generation_or_abort` 做 `checked_add(1)`（写回仍在定向 unpark 之前，顺序不变）；到达 `u64::MAX` 后再通知立即持 Gate `std::process::abort()`（`#[cold]` 冷路径，不 unwind、不 poison 锁、不被 L1/L2/L3 捕获、不对宿主 `register`/`tick`/`cancel` 抛未声明 panic、不在析构里 double-panic，debug/release 行为一致）。
 - **`WorkerId` 防回绕耗尽错误**：`try_spawn_worker` 在创建节点/闭包/OS 线程之前用 `fetch_update` 预留 ID（`u32::MAX` 保留为永不发放的耗尽哨兵），耗尽返回 `ErrorKind::Other` 与固定消息 `"scheduler internal worker id space exhausted"`——不建线程、不进 Gate、不改 open/closed 状态（close 后耗尽亦如此），已有 worker 与 `tick()` 照常可用；OS spawn 失败保持已预留 ID 消耗不回滚（有意空洞），错误 `kind` 原样保留以区分两类失败。`spawn_worker` 耗尽走带因 panic。

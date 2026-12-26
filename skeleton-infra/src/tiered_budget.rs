@@ -17,7 +17,8 @@
 //! - release **先 `held` 后源账本**：只使同源后续认领瞬态偏严，不影响正确性。
 //! - 各账本硬顶由各自 CAS 闭包现值保证，因此静息态恒有
 //!   `held == Σ reserved_held + elastic_held` 且 `held <= total`；瞬态读数是多原子
-//!   非原子快照，不要求逐次相等。所有认领/回卷均为无锁 CAS（零 `Mutex`）。
+//!   非原子快照，不要求逐次相等。Aggregated 模式下 `held` 指聚合读数 `held()`
+//!   （裸 `held` 原子恒 0）。所有认领/回卷均为无锁 CAS（零 `Mutex`）。
 //!
 //! # 账本模式（T0/T1/T2，opt-in）
 //!
@@ -26,9 +27,9 @@
 //!
 //! - **T0 `GlobalCap`**：admit 源账本 CAS 后再以 `held <= total` 现值过滤 CAS
 //!   确认，全局拒绝回滚源账——上文「承重顺序不变量」即为此模式而写。
-//! - **T1 `CounterOnly`**：源账本 CAS 即准入（线性化点 = 源 CAS），`held` 退化为
-//!   无条件 `fetch_add`（认领）/checked `fetch_sub`（回卷）维护的观测计数；无
-//!   过滤、无回滚路径，admit 恒成功。
+//! - **T1 `CounterOnly`**：全局确认步恒成功（admit 线性化点 = 源 CAS），`held`
+//!   退化为无条件 `fetch_add`（认领）/checked `fetch_sub`（回卷）维护的观测计数；
+//!   无过滤、无回滚路径（源配额拒收 SourceQuotaUnavailable 仍可能）。
 //! - **T2 `Aggregated`**：热路径零全局 RMW（认领单 CAS、回卷单 checked_sub），
 //!   `held()` 改为 Σ源账本聚合读数（静息精确、并发近似，仅显式读数 O(P)）。
 //!
@@ -129,9 +130,11 @@ pub enum LedgerMode {
     /// T0（默认，`new` 路径）：源账本 CAS 过顶后，再以 `held <= total` 现值过滤
     /// CAS 确认；全局拒绝时回滚源账并返回 [`RejectReason::GlobalCapFull`]。
     GlobalCap,
-    /// T1（诊断对照）：源账本 CAS 即准入（线性化点 = 源 CAS），`held` 仅以
-    /// 无条件 `fetch_add`（认领）/checked `fetch_sub`（回卷）维护 O(1) 观测计数；
-    /// 无准入过滤、无回滚路径；正确调用下 [`RejectReason::GlobalCapFull`] 不可达
+    /// T1（诊断对照）：全局确认步恒成功（admit 线性化点 = 源账本 CAS），`held`
+    /// 仅以无条件 `fetch_add`（认领）/checked `fetch_sub`（回卷）维护 O(1) 观测
+    /// 计数；无准入过滤、无回滚路径；源配额拒收
+    /// [`RejectReason::SourceQuotaUnavailable`] 仍可能，正确调用下
+    /// [`RejectReason::GlobalCapFull`] 不可达
     /// （[`crate::tiered_budget::TieredByteBudget::rejected_global_cap`] 恒 0）。
     CounterOnly,
     /// T2（目标候选）：热路径零全局 RMW——认领只写成功来源账本（单 CAS admit、
@@ -233,6 +236,7 @@ impl TieredByteBudget {
     ///
     /// - `total == 0`；
     /// - `tiers` 为空，或 `tiers.len() > MAX_PARTICIPANTS`；
+    /// - `Σreserved_bytes` `checked_add` 溢出，或 `Σreserved_bytes > total`（含 `total + 1`）。
     pub fn new(total: usize, tiers: &[TierSpec]) -> Arc<Self> {
         Self::with_ledger_mode(total, tiers, LedgerMode::GlobalCap)
     }
@@ -325,8 +329,9 @@ impl TieredByteBudget {
     ///    且回滚已保证账本干净，故各源回滚后直接以对应原因拒收。
     ///
     /// 各 [`LedgerMode`] 的差异只在源账本 CAS 成功后的全局确认步：T0（默认）做
-    /// `held <= total` 过滤 CAS（失败回滚源账）；T1/T2 跳过全局过滤（恒成功），
-    /// [`RejectReason::GlobalCapFull`] 不可达，且 admit 线性化点 = 源账本 CAS。
+    /// `held <= total` 过滤 CAS（失败回滚源账）；T1/T2 跳过全局过滤（全局确认步
+    /// 恒成功），[`RejectReason::GlobalCapFull`] 不可达，且 admit 线性化点 =
+    /// 源账本 CAS。
     ///
     /// # Examples
     ///
@@ -1201,10 +1206,16 @@ mod ledger_mode_tests {
                 mode,
             );
             let stop = Arc::new(AtomicBool::new(false));
+            let progress: Vec<Arc<AtomicUsize>> =
+                (0..8).map(|_| Arc::new(AtomicUsize::new(0))).collect();
             let mut workers = Vec::new();
             for p in 0..4usize {
-                for _ in 0..2 {
-                    let (b, st) = (Arc::clone(&budget), Arc::clone(&stop));
+                for w in 0..2usize {
+                    let (b, st, pr) = (
+                        Arc::clone(&budget),
+                        Arc::clone(&stop),
+                        Arc::clone(&progress[p * 2 + w]),
+                    );
                     workers.push(thread::spawn(move || {
                         let mut in_flight: Vec<(ClaimSource, usize)> = Vec::new();
                         let mut i = 0usize;
@@ -1219,6 +1230,7 @@ mod ledger_mode_tests {
                                 b.give_back_for(p, source, n);
                             }
                             i += 1;
+                            pr.fetch_add(1, Ordering::Relaxed);
                         }
                         for (source, n) in in_flight {
                             b.give_back_for(p, source, n);
@@ -1226,19 +1238,37 @@ mod ledger_mode_tests {
                     }));
                 }
             }
-            for _ in 0..4000 {
+            // 最小迭代数闸：主线程采样循环带退出条件——全体 worker 实际推进
+            // ≥ MIN_WORKER_ITERS 轮才提前停（SPIN_CAP 兜底防死等）；慢 CI 上
+            // 「worker 从未真正起跑」由循环后的计数断言变红，不静默放行。
+            const MIN_WORKER_ITERS: usize = 256;
+            const SPIN_CAP: usize = 100_000;
+            for spin in 0..SPIN_CAP {
                 let held = budget.held();
                 assert!(
                     held <= budget.total(),
                     "{mode:?}: global read {held} must never exceed total"
                 );
                 assert!(budget.elastic_held() <= budget.elastic_capacity());
+                if spin % 8 == 0
+                    && progress
+                        .iter()
+                        .all(|pr| pr.load(Ordering::Relaxed) >= MIN_WORKER_ITERS)
+                {
+                    break;
+                }
                 std::thread::yield_now();
             }
             stop.store(true, Ordering::Relaxed);
             for w in workers {
                 w.join()
                     .expect("worker must not panic (ledger underflow = bookkeeping bug)");
+            }
+            for (p, pr) in progress.iter().enumerate() {
+                assert!(
+                    pr.load(Ordering::Relaxed) > 0,
+                    "worker {p} made no progress: concurrent pressure never ran"
+                );
             }
             assert_quiescent_conservation(&budget);
             assert_eq!(budget.held(), 0);
@@ -1333,9 +1363,11 @@ mod ledger_mode_tests {
                 mode,
             );
             let stop = Arc::new(AtomicBool::new(false));
+            let progress: Vec<Arc<AtomicUsize>> =
+                (0..4).map(|_| Arc::new(AtomicUsize::new(0))).collect();
             let mut workers = Vec::new();
-            for p in 0..4usize {
-                let (b, st) = (Arc::clone(&budget), Arc::clone(&stop));
+            for (p, pr) in progress.iter().enumerate() {
+                let (b, st, pr) = (Arc::clone(&budget), Arc::clone(&stop), Arc::clone(pr));
                 workers.push(thread::spawn(move || {
                     let mut in_flight: Vec<(ClaimSource, usize)> = Vec::new();
                     let mut i = 0usize;
@@ -1350,18 +1382,35 @@ mod ledger_mode_tests {
                             b.give_back_for(p, source, n);
                         }
                         i += 1;
+                        pr.fetch_add(1, Ordering::Relaxed);
                     }
                     for (source, n) in in_flight {
                         b.give_back_for(p, source, n);
                     }
                 }));
             }
-            for _ in 0..2000 {
+            // 最小迭代数闸（替 2000 次 yield 空转）：全体 worker 真实推进
+            // ≥ MIN_WORKER_ITERS 轮并发抢压后才停；未达标由计数断言红。
+            const MIN_WORKER_ITERS: usize = 256;
+            const SPIN_CAP: usize = 100_000;
+            for _ in 0..SPIN_CAP {
+                if progress
+                    .iter()
+                    .all(|pr| pr.load(Ordering::Relaxed) >= MIN_WORKER_ITERS)
+                {
+                    break;
+                }
                 std::thread::yield_now();
             }
             stop.store(true, Ordering::Relaxed);
             for w in workers {
                 w.join().expect("pressure worker must not panic");
+            }
+            for (p, pr) in progress.iter().enumerate() {
+                assert!(
+                    pr.load(Ordering::Relaxed) > 0,
+                    "worker {p} made no progress: concurrent pressure never ran"
+                );
             }
             assert_eq!(
                 budget.rejected_global_cap(),
@@ -1445,5 +1494,27 @@ mod ledger_mode_tests {
             assert_eq!(budget.attempts(), 1, "give_back is not an attempt");
             assert!(std::panic::catch_unwind(|| budget.try_take_for(1, 0)).is_err());
         }
+    }
+
+    /// 坏账判别（禁 saturating 钉）：Aggregated 下直接毒化源账本原子，`held()`
+    /// 聚合读数必须 checked_add fail-fast panic（catch_unwind 验证），绝不以
+    /// 饱和值掩盖账本错误；毒化前同型读数正常返回（判别力自证）。
+    #[test]
+    fn ledger_mode_aggregated_held_panics_on_corrupted_source_ledger() {
+        let budget = TieredByteBudget::with_ledger_mode(
+            100,
+            &[spec(40, true), spec(20, true)],
+            LedgerMode::Aggregated,
+        );
+        assert_eq!(budget.try_take_for(0, 40), Ok(ClaimSource::Reserve));
+        // 对照臂：毒化前聚合读数正常。
+        assert_eq!(budget.held(), 40);
+        // 毒化 elastic 源账为巨值：40（在途 reserve）+ usize::MAX 溢出 ⇒ panic。
+        budget.elastic_held.store(usize::MAX, Ordering::Relaxed);
+        assert!(std::panic::catch_unwind(|| budget.held()).is_err());
+        // 毒化 reserved 源账超静态容量：1 + usize::MAX 溢出 ⇒ panic（不做饱和掩盖）。
+        budget.elastic_held.store(1, Ordering::Relaxed);
+        budget.reserved_held[0].store(usize::MAX, Ordering::Relaxed);
+        assert!(std::panic::catch_unwind(|| budget.held()).is_err());
     }
 }
