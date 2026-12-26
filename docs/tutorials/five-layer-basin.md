@@ -389,7 +389,7 @@ min_active_floor: 保底触发=true 收尾后各组在途=[0, 0]
 | `StickyMode::BoundedStickyImmersion { max_batch_q, max_slice_t }` | 最多连续消费当前盆 `max_batch_q` 个或 `max_slice_t` 时间片后重选全局最高非空档（防高档饿死；legacy `DynamicTierPlugin` 自动升降档已废弃保留作负例对照，实测不适用于双向互助或防饥饿保底——那两类诉求用 `min_active_floor` / 本行配 `fairness_dispatch_cap`） |
 | `fairness_dispatch_cap(Some(M))` | 全局最老 Ready 任务在 claim 前经历的非自身 dispatch 次数上界 `≤ M`；**服务机会界，不是墙钟界**；`Some(0)` 非法，`None` 也要显式传 |
 | `min_active_floor(Vec<u8>)` | Min-Active 轻重保底（opt-in，默认关闭）：某组队列非空且在途为 0 ⇒ 下一个认领优先服务该组至少 1 个任务；组号 `0..8`，长度必须 `== k`（否则 `InvalidClassCount`）；`min_active_floor_stats()` 观察触发计数与各组在途 |
-| `TierSpec { reserved_bytes, elastic_enabled }` | 静态保底（闲时不外借，他人不可占用）+ 是否参与弹性竞争；纪律 `Σreserved ≤ total`（超出构造期 panic），建议 ≤ 50% total |
+| `TierSpec { reserved_bytes, elastic_enabled }` | 静态保底（闲时不外借，他人不可占用）+ 是否参与弹性竞争；纪律 `Σreserved ≤ total`（超出构造期 panic），建议 ≤ 50% total。**多 participant 实测边界**（2026-12-26 四臂隔离，16 干净轮）：单 participant 25% reserve 在争抢下命中率/吞吐有小幅净收益；**多 participant + 高频借还翻滚（churn）负载下 reserve 反而压低该类命中率与尾延迟**（借走-归还波把驻留槽挤进 reserve 又被翻滚稀释）——重翻滚画像请用「多 participant 记账 + reserve 全 0」（隔离归因仍有 ~9% 吞吐与 ~11% 丢弃改善），reserve 保底留给单 participant 或低翻滚画像，实测数字见 `reports/2026-12-26-pathb-isolation-verdict.md` |
 | `ObjectPool::new(max, idle_cap, …)` | `max` = 宇宙上界（idle + 正常借出，降级直构除外）；`idle_cap` = 闲置留存件数——`idle_cap ≤ max`，归还超 idle_cap 即丢弃计数 |
 | 桥接 `BasinAsyncResult::TimedOut { task }` | 外层截止已到且已 best-effort 请求取消；**任务未停**，`task` 可继续 `outcome()` 观察或 `into_inner()` 同步等待 |
 | 桥接 `BasinAsyncResult::Inner(o)` | 内层真实终态透传（`CancelledBeforeStart`/`CancelledCooperative`/`Panicked`/`WorkerExit`），与外层超时无关 |
