@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+### Added(infra): opt-in 类盆调度执行器 `tiered_basin`（`class-basin` feature；#344/#346/#351 五层栈，PR #350–#356）
+- **执行器**：`Executor`/`BasinTask`/`ExecutorBuilder`——静态重量档（`StaticWeightTier`）× 类盆 × 有界粘滞浸没（`BoundedStickyImmersion{q,t}`，切换上界羊群防护）+ 优雅/取消双关闭全路径结算；`min_active_floor(mapping)` 轻重保底 opt-in（组间按队首最小 `enqueue_seq` 服务防钉死，`min_active_floor_stats()` 观测，PR #358），默认关闭零行为差。
+- **async 桥**（`class-basin`+`tokio`）：`AsyncBasinClient::new`（轮询回退）/ `with_event_driven(exec, cap)`（槽位完成事件驱动回调唤醒，cap=0 早退）；`BasinTask` Future / `with_timeout` / `into_timeout_result`，取消/超时/panic 惰性回收零泄漏（PR #354）。
+- **自适应影子**（`adaptive-policy` feature）：`TieredBasinAdaptivePolicy`（观测型 shadow，不写默认调度面）+ 决策环日志；legacy `DynamicTierPlugin`/`AutoTierConfig` 已 `#[deprecated]`（实测对互助/防饿无净收益，保留作负例对照，PR #353/#355）。
+- **教程与示例**：`docs/tutorials/five-layer-basin.md`（含选型表）+ `examples/five_layer_basin.rs`。
+- **测试**：lib + 集成（含 Drain/Cancel 并发关闭 60 轮、确定性时钟、`#[cfg(test)]` 钩子门）全平台 CI 绿。
+
+### Changed(infra): `ObjectPool` 提交路径几何扩容 + 槽位锁外预构建（PR #357；行为兼容）
+- **修复**：`submit` 大锁内 `VecDeque::try_reserve_exact` 零余量精确扩容（每次扩容搬数据，16 worker 实测 92% 时间堵锁）改为几何扩容（1.5×）+ 槽位锁外预构建、锁内纯入队；多桶并发扩容按共享配额两遍法分配，拒绝路径零物理残留。
+- **实测**：契约 FIFO 臂吞吐 2.8–4.7×、公平浸没臂 1.7–2.7×；Phase 2 理想模型公平护栏（8×/16×）原 0% 通过的 5 个微任务负载全部转绿。`IdleSlot` +8B（participant tag，PR #360）计入 `SLOT_META_OVERHEAD_BYTES`（144）。
+
+### Added(infra): 多 participant 池隔离（PR #360，`with_tiered_byte_budget_multi`）
+- **纯增量**：`ObjectPool::with_tiered_byte_budget_multi(budget, parts)`——槽位记 participant tag；`acquire_for(class)`/`insert_for(class)` 租约三重 fail-fast（participant 越界/未知/容量不符即 panic），归还按 tag 落回原 participant 账本（跨类借走在归还瞬间按新租约重认领，防重复计量）；prune/resize/池析构全路径账目回卷；`tiered_budget.rs` 零改动，兼容构造器（`with_shared_byte_quota`/`with_tiered_byte_quota`）语义不变。
+- **测试**：8 条池级守恒/租约 fail-fast/全路径回卷 + 全套件回归绿；`IdleSlot` 布局变化同步独占分配上界测试。
+
 ### Added(infra): opt-in TieredByteBudget 账本三形态（`LedgerMode` T0 GlobalCap / T1 CounterOnly / T2 Aggregated，ADR 0013 Wave 1 消融）
 - **纯增量（公开默认面零变化）**：新公开枚举 `skeleton_infra::tiered_budget::LedgerMode` 与构造器 `TieredByteBudget::with_ledger_mode(total, tiers, mode) -> Arc<Self>`；`new` 保持 T0 `GlobalCap` 语义逐位不变。T1（counter-only）：全局确认步恒成功（admit 线性化点 = 源账本 CAS；源配额拒收 `SourceQuotaUnavailable` 仍可能），`held` 退化为无条件 `fetch_add`（认领）/checked `fetch_sub`（回卷）维护的 O(1) 观测计数，无回滚路径；T2（no-global-RMW）：热路径只写成功来源账本（认领单 CAS、回卷单 checked_sub）。
 - **T2 观测面语义**：`held()` / `available()` / `ApproximateBudgetSnapshot.global_total_held` 改为 Σ源账本聚合读数（O(P) ≤ MAX_PARTICIPANTS，仅显式读数；checked_add 组装、坏账读数面 fail-fast 禁 saturating）——**静息精确、并发近似（非线性化快照，禁用于准入/正确性判断）**，值域恒 `[0, total]`（C1 定理 T1）。T1/T2 下 `RejectReason::GlobalCapFull` 结构性不可达 ⇒ `rejected_global_cap()` 恒 0；`rejected()` / `attempts()` 恒等式、回卷对称契约与来源判别语义三形态一致。

@@ -51,6 +51,13 @@ udf-skeleton-infra = { path = "<UDF_ROOT>/skeleton-infra" }
 **串联教程**：[docs/tutorials/thirty-min.md](docs/tutorials/thirty-min.md)——30 分钟走完非零效果路径（journal 持久化 → FxScope 效果作用域 → combine 分片 → TestStore 验收），每块代码真实编译运行过。
 **五层调度教程**：[docs/tutorials/five-layer-basin.md](docs/tutorials/five-layer-basin.md)——外层 async 收派 × 类盆执行 × 池句柄 × 分层字节预算逐层叠加（选型表教你什么时候别用），配套 `examples/five_layer_basin.rs` 可运行示例。
 
+**调度栈 opt-in 速览**（默认全部关闭、关闭态零开销；数字口径见 [issue #344](https://github.com/Be90nia/udf-frame/issues/344)）：
+- **池底座提速（自动生效，无需配置）**：提交路径几何扩容 + 槽位锁外预构建，池吞吐 2.8–4.7×（修的是默认路径公共开销）；
+- **分层字节预算保底**：`ObjectPool::with_tiered_byte_quota(Arc<TieredByteBudget>)`——多类争抢下按类别 reserve 保底 + 共享 elastic；
+- **多 participant 类别隔离**：`with_tiered_byte_budget_multi(budget, &parts)` + `acquire_for(class)` / `insert_for(class)`——槽位租约按 participant 记账，跨类互不借穿，归还按租约重认领；
+- **轻重防饿死保底**：`ExecutorBuilder::min_active_floor(mapping)`——重活占满 worker 时保底给轻组留认领位，`min_active_floor_stats()` 可观测；
+- **async 桥**：`AsyncBasinClient::new(exec)`（轮询回退）/ `with_event_driven(exec, cap)`（槽位完成事件驱动唤醒）。
+
 **第一天提示**（盲测实测 8 坑的高频五处，全表见 [cheatsheet](docs/tutorials/cheatsheet.md)）：
 - `FxScope::spawn_tracked` 需要 tokio reactor 上下文——同步 `main` 直接用会 panic，demo 从 `#[tokio::main]` 起步；
 - `JsonlJournal` 的 payload 必须序列化为 JSON object（enum 记得内部 tag，如 `#[serde(tag = "kind")]`——tag 键任取，`"t"` 是 journal 行 tag 顶层保留键会被拒；unit variant 裸字符串会被拒）；`replay` 前先 `flush`——flush=fsync 掉电真持久（干净 drop 亦有 BufWriter 兜底，真丢数据分界是进程崩溃）；
