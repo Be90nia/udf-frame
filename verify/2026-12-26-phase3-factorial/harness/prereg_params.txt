@@ -1,0 +1,68 @@
+# Phase 3 C×P×B 全因子 harness 冻结参数（PREREG.md §1/§2/§3 镜像 + harness 侧确定性细则）。
+# bench 正式模式启动时与本文件逐项核对编译期常量，不一致拒绝采数。冻结后禁改。
+# harness 侧细则（PREREG 未逐字冻结、由本文件钉死）：各负载 N、L3/L4 触摸字节、
+# L2 重类剂量数、L5 对象触摸字节、单元格命名与轮转种子。
+# 基线源码树：69927f9ac3b98b75af88c19618e6d2cbb74bd6d6（base-src/，git 状态钉死）。
+classes_k=3
+size0_kib=16
+size1_kib=64
+size2_kib=256
+reserve_pct0=25
+reserve_pct1=15
+reserve_pct2=10
+spin_light_us=20
+spin_mid_us=80
+spin_heavy_us=300
+l2_heavy_doses=6
+# L3 持续超额申领：每任务按本类字节目标借满并持有至任务末（P0 按 256KiB 折算件数，
+# 在借字节与 P1 等价）。9MiB > 8MiB 总预算 ⇒ 单任务归还波必然越过总账上限，
+# dropped_overflow 确定性触发（不依赖归还重叠时机）。
+l3_batch_bytes0=9437184
+l3_batch_bytes1=9437184
+l3_batch_bytes2=9437184
+l12_budget_mib=64
+l3_budget_mib=8
+l4_budget_mib=8
+n_l1=36000
+n_l2=36000
+n_l3=18000
+n_l4=12000
+n_l5=36000
+# 类/工作档配额均为千分比（Σ==1000），与 plan::class_permille/tier_permille 逐项核对。
+l1_class_pct0=400
+l1_class_pct1=350
+l1_class_pct2=250
+l1_tier_pct0=500
+l1_tier_pct1=350
+l1_tier_pct2=150
+l2_class_pct0=600
+l2_class_pct1=350
+l2_class_pct2=50
+l3_class_pct0=700
+l3_class_pct1=200
+l3_class_pct2=100
+l4_class_pct0=600
+l4_class_pct1=300
+l4_class_pct2=100
+l5_class_pct0=334
+l5_class_pct1=333
+l5_class_pct2=333
+l1_touch_divisor=2
+l2_touch_divisor=2
+l3_touch_bytes=1024
+l4_touch_bytes=1024
+l5_object_touch_bytes=1024
+l5_shared_buf_kib=256
+workers_a=16
+workers_b=4
+rounds=16
+l3_min_valid=12
+l3_max_rounds=24
+max_attempts_nonl3=32
+bootstrap_iters=2000
+ci_faster_high_pm=970
+ci_slower_low_pm=1030
+s5_regress_low_pm=1020
+seed=20261226
+producers=2
+submit_batch=256

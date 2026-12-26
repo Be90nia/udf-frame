@@ -1,0 +1,16 @@
+[package]
+name = "phase3-factorial-harness"
+version = "0.1.0"
+edition = "2021"
+
+# 独立 [workspace]：path 依赖钉死 base-src（69927f9 冻结源码树），不并入主仓
+# workspace、不污染主仓 Cargo.lock。范式照抄 verify/2026-12-26-trackr-reverify/harness。
+[workspace]
+
+[profile.release]
+opt-level = 3
+
+[dependencies]
+# C 轴（tiered_basin Executor）+ P/B 轴（ObjectPool 字节配额族）同 crate。
+# 不开 testing（无 fifo_ref 臂）；tokio 不进树（tiered_basin 同步面零 tokio 依赖）。
+udf-skeleton-infra = { path = "../base-src/skeleton-infra", default-features = false, features = ["pool", "class-basin"] }
