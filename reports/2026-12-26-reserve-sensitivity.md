@@ -1,6 +1,8 @@
-# Wave 2 reserve 比例敏感性正式报告（FLAT / TIERED-0 / TIERED-20 / TIERED-50）
+# Wave 2 单 participant 账本布局/比例敏感性诊断（FLAT / TIERED-0 / TIERED-20 / TIERED-50）
 
 **日期**：2026-12-26 · **账本**：T0 GlobalCap（Wave 1 KEEP_T0 裁决）· **形态**：P0 单共享池单 participant（C0P0 产品口径）、C0 默认 ThreadPool、K=3
+
+> **口径修订（2026-12-26，响应 #344 联合复审 P0-2）**：本 Wave 与 Phase 3 P0 同为**单 participant** 形态（本 Wave TIERED-50 = 50% reserve；Phase 3 C0P0B1 = 25% reserve，比例不同）。二者可互证的只是「单 participant Tiered 账本形态的端到端观测可重复」，**不是 reserve 保护语义/跨类隔离的交叉验证**——class-level reserve isolation 在两个实验中均 NOT ESTABLISHED。v1 标题中的「reserve 保护」框架按此收窄。
 **预注册**：sha256 `8f88768d…`（采数前冻结）· **采数**：机器独占窗口，4 格 × 16 干净轮满额（4 臂平衡轮转、重叠剔除零污染）· 总耗时 5.8 分钟
 
 ## 核心结果
@@ -23,13 +25,13 @@
 
 单调剂量-响应、CI 紧、16 轮满额。**W4 上 reserve 档位无影响**（T20/T50 vs T0 全 NO_DIFF）；L4 全部 NO_DIFF。
 
-### 3. 交叉验证
+### 3. 同族观测可重复性（非语义互证）
 
-TIERED-50 vs FLAT makespan 0.829（本 Wave）≈ Phase 3 条件切片 C0P0B1 0.866 S_FASTER（同形态、独立采样器/独立日期）——两次实验同向互证，B 在紧预算争抢下的端到端收益可重复。
+TIERED-50 vs FLAT makespan 0.829（本 Wave，单 participant 50%）与 Phase 3 条件切片 C0P0B1 0.866 S_FASTER（单 participant 25%，独立采样器/独立日期）方向一致——可重复的是「**单 participant Tiered 账本形态在紧预算争抢下端到端更快**」这一观测；由于两者比例不同且均为单 participant，**不能作为 reserve 保护语义或跨类隔离的交叉验证**（见 §4 归因缺口与顶部口径修订）。
 
 ### 4. 诚实披露：机制归因缺口
 
-单 participant 下 reserve/elastic 只是同一容量的记账拆分，**理论上不应产生任何容量语义差异**；但实测呈单调剂量-响应且 hit_med 随 reserve 单调升（0.930→0.951）。可重复但不明机制——假说：双账本 admit 把 CAS 负载分流到两条 cache line（`reserved_held`+`held` 交替 vs FLAT 单行），改变了争用拓扑并耦合复用率。**在 Wave 3 profile 证实前，不得把「reserve 越高越好」写进产品建议**；本数据仅支持「TIERED-50 形态在该画像可复现地优于 FLAT」。
+单 participant 下 reserve/elastic 只是同一容量的记账拆分，**理论上不应产生任何容量语义差异**；但实测呈单调剂量-响应且 hit_med 随 reserve 单调升（0.930→0.951）。可重复但不明机制——假说：双账本 admit 把 CAS 负载分流到两条 cache line（`reserved_held`+`held` 交替 vs FLAT 单行），改变了争用拓扑并耦合复用率。**在 Wave 3 profile 证实前，不得把「reserve 越高越好」写进产品建议**；本数据仅支持「TIERED-50 形态在该画像可复现地优于 FLAT」。另据 P0-1/P0-2：**本 Wave 不构成任何跨类别保底隔离证据**；真正验证 class-level reserve 需「共享物理池 + 多逻辑 participant」API（设计稿 `reports/2026-12-26-path-b-multi-participant-design.md`，待批准）。
 
 ### 5. B 产品画像裁决（按 PREREG 分解口径）
 
