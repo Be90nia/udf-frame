@@ -51,11 +51,11 @@ impl AdaptiveQControlConfig {
             min_samples: 16,
             persist_down: 2,
             redline_windows: 2,
-            cooldown_valid_windows: 3,
+            cooldown_valid_windows: 2,
             min_dwell_valid_windows: 2,
             trial_valid_windows: 3,
-            probe_gap_base_windows: 16,
-            probe_gap_jitter_windows: 8,
+            probe_gap_base_windows: 6,
+            probe_gap_jitter_windows: 4,
             switch_budget_per_epoch: 8,
             epoch_valid_windows: 64,
             pressure_fair_ratio_permille: 250,
@@ -95,6 +95,11 @@ impl AdaptiveQControlConfig {
         }
         if self.redline_windows == 0 {
             return Err(E::Invalid("redline_windows must be >= 1"));
+        }
+        if self.persist_down > 1024 || self.redline_windows > 1024 {
+            return Err(E::Invalid(
+                "persist_down and redline_windows must be <= 1024",
+            ));
         }
         if self.trial_valid_windows < 2 {
             return Err(E::Invalid("trial_valid_windows must be >= 2"));
@@ -236,6 +241,17 @@ impl AdpQState {
         x
     }
 
+    fn try_hard_timeout(&mut self, cfg: &AdaptiveQControlConfig) {
+        if self.trial_active && self.trial_total_windows > cfg.trial_valid_windows.saturating_mul(4)
+        {
+            self.cur_idx = self.trial_prev_idx;
+            self.trial_active = false;
+            self.probe_backoff = doubled_backoff(self.probe_backoff);
+            self.probe_gap_left = self.probe_backoff;
+            self.probe_rolled_back = self.probe_rolled_back.saturating_add(1);
+        }
+    }
+
     fn rollback_trial(&mut self, cfg: &AdaptiveQControlConfig) {
         self.cur_idx = self.trial_prev_idx;
         self.trial_active = false;
@@ -302,9 +318,11 @@ fn doubled_backoff(backoff: u32) -> u32 {
     backoff.max(1).saturating_mul(2).min(128)
 }
 
-/// ADP-B 单窗口固定优先级决策：Fallback > 非 Valid 中性 > P0 红线 > P1 压力 > P2 试次验证 > P3 基线/探测。
+/// ADP-B 单窗口固定优先级决策：Fallback > Sparse 中性 > P0 红线 > P1 压力 > Coalesced 降方向限定 > P2 试次验证 > P3 基线/探测。
 ///
-/// cooldown 递减顺序固定：仅在 `Valid` 窗步骤 4 开头递减一次，随后 P0/P1/P2/P3 读取递减后的值。
+/// `Coalesced`（窗口晚到合并、数据非负保守可用）不屏蔽安全：照常推进 streak 与 P0 红线 / P1 压力降档，
+/// 但禁止 P2 试次 Commit 与新 Probe 启动（降方向永远保守安全，Coalesced 不屏蔽安全）。
+/// cooldown 递减顺序固定：仅在非 Sparse 的非 Fallback 窗步骤 4 开头递减一次，随后 P0/P1 读取递减后的值。
 pub(crate) fn evaluate_q_window(
     state: &mut AdpQState,
     input: AdpQWindowInput,
@@ -327,21 +345,13 @@ pub(crate) fn evaluate_q_window(
         return cfg.q_ladder[0];
     }
 
-    // 3. Sparse / Coalesced：中性跳过，不动 streak / cooldown / trial_valid_done；只检查试次硬超时。
-    if input.status != WindowStatus::Valid {
-        if state.trial_active
-            && state.trial_total_windows > cfg.trial_valid_windows.saturating_mul(4)
-        {
-            state.cur_idx = state.trial_prev_idx;
-            state.trial_active = false;
-            state.probe_backoff = doubled_backoff(state.probe_backoff);
-            state.probe_gap_left = state.probe_backoff;
-            state.probe_rolled_back = state.probe_rolled_back.saturating_add(1);
-        }
+    // 3. Sparse（样本太少不可信）：中性跳过，不动 streak / cooldown / trial_valid_done；只检查试次硬超时。
+    if input.status == WindowStatus::Sparse {
+        state.try_hard_timeout(cfg);
         return cfg.q_ladder[state.cur_idx];
     }
 
-    // 4. Valid 窗：有效序号、翻滚预算重置、cooldown 递减、真连续计数。
+    // 4. Valid 与 Coalesced 共用：有效序号、翻滚预算重置、cooldown 递减、真连续计数（u32 饱和不截断）。
     state.valid_seq = state.valid_seq.saturating_add(1);
     if state
         .valid_seq
@@ -352,19 +362,19 @@ pub(crate) fn evaluate_q_window(
     state.cooldown_left = state.cooldown_left.saturating_sub(1);
 
     if input.zero_service_class {
-        state.zero_service_streak = state.zero_service_streak.saturating_add(1).min(255);
+        state.zero_service_streak = state.zero_service_streak.saturating_add(1);
     } else {
         state.zero_service_streak = 0;
     }
     if input.under_served {
-        state.down_streak = state.down_streak.saturating_add(1).min(255);
+        state.down_streak = state.down_streak.saturating_add(1);
         state.codel_quiet_streak = 0;
     } else {
         state.down_streak = 0;
         state.codel_quiet_streak = state.codel_quiet_streak.saturating_add(1);
     }
 
-    // 5. P0 红线：豁免预算与驻留，剥夺试次所有权直接回 q_base（绝不走 P2 回滚抬 q）。
+    // 5. P0 红线：豁免预算与驻留，剥夺试次所有权直接回 q_base（绝不走 P2 回滚抬 q）。Coalesced 同样执行。
     if state.zero_service_streak >= cfg.redline_windows {
         state.trial_active = false;
         if state.cur_idx != 0 {
@@ -378,7 +388,7 @@ pub(crate) fn evaluate_q_window(
         return cfg.q_ladder[0];
     }
 
-    // 6. P1 压力退档（CoDel 风格）：无条件先剥夺试次所有权，再按驻留单步降档。
+    // 6. P1 压力退档（CoDel 风格）：无条件先剥夺试次所有权，再按驻留单步降档。Coalesced 同样执行。
     if state.down_streak >= cfg.persist_down {
         state.trial_active = false;
         if state.cur_idx > 0
@@ -394,7 +404,13 @@ pub(crate) fn evaluate_q_window(
         return cfg.q_ladder[state.cur_idx];
     }
 
-    // 7. P2 试次验证：累计有效验证窗与换盆/吞吐，到期按 5% 换盆率下降 + 3% 吞吐保护裁决。
+    // 6.5 Coalesced 限制：绝不走 P2 Commit 抬升或 P3 新探测/基线抬升，只受 P0/P1 与试次硬超时约束。
+    if input.status == WindowStatus::Coalesced {
+        state.try_hard_timeout(cfg);
+        return cfg.q_ladder[state.cur_idx];
+    }
+
+    // 7. P2 试次验证（仅 Valid 窗）：累计有效验证窗与换盆/吞吐，到期按 5% 换盆率下降 + 3% 吞吐保护裁决。
     if state.trial_active {
         state.trial_valid_done = state.trial_valid_done.saturating_add(1);
         state.trial_switches = state.trial_switches.saturating_add(input.win_switches);
@@ -535,11 +551,11 @@ mod tests {
         assert_eq!(cfg.min_samples, 16);
         assert_eq!(cfg.persist_down, 2);
         assert_eq!(cfg.redline_windows, 2);
-        assert_eq!(cfg.cooldown_valid_windows, 3);
+        assert_eq!(cfg.cooldown_valid_windows, 2);
         assert_eq!(cfg.min_dwell_valid_windows, 2);
         assert_eq!(cfg.trial_valid_windows, 3);
-        assert_eq!(cfg.probe_gap_base_windows, 16);
-        assert_eq!(cfg.probe_gap_jitter_windows, 8);
+        assert_eq!(cfg.probe_gap_base_windows, 6);
+        assert_eq!(cfg.probe_gap_jitter_windows, 4);
         assert_eq!(cfg.switch_budget_per_epoch, 8);
         assert_eq!(cfg.epoch_valid_windows, 64);
         assert_eq!(cfg.pressure_fair_ratio_permille, 250);
@@ -570,6 +586,16 @@ mod tests {
         bad = cfg.clone();
         bad.redline_windows = 0;
         assert!(bad.validate(4, false, true, Some(16)).is_err());
+        bad = cfg.clone();
+        bad.persist_down = 1025;
+        assert!(bad.validate(4, false, true, Some(16)).is_err());
+        bad = cfg.clone();
+        bad.redline_windows = 1025;
+        assert!(bad.validate(4, false, true, Some(16)).is_err());
+        bad = cfg.clone();
+        bad.persist_down = 1024;
+        bad.redline_windows = 1024;
+        assert!(bad.validate(4, false, true, Some(16)).is_ok());
         bad = cfg.clone();
         bad.trial_valid_windows = 1;
         assert!(bad.validate(4, false, true, Some(16)).is_err());
@@ -973,7 +999,7 @@ mod tests {
     }
 
     #[test]
-    fn qcfg_non_valid_windows_neutral() {
+    fn qcfg_sparse_windows_neutral() {
         let cfg = base_cfg();
         let mut state = AdpQState::new(cfg.seed);
         state.cur_idx = 1;
@@ -982,35 +1008,161 @@ mod tests {
         state.cooldown_left = 4;
         let seq_before = state.valid_seq;
 
-        for status in [WindowStatus::Sparse, WindowStatus::Coalesced] {
-            for under in [false, true] {
-                let input = AdpQWindowInput {
-                    status,
-                    under_served: under,
-                    zero_service_class: true,
-                    ..valid_input(2, 1)
-                };
-                let q = evaluate_q_window(&mut state, input, &cfg);
+        for under in [false, true] {
+            let input = AdpQWindowInput {
+                status: WindowStatus::Sparse,
+                under_served: under,
+                zero_service_class: true,
+                ..valid_input(2, 1)
+            };
+            let q = evaluate_q_window(&mut state, input, &cfg);
+            assert_eq!(q, cfg.q_ladder[1]);
+            assert_eq!(state.down_streak, 1, "Sparse must not change down_streak");
+            assert_eq!(state.cooldown_left, 4, "Sparse must not decrement cooldown");
+            assert_eq!(
+                state.zero_service_streak, 0,
+                "Sparse must not push redline streak"
+            );
+            assert_eq!(
+                state.codel_quiet_streak, 0,
+                "Sparse must not push quiet streak"
+            );
+            assert_eq!(state.valid_seq, seq_before);
+            assert!(!state.trial_active);
+        }
+    }
+
+    #[test]
+    fn qcfg_redline_from_high_tier_drops_directly_to_q_base() {
+        let cfg = base_cfg();
+        for start_idx in [2_usize, 3_usize] {
+            let mut state = AdpQState::new(cfg.seed);
+            state.cur_idx = start_idx;
+            state.trial_active = true;
+            state.trial_prev_idx = 1; // 非零回滚目标：回滚抬升与单步 -1 变异均必须失败
+            state.trial_valid_done = 0;
+
+            let mut q = cfg.q_ladder[start_idx];
+            for _ in 0..cfg.redline_windows {
+                q = evaluate_q_window(&mut state, redline_input(), &cfg);
+            }
+            assert_eq!(
+                q, cfg.q_ladder[0],
+                "redline from idx={start_idx} must jump straight to q_base"
+            );
+            assert_eq!(state.cur_idx, 0);
+            assert!(!state.trial_active);
+            assert_eq!(state.redline_drops, 1);
+            assert_eq!(state.probe_rolled_back, 0);
+        }
+    }
+
+    #[test]
+    fn qcfg_streaks_saturate_u32_without_255_clamp() {
+        let mut cfg = base_cfg();
+        cfg.redline_windows = 300;
+        let mut redline_only = redline_input();
+        redline_only.win_switches = 0; // 挡住 P3 探测启动，纯隔离 zero_service_streak
+        let mut s = AdpQState::new(cfg.seed);
+        s.cur_idx = 1;
+        for _ in 0..299 {
+            assert_eq!(
+                evaluate_q_window(&mut s, redline_only, &cfg),
+                cfg.q_ladder[1]
+            );
+        }
+        assert_eq!(
+            s.redline_drops, 0,
+            "299 streak must not fire redline_windows=300 (255 clamp mutant)"
+        );
+        assert_eq!(
+            evaluate_q_window(&mut s, redline_only, &cfg),
+            cfg.q_ladder[0]
+        );
+        assert_eq!(s.redline_drops, 1);
+
+        cfg.persist_down = 300;
+        cfg.min_dwell_valid_windows = 0;
+        let mut p = AdpQState::new(cfg.seed);
+        p.cur_idx = 1;
+        for _ in 0..299 {
+            assert_eq!(
+                evaluate_q_window(&mut p, pressure_input(), &cfg),
+                cfg.q_ladder[1]
+            );
+        }
+        assert_eq!(
+            p.pressure_downs, 0,
+            "299 pressure streak must not fire persist_down=300"
+        );
+        assert_eq!(
+            evaluate_q_window(&mut p, pressure_input(), &cfg),
+            cfg.q_ladder[0]
+        );
+        assert_eq!(p.pressure_downs, 1);
+    }
+
+    #[test]
+    fn qcfg_coalesced_preserves_safety_direction_and_blocks_up() {
+        let mut cfg = base_cfg();
+        cfg.min_dwell_valid_windows = 0;
+        cfg.cooldown_valid_windows = 0;
+
+        // 1. Coalesced 下 P0 红线仍直接回 q_base（不屏蔽安全）
+        let mut r = AdpQState::new(cfg.seed);
+        r.cur_idx = 2;
+        r.trial_active = true;
+        r.trial_prev_idx = 1;
+        let mut qr = 0;
+        for _ in 0..cfg.redline_windows {
+            let mut input = redline_input();
+            input.status = WindowStatus::Coalesced;
+            qr = evaluate_q_window(&mut r, input, &cfg);
+        }
+        assert_eq!(qr, cfg.q_ladder[0]);
+        assert_eq!(r.cur_idx, 0);
+        assert!(!r.trial_active);
+
+        // 2. Coalesced 下 P1 压力仍按步降档
+        let mut p = AdpQState::new(cfg.seed);
+        p.cur_idx = 2;
+        for i in 0..cfg.persist_down {
+            let mut input = pressure_input();
+            input.status = WindowStatus::Coalesced;
+            let q = evaluate_q_window(&mut p, input, &cfg);
+            if i + 1 < cfg.persist_down {
+                assert_eq!(q, cfg.q_ladder[2]);
+            } else {
                 assert_eq!(q, cfg.q_ladder[1]);
-                assert_eq!(
-                    state.down_streak, 1,
-                    "non-Valid must not change down_streak"
-                );
-                assert_eq!(
-                    state.cooldown_left, 4,
-                    "non-Valid must not decrement cooldown"
-                );
-                assert_eq!(
-                    state.zero_service_streak, 0,
-                    "non-Valid must not push redline streak"
-                );
-                assert_eq!(
-                    state.codel_quiet_streak, 0,
-                    "non-Valid must not push quiet streak"
-                );
-                assert_eq!(state.valid_seq, seq_before);
-                assert!(!state.trial_active);
             }
         }
+        assert_eq!(p.pressure_downs, 1);
+        assert_eq!(p.cur_idx, 1);
+
+        // 3. Coalesced 下禁止启动新 Probe
+        let mut fresh = AdpQState::new(cfg.seed);
+        for _ in 0..20 {
+            let mut input = valid_input(100, 40);
+            input.status = WindowStatus::Coalesced;
+            assert_eq!(evaluate_q_window(&mut fresh, input, &cfg), cfg.q_ladder[0]);
+        }
+        assert_eq!(
+            fresh.probe_started, 0,
+            "Coalesced must never start new probe"
+        );
+
+        // 4. Coalesced 下在跑试次不 Commit 抬升；压力一来立即剥夺
+        let mut t = AdpQState::new(cfg.seed);
+        let _ = drive_probe_start(&mut t, &cfg);
+        assert!(t.trial_active && t.cur_idx == 1);
+        for _ in 0..cfg.trial_valid_windows {
+            // 试次换盆率极低（够 Commit 的降盆收益），但窗是 Coalesced
+            let mut input = valid_input(100, 1);
+            input.status = WindowStatus::Coalesced;
+            assert_eq!(evaluate_q_window(&mut t, input, &cfg), cfg.q_ladder[1]);
+        }
+        assert_eq!(t.probe_committed, 0, "Coalesced must never commit a trial");
+        assert!(t.trial_active);
+        assert_eq!(t.trial_valid_done, 0);
     }
 }

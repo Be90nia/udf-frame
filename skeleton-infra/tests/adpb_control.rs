@@ -272,9 +272,10 @@ fn adpb_idle_windows_and_mechanism_exercise_with_task_conservation() {
         || ex.adaptive_q_control_stats().windows_total >= idle_w0 + 2,
     );
 
-    // 2. 多类波次负载驱动真实调节动作，全部任务守恒 Completed。
+    // 2. 多类波次负载驱动真实调节动作，q_limit 必须真实离开初始 max_batch_q，全部任务守恒 Completed。
     let mut handles = Vec::new();
     let mut submitted = 0u64;
+    let mut saw_non_base_q = false;
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let mut wave = Vec::with_capacity(600);
@@ -291,18 +292,24 @@ fn adpb_idle_windows_and_mechanism_exercise_with_task_conservation() {
         let round_deadline = (Instant::now() + Duration::from_millis(500)).min(deadline);
         while Instant::now() < round_deadline {
             let s = ex.adaptive_q_control_stats();
-            if s.probe_started + s.pressure_downs + s.redline_drops > 0 {
+            if s.q_limit != Q_BASE {
+                saw_non_base_q = true;
+            }
+            if saw_non_base_q && s.probe_started + s.pressure_downs + s.redline_drops > 0 {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(1));
         }
         let s = ex.adaptive_q_control_stats();
-        if s.probe_started + s.pressure_downs + s.redline_drops > 0 {
+        if s.q_limit != Q_BASE {
+            saw_non_base_q = true;
+        }
+        if saw_non_base_q && s.probe_started + s.pressure_downs + s.redline_drops > 0 {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "no ADP-B action triggered within 15s: {s:?}"
+            "no ADP-B action/q_limit departure within 15s: {s:?}"
         );
     }
 
@@ -311,6 +318,10 @@ fn adpb_idle_windows_and_mechanism_exercise_with_task_conservation() {
     assert!(
         stats.pressure_downs + stats.redline_drops + stats.probe_started > 0,
         "at least one control action must fire: {stats:?}"
+    );
+    assert!(
+        saw_non_base_q,
+        "q_limit must actually leave initial max_batch_q under load (not just stay on ladder)"
     );
     assert!(ladder().contains(&stats.q_limit));
 
@@ -333,6 +344,85 @@ fn adpb_idle_windows_and_mechanism_exercise_with_task_conservation() {
     }
     assert_eq!(ex.adaptive_policy_snapshot().q_suggested, 0);
     assert_eq!(ex.adaptive_policy_log_stats(), (0, 0));
+
+    ex.join();
+}
+
+#[test]
+fn adpb_only_cancel_storm_never_trips_backlog_debug_assert() {
+    // ADP-B-only 不维护 win_arrivals / ledger：3ms 高频闭窗 + 大量提交/取消/批提交交错，
+    // debug_assertions 下若误跑 ADP-A 的 backlog_now == start + arrivals - pops 断言必 panic。
+    let mut q_cfg = AdaptiveQControlConfig::new(ladder());
+    q_cfg.window_ns = 3_000_000;
+    q_cfg.min_samples = 2;
+    let ex = base_builder(4)
+        .adaptive_q_control(q_cfg)
+        .build()
+        .expect("ADP-B-only cancel storm build");
+
+    let mut all_handles = Vec::new();
+    let mut submitted = 0u64;
+    let mut wave_idx = 0u64;
+
+    while submitted < 3_000u64 {
+        wave_idx += 1;
+        for k in 0..80usize {
+            let c = ex
+                .class_id(((submitted as usize + k) % 4) as u32)
+                .expect("class");
+            let spin = if k % 7 == 0 { 40_000 } else { 400 };
+            let h = ex.submit(item(c, 0, spin)).expect("submit single");
+            if !k.is_multiple_of(3) {
+                h.request_cancel();
+            }
+            all_handles.push(h);
+            submitted += 1;
+        }
+        let c_batch = ex.class_id((wave_idx % 4) as u32).expect("batch class");
+        let batch_items = (0..32usize)
+            .map(|k| item(c_batch, 0, 800 + k as u32))
+            .collect();
+        let receipt = ex.submit_batch(batch_items).expect("submit batch");
+        for h in receipt.handles {
+            if wave_idx.is_multiple_of(2) {
+                h.request_cancel();
+            }
+            all_handles.push(h);
+            submitted += 1;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    for h in &all_handles {
+        let w = h.wait_timeout(Duration::from_secs(15));
+        assert!(
+            !matches!(w, WaitOutcome::TimedOut),
+            "every task must reach a real terminal outcome"
+        );
+        assert!(h.outcome().is_some(), "TaskOutcome must be written");
+    }
+
+    let m = ex.metrics_snapshot();
+    assert_eq!(m.pending_total, 0);
+    assert_eq!(m.running_total, 0);
+    assert_eq!(m.inflight_count, 0);
+    assert_eq!(m.panicked_total, 0, "no task panic allowed");
+    assert_eq!(m.worker_exit_total, 0, "no unexpected worker exit");
+    assert_eq!(
+        m.completed_total + m.cancelled_before_start_total + m.cancelled_coop_total,
+        submitted,
+        "terminal outcome conservation"
+    );
+    assert_eq!(
+        m.completed_total + m.cancelled_coop_total + m.cancelled_before_start_total,
+        all_handles.len() as u64
+    );
+
+    let s = ex.adaptive_q_control_stats();
+    assert!(
+        s.windows_total >= 5,
+        "storm must have closed multiple ADP-B windows: {s:?}"
+    );
 
     ex.join();
 }

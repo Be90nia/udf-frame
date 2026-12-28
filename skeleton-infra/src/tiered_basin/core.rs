@@ -575,16 +575,25 @@ fn pop_bucket_and_account_locked(
     let now = core.clock.now();
     #[cfg(feature = "adaptive-policy")]
     if s.adp.is_some() {
-        let workers_alive = s.workers_alive;
-        let busy = busy_workers_locked(s);
-        if let Some(a) = s.adp.as_mut() {
-            // 认领写入 inflight 前先结算旧区间积分（复用本次 now，零额外读钟）
-            let _ = a.ledger.settle(now, workers_alive, busy);
-            checked_add_window_count(&mut a.controller, &mut a.win_pops, 1);
+        if s.adp_a_enabled {
+            let workers_alive = s.workers_alive;
+            let busy = busy_workers_locked(s);
+            if let Some(a) = s.adp.as_mut() {
+                // 认领写入 inflight 前先结算旧区间积分（复用本次 now，零额外读钟）
+                let _ = a.ledger.settle(now, workers_alive, busy);
+                checked_add_window_count(&mut a.controller, &mut a.win_pops, 1);
+                a.pops_since_window_check = a.pops_since_window_check.saturating_add(1);
+            }
+            if let Some(b) = s.adpb.as_mut() {
+                b.tag_pops[c] = b.tag_pops[c].saturating_add(1);
+            }
+        } else if let Some(a) = s.adp.as_mut() {
+            // ADP-B-only：只做三次锁内普通内存加，不碰积分账本 / controller / 额外读钟
+            a.win_pops = a.win_pops.saturating_add(1);
             a.pops_since_window_check = a.pops_since_window_check.saturating_add(1);
-        }
-        if let Some(b) = s.adpb.as_mut() {
-            b.tag_pops[c] = b.tag_pops[c].saturating_add(1);
+            if let Some(b) = s.adpb.as_mut() {
+                b.tag_pops[c] = b.tag_pops[c].saturating_add(1);
+            }
         }
     }
     s.running_total += 1;
@@ -652,7 +661,7 @@ fn busy_workers_locked(s: &SchedState) -> usize {
 
 #[cfg(feature = "adaptive-policy")]
 fn settle_adp_now(s: &mut SchedState, now: Instant) {
-    if s.adp.is_none() {
+    if !s.adp_a_enabled || s.adp.is_none() {
         return;
     }
     let workers_alive = s.workers_alive;
@@ -693,9 +702,6 @@ fn adp_close_window_locked(s: &mut SchedState, now: Instant, close_flush: bool) 
     if s.adp.is_none() {
         return;
     }
-    let workers_alive = s.workers_alive;
-    let busy = busy_workers_locked(s);
-    let next_seq = s.next_enqueue_seq;
     let backlog_now = s.pending_total as u64;
     let queue_ref = s.max_pending_tasks.max(s.pending_total).max(1) as u64;
     #[cfg(debug_assertions)]
@@ -712,68 +718,77 @@ fn adp_close_window_locked(s: &mut SchedState, now: Instant, close_flush: bool) 
         );
     }
 
+    let busy_for_a = if s.adp_a_enabled {
+        busy_workers_locked(s)
+    } else {
+        0
+    };
     let Some(a) = s.adp.as_mut() else {
         return;
     };
-    // ② 积分结算（锁内只读一次 now 并复用）
-    let clock_rollback = now
-        .checked_duration_since(a.ledger.last_settle_at)
-        .is_none()
-        || now.checked_duration_since(a.win_open_at).is_none();
-    let _ = a.ledger.settle(now, workers_alive, busy);
-    let util_opt = a.ledger.util_permille();
-    let util_invalid = a.ledger.util_invalid;
-
-    // ③ 计算利用率与指标，先正确归类 WindowStatus 再求值写环
-    let elapsed_ns = now
-        .checked_duration_since(a.win_open_at)
-        .map_or(0, |d| d.as_nanos());
-    let window_ns = u128::from(a.policy.window_ns);
-    let status = if clock_rollback || util_invalid {
-        WindowStatus::Stale
-    } else if elapsed_ns >= window_ns.saturating_mul(2) {
-        WindowStatus::Coalesced
-    } else if util_opt.is_none() {
-        WindowStatus::Stale
-    } else if a.win_pops >= u64::from(a.policy.min_samples) {
-        WindowStatus::Valid
-    } else {
-        WindowStatus::Sparse
-    };
-    let backlog_level_permille = match backlog_now
-        .checked_mul(1000)
-        .and_then(|v| v.checked_div(queue_ref))
-    {
-        Some(p) => p.min(1000) as u32,
-        None => {
-            a.controller.enter_fallback(FallbackReason::CounterOverflow);
-            0
-        }
-    };
-    let net = i128::from(a.win_arrivals) - i128::from(a.win_pops);
-    let denom = i128::from(a.win_arrivals.max(a.win_pops).max(1));
-    let net_trend = if net > 0 {
-        NetTrend::Growing {
-            permille: ((net * 1000) / denom).min(1000) as u32,
-        }
-    } else if net < 0 {
-        NetTrend::Shrinking {
-            permille: ((-net * 1000) / denom).min(1000) as u32,
-        }
-    } else {
-        NetTrend::Flat
-    };
-    let enqueue_seq_lag = a
-        .win_first_seq
-        .map_or(0, |first| a.win_last_seq.saturating_sub(first));
-    if !close_flush {
-        debug_assert_eq!(
-            i128::from(backlog_now),
-            i128::from(a.win_start_backlog) + i128::from(a.win_arrivals) - i128::from(a.win_pops),
-            "Open window backlog conservation: backlog_now == backlog_start + arrivals - pops"
-        );
-    }
     if s.adp_a_enabled {
+        let workers_alive = s.workers_alive;
+        let busy = busy_for_a;
+        let next_seq = s.next_enqueue_seq;
+        // ② 积分结算（锁内只读一次 now 并复用）
+        let clock_rollback = now
+            .checked_duration_since(a.ledger.last_settle_at)
+            .is_none()
+            || now.checked_duration_since(a.win_open_at).is_none();
+        let _ = a.ledger.settle(now, workers_alive, busy);
+        let util_opt = a.ledger.util_permille();
+        let util_invalid = a.ledger.util_invalid;
+
+        // ③ 计算利用率与指标，先正确归类 WindowStatus 再求值写环
+        let elapsed_ns = now
+            .checked_duration_since(a.win_open_at)
+            .map_or(0, |d| d.as_nanos());
+        let window_ns = u128::from(a.policy.window_ns);
+        let status = if clock_rollback || util_invalid {
+            WindowStatus::Stale
+        } else if elapsed_ns >= window_ns.saturating_mul(2) {
+            WindowStatus::Coalesced
+        } else if util_opt.is_none() {
+            WindowStatus::Stale
+        } else if a.win_pops >= u64::from(a.policy.min_samples) {
+            WindowStatus::Valid
+        } else {
+            WindowStatus::Sparse
+        };
+        let backlog_level_permille = match backlog_now
+            .checked_mul(1000)
+            .and_then(|v| v.checked_div(queue_ref))
+        {
+            Some(p) => p.min(1000) as u32,
+            None => {
+                a.controller.enter_fallback(FallbackReason::CounterOverflow);
+                0
+            }
+        };
+        let net = i128::from(a.win_arrivals) - i128::from(a.win_pops);
+        let denom = i128::from(a.win_arrivals.max(a.win_pops).max(1));
+        let net_trend = if net > 0 {
+            NetTrend::Growing {
+                permille: ((net * 1000) / denom).min(1000) as u32,
+            }
+        } else if net < 0 {
+            NetTrend::Shrinking {
+                permille: ((-net * 1000) / denom).min(1000) as u32,
+            }
+        } else {
+            NetTrend::Flat
+        };
+        let enqueue_seq_lag = a
+            .win_first_seq
+            .map_or(0, |first| a.win_last_seq.saturating_sub(first));
+        if !close_flush {
+            debug_assert_eq!(
+                i128::from(backlog_now),
+                i128::from(a.win_start_backlog) + i128::from(a.win_arrivals)
+                    - i128::from(a.win_pops),
+                "Open window backlog conservation: backlog_now == backlog_start + arrivals - pops"
+            );
+        }
         latch_fallback_from_signals(&mut a.controller, next_seq, false, false);
         let input = WindowInputs {
             status,
@@ -794,6 +809,8 @@ fn adp_close_window_locked(s: &mut SchedState, now: Instant, close_flush: bool) 
         if a.ring.overflow_latched {
             a.controller.enter_fallback(FallbackReason::CounterOverflow);
         }
+        // ④ 滚动积分基线（仅 ADP-A 维护积分账本）
+        a.ledger.roll_window_baseline();
     }
 
     // ADP-B：在清零窗口计数前用当前窗口 tag_pops / basin_switches 差值求值并写 q_limit
@@ -832,10 +849,21 @@ fn adp_close_window_locked(s: &mut SchedState, now: Instant, close_flush: bool) 
             .0
             .basin_switches
             .saturating_sub(b.win_start_basin_switches);
-        let q_window_ns = u128::from(b.cfg.window_ns);
-        let q_status = if clock_rollback || util_invalid || util_opt.is_none() {
+        // ADP-B 不使用积分利用率（ledger 在 ADP-B-only 下不 settle），时钟回拨仅看窗口起点
+        let clock_rollback_q = now.checked_duration_since(a.win_open_at).is_none();
+        let elapsed_ns_q = now
+            .checked_duration_since(a.win_open_at)
+            .map_or(0, |d| d.as_nanos());
+        // 双开时实际闭窗周期取 ADP-A 的 window_ns，避免用 ADP-B 参数误判 Coalesced
+        let actual_win_ns = if s.adp_a_enabled {
+            a.policy.window_ns
+        } else {
+            b.cfg.window_ns
+        };
+        let q_window_ns = u128::from(actual_win_ns);
+        let q_status = if clock_rollback_q {
             WindowStatus::Stale
-        } else if elapsed_ns >= q_window_ns.saturating_mul(2) {
+        } else if elapsed_ns_q >= q_window_ns.saturating_mul(2) {
             WindowStatus::Coalesced
         } else if a.win_pops >= u64::from(b.cfg.min_samples) {
             WindowStatus::Valid
@@ -852,7 +880,7 @@ fn adp_close_window_locked(s: &mut SchedState, now: Instant, close_flush: bool) 
                 under_served,
                 zero_service_class,
                 close_flush,
-                clock_rollback,
+                clock_rollback: clock_rollback_q,
             },
             &b.cfg,
         );
@@ -869,8 +897,6 @@ fn adp_close_window_locked(s: &mut SchedState, now: Instant, close_flush: bool) 
         b.win_start_basin_switches = s.hot.0.basin_switches;
     }
 
-    // ④ 滚动积分基线
-    a.ledger.roll_window_baseline();
     // ⑤ 清零窗口计数、置窗口起点（CloseFlush 不开启新窗）
     a.win_arrivals = 0;
     a.win_pops = 0;
@@ -1447,11 +1473,13 @@ where
         g.tag_len[t][c] += 1;
         g.pending_total += 1;
         #[cfg(feature = "adaptive-policy")]
-        if let Some(a) = g.adp.as_mut() {
-            if a.win_first_seq.is_none() {
-                a.win_first_seq = Some(enqueue_seq);
+        if g.adp_a_enabled {
+            if let Some(a) = g.adp.as_mut() {
+                if a.win_first_seq.is_none() {
+                    a.win_first_seq = Some(enqueue_seq);
+                }
+                a.win_last_seq = enqueue_seq;
             }
-            a.win_last_seq = enqueue_seq;
         }
         refresh_masks_locked(&mut g, t, c);
         handles.push(TaskHandle::new(task_id, slot, options.cancellable));
@@ -1459,7 +1487,7 @@ where
     }
 
     #[cfg(feature = "adaptive-policy")]
-    {
+    if g.adp_a_enabled {
         let next_seq = g.next_enqueue_seq;
         if let Some(a) = g.adp.as_mut() {
             checked_add_window_count(&mut a.controller, &mut a.win_arrivals, n as u64);
@@ -1714,7 +1742,7 @@ where
     g.tag_len[t][c] += 1;
     g.pending_total += 1;
     #[cfg(feature = "adaptive-policy")]
-    {
+    if g.adp_a_enabled {
         let next_seq = g.next_enqueue_seq;
         if let Some(a) = g.adp.as_mut() {
             if a.win_first_seq.is_none() {
@@ -1834,7 +1862,7 @@ pub(crate) fn worker_main(w: usize, core: Arc<SharedCore>) {
                 // 结算本次任务：take 到栈局部并立即扣账，析构推迟到下一轮锁外（热路径
                 // 「结算上一任务 + 认领下一任务」合并为单次持锁临界区）
                 #[cfg(feature = "adaptive-policy")]
-                if g.adp.is_some() {
+                if g.adp_a_enabled {
                     let now = core.clock.now();
                     settle_adp_now(&mut g, now);
                     adp_check_window_locked(&mut g, now);
@@ -1908,7 +1936,7 @@ impl Drop for WorkerExitGuard {
         let taken_rec = {
             let mut s = lock(&self.core.sched_mu);
             #[cfg(feature = "adaptive-policy")]
-            if s.adp.is_some() {
+            if s.adp_a_enabled {
                 // 统一退出结算：改 inflight / workers_alive 前先积分当前持有区间
                 let now = self.core.clock.now();
                 settle_adp_now(&mut s, now);
