@@ -79,6 +79,12 @@ pub use adaptive::{
     AdaptiveModeState, AdaptivePolicySnapshot, DecisionReason, DecisionRecord, FallbackReason,
     SuggestedAction, TieredBasinAdaptivePolicy, WindowStatus,
 };
+/// Gate 2 观测影（Q Shadow，#363 Rev.2）：独立于 ADP-A 的只观测面（`q-adaptive`
+/// feature 门控；绝不改 `sticky.q_limit` / 任务选择）。
+#[cfg(feature = "q-adaptive")]
+mod q_obs;
+#[cfg(feature = "q-adaptive")]
+pub use q_obs::{QShadowConfig, QWindowSnapshot, WindowQualification};
 mod auto_tier;
 mod core;
 mod handle;
@@ -1063,6 +1069,9 @@ pub struct ExecutorBuilder {
     clock: Option<Arc<dyn BasinClock>>,
     #[cfg(feature = "adaptive-policy")]
     adaptive_policy_cfg: Option<TieredBasinAdaptivePolicy>,
+    /// Gate 2 观测影配置（只存配置，`build` 幂等与构造期报错模式不变）。
+    #[cfg(feature = "q-adaptive")]
+    q_shadow_cfg: Option<QShadowConfig>,
     #[cfg(test)]
     test_worker_start_gate: Option<Arc<core::ParkGate>>,
 }
@@ -1097,6 +1106,8 @@ impl ExecutorBuilder {
             clock: None,
             #[cfg(feature = "adaptive-policy")]
             adaptive_policy_cfg: None,
+            #[cfg(feature = "q-adaptive")]
+            q_shadow_cfg: None,
             #[cfg(test)]
             test_worker_start_gate: None,
         }
@@ -1312,6 +1323,44 @@ impl ExecutorBuilder {
         self
     }
 
+    /// 配置 Gate 2 观测影（Q Shadow，**只观测**，绝不修改调度行为）。
+    ///
+    /// 与 ADP-A（[`Self::adaptive_policy`]）完全独立：q_obs 只按时间窗累计
+    /// arrivals / pops / 认领空转与积压起止，闭合窗口产出合格判定快照；绝不写
+    /// `sticky.q_limit`、绝不改队列顺序、认领逻辑或公平计数。重复调用后者覆盖。
+    /// 本方法只保存配置（保持 `build` 幂等与构造期报错模式），实际校验在
+    /// [`Self::build`] 执行，校验失败复用既有 [`ConfigError`] 变体防 semver 破坏：
+    /// - `sticky_mode` 非 `BoundedStickyImmersion` ⇒ [`ConfigError::InvalidStickyBatch`]；
+    /// - `fairness_dispatch_cap` 非 `Some(M >= 1)` ⇒ [`ConfigError::InvalidFairnessCap`]；
+    /// - 数值域非法（`5ms <= window <= 10s`、`min_pops >= 1`、
+    ///   `1 <= drift_threshold_pm <= 1000`）⇒ [`ConfigError::InvalidAutoTierConfig`]。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use skeleton_infra::tiered_basin::{ClosePoolPolicy, Executor, QShadowConfig, StickyMode};
+    ///
+    /// let ex = Executor::builder(2, 2)
+    ///     .sticky_mode(StickyMode::BoundedStickyImmersion {
+    ///         max_batch_q: 4,
+    ///         max_slice_t: Duration::from_secs(1),
+    ///     })
+    ///     .fairness_dispatch_cap(Some(16))
+    ///     .close_pool_policy(ClosePoolPolicy::DropOnReturn)
+    ///     .with_q_shadow(QShadowConfig::new(Duration::from_millis(10), 4, 200))
+    ///     .build()?;
+    /// assert!(ex.q_shadow_snapshots().is_empty());
+    /// assert_eq!(ex.q_shadow_ring_dropped(), 0);
+    /// ex.join();
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[cfg(feature = "q-adaptive")]
+    pub fn with_q_shadow(mut self, config: QShadowConfig) -> Self {
+        self.q_shadow_cfg = Some(config);
+        self
+    }
+
     /// 校验全部必填项与约束并启动 OS worker 线程。
     pub fn build(self) -> Result<Executor, ConfigError> {
         if !(1..=W_MAX as u8).contains(&self.w) {
@@ -1392,6 +1441,21 @@ impl ExecutorBuilder {
                     }
                     E::Invalid(_) => ConfigError::InvalidAutoTierConfig,
                 });
+            }
+        }
+
+        // Gate 2 观测影（Q Shadow）配置校验：复用既有 ConfigError 变体防 semver
+        // 破坏（映射纪律与 ADP-A 一致）。
+        #[cfg(feature = "q-adaptive")]
+        if let Some(qcfg) = &self.q_shadow_cfg {
+            if !matches!(sticky, StickyMode::BoundedStickyImmersion { .. }) {
+                return Err(ConfigError::InvalidStickyBatch);
+            }
+            if !matches!(self.fairness_cap, Some(m) if m >= 1) {
+                return Err(ConfigError::InvalidFairnessCap);
+            }
+            if !qcfg.validate_ranges() {
+                return Err(ConfigError::InvalidAutoTierConfig);
             }
         }
 
@@ -1490,6 +1554,8 @@ impl ExecutorBuilder {
                 }),
                 #[cfg(feature = "adaptive-policy")]
                 adp: None,
+                #[cfg(feature = "q-adaptive")]
+                q_obs: None,
             }),
             cv_sched: std::sync::Condvar::new(),
             pool_policy: close_pool_policy_shared,
@@ -1520,6 +1586,16 @@ impl ExecutorBuilder {
                 policy,
                 initial_backlog,
             )));
+        }
+
+        // Gate 2 观测影状态在 sched_mu 内、workers_alive 仍为 0 且 worker 未启动前
+        // 一次性初始化（环形缓冲 build 期一次预分配，运行期窗口闭合零分配）。
+        #[cfg(feature = "q-adaptive")]
+        if let Some(qcfg) = self.q_shadow_cfg {
+            let mut g = core.sched_mu.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = core.clock.now();
+            let backlog = g.pending_total as u64;
+            g.q_obs = Some(Box::new(q_obs::QObsState::new(now, qcfg, backlog)));
         }
 
         let mut handles = Vec::with_capacity(self.worker_count);
@@ -1842,6 +1918,31 @@ impl Executor {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         g.adp.as_ref().map_or((0, 0), |a| a.ring.log_stats())
+    }
+
+    /// 读取已闭合观测窗快照（老 → 新）。锁内仅拷贝固定尺寸 POD 记录，释放锁后
+    /// 返回；不修改控制状态或调度。未配置 q_shadow 时返回空 `Vec`。环形定容
+    /// 4096：满后新闭合快照被拒绝（计入 [`Self::q_shadow_ring_dropped`]）且后续
+    /// 快照恒 [`WindowQualification::Stale`]，绝不覆盖未读旧数据。
+    #[cfg(feature = "q-adaptive")]
+    pub fn q_shadow_snapshots(&self) -> Vec<QWindowSnapshot> {
+        let g = self
+            .core
+            .sched_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        g.q_obs.as_ref().map_or_else(Vec::new, |q| q.snapshots())
+    }
+
+    /// 返回环形满时被拒绝写入的快照累计数（观测影只读统计）。
+    #[cfg(feature = "q-adaptive")]
+    pub fn q_shadow_ring_dropped(&self) -> u64 {
+        let g = self
+            .core
+            .sched_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        g.q_obs.as_ref().map_or(0, |q| q.ring_dropped)
     }
 
     /// 当前在途任务快照：`(task_id, 已运行真实/注入时钟时长)`。

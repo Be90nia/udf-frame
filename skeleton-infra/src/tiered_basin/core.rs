@@ -21,6 +21,9 @@ use super::adaptive::{
     AdaptiveState, DecisionRecord, FallbackReason, NetTrend, WindowInputs, WindowStatus,
     checked_add_window_count, evaluate_window, latch_fallback_from_signals,
 };
+#[cfg(feature = "q-adaptive")]
+use super::q_obs;
+
 #[cfg(feature = "tokio")]
 use super::task_notify;
 
@@ -329,6 +332,12 @@ pub(crate) struct SchedState {
     /// ADP-A shadow 状态（V4.0 §5.2）：未开 feature 零字节增量；开了但未配策略恒 `None`。
     #[cfg(feature = "adaptive-policy")]
     pub(crate) adp: Option<Box<AdaptiveState>>,
+    /// Gate 2 观测影（Q Shadow）状态（#363 Rev.2）：仅 `q-adaptive` feature 下存在
+    /// 本字段（未开 feature 时 `SchedState` 布局与 main 基线逐字节一致）；builder
+    /// 配置 `with_q_shadow` 后 `Some`，整体堆装箱。只观测——绝不写 `sticky.q_limit`、
+    /// 绝不改任务选择、绝不读写 `adp`（ADR-A 隔离）。
+    #[cfg(feature = "q-adaptive")]
+    pub(crate) q_obs: Option<Box<q_obs::QObsState>>,
 }
 
 impl SchedState {
@@ -575,6 +584,12 @@ fn pop_bucket_and_account_locked(
             checked_add_window_count(&mut a.controller, &mut a.win_pops, 1);
             a.pops_since_window_check = a.pops_since_window_check.saturating_add(1);
         }
+    }
+    #[cfg(feature = "q-adaptive")]
+    // Gate 2 观测：复用本次 pop 已读的 `now`（零额外读钟），先闭合到期窗口，再把
+    // 本次 pop 记入当前窗。只观测——绝不写 `sticky.q_limit`、不改任务选择。
+    if s.q_obs.is_some() {
+        q_obs::q_obs_note_pop_locked(s, now);
     }
     s.running_total += 1;
     let floor_group = note_floor_claim_locked(s, c);
@@ -1380,6 +1395,11 @@ where
             latch_fallback_from_signals(&mut a.controller, next_seq, false, false);
         }
     }
+    #[cfg(feature = "q-adaptive")]
+    // Gate 2 观测：批次入桶按类计数表一次性累加 tier arrivals（不读钟、不用原子）。
+    if g.q_obs.is_some() {
+        q_obs::q_obs_note_batch_arrivals_locked(&mut g, &cnt);
+    }
 
     if g.legacy_auto.is_some() {
         let now = core.clock.now();
@@ -1639,6 +1659,11 @@ where
             latch_fallback_from_signals(&mut a.controller, next_seq, false, false);
         }
     }
+    #[cfg(feature = "q-adaptive")]
+    // Gate 2 观测：单任务入桶 tier arrivals 累加（不读钟、不用原子）。
+    if let Some(q) = g.q_obs.as_mut() {
+        q.win_tier_arrivals[t] = q.win_tier_arrivals[t].saturating_add(1);
+    }
     refresh_masks_locked(&mut g, t, c);
     let handle = TaskHandle::new(task_id, prebuilt_slot, options.cancellable);
     if g.legacy_auto.is_some() {
@@ -1761,6 +1786,20 @@ pub(crate) fn worker_main(w: usize, core: Arc<SharedCore>) {
                 maybe_notify_all_done(&core, &g);
                 continue;
             }
+            #[cfg(feature = "q-adaptive")]
+            // Gate 2 供给不足观测（claim None 冷门分支）：认领空转记账 + 窗口到期
+            // 闭合。置于退出检查之前，保证 close(Drain) 后最后一轮也执行 close
+            // flush；此分支特许一次 `core.clock.now()` 读钟（观测用，非调度输入）。
+            let q_park_rem: Option<Duration> = if g.q_obs.is_some() {
+                let now = core.clock.now();
+                q_obs::q_obs_note_claim_empty_locked(&mut g);
+                if q_obs::q_obs_check_window_locked(&mut g, now) {
+                    continue;
+                }
+                Some(q_obs::q_obs_window_rem(&g, now))
+            } else {
+                None
+            };
             if should_worker_exit_locked(&g) {
                 drop(g);
                 drop(prev_done);
@@ -1784,6 +1823,26 @@ pub(crate) fn worker_main(w: usize, core: Arc<SharedCore>) {
             if let Some(cb) = before_wait_cb {
                 cb();
             }
+            #[cfg(all(feature = "adaptive-policy", feature = "q-adaptive"))]
+            if let (Some(q_rem), true) = (q_park_rem, g.adp.is_some()) {
+                // 双影同开（ADP-A ∥ q_obs）：park 余量取 min，一次限时唤醒后各自在
+                // 同一持锁内闭合到期窗口。此处仅编排（调用双方各自的既有检查函数）；
+                // q_obs 观测路径绝不读写 adp 状态（ADR-A 隔离）。
+                let now = core.clock.now();
+                if adp_check_window_locked(&mut g, now) {
+                    continue;
+                }
+                let rem = adp_window_rem(&g, now).min(q_rem);
+                let (g2, _) = core
+                    .cv_sched
+                    .wait_timeout(g, rem)
+                    .unwrap_or_else(PoisonError::into_inner);
+                g = g2;
+                let now_after = core.clock.now();
+                adp_check_window_locked(&mut g, now_after);
+                q_obs::q_obs_check_window_locked(&mut g, now_after);
+                continue;
+            }
             #[cfg(feature = "adaptive-policy")]
             if g.adp.is_some() {
                 let now = core.clock.now();
@@ -1799,6 +1858,17 @@ pub(crate) fn worker_main(w: usize, core: Arc<SharedCore>) {
                 // 醒来后无论是否 timeout 都先检查窗口闭合；未到期则回循环顶重查谓词
                 let now_after = core.clock.now();
                 adp_check_window_locked(&mut g, now_after);
+                continue;
+            }
+            #[cfg(feature = "q-adaptive")]
+            if let Some(rem) = q_park_rem {
+                // q_obs 独开 park：按窗口余量限时驻留——空闲期窗口按墙钟到期闭合，
+                // 产出 SupplyLimited 标签（唤醒后回循环顶重查谓词并再记账/闭合）。
+                let (g2, _) = core
+                    .cv_sched
+                    .wait_timeout(g, rem)
+                    .unwrap_or_else(PoisonError::into_inner);
+                g = g2;
                 continue;
             }
             // MUT-02-ANCHOR: cv_sched.wait 必须与上面的判空检查在同一次持锁内原子衔接

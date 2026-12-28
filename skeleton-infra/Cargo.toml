@@ -41,6 +41,11 @@ class-basin = ["pool"]
 # class-basin（本 feature 单开而 class-basin 关闭时为静默空面，与 [[test]]
 # adaptive_shadow 的 required-features 组合使用）。
 adaptive-policy = []
+# q-adaptive：Gate 2 观测影（Q Shadow，#363 Rev.2 Gate 2）。只观测面——绝不改
+# sticky.q_limit / 任务选择；独立于 adaptive-policy（可同时开、互不读写对方状态）。
+# 非默认、不附带 tokio；连带 class-basin（挂点全在 tiered_basin 调度核心），可独立
+# 单开：--no-default-features --features q-adaptive。
+q-adaptive = ["class-basin"]
 memgov = []
 # unsafe-evidence：DrainExclusive 的差分对照变体（Mutex 版）与不变量证据门（蓝图
 # §9 / bd udf-frame-83c）。默认关、**不在 `full` 并集内**——采用方开 `full` 不应
@@ -516,3 +521,10 @@ required-features = ["pool"]
 [[test]]
 name = "gate1_static_arbitration"
 required-features = ["class-basin"]
+
+# #363 Rev.2 Gate 2：观测影外部集成测试（纯公开 API、真实 OS worker；不开 tokio——
+# 与 feature 独立单开面对齐，required-features 取实际用量并集）。
+[[test]]
+name = "q_shadow"
+path = "tests/q_shadow.rs"
+required-features = ["class-basin", "q-adaptive"]
