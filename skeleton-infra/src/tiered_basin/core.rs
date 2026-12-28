@@ -566,15 +566,19 @@ fn pop_bucket_and_account_locked(
         return None;
     }
     let env = s.queues[t][c].pop_front()?;
-    s.tag_len[t][c] -= 1;
-    s.pending_total -= 1;
-    refresh_masks_locked(s, t, c);
     let now = core.clock.now();
     #[cfg(feature = "wlocal-obs")]
     if let Some(obs) = s.wl_obs.as_deref_mut() {
-        // 复用上方刚读出的 now（零新增读钟）：先按到期检查闭窗，再把本次 pop 记入当前 epoch。
+        // 先按到期闭旧窗（backlog_end 取本次扣减前的 pending_total），再扣队列账，最后把 pop 记入新窗。
         let close_open = matches!(s.close_state, CloseState::Open);
-        wlocal_obs::on_pop_locked(obs, &*core.clock, w, now, s.pending_total, close_open);
+        obs.close_due_if_needed_locked(&*core.clock, now, s.pending_total, close_open);
+    }
+    s.tag_len[t][c] -= 1;
+    s.pending_total -= 1;
+    refresh_masks_locked(s, t, c);
+    #[cfg(feature = "wlocal-obs")]
+    if let Some(obs) = s.wl_obs.as_deref_mut() {
+        wlocal_obs::on_pop_locked(obs, w, now);
     }
     #[cfg(feature = "adaptive-policy")]
     if s.adp.is_some() {
@@ -1778,7 +1782,7 @@ pub(crate) fn worker_main(w: usize, core: Arc<SharedCore>) {
                 }
                 if g.tier_mask == 0 {
                     if let Some(obs) = g.wl_obs.as_deref_mut() {
-                        wlocal_obs::on_claim_empty_locked(obs, w);
+                        wlocal_obs::on_claim_empty_locked(obs, &*core.clock, w);
                     }
                 }
             }
@@ -1790,9 +1794,18 @@ pub(crate) fn worker_main(w: usize, core: Arc<SharedCore>) {
                 g = lock(&core.sched_mu);
                 #[cfg(feature = "wlocal-obs")]
                 if task_panicked {
-                    // 用户任务 panic：本 epoch 已累加计数保留，abnormal_exit 锁存使本窗及后续窗归 Stale。
+                    // 用户任务 panic 被截停但 worker 存活：先处理到期旧窗，再只标当前 epoch（不持久传染后续窗）。
+                    let now = core.clock.now();
+                    let pending_total = g.pending_total;
+                    let close_open = matches!(g.close_state, CloseState::Open);
                     if let Some(obs) = g.wl_obs.as_deref_mut() {
-                        obs.slots[w].abnormal_exit = 1;
+                        obs.close_due_if_needed_locked(
+                            &*core.clock,
+                            now,
+                            pending_total,
+                            close_open,
+                        );
+                        obs.slots[w].task_abnormal_epoch = obs.epoch;
                     }
                 }
                 #[cfg(not(feature = "wlocal-obs"))]

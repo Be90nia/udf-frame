@@ -126,12 +126,12 @@ pub(crate) struct WorkerObsSlot {
     pub pops: u64,
     /// 本 epoch 内全局 Ready 桶为空的 claim 次数。
     pub claim_empty: u64,
-    /// 0=正常/运行中；1=panic 或非 drain 异常（当前及后续窗口标 Stale）。
+    /// 0=正常/运行中；1=worker 线程异常退出锁存（WorkerExitGuard 写，当前及后续窗口标 Stale）。
     pub abnormal_exit: u8,
     /// 当前 worker 生命代数（build 固定绑定为 1，防复用覆盖预留）。
     pub incarnation: u64,
-    /// 该 worker 最近一次参与聚合闭窗的 epoch（冷路径诊断字段，热路径不碰）。
-    pub last_close_ns: u64,
+    /// 用户任务 panic 发生的 epoch（仅 `task_abnormal_epoch == old_epoch` 的窗标 Stale，非持久传染）。
+    pub task_abnormal_epoch: u64,
 }
 
 impl WorkerObsSlot {
@@ -142,7 +142,7 @@ impl WorkerObsSlot {
             claim_empty: 0,
             abnormal_exit: 0,
             incarnation: 1,
-            last_close_ns: 0,
+            task_abnormal_epoch: 0,
         }
     }
 }
@@ -251,6 +251,7 @@ impl ObsCore {
         pending_total: usize,
         close_open: bool,
     ) {
+        emit_test_event(TEST_EV_CLOSE_CHECK, now);
         if now >= self.epoch_due_at {
             self.close_epoch_locked(clock, now, pending_total, close_open);
         }
@@ -269,13 +270,13 @@ impl ObsCore {
         let mut agg_pops = 0u64;
         let mut agg_claim_empty = 0u64;
         let mut any_abnormal = false;
-        for slot in &mut self.slots {
+        // 闭窗扫描对全部 worker 槽严格只读（不碰槽字段、避免跨 worker 缓存行写脏）。
+        for slot in &self.slots {
             if slot.epoch == old_epoch {
                 agg_pops = agg_pops.saturating_add(slot.pops);
                 agg_claim_empty = agg_claim_empty.saturating_add(slot.claim_empty);
-                slot.last_close_ns = old_epoch;
             }
-            if slot.abnormal_exit != 0 {
+            if slot.abnormal_exit != 0 || slot.task_abnormal_epoch == old_epoch {
                 any_abnormal = true;
             }
         }
@@ -325,20 +326,9 @@ impl ObsCore {
     }
 }
 
-/// 热路径 pop 钩子（已持 `sched_mu`；`now` 复用调用方已读的 `clock.now()`）。
+/// 热路径 pop 计数（已持 `sched_mu`；调用方已先做完到期闭窗检查，`now` 为本次 pop 读到的时刻）。
 #[inline]
-pub(crate) fn on_pop_locked(
-    obs: &mut ObsCore,
-    clock: &dyn super::BasinClock,
-    w: usize,
-    now: Instant,
-    pending_total: usize,
-    close_open: bool,
-) {
-    // 检查点在计数之前：到期先闭旧窗开新窗，本次 pop 恰好归入新 epoch。
-    if now >= obs.epoch_due_at {
-        obs.close_epoch_locked(clock, now, pending_total, close_open);
-    }
+pub(crate) fn on_pop_locked(obs: &mut ObsCore, w: usize, now: Instant) {
     let epoch = obs.epoch;
     let slot = &mut obs.slots[w];
     if slot.epoch != epoch {
@@ -347,12 +337,12 @@ pub(crate) fn on_pop_locked(
         slot.claim_empty = 0;
     }
     slot.pops = slot.pops.saturating_add(1);
-    emit_test_event(epoch, true);
+    emit_test_event(TEST_EV_POP, now);
 }
 
-/// 热路径空 claim 钩子（已持 `sched_mu` 且已判 `s.tier_mask == 0`）。
+/// 热路径空 claim 钩子（已持 `sched_mu` 且已判 `s.tier_mask == 0`；非 test-hooks 面零读钟）。
 #[inline]
-pub(crate) fn on_claim_empty_locked(obs: &mut ObsCore, w: usize) {
+pub(crate) fn on_claim_empty_locked(obs: &mut ObsCore, clock: &dyn super::BasinClock, w: usize) {
     let epoch = obs.epoch;
     let slot = &mut obs.slots[w];
     if slot.epoch != epoch {
@@ -361,11 +351,17 @@ pub(crate) fn on_claim_empty_locked(obs: &mut ObsCore, w: usize) {
         slot.claim_empty = 0;
     }
     slot.claim_empty = slot.claim_empty.saturating_add(1);
-    emit_test_event(epoch, false);
+    emit_claim_empty_test_event(clock);
 }
 
+/// 测试钩子事件类型（只描述线性化事件类别与时钟时刻，绝不传产品内部 epoch 编号）。
+const TEST_EV_CLOSE_CHECK: u8 = 0;
+const TEST_EV_POP: u8 = 1;
 #[cfg(feature = "wlocal-obs-test-hooks")]
-pub(crate) type TestObsEventHook = Arc<dyn Fn(u64, bool) + Send + Sync>;
+const TEST_EV_CLAIM_EMPTY: u8 = 2;
+
+#[cfg(feature = "wlocal-obs-test-hooks")]
+pub(crate) type TestObsEventHook = Arc<dyn Fn(u8, Instant) + Send + Sync>;
 
 #[cfg(feature = "wlocal-obs-test-hooks")]
 static TEST_EVENT_HOOK: Mutex<Option<TestObsEventHook>> = Mutex::new(None);
@@ -377,16 +373,26 @@ pub(crate) fn set_test_event_hook(hook: Option<TestObsEventHook>) {
 
 #[cfg(feature = "wlocal-obs-test-hooks")]
 #[inline]
-fn emit_test_event(epoch: u64, is_pop: bool) {
+fn emit_test_event(kind: u8, now: Instant) {
     let g = lock(&TEST_EVENT_HOOK);
     if let Some(cb) = g.as_ref() {
-        cb(epoch, is_pop);
+        cb(kind, now);
     }
 }
 
 #[cfg(not(feature = "wlocal-obs-test-hooks"))]
 #[inline(always)]
-fn emit_test_event(_epoch: u64, _is_pop: bool) {}
+fn emit_test_event(_kind: u8, _now: Instant) {}
+
+#[cfg(feature = "wlocal-obs-test-hooks")]
+#[inline]
+fn emit_claim_empty_test_event(clock: &dyn super::BasinClock) {
+    emit_test_event(TEST_EV_CLAIM_EMPTY, clock.now());
+}
+
+#[cfg(not(feature = "wlocal-obs-test-hooks"))]
+#[inline(always)]
+fn emit_claim_empty_test_event(_clock: &dyn super::BasinClock) {}
 
 #[cfg(test)]
 mod tests {
@@ -559,22 +565,27 @@ mod tests {
         let clock = FixedClock(t0);
         let mut obs = ObsCore::new(t0, Duration::from_millis(50), 2);
         // worker 0 在 epoch 1 pop 3 次、空 claim 2 次；worker 1 不触碰（懒惰保持 epoch=0）
-        on_pop_locked(&mut obs, &clock, 0, t0, 10, true);
-        on_pop_locked(&mut obs, &clock, 0, t0, 10, true);
-        on_pop_locked(&mut obs, &clock, 0, t0, 10, true);
-        on_claim_empty_locked(&mut obs, 0);
-        on_claim_empty_locked(&mut obs, 0);
+        on_pop_locked(&mut obs, 0, t0);
+        on_pop_locked(&mut obs, 0, t0);
+        on_pop_locked(&mut obs, 0, t0);
+        on_claim_empty_locked(&mut obs, &clock, 0);
+        on_claim_empty_locked(&mut obs, &clock, 0);
         let mid = obs.snapshot();
         assert_eq!((mid.live_pops, mid.live_claim_empty), (3, 2));
 
         let t1 = t0 + Duration::from_millis(50);
         let clock1 = FixedClock(t1);
-        // 到期检查发生在本次事件之前：本次 pop 落入新 epoch 2
-        on_pop_locked(&mut obs, &clock1, 1, t1, 8, true);
+        // 到期检查发生在本次事件之前：本次 pop 落入新 epoch 2；backlog_end 为扣前 pending
+        obs.close_due_if_needed_locked(&clock1, t1, 8, true);
+        on_pop_locked(&mut obs, 1, t1);
         let s1 = obs.snapshot();
         assert_eq!(s1.windows_closed, 1);
         assert_eq!(s1.samples[0].epoch, 1);
         assert_eq!((s1.samples[0].pops, s1.samples[0].claim_empty), (3, 2));
+        assert_eq!(
+            s1.samples[0].backlog_end, 8,
+            "闭窗 backlog_end 取扣前 pending_total"
+        );
         assert_eq!((s1.live_pops, s1.live_claim_empty), (1, 0));
         assert_eq!(obs.slots[0].pops, 3, "闭窗绝不清别人的槽");
 
@@ -583,7 +594,8 @@ mod tests {
         for _ in 0..100 {
             cur += Duration::from_millis(50);
             let c = FixedClock(cur);
-            on_pop_locked(&mut obs, &c, 0, cur, 0, true);
+            obs.close_due_if_needed_locked(&c, cur, 0, true);
+            on_pop_locked(&mut obs, 0, cur);
         }
         let end = obs.snapshot();
         assert_eq!(end.windows_closed, 101);
@@ -594,5 +606,38 @@ mod tests {
             4 + 100,
             "closed + live pops 恒等于历史全部 pop 事件"
         );
+    }
+
+    #[test]
+    fn wlocal_obs_task_abnormal_epoch_stales_only_exact_epoch() {
+        struct FixedClock(Instant);
+        impl super::super::BasinClock for FixedClock {
+            fn now(&self) -> Instant {
+                self.0
+            }
+        }
+        let t0 = Instant::now();
+        let clock = FixedClock(t0);
+        let mut obs = ObsCore::new(t0, Duration::from_millis(50), 2);
+        // epoch 1 有任务 pop 后打 task_abnormal_epoch = 1；epoch 2 正常运行不打标。
+        on_pop_locked(&mut obs, 0, t0);
+        obs.slots[0].task_abnormal_epoch = obs.epoch;
+        // 惰性 slot 未滚到 epoch 2（slot.epoch 仍为 1），task_abnormal_epoch 仍须精确匹配 old_epoch。
+        let t1 = t0 + Duration::from_millis(60);
+        obs.close_due_if_needed_locked(&clock, t1, 5, true);
+        assert_eq!(obs.ring[0].kind, WorkerObsWindowKind::Stale);
+        assert_eq!(obs.ring[0].pops, 1);
+
+        on_pop_locked(&mut obs, 1, t1);
+        on_pop_locked(&mut obs, 1, t1);
+        let t2 = t1 + Duration::from_millis(60);
+        let clock2 = FixedClock(t2);
+        obs.close_due_if_needed_locked(&clock2, t2, 5, true);
+        assert_ne!(
+            obs.ring[1].kind,
+            WorkerObsWindowKind::Stale,
+            "task_abnormal_epoch 精确匹配旧窗后，后续正常窗不得被传染 Stale"
+        );
+        assert_eq!(obs.ring[1].pops, 2);
     }
 }

@@ -1921,12 +1921,13 @@ impl Executor {
 
     /// 仅供 `wlocal-obs-test-hooks` 正确性对账测试安装/卸载进程级事件钩子。
     ///
-    /// 回调参数为 `(epoch, is_pop)`：`is_pop = true` 表示一次成功 pop，`false`
-    /// 表示一次持锁空 claim（`tier_mask == 0`）。回调在 `sched_mu` 内原计数写点同步
-    /// 触发；正式性能二进制编译时不存在本函数与任何回调代码。
+    /// 回调参数为 `(kind, now)`：`kind` 为 0=自然闭窗检查点、1=成功 pop 计数、2=空 claim 计数
+    /// （均为已持 `sched_mu` 的线性化事件类别与时钟时刻）。绝不向测试传递产品内部 epoch
+    /// 编号，避免测试拿产品 epoch 当真值键的回声验证。
+    /// 回调在 `sched_mu` 内同步触发；正式性能二进制编译时不存在本函数与任何回调代码。
     #[doc(hidden)]
     #[cfg(feature = "wlocal-obs-test-hooks")]
-    pub fn set_worker_local_obs_test_hook(hook: Option<Arc<dyn Fn(u64, bool) + Send + Sync>>) {
+    pub fn set_worker_local_obs_test_hook(hook: Option<Arc<dyn Fn(u8, Instant) + Send + Sync>>) {
         wlocal_obs::set_test_event_hook(hook);
     }
 
