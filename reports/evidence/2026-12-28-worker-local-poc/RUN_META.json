@@ -1,0 +1,19 @@
+{
+  "poc_branch": "poc/worker-local-obs",
+  "poc_commit": "f12ab4b700f19f0f715324555c3f0d6e283ca7a2",
+  "base_commit": "67764aeb320c0a272f036d2108d4e18da04c9e0f",
+  "prereg_doc": "reports/2026-12-28-worker-local-poc-design-and-prereg.md",
+  "prereg_sha256": "6a5ccd14a248d952d90b82939931ba207ec08bdf62d38d555b5eeb941f311ac8",
+  "perf_features": [
+    "class-basin",
+    "wlocal-obs"
+  ],
+  "no_test_hooks_in_perf_binary": true,
+  "no_merge_to_main": true,
+  "sat_blocks_target": 20,
+  "pulse_blocks_target": 20,
+  "scale_blocks_target": 8,
+  "harness_binary_sha256": "a6cf2a6c661724cd136bbce5e995f1986cfebacc206d0984d73443bb96504128",
+  "reviewer_verdict": "PASS",
+  "wt_clean": true
+}

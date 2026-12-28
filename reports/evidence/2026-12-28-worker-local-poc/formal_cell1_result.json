@@ -1,0 +1,37 @@
+{
+  "cell": "sat_w16_q4",
+  "clean_n": 20,
+  "status": "OK",
+  "median_ratio": 0.96535,
+  "mean_ratio": 0.96405,
+  "bootstrap95_ci_mean": [
+    0.956,
+    0.97126
+  ],
+  "min_max": [
+    0.91262,
+    0.99076
+  ],
+  "off_tp_median": 1094863.1,
+  "on_tp_median": 1058139.7,
+  "avg_windows_per_run": 113.2,
+  "avg_scan_ns": 98.6,
+  "max_scan_ns_max": 400,
+  "kind_counts_total": [
+    2264,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "kind_labels": [
+    "BacklogSaturated",
+    "SupplyLimited",
+    "Insufficient",
+    "Stale",
+    "Coalesced",
+    "CloseFlush"
+  ],
+  "gate_pass": false
+}

@@ -1,0 +1,12 @@
+[   57.7s] sat_w16_q4: dirty att=5 overlap=False drift=0.083
+[  139.0s] sat_w16_q4: clean=4/20 att=12 med_ratio=0.9607
+[  174.2s] sat_w16_q4: dirty att=15 overlap=False drift=0.070
+[  256.0s] sat_w16_q4: clean=8/20 att=22 med_ratio=0.9581
+[  291.1s] sat_w16_q4: dirty att=25 overlap=False drift=0.124
+[  349.4s] sat_w16_q4: dirty att=30 overlap=False drift=0.062
+[  430.7s] sat_w16_q4: clean=12/20 att=37 med_ratio=0.9647
+[  477.3s] sat_w16_q4: clean=16/20 att=41 med_ratio=0.9650
+[  524.2s] sat_w16_q4: dirty att=45 overlap=False drift=0.157
+[  582.3s] sat_w16_q4: dirty att=50 overlap=False drift=0.396
+[  687.4s] sat_w16_q4: clean=20/20 att=59 med_ratio=0.9657
+CELL_DONE {'type': 'cell_summary', 'cell': 'sat_w16_q4', 'target': 20, 'clean': 20, 'attempts': 59, 'status': 'OK', 'median_ratio_on_off': 0.96569}
