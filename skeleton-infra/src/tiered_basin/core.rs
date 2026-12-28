@@ -373,6 +373,8 @@ pub(crate) struct SharedCore {
     pub(crate) worker_exit_total: AtomicU64,
     #[cfg(test)]
     pub(crate) test_hooks: Mutex<TestHooks>,
+    #[cfg(feature = "wl2-poc")]
+    pub(crate) wl2: Option<Arc<super::wl2_poc::Wl2Core>>,
 }
 
 #[cfg(test)]
@@ -1732,6 +1734,12 @@ pub(crate) fn worker_main(w: usize, core: Arc<SharedCore>) {
             sticky_started_at: core.clock.now(),
             pops_since_clock: 0,
         };
+        // WLocal-2：循环前一次性从 core.wl2 拆出栈局部句柄与独占发布槽引用，
+        // 循环内不重读 core.wl2 共享指针。
+        #[cfg(feature = "wl2-poc")]
+        let wl2_core = core.wl2.clone();
+        #[cfg(feature = "wl2-poc")]
+        let mut wl2_local = wl2_core.as_deref().map(|wl2| wl2.worker_local(w));
         // 上一任务的 inflight 记录（已 take 出簿记、已扣 running_total），只在锁外析构（MUT-19）。
         // 声明必须先于 g：局部变量逆序 drop ⇒ unwind 路径上 g（sched_mu）先释放、
         // 记录（含用户结果 R）在锁外析构，绝不在持锁状态下析构用户数据。
@@ -1742,6 +1750,12 @@ pub(crate) fn worker_main(w: usize, core: Arc<SharedCore>) {
             let claimed = claim_locked(&core, &mut g, w, &mut local);
             if let Some(env) = claimed {
                 drop(g);
+                #[cfg(feature = "wl2-poc")]
+                {
+                    if let Some(obs) = wl2_local.as_mut() {
+                        obs.on_pop();
+                    }
+                }
                 drop(prev_done.take());
                 run_claimed_outside_lock(&core, env);
                 g = lock(&core.sched_mu);
@@ -1763,6 +1777,12 @@ pub(crate) fn worker_main(w: usize, core: Arc<SharedCore>) {
             }
             if should_worker_exit_locked(&g) {
                 drop(g);
+                #[cfg(feature = "wl2-poc")]
+                {
+                    if let Some(obs) = wl2_local.as_mut() {
+                        obs.flush_normal_exit();
+                    }
+                }
                 drop(prev_done);
                 break;
             }
@@ -1818,6 +1838,14 @@ struct WorkerExitGuard {
 
 impl Drop for WorkerExitGuard {
     fn drop(&mut self) {
+        // 正常退出路径末尾会显式 drop(exit_guard)，仅在线程 unwind 时标异常位。
+        // 在拿 sched_mu 之前完成：只写本 worker 独占槽的 state_flags 原子字。
+        #[cfg(feature = "wl2-poc")]
+        if std::thread::panicking() {
+            if let Some(wl2) = self.core.wl2.as_ref() {
+                wl2.mark_abnormal_exit(self.w);
+            }
+        }
         let mut need_orphan_drain = false;
         let taken_rec = {
             let mut s = lock(&self.core.sched_mu);

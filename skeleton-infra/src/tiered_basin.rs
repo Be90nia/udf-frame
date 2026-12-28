@@ -86,6 +86,8 @@ mod handle;
 /// `async_bridge` 事件唤醒路径消费。
 #[cfg(feature = "tokio")]
 pub(crate) mod task_notify;
+#[cfg(feature = "wl2-poc")]
+pub(crate) mod wl2_poc;
 
 pub use handle::{PooledHandle, SharedPooled};
 
@@ -1063,6 +1065,10 @@ pub struct ExecutorBuilder {
     clock: Option<Arc<dyn BasinClock>>,
     #[cfg(feature = "adaptive-policy")]
     adaptive_policy_cfg: Option<TieredBasinAdaptivePolicy>,
+    #[cfg(feature = "wl2-poc")]
+    wl2_poc_mode: u8,
+    #[cfg(feature = "wl2-poc")]
+    wl2_poc_batch_b: u64,
     #[cfg(test)]
     test_worker_start_gate: Option<Arc<core::ParkGate>>,
 }
@@ -1097,6 +1103,10 @@ impl ExecutorBuilder {
             clock: None,
             #[cfg(feature = "adaptive-policy")]
             adaptive_policy_cfg: None,
+            #[cfg(feature = "wl2-poc")]
+            wl2_poc_mode: 0,
+            #[cfg(feature = "wl2-poc")]
+            wl2_poc_batch_b: 1,
             #[cfg(test)]
             test_worker_start_gate: None,
         }
@@ -1215,6 +1225,19 @@ impl ExecutorBuilder {
     /// ```
     pub fn min_active_floor(mut self, group_of_class: Vec<u8>) -> Self {
         self.min_active_floor_groups = Some(group_of_class);
+        self
+    }
+
+    /// 配置 WLocal-2 消融观测模式（仅 `wl2-poc` feature 可用，默认 `0` 关闭）。
+    ///
+    /// - `mode = 0`：关闭（`core.wl2` 为 `None`）；
+    /// - `mode = 1`：C 层，仅 worker 栈局部累加 pop 数，不发布、不写任何共享状态；
+    /// - `mode = 2`：D/E 层，栈局部累加 + 每 `batch_b` 次在锁外 `Relaxed` 发布到本 worker
+    ///   独占槽（`batch_b` 传 0 时按 1 处理；大于 2 的 `mode` 按 2 处理）。
+    #[cfg(feature = "wl2-poc")]
+    pub fn with_wl2_poc(mut self, mode: u8, batch_b: u64) -> Self {
+        self.wl2_poc_mode = mode.min(2);
+        self.wl2_poc_batch_b = batch_b.max(1);
         self
     }
 
@@ -1507,6 +1530,16 @@ impl ExecutorBuilder {
                 worker_start_gate: self.test_worker_start_gate.clone(),
                 ..core::TestHooks::default()
             }),
+            #[cfg(feature = "wl2-poc")]
+            wl2: if self.wl2_poc_mode > 0 {
+                Some(Arc::new(wl2_poc::Wl2Core::new(
+                    self.wl2_poc_mode,
+                    self.wl2_poc_batch_b,
+                    self.worker_count,
+                )))
+            } else {
+                None
+            },
         });
 
         // ADP-A shadow 账本在 sched_mu 内、workers_alive 仍为 0 且 worker 未启动前一次性初始化。
@@ -1752,6 +1785,51 @@ impl Executor {
                 .wait_timeout(g, remaining.min(Duration::from_millis(20)))
                 .unwrap_or_else(PoisonError::into_inner);
             drop(g2);
+        }
+    }
+
+    /// 读取各 worker 已发布的单调累计 pop 数（`Relaxed`，不获取 `sched_mu`）。
+    ///
+    /// 未启用 `wl2-poc`（或 `mode == 0`）时返回空 `Vec`。
+    #[cfg(feature = "wl2-poc")]
+    pub fn wl2_read_published(&self) -> Vec<u64> {
+        match self.core.wl2.as_ref() {
+            Some(wl2) => wl2
+                .slots
+                .iter()
+                .map(|s| s.pops_total.load(Ordering::Relaxed))
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// E 层低频快照：先在锁外读取全部发布槽 `pops_total`，再短暂获取 `sched_mu`
+    /// 只读 O(1) `pending_total` 后释放并返回 `(published_pops, backlog)`。
+    ///
+    /// `wl2` 为 `None` 时返回空向量，但仍按契约读取一次 backlog。
+    #[cfg(feature = "wl2-poc")]
+    pub fn wl2_snapshot_with_backlog(&self) -> (Vec<u64>, u64) {
+        let pops = self.wl2_read_published();
+        let g = self
+            .core
+            .sched_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let pending = g.pending_total as u64;
+        drop(g);
+        (pops, pending)
+    }
+
+    /// 读取各 worker 发布槽的状态标志位（`Relaxed`，不获取 `sched_mu`）。
+    #[cfg(feature = "wl2-poc")]
+    pub fn wl2_worker_flags(&self) -> Vec<u64> {
+        match self.core.wl2.as_ref() {
+            Some(wl2) => wl2
+                .slots
+                .iter()
+                .map(|s| s.state_flags.load(Ordering::Relaxed))
+                .collect(),
+            None => Vec::new(),
         }
     }
 

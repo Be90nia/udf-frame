@@ -36,6 +36,9 @@ runtime = []
 # memgov 纯 std 零三方增量不变（--no-default-features --features memgov 仍独立）。
 pool = ["memgov"]
 class-basin = ["pool"]
+# wl2-poc：WLocal-2 栈局部累积 + 批量发布机制消融（PREREG_WLOCAL2，非默认，
+# 不进 full 合集；默认构建零字段零热路径代码）。
+wl2-poc = []
 # adaptive-policy：ADP-A shadow 接口预留（FP-1 冻结，V4.0 §2.5.2）。非默认、不附带
 # tokio；Wave 2/3 一律不再改本表。tiered_basin::adaptive 模块自身 gated 于
 # class-basin（本 feature 单开而 class-basin 关闭时为静默空面，与 [[test]]
@@ -516,3 +519,7 @@ required-features = ["pool"]
 [[test]]
 name = "gate1_static_arbitration"
 required-features = ["class-basin"]
+[[test]]
+name = "wl2_poc"
+path = "tests/wl2_poc.rs"
+required-features = ["class-basin", "wl2-poc"]
