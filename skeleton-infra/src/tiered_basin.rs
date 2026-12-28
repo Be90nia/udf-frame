@@ -79,7 +79,7 @@ pub use adaptive::{
     AdaptiveModeState, AdaptivePolicySnapshot, DecisionReason, DecisionRecord, FallbackReason,
     SuggestedAction, TieredBasinAdaptivePolicy, WindowStatus,
 };
-/// Gate 2 观测影（Q Shadow，#363 Rev.2）：独立于 ADP-A 的只观测面（`q-adaptive`
+/// Gate 2 观测影（Q Shadow，#363 Rev.3）：独立于 ADP-A 的只观测面（`q-adaptive`
 /// feature 门控；绝不改 `sticky.q_limit` / 任务选择）。
 #[cfg(feature = "q-adaptive")]
 mod q_obs;
@@ -1923,7 +1923,7 @@ impl Executor {
 
     /// 读取已闭合观测窗快照（老 → 新）。锁内仅拷贝固定尺寸 POD 记录，释放锁后
     /// 返回；不修改控制状态或调度。未配置 q_shadow 时返回空 `Vec`。环形定容
-    /// `QShadowConfig::ring_capacity`（默认 512，域 64..=1024；≈8.3KB/槽）：满后
+    /// `QShadowConfig::ring_capacity`（默认 512，域 64..=1024；≈4.2KB/槽）：满后
     /// 新闭合快照被拒绝（计入 [`Self::q_shadow_ring_dropped`]）且后续快照恒
     /// [`WindowQualification::Stale`]，绝不覆盖未读旧数据。
     #[cfg(feature = "q-adaptive")]

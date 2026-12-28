@@ -1,4 +1,4 @@
-//! #363 Rev.2 Gate 2 观测影（Q Shadow）外部集成测试：纯公开 API、真实 OS worker。
+//! #363 Rev.3 Gate 2 观测影（Q Shadow）外部集成测试：纯公开 API、真实 OS worker。
 //!
 //! 确定性来源（与 Gate 1 同族）：
 //! - 唯一 worker + 「闸门阻塞任务」占位 → 主线程静态填任务 → 放行，claim/执行序
@@ -347,6 +347,16 @@ fn q_shadow_backlog_saturated_windows_have_zero_claim_empty() {
             s.backlog_start >= 1 && s.backlog_end >= 1,
             "饱和窗积压 ≥ B_min(1，Rev.3 固定)"
         );
+        // Rev.3.3.A.1 16-pop 摊销闭合：高吞吐下窗在到期点后 ≤15 个 pop 内闭合，
+        // duration ≥ window_ns（到期点语义）且通常 < 2×window_ns（不成合窗）。
+        assert!(
+            s.duration_ns >= 5_000_000,
+            "饱和窗 duration ≥ window_ns（5ms 窗）"
+        );
+        assert!(
+            s.duration_ns < 10_000_000,
+            "高吞吐摊销闭合 overshoot ≪ 窗长，duration < 2×window_ns"
+        );
     }
     for s in &snaps {
         if s.claim_empty > 0 {
@@ -604,11 +614,11 @@ fn q_shadow_joint_composition_detects_class_mix_change() {
         changed.backlog_start >= 1 && changed.backlog_end >= 1,
         "漂移窗积压充足"
     );
-    assert_eq!(changed.arrivals, 200, "漂移窗恰含一整批供给");
-    assert_eq!(
-        changed.joint_arrivals[0] + changed.joint_arrivals[1],
-        200,
-        "联合向量 arrivals 之和 == 窗 arrivals"
+    // 审查鲁棒性放宽：窗界吸收/跨窗摊销下不钉死「恰一批」，mix 比例断言严格不变
+    assert!(changed.arrivals >= 200, "漂移窗 arrivals 至少一整批供给");
+    assert!(
+        changed.joint_arrivals[0] + changed.joint_arrivals[1] >= 200,
+        "联合向量 arrivals 之和至少一整批"
     );
     // 全程账本守恒：两阶段全部任务完成，close 时无残留
     assert!(ex.close(CloseMode::Drain));

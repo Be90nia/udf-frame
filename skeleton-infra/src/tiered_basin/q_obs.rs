@@ -7,24 +7,30 @@
 //! 的 `Option<Box<QObsState>>`（`#[cfg(feature = "q-adaptive")]` 门控）：未开
 //! feature 零字段零开销；开了未配置恒 `None`（热路径一次指针判空直通）。
 //!
-//! 热路径纪律：运行期窗口闭合只做普通整数拷贝/清零 + 写预分配定容环形
-//! （满即拒绝并锁存 `overflow_latched`，绝不扩容分配）；读钟仅两处特许——
-//! pop 成功路径复用已有的 `now`、claim 返回 None 冷门分支一次。
+//! 热路径纪律（Rev.3.3.A.1）：成功 pop 路径零读钟、零 `Duration`/u128 运算、
+//! 零 4KB 数组写——只做 `win_pops += 1` 与 `pops_since_win_check += 1` 两个
+//! 标量自增，每 16 次成功 pop 摊销一次「到期点整数比较」（对齐 ADP-A
+//! `pops_since_window_check >= 16` 先例）；claim 返回 None 冷门分支照旧逐次
+//! 检查到期与关闭态（非热路径）。运行期窗口闭合只做普通整数拷贝/清零 +
+//! 写预分配定容环形（满即拒绝并锁存 `overflow_latched`，绝不扩容分配）。
+//! 到期判断用闭窗时预计算的 `win_due_at: Instant` 整数比较，热路径绝不做
+//! `checked_duration_since` / `Duration::as_nanos()`。
 //!
 //! # 联合 (tier, class) 构成画像（Rev.3）
 //!
-//! 入桶/pop 记账按 `(t, c)` 桶精确落到 `joint_arrivals` / `joint_pops`
-//! 定长向量（`idx = t * K_MAX + c`，行跨度 `K_MAX = 64`；未用槽恒 0）。
-//! 组成漂移按 512 槽联合向量对滚动基线判 L1 距离——**同 tier 内 class mix
-//! 变化可被识别**（tier 级聚合会把它抹平，这是 Rev.3 强制 joint profile 的
-//! 核心动机）。
+//! 入桶记账按 `(t, c)` 桶精确落到 `joint_arrivals` 定长向量（`idx = t * K_MAX + c`，
+//! 行跨度 `K_MAX = 64`；未用槽恒 0）；pop 侧只维护 `pops` 标量（Rev.3.5：Gate 2
+//! 无 pops 护栏，不记联合出桶向量）。组成漂移按 512 槽联合入桶向量对滚动基线
+//! 判 L1 距离——**同 tier 内 class mix 变化可被识别**（tier 级聚合会把它抹平，
+//! 这是 Rev.3 强制 joint profile 的核心动机）。
 //!
 //! # 内存预算（build 期一次分配，运行期零扩容）
 //!
-//! - `size_of::<QWindowSnapshot>()` ≈ 8.2–8.4KB（含两个 `[u64; 512]` 联合向量；
-//!   实测字节数由 lib 测试 `snapshot_size_budget` 断言留档）。
-//! - 快照环形定容 `QShadowConfig::ring_capacity`（默认 512 槽 ≈ 4.2–4.3MB，
-//!   硬上限 1024 槽 ≈ 8.5MB）：`build` 时 `VecDeque::with_capacity(cap)` 一次
+//! - `size_of::<QWindowSnapshot>()` ≈ 4.2KB（实测 4184B：一个 `[u64; 512]`
+//!   联合入桶向量 + 标量组；实测字节数由 lib 测试 `snapshot_size_budget`
+//!   断言留档）。
+//! - 快照环形定容 `QShadowConfig::ring_capacity`（默认 512 槽 ≈ 2.1MB，
+//!   硬上限 1024 槽 ≈ 4.2MB）：`build` 时 `VecDeque::with_capacity(cap)` 一次
 //!   分配；满即拒绝写新快照（`ring_dropped += 1`、锁存 `overflow_latched`），
 //!   后续快照恒 `Stale`，绝不覆盖未读旧数据。
 //! - 滚动构成基线：最近 16 个 `BacklogSaturated` 窗的 `joint_arrivals` 均值
@@ -48,6 +54,9 @@ use super::{K_MAX, W_MAX};
 pub(crate) const JOINT_LEN: usize = W_MAX * K_MAX;
 /// 滚动组成基线的滑动窗口数（最近 N 个 `BacklogSaturated` 合格窗）。
 const QOBS_BASELINE_WINDOWS: usize = 16;
+/// 成功 pop 路径的到期检查摊销步长（Rev.3.3.A.1；与 ADP-A
+/// `pops_since_window_check >= 16` 先例对齐）。
+const QOBS_POP_CHECK_AMORTIZE: u32 = 16;
 /// Gate 2 不改 q：`q_gen` 恒 1（Gate 3 才切 `q_limit`，届时写路径递增）。
 pub(crate) const QOBS_Q_GEN: u64 = 1;
 
@@ -72,8 +81,8 @@ pub struct QShadowConfig {
     /// `Σ|a_i/S − a0_i/S0|`（permille 化后 ∈ `[0, 2000]`——两个分布完全不相交
     /// 时 L1 = 2 = 2000‰），理论可取到 2000，允许重校准取高阈值。
     pub drift_threshold_pm: u32,
-    /// 快照环形容量（`64..=1024`）。默认 512 槽 ≈ 4.2–4.3MB，硬上限 1024 槽
-    /// ≈ 8.5MB；build 期一次分配，运行期绝不扩容。
+    /// 快照环形容量（`64..=1024`）。默认 512 槽 ≈ 2.1MB，硬上限 1024 槽
+    /// ≈ 4.2MB；build 期一次分配，运行期绝不扩容。
     pub ring_capacity: usize,
 }
 
@@ -147,8 +156,8 @@ pub enum WindowQualification {
     CloseFlush,
 }
 
-/// 已闭合观测窗的只读快照（固定尺寸 POD，锁内拷贝、锁外交付；≈8.2–8.4KB，
-/// 内存预算见模块 rustdoc）。
+/// 已闭合观测窗的只读快照（固定尺寸 POD，锁内拷贝、锁外交付；≈4.2KB，实测
+/// 4184B，内存预算见模块 rustdoc）。
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct QWindowSnapshot {
     /// 窗序号（从 1 起；CloseFlush 不递增）。
@@ -176,8 +185,6 @@ pub struct QWindowSnapshot {
     /// 联合 (tier, class) 入桶数：`idx = t * 64 + c`（`K_MAX = 64` 行跨度），
     /// 其余槽恒 0。
     pub joint_arrivals: [u64; 512],
-    /// 联合 (tier, class) 出桶数：同 `joint_arrivals` 槽位布局。
-    pub joint_pops: [u64; 512],
     /// 迁移期认领数（Gate 2 恒 0，Gate 3 才写）。
     pub transition_claims: u64,
     /// 合格判定。
@@ -198,12 +205,18 @@ pub(crate) struct QObsState {
     pub(crate) ring: VecDeque<QWindowSnapshot>,
     pub(crate) ring_cap: usize,
     pub(crate) win_open_at: Instant,
+    /// 当前窗到期点（开/闭窗时一次 `+ cfg.window` 预计算；热路径到期判断只做
+    /// `now >= win_due_at` 整数比较，绝不做 `Duration` 运算）。
+    pub(crate) win_due_at: Instant,
     pub(crate) win_index: u64,
     pub(crate) win_pops: u64,
+    /// 成功 pop 路径的到期检查摊销计数（每 `QOBS_POP_CHECK_AMORTIZE` 次清零并
+    /// 检查一次到期/关闭态）。
+    pub(crate) pops_since_win_check: u32,
     /// 当前窗联合 (tier, class) 入桶向量（`idx = t * K_MAX + c`）。
     pub(crate) win_joint_arrivals: [u64; JOINT_LEN],
-    /// 当前窗联合 (tier, class) 出桶向量（pop 路径写入）。
-    pub(crate) win_joint_pops: [u64; JOINT_LEN],
+    /// 当前窗入桶总数标量（提交路径增量维护；闭窗直接读，避免 512 元素扫描）。
+    pub(crate) win_arrivals_sum: u64,
     pub(crate) win_claim_empty: u64,
     pub(crate) backlog_start: u64,
     /// 关闭刷新幂等防重标志（`close_state != Open` 后首次闭合置位）。
@@ -223,15 +236,18 @@ impl QObsState {
     /// 构造（build 期一次性调用；环形缓冲按 `cfg.ring_capacity` 就地预分配，
     /// 运行期零分配）。
     pub(crate) fn new(now: Instant, cfg: QShadowConfig, initial_backlog: u64) -> Self {
+        let win_due_at = now.checked_add(cfg.window).unwrap_or(now);
         Self {
             ring: VecDeque::with_capacity(cfg.ring_capacity),
             ring_cap: cfg.ring_capacity,
             cfg,
             win_open_at: now,
+            win_due_at,
             win_index: 1,
             win_pops: 0,
+            pops_since_win_check: 0,
             win_joint_arrivals: [0; JOINT_LEN],
-            win_joint_pops: [0; JOINT_LEN],
+            win_arrivals_sum: 0,
             win_claim_empty: 0,
             backlog_start: initial_backlog,
             close_flushed: false,
@@ -394,21 +410,28 @@ pub(crate) fn classify_q_window(
     WindowQualification::BacklogSaturated
 }
 
-/// pop 成功记账（`pop_bucket_and_account_locked` 调用；`now` 复用 pop 已读时钟，
-/// 零额外读钟）：先把本次 pop 按 `(t, c)` 桶记入当前窗 `joint_pops`，**再**闭合
-/// 到期窗口。顺序铁律：pop 的 `pending_total` 扣减已先于本函数发生，若先闭合会
-/// 让闭合窗的 `backlog_end` 已含本次扣减而 `pops` 记入下一窗——burst 中段闭合窗
-/// 守恒恒差 1，被规则 1 误判 `Stale` 吞掉 `BacklogSaturated` 主标签；先记账后
-/// 闭合使闭合窗守恒精确成立（`start + arrivals == end + pops`）。arrivals 只在
-/// 提交入桶路径记账（单任务 + 批次收口），pop 路径绝不重复计 arrivals。
-pub(crate) fn q_obs_note_pop_locked(s: &mut SchedState, now: Instant, t: usize, c: usize) {
-    debug_assert!(t < W_MAX && c < K_MAX, "pop 桶下标越界");
-    if let Some(q) = s.q_obs.as_mut() {
-        q.win_pops = q.win_pops.saturating_add(1);
-        let idx = t * K_MAX + c;
-        q.win_joint_pops[idx] = q.win_joint_pops[idx].saturating_add(1);
+/// pop 成功记账（`pop_bucket_and_account_locked` 调用；`#[inline]` 展开进热路径；
+/// `now` 复用 pop 已读时钟，零额外读钟）：**热路径每次只做两个标量自增**
+/// `win_pops += 1`、`pops_since_win_check += 1`（Rev.3.3.A.1：计数器在内存上界
+/// 内不可能溢出，普通 `+= 1`，无需 saturating）；每
+/// `QOBS_POP_CHECK_AMORTIZE`（16）次才重置计数并做一次「到期点整数比较
+/// `now >= win_due_at` 或关闭态检查」，命中才调闭窗。顺序铁律：pop 的
+/// `pending_total` 扣减已先于本函数发生，且先记账后闭窗——闭合窗的 `backlog_end`
+/// 与 `pops` 同窗配对，守恒精确成立（`start + arrivals == end + pops`）。
+/// arrivals 只在提交入桶路径记账（单任务 + 批次收口），pop 路径绝不重复计。
+#[inline]
+pub(crate) fn q_obs_note_pop_locked(s: &mut SchedState, now: Instant) {
+    let Some(q) = s.q_obs.as_mut() else {
+        return;
+    };
+    q.win_pops += 1;
+    q.pops_since_win_check += 1;
+    if q.pops_since_win_check >= QOBS_POP_CHECK_AMORTIZE {
+        q.pops_since_win_check = 0;
+        if q.win_due_at <= now || s.close_state != CloseState::Open {
+            q_obs_check_window_locked(s, now);
+        }
     }
-    q_obs_check_window_locked(s, now);
 }
 
 /// 认领空转记账（worker 主循环 claim None 冷门分支调用）。含限时 park 超时
@@ -422,7 +445,8 @@ pub(crate) fn q_obs_note_claim_empty_locked(s: &mut SchedState) {
 
 /// 批次提交入桶记账（`submit_items_core` B1 后调用；`cnt` 为按 `(t, c)` 桶
 /// 精确计数表——submit_items_core 阶段 A 与 B1 用同一 `(t, c)` 决议表达式且其
-/// 间无状态变更，跨 tier 批次按桶精确累加，绝不跨桶混加；不读钟、不用原子）。
+/// 间无状态变更，跨 tier 批次按桶精确累加，绝不跨桶混加；只做 O(激活桶数)
+/// 循环 + 标量累加，不读钟、不用原子）。
 pub(crate) fn q_obs_note_batch_arrivals_locked(s: &mut SchedState, cnt: &[[usize; K_MAX]; W_MAX]) {
     let (w, k) = (s.w, s.k);
     if let Some(q) = s.q_obs.as_mut() {
@@ -430,8 +454,8 @@ pub(crate) fn q_obs_note_batch_arrivals_locked(s: &mut SchedState, cnt: &[[usize
             for (c, &n_c) in row.iter().enumerate().take(k) {
                 if n_c > 0 {
                     let idx = t * K_MAX + c;
-                    q.win_joint_arrivals[idx] =
-                        q.win_joint_arrivals[idx].saturating_add(n_c as u64);
+                    q.win_joint_arrivals[idx] += n_c as u64;
+                    q.win_arrivals_sum += n_c as u64;
                 }
             }
         }
@@ -449,10 +473,8 @@ pub(crate) fn q_obs_check_window_locked(s: &mut SchedState, now: Instant) -> boo
     if closing && q.close_flushed {
         return false;
     }
-    let due = closing
-        || now
-            .checked_duration_since(q.win_open_at)
-            .is_none_or(|d| d.as_nanos() >= q.cfg.window.as_nanos());
+    // 到期判断：预计算到期点整数比较（热路径摊销检查与冷分支共用，零 Duration 运算）。
+    let due = closing || now >= q.win_due_at;
     if due {
         q_obs_close_window_locked(s, now, closing);
         true
@@ -462,26 +484,22 @@ pub(crate) fn q_obs_check_window_locked(s: &mut SchedState, now: Instant) -> boo
 }
 
 /// 空闲限时 park 余量（worker 主循环 claim None 冷门分支一次读钟后计算）：
-/// 空闲期窗口按墙钟到期闭合，产出 `SupplyLimited` 标签。
+/// 空闲期窗口按墙钟到期闭合，产出 `SupplyLimited` 标签。冷路径——用预计算到期
+/// 点差值，恒 ≥ 1ns（无零超时空转）。
 pub(crate) fn q_obs_window_rem(s: &SchedState, now: Instant) -> Duration {
     let Some(q) = s.q_obs.as_ref() else {
         return Duration::from_millis(1);
     };
-    let elapsed_ns = now
-        .checked_duration_since(q.win_open_at)
-        .map_or(0, |d| d.as_nanos());
-    let rem_ns = q
-        .cfg
-        .window
-        .as_nanos()
-        .saturating_sub(elapsed_ns)
-        .min(u128::from(u64::MAX)) as u64;
-    Duration::from_nanos(rem_ns.max(1))
+    q.win_due_at
+        .checked_duration_since(now)
+        .unwrap_or(Duration::ZERO)
+        .max(Duration::from_nanos(1))
 }
 
 /// 窗口闭合（严格在同一 `sched_mu` 临界区内；`now` 由调用方只读一次传入）：
 /// 组装 POD 快照 → 分类 → 入滚动基线 → 定容写环 → 清零开新窗（CloseFlush 不开
-/// 新窗；win_joint_pops 一并清零）。
+/// 新窗）。`duration_ns` 只在此刻算一次；`arrivals` 直读增量标量
+/// `win_arrivals_sum`（零 512 元素扫描）；新窗到期点一次预计算。
 fn q_obs_close_window_locked(s: &mut SchedState, now: Instant, close_flush: bool) {
     let backlog_now = s.pending_total as u64;
     let q_limit_at_window = s.sticky.q_limit;
@@ -495,10 +513,7 @@ fn q_obs_close_window_locked(s: &mut SchedState, now: Instant, close_flush: bool
     let duration_ns = now
         .checked_duration_since(q.win_open_at)
         .map_or(0, |d| d.as_nanos().min(u128::from(u64::MAX)) as u64);
-    let arrivals = q
-        .win_joint_arrivals
-        .iter()
-        .fold(0u64, |acc, &v| acc.saturating_add(v));
+    let arrivals = q.win_arrivals_sum;
     let snap = QWindowSnapshot {
         window_index: q.win_index,
         q_at_window: q_limit_at_window,
@@ -511,7 +526,6 @@ fn q_obs_close_window_locked(s: &mut SchedState, now: Instant, close_flush: bool
         backlog_start: q.backlog_start,
         backlog_end: backlog_now,
         joint_arrivals: q.win_joint_arrivals,
-        joint_pops: q.win_joint_pops,
         transition_claims: 0,
         qualification: WindowQualification::Insufficient,
         close_flush,
@@ -530,13 +544,15 @@ fn q_obs_close_window_locked(s: &mut SchedState, now: Instant, close_flush: bool
         q.record_baseline(&snap.joint_arrivals);
     }
     q.push_snapshot(&snap);
-    // 清零窗口计数、置窗口起点（CloseFlush 不开启新窗）
+    // 清零窗口计数、置窗口起点与到期点（CloseFlush 不开启新窗）
     q.win_pops = 0;
+    q.pops_since_win_check = 0;
     q.win_joint_arrivals = [0; JOINT_LEN];
-    q.win_joint_pops = [0; JOINT_LEN];
+    q.win_arrivals_sum = 0;
     q.win_claim_empty = 0;
     q.backlog_start = backlog_now;
     q.win_open_at = now;
+    q.win_due_at = now.checked_add(q.cfg.window).unwrap_or(now);
     if close_flush {
         q.close_flushed = true;
     } else {
@@ -578,7 +594,6 @@ mod tests {
             backlog_start: 50,
             backlog_end: 50,
             joint_arrivals: joint,
-            joint_pops: [0; JOINT_LEN],
             transition_claims: 0,
             qualification: WindowQualification::Insufficient,
             close_flush: false,
@@ -1026,21 +1041,22 @@ mod tests {
 
     #[test]
     fn snapshot_size_budget() {
-        // 内存预算留档：快照 ≈ 8.2–8.4KB；默认 ring 512 ≈ 4.2–4.3MB；硬上限
-        // 1024 ≈ 8.5MB；基线滑环 16×512×8 = 64KB。
+        // 内存预算留档（Rev.3.5 砍掉 Gate 2 不消费的 joint_pops 后）：
+        // 快照 ≈ 4.2KB（实测 4184B）；默认 ring 512 ≈ 2.1MB；硬上限 1024 ≈ 4.2MB；
+        // 基线滑环 16×512×8 = 64KB。
         let snap_bytes = std::mem::size_of::<QWindowSnapshot>();
         println!("size_of::<QWindowSnapshot>() = {snap_bytes} bytes");
         assert!(
-            (8_200..=8_400).contains(&snap_bytes),
+            (4_100..=4_300).contains(&snap_bytes),
             "快照尺寸漂移超出预算区间：{snap_bytes}"
         );
         assert!(
-            (4_200_000..=4_300_000).contains(&(snap_bytes * 512)),
-            "默认 ring（512 槽）超出 4.2–4.3MB 预算"
+            (2_000_000..=2_300_000).contains(&(snap_bytes * 512)),
+            "默认 ring（512 槽）超出 ≈2.1–2.2MB 预算"
         );
         assert!(
-            (8_400_000..=8_600_000).contains(&(snap_bytes * 1024)),
-            "硬上限 ring（1024 槽）超出 ≈8.5MB 预算"
+            (4_000_000..=4_600_000).contains(&(snap_bytes * 1024)),
+            "硬上限 ring（1024 槽）超出 ≈4.2–4.3MB 预算"
         );
         assert_eq!(
             std::mem::size_of::<[[u64; JOINT_LEN]; QOBS_BASELINE_WINDOWS]>(),
@@ -1169,7 +1185,7 @@ mod tests {
 
     /// 单 worker + 闸门 + 注入时钟：pop 全部入账守恒（Σ snapshot.pops + 无未闭合
     /// 残留 == 11）、close flush 恰 1 个、运行期 `sticky.q_limit` 恒不变、
-    /// joint_pops 按桶精确记账。
+    /// joint_arrivals 按桶精确记账。
     #[test]
     fn q_obs_conservation_close_flush_once_and_q_limit_invariant() {
         let clock = StepClock::new();

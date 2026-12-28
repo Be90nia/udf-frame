@@ -586,11 +586,12 @@ fn pop_bucket_and_account_locked(
         }
     }
     #[cfg(feature = "q-adaptive")]
-    // Gate 2 观测：复用本次 pop 已读的 `now`（零额外读钟），先把本次 pop 按
-    // (t, c) 桶记入当前窗 `joint_pops` 再闭合到期窗口（先记账后闭合，保守恒精确
-    // 成立）。只观测——绝不写 `sticky.q_limit`、不改任务选择。
+    // Gate 2 观测（Rev.3.3.A.1 热路径摊销）：复用本次 pop 已读的 `now`（零额外
+    // 读钟）。`#[inline]` 小函数——热路径每次只做 win_pops/pops_since_win_check
+    // 两个标量自增，每 16 次才做一次到期点整数比较（命中才闭窗）。先记账后闭窗
+    // 使闭合窗守恒精确成立。只观测——绝不写 `sticky.q_limit`、不改任务选择。
     if s.q_obs.is_some() {
-        q_obs::q_obs_note_pop_locked(s, now, t, c);
+        q_obs::q_obs_note_pop_locked(s, now);
     }
     s.running_total += 1;
     let floor_group = note_floor_claim_locked(s, c);
@@ -1662,10 +1663,11 @@ where
     }
     #[cfg(feature = "q-adaptive")]
     // Gate 2 观测：单任务入桶联合 (t, c) 桶 arrivals 累加（不读钟、不用原子；
-    // idx = t·K_MAX + c，与批次路径同一槽位布局）。
+    // idx = t·K_MAX + c，与批次路径同一槽位布局；计数器上界内不溢出，普通 +=）。
     if let Some(q) = g.q_obs.as_mut() {
         let idx = t * K_MAX + c;
-        q.win_joint_arrivals[idx] = q.win_joint_arrivals[idx].saturating_add(1);
+        q.win_joint_arrivals[idx] += 1;
+        q.win_arrivals_sum += 1;
     }
     refresh_masks_locked(&mut g, t, c);
     let handle = TaskHandle::new(task_id, prebuilt_slot, options.cancellable);
