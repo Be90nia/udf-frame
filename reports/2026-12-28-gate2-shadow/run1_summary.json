@@ -1,0 +1,168 @@
+{
+  "overhead": {
+    "pulse_w16_q32": {
+      "n_pairs": 6,
+      "wall_ratio": 1.1097444164205115,
+      "ci_lo": 1.0628176946423429,
+      "ci_hi": 1.1582236119523148,
+      "tp_off_mean_m": 0.9162180000000001,
+      "tp_on_mean_m": 0.82418,
+      "ring_dropped_max": 0,
+      "is_gate": false,
+      "pass": null
+    },
+    "sat_w16_micro": {
+      "n_pairs": 20,
+      "wall_ratio": 1.0770500583926212,
+      "ci_lo": 1.062516541101561,
+      "ci_hi": 1.0936802983620089,
+      "tp_off_mean_m": 1.3227222,
+      "tp_on_mean_m": 1.2280460500000001,
+      "ring_dropped_max": 0,
+      "is_gate": true,
+      "pass": false
+    },
+    "sat_w16_q32": {
+      "n_pairs": 20,
+      "wall_ratio": 1.0967384329203185,
+      "ci_lo": 1.0843343476052034,
+      "ci_hi": 1.1091276087482824,
+      "tp_off_mean_m": 1.3275189,
+      "tp_on_mean_m": 1.21026925,
+      "ring_dropped_max": 0,
+      "is_gate": true,
+      "pass": false
+    },
+    "sat_w16_q64": {
+      "n_pairs": 20,
+      "wall_ratio": 1.089108137206651,
+      "ci_lo": 1.077700169275872,
+      "ci_hi": 1.1005002871065692,
+      "tp_off_mean_m": 1.30847235,
+      "tp_on_mean_m": 1.201248,
+      "ring_dropped_max": 0,
+      "is_gate": true,
+      "pass": false
+    },
+    "sat_w4_q32": {
+      "n_pairs": 20,
+      "wall_ratio": 1.1609018759825769,
+      "ci_lo": 1.1406946672926226,
+      "ci_hi": 1.1808490233648716,
+      "tp_off_mean_m": 1.7250295999999998,
+      "tp_on_mean_m": 1.4852436,
+      "ring_dropped_max": 0,
+      "is_gate": true,
+      "pass": false
+    }
+  },
+  "classification": {
+    "pulse_w16_q32": {
+      "normal_windows": 319,
+      "drain_normal_windows": 120,
+      "evid_supply_frac": 1.0,
+      "mislabeled": 0,
+      "quals": {
+        "SupplyLimited": 120,
+        "BacklogSaturated": 199
+      },
+      "pass": true
+    },
+    "sat_w16_micro": {
+      "normal_windows": 50,
+      "quals": {
+        "SupplyLimited": 5,
+        "BacklogSaturated": 45
+      },
+      "bsat_frac": 0.9,
+      "bad_bsat": 0,
+      "comp_frac": 0.0,
+      "pass": false
+    },
+    "sat_w16_q32": {
+      "normal_windows": 51,
+      "quals": {
+        "SupplyLimited": 4,
+        "BacklogSaturated": 47
+      },
+      "bsat_frac": 0.9215686274509803,
+      "bad_bsat": 0,
+      "comp_frac": 0.0,
+      "pass": true
+    },
+    "sat_w16_q64": {
+      "normal_windows": 50,
+      "quals": {
+        "SupplyLimited": 5,
+        "BacklogSaturated": 45
+      },
+      "bsat_frac": 0.9,
+      "bad_bsat": 0,
+      "comp_frac": 0.0,
+      "pass": false
+    },
+    "sat_w4_q32": {
+      "normal_windows": 39,
+      "quals": {
+        "SupplyLimited": 1,
+        "BacklogSaturated": 38
+      },
+      "bsat_frac": 0.9743589743589743,
+      "bad_bsat": 0,
+      "comp_frac": 0.0,
+      "pass": true
+    }
+  },
+  "gates": {
+    "G2-A_overhead": false,
+    "G2-B_classification": false
+  },
+  "power": {
+    "pulse_w16_q32": {
+      "bsat_windows": 199,
+      "mean_rate_m": 1.2634360252531254,
+      "cv": 0.034211377036001314,
+      "rho1": 0.7889417150094087,
+      "n_windows_per_arm": 174,
+      "paired_trial_est_secs": 17.4001392,
+      "enough": true
+    },
+    "sat_w16_micro": {
+      "bsat_windows": 45,
+      "mean_rate_m": 1.194053878369226,
+      "cv": 0.020020432366435286,
+      "rho1": 0.0,
+      "n_windows_per_arm": 7,
+      "paired_trial_est_secs": 0.7000056,
+      "enough": true
+    },
+    "sat_w16_q32": {
+      "bsat_windows": 47,
+      "mean_rate_m": 1.1567291702521278,
+      "cv": 0.00852312851068197,
+      "rho1": 0.11640412757878374,
+      "n_windows_per_arm": 2,
+      "paired_trial_est_secs": 0.2000016,
+      "enough": true
+    },
+    "sat_w16_q64": {
+      "bsat_windows": 45,
+      "mean_rate_m": 1.1981232696504993,
+      "cv": 0.013123530015064475,
+      "rho1": 0.1171904550110401,
+      "n_windows_per_arm": 4,
+      "paired_trial_est_secs": 0.4000032,
+      "enough": true
+    },
+    "sat_w4_q32": {
+      "bsat_windows": 38,
+      "mean_rate_m": 1.537051499896398,
+      "cv": 0.011919080576792538,
+      "rho1": 0.30352499994871696,
+      "n_windows_per_arm": 5,
+      "paired_trial_est_secs": 0.500003,
+      "enough": true
+    }
+  },
+  "verdict": "GATE2_FAIL"
+}

@@ -1,0 +1,8 @@
+{
+  "baseline_sha": "d71000601902fe8576d4216be4995818c709f2a1",
+  "prereg_file": "PREREG_GATE2_V5.md",
+  "prereg_sha256": "963f5256902aab34241985dee88c6c8396b586de26ff3308a92e3b0f14ae75ec",
+  "exe": "E:\\Projcet\\udf-frame\\verify\\2026-12-28-rev2-gate2\\ab\\target-g2v5\\release\\q-shadow-ab.exe",
+  "exe_mtime": 1798448420.830648,
+  "started_at_local": "2026-12-28T17:00:34.406533"
+}
