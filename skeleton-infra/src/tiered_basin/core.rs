@@ -21,6 +21,8 @@ use super::adaptive::{
     AdaptiveState, DecisionRecord, FallbackReason, NetTrend, WindowInputs, WindowStatus,
     checked_add_window_count, evaluate_window, latch_fallback_from_signals,
 };
+#[cfg(feature = "adaptive-policy")]
+use super::adpb::{AdpQRuntime, AdpQWindowInput, evaluate_q_window};
 #[cfg(feature = "tokio")]
 use super::task_notify;
 
@@ -329,6 +331,12 @@ pub(crate) struct SchedState {
     /// ADP-A shadow 状态（V4.0 §5.2）：未开 feature 零字节增量；开了但未配策略恒 `None`。
     #[cfg(feature = "adaptive-policy")]
     pub(crate) adp: Option<Box<AdaptiveState>>,
+    /// 是否同时开启 ADP-A shadow 求值与写环（仅开 ADP-B 时为 false，`s.adp` 仍 Some 以复用窗口时钟）。
+    #[cfg(feature = "adaptive-policy")]
+    pub(crate) adp_a_enabled: bool,
+    /// ADP-B 主动粘滞调节运行态（opt-in；未配置恒 `None`）。
+    #[cfg(feature = "adaptive-policy")]
+    pub(crate) adpb: Option<Box<AdpQRuntime>>,
 }
 
 impl SchedState {
@@ -575,6 +583,9 @@ fn pop_bucket_and_account_locked(
             checked_add_window_count(&mut a.controller, &mut a.win_pops, 1);
             a.pops_since_window_check = a.pops_since_window_check.saturating_add(1);
         }
+        if let Some(b) = s.adpb.as_mut() {
+            b.tag_pops[c] = b.tag_pops[c].saturating_add(1);
+        }
     }
     s.running_total += 1;
     let floor_group = note_floor_claim_locked(s, c);
@@ -762,25 +773,100 @@ fn adp_close_window_locked(s: &mut SchedState, now: Instant, close_flush: bool) 
             "Open window backlog conservation: backlog_now == backlog_start + arrivals - pops"
         );
     }
-    latch_fallback_from_signals(&mut a.controller, next_seq, false, false);
-    let input = WindowInputs {
-        status,
-        win_pops: a.win_pops,
-        win_arrivals: a.win_arrivals,
-        backlog_now,
-        backlog_level_permille,
-        net_trend,
-        util_permille: util_opt,
-        close_flush,
-        clock_rollback,
-        util_invalid,
-        enqueue_seq_lag,
-    };
-    let decision = evaluate_window(&input, &mut a.controller, &a.policy);
-    let rec = DecisionRecord::from_window(0, a.win_index, &input, &decision, &a.controller);
-    a.ring.push(rec);
-    if a.ring.overflow_latched {
-        a.controller.enter_fallback(FallbackReason::CounterOverflow);
+    if s.adp_a_enabled {
+        latch_fallback_from_signals(&mut a.controller, next_seq, false, false);
+        let input = WindowInputs {
+            status,
+            win_pops: a.win_pops,
+            win_arrivals: a.win_arrivals,
+            backlog_now,
+            backlog_level_permille,
+            net_trend,
+            util_permille: util_opt,
+            close_flush,
+            clock_rollback,
+            util_invalid,
+            enqueue_seq_lag,
+        };
+        let decision = evaluate_window(&input, &mut a.controller, &a.policy);
+        let rec = DecisionRecord::from_window(0, a.win_index, &input, &decision, &a.controller);
+        a.ring.push(rec);
+        if a.ring.overflow_latched {
+            a.controller.enter_fallback(FallbackReason::CounterOverflow);
+        }
+    }
+
+    // ADP-B：在清零窗口计数前用当前窗口 tag_pops / basin_switches 差值求值并写 q_limit
+    if let Some(b) = s.adpb.as_mut() {
+        let fairness_cap_before = s.fairness_cap;
+        let t_limit_before = s.sticky.t_limit;
+        // 栈上定长数组（K_MAX=64 已在构建期校验 k <= K_MAX）避免堆分配与重复扫描 tag_len
+        let mut backlogs = [0u64; K_MAX];
+        let mut active_tags = 0u32;
+        for (c, slot) in backlogs.iter_mut().enumerate().take(s.k) {
+            for t in 0..s.w {
+                *slot = slot.saturating_add(u64::from(s.tag_len[t][c]));
+            }
+            if b.tag_pops[c] > 0 || *slot > 0 {
+                active_tags += 1;
+            }
+        }
+        let mut zero_service_class = false;
+        let mut under_served = false;
+        if active_tags >= 2 {
+            for (c, &backlog_c) in backlogs.iter().enumerate().take(s.k) {
+                let pops_c = b.tag_pops[c];
+                if backlog_c > 0 && pops_c == 0 {
+                    zero_service_class = true;
+                }
+                if (backlog_c > 0 || pops_c > 0)
+                    && u128::from(pops_c) * u128::from(active_tags) * 1000
+                        < u128::from(a.win_pops) * u128::from(b.cfg.pressure_fair_ratio_permille)
+                {
+                    under_served = true;
+                }
+            }
+        }
+        let win_switches = s
+            .hot
+            .0
+            .basin_switches
+            .saturating_sub(b.win_start_basin_switches);
+        let q_window_ns = u128::from(b.cfg.window_ns);
+        let q_status = if clock_rollback || util_invalid || util_opt.is_none() {
+            WindowStatus::Stale
+        } else if elapsed_ns >= q_window_ns.saturating_mul(2) {
+            WindowStatus::Coalesced
+        } else if a.win_pops >= u64::from(b.cfg.min_samples) {
+            WindowStatus::Valid
+        } else {
+            WindowStatus::Sparse
+        };
+        let target_q = evaluate_q_window(
+            &mut b.state,
+            AdpQWindowInput {
+                status: q_status,
+                win_pops: a.win_pops,
+                win_switches,
+                active_tags,
+                under_served,
+                zero_service_class,
+                close_flush,
+                clock_rollback,
+            },
+            &b.cfg,
+        );
+        s.sticky.q_limit = target_q;
+        debug_assert_eq!(
+            s.sticky.t_limit, t_limit_before,
+            "ADP-B must never modify sticky.t_limit"
+        );
+        debug_assert_eq!(
+            s.fairness_cap, fairness_cap_before,
+            "ADP-B must never modify fairness_cap"
+        );
+        b.tag_pops.fill(0);
+        b.win_start_basin_switches = s.hot.0.basin_switches;
     }
 
     // ④ 滚动积分基线

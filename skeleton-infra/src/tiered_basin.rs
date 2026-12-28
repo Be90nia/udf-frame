@@ -79,6 +79,10 @@ pub use adaptive::{
     AdaptiveModeState, AdaptivePolicySnapshot, DecisionReason, DecisionRecord, FallbackReason,
     SuggestedAction, TieredBasinAdaptivePolicy, WindowStatus,
 };
+#[cfg(feature = "adaptive-policy")]
+mod adpb;
+#[cfg(feature = "adaptive-policy")]
+pub use adpb::{AdaptiveQControlConfig, AdaptiveQControlStats};
 mod auto_tier;
 mod core;
 mod handle;
@@ -1063,6 +1067,8 @@ pub struct ExecutorBuilder {
     clock: Option<Arc<dyn BasinClock>>,
     #[cfg(feature = "adaptive-policy")]
     adaptive_policy_cfg: Option<TieredBasinAdaptivePolicy>,
+    #[cfg(feature = "adaptive-policy")]
+    adaptive_q_cfg: Option<AdaptiveQControlConfig>,
     #[cfg(test)]
     test_worker_start_gate: Option<Arc<core::ParkGate>>,
 }
@@ -1097,6 +1103,8 @@ impl ExecutorBuilder {
             clock: None,
             #[cfg(feature = "adaptive-policy")]
             adaptive_policy_cfg: None,
+            #[cfg(feature = "adaptive-policy")]
+            adaptive_q_cfg: None,
             #[cfg(test)]
             test_worker_start_gate: None,
         }
@@ -1312,6 +1320,42 @@ impl ExecutorBuilder {
         self
     }
 
+    /// 开启 ADP-B 主动粘滞调节（opt-in，默认关闭；与 ADP-A shadow 相互独立）。
+    ///
+    /// ADP-B 在观测窗口闭合点（`sched_mu` 内）作为唯一写者调节 `s.sticky.q_limit`：
+    /// 压力连续窗单步降档、零服务红线立即回 `q_base`（`q_ladder[0]`，须等于
+    /// `BoundedStickyImmersion::max_batch_q`）、低换盆收益试次自动回滚，并在冷却、
+    /// 驻留与 epoch 预算约束下探测升档。要求有界粘滞、非 legacy 模式且配置了
+    /// `fairness_dispatch_cap(Some(M >= 1))`。关闭/CloseFlush 时恢复 `q_base`。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use skeleton_infra::tiered_basin::{
+    ///     AdaptiveQControlConfig, ClosePoolPolicy, Executor, StickyMode,
+    /// };
+    ///
+    /// let ex = Executor::builder(2, 2)
+    ///     .sticky_mode(StickyMode::BoundedStickyImmersion {
+    ///         max_batch_q: 4,
+    ///         max_slice_t: Duration::from_secs(1),
+    ///     })
+    ///     .fairness_dispatch_cap(Some(16))
+    ///     .close_pool_policy(ClosePoolPolicy::DropOnReturn)
+    ///     .adaptive_q_control(AdaptiveQControlConfig::new(vec![4, 8, 16]))
+    ///     .build()?;
+    /// assert_eq!(ex.adaptive_q_control_stats().q_limit, 4);
+    /// assert_eq!(ex.adaptive_policy_snapshot().q_suggested, 0);
+    /// ex.join();
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[cfg(feature = "adaptive-policy")]
+    pub fn adaptive_q_control(mut self, config: AdaptiveQControlConfig) -> Self {
+        self.adaptive_q_cfg = Some(config);
+        self
+    }
+
     /// 校验全部必填项与约束并启动 OS worker 线程。
     pub fn build(self) -> Result<Executor, ConfigError> {
         if !(1..=W_MAX as u8).contains(&self.w) {
@@ -1379,6 +1423,32 @@ impl ExecutorBuilder {
             };
             if let Err(err) =
                 policy.validate(q_base, legacy_enabled, sticky_bounded, self.fairness_cap)
+            {
+                use AdaptiveConfigError as E;
+                return Err(match err {
+                    E::ConflictWithLegacy => ConfigError::InvalidAutoTierConfig,
+                    E::RequiresBoundedSticky => ConfigError::InvalidStickyBatch,
+                    E::RequiresFairnessCap => ConfigError::InvalidFairnessCap,
+                    E::Invalid(what)
+                        if what.starts_with("q_ladder") || what.starts_with("q_base") =>
+                    {
+                        ConfigError::InvalidStickyBatch
+                    }
+                    E::Invalid(_) => ConfigError::InvalidAutoTierConfig,
+                });
+            }
+        }
+
+        #[cfg(feature = "adaptive-policy")]
+        if let Some(q_cfg) = &self.adaptive_q_cfg {
+            #[allow(deprecated)] // legacy 变体检查（gh-346，语句级最小豁免）
+            let legacy_enabled = matches!(self.mode, ExecutorMode::DynamicTierPlugin { .. });
+            let (sticky_bounded, q_base) = match sticky {
+                StickyMode::BoundedStickyImmersion { max_batch_q, .. } => (true, max_batch_q),
+                StickyMode::StickyFIFO => (false, 0),
+            };
+            if let Err(err) =
+                q_cfg.validate(q_base, legacy_enabled, sticky_bounded, self.fairness_cap)
             {
                 use AdaptiveConfigError as E;
                 return Err(match err {
@@ -1490,6 +1560,10 @@ impl ExecutorBuilder {
                 }),
                 #[cfg(feature = "adaptive-policy")]
                 adp: None,
+                #[cfg(feature = "adaptive-policy")]
+                adp_a_enabled: false,
+                #[cfg(feature = "adaptive-policy")]
+                adpb: None,
             }),
             cv_sched: std::sync::Condvar::new(),
             pool_policy: close_pool_policy_shared,
@@ -1509,17 +1583,49 @@ impl ExecutorBuilder {
             }),
         });
 
-        // ADP-A shadow 账本在 sched_mu 内、workers_alive 仍为 0 且 worker 未启动前一次性初始化。
+        // ADP-A / ADP-B 共享窗口时钟状态（s.adp）：任一开启即创建，在 sched_mu 内、worker 启动前初始化。
         #[cfg(feature = "adaptive-policy")]
-        if let Some(policy) = self.adaptive_policy_cfg {
+        if self.adaptive_policy_cfg.is_some() || self.adaptive_q_cfg.is_some() {
             let mut g = core.sched_mu.lock().unwrap_or_else(PoisonError::into_inner);
             let now = core.clock.now();
             let initial_backlog = g.pending_total as u64;
-            g.adp = Some(Box::new(adaptive::AdaptiveState::new(
-                now,
-                policy,
-                initial_backlog,
-            )));
+            if let Some(policy) = self.adaptive_policy_cfg {
+                g.adp = Some(Box::new(adaptive::AdaptiveState::new(
+                    now,
+                    policy,
+                    initial_backlog,
+                )));
+                g.adp_a_enabled = true;
+            } else if let Some(q_cfg) = &self.adaptive_q_cfg {
+                // 仅开 ADP-B 时的内部占位 policy：永不传给 evaluate_window（adp_a_enabled=false），
+                // 其 window_ns / min_samples 与 ADP-B 对齐供既有窗口闭合判定复用。
+                let placeholder = TieredBasinAdaptivePolicy {
+                    q_ladder: q_cfg.q_ladder.clone(),
+                    window_ns: q_cfg.window_ns,
+                    min_samples: q_cfg.min_samples,
+                    rise_backlog_permille: 600,
+                    down_backlog_permille: 200,
+                    min_idle_ratio_permille: 800,
+                    rise_streak: 1,
+                    down_streak: 1,
+                    cooldown_windows: 0,
+                    switch_budget_per_epoch: 1,
+                    epoch_windows: 1,
+                    ring_cap: 1,
+                };
+                g.adp = Some(Box::new(adaptive::AdaptiveState::new(
+                    now,
+                    placeholder,
+                    initial_backlog,
+                )));
+            }
+            if let Some(q_cfg) = self.adaptive_q_cfg {
+                let k = g.k;
+                let initial_switches = g.hot.0.basin_switches;
+                let initial_q = q_cfg.q_ladder[0];
+                g.adpb = Some(Box::new(adpb::AdpQRuntime::new(q_cfg, k, initial_switches)));
+                g.sticky.q_limit = initial_q;
+            }
         }
 
         let mut handles = Vec::with_capacity(self.worker_count);
@@ -1813,6 +1919,9 @@ impl Executor {
             .sched_mu
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if !g.adp_a_enabled {
+            return AdaptivePolicySnapshot::default();
+        }
         g.adp
             .as_ref()
             .map_or_else(AdaptivePolicySnapshot::default, |a| a.snapshot())
@@ -1828,6 +1937,9 @@ impl Executor {
             .sched_mu
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if !g.adp_a_enabled {
+            return Vec::new();
+        }
         g.adp
             .as_ref()
             .map_or_else(Vec::new, |a| a.ring.read_latest(max_n))
@@ -1841,7 +1953,37 @@ impl Executor {
             .sched_mu
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if !g.adp_a_enabled {
+            return (0, 0);
+        }
         g.adp.as_ref().map_or((0, 0), |a| a.ring.log_stats())
+    }
+
+    /// 读取 ADP-B 主动粘滞调节统计快照（`q_limit` 为当前真实生效的批次上限）。
+    ///
+    /// 未配置 [`ExecutorBuilder::adaptive_q_control`] 时返回当前静态 `q_limit` 与其余字段全 0；
+    /// 只配置 ADP-B 时 [`Self::adaptive_policy_snapshot`] 仍返回默认零值（不写 shadow 环）。
+    #[cfg(feature = "adaptive-policy")]
+    pub fn adaptive_q_control_stats(&self) -> AdaptiveQControlStats {
+        let g = self
+            .core
+            .sched_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match g.adpb.as_ref() {
+            Some(b) => b.stats(g.sticky.q_limit),
+            None => AdaptiveQControlStats {
+                q_limit: g.sticky.q_limit,
+                cur_idx: 0,
+                windows_total: 0,
+                probe_started: 0,
+                probe_committed: 0,
+                probe_rolled_back: 0,
+                pressure_downs: 0,
+                redline_drops: 0,
+                fallbacks: 0,
+            },
+        }
     }
 
     /// 当前在途任务快照：`(task_id, 已运行真实/注入时钟时长)`。
