@@ -833,10 +833,12 @@ fn adp_close_window_locked(s: &mut SchedState, now: Instant, close_flush: bool) 
         if active_tags >= 2 {
             for (c, &backlog_c) in backlogs.iter().enumerate().take(s.k) {
                 let pops_c = b.tag_pops[c];
-                if backlog_c > 0 && pops_c == 0 {
+                // 必须窗口起点就已有积压（剔除窗末刚到未轮到服务的伪影）且窗末仍有积压
+                let had_wait_at_start = b.tag_backlog_start[c] > 0 && backlog_c > 0;
+                if had_wait_at_start && pops_c == 0 {
                     zero_service_class = true;
                 }
-                if (backlog_c > 0 || pops_c > 0)
+                if had_wait_at_start
                     && u128::from(pops_c) * u128::from(active_tags) * 1000
                         < u128::from(a.win_pops) * u128::from(b.cfg.pressure_fair_ratio_permille)
                 {
@@ -894,6 +896,7 @@ fn adp_close_window_locked(s: &mut SchedState, now: Instant, close_flush: bool) 
             "ADP-B must never modify fairness_cap"
         );
         b.tag_pops.fill(0);
+        b.tag_backlog_start[..s.k].copy_from_slice(&backlogs[..s.k]);
         b.win_start_basin_switches = s.hot.0.basin_switches;
     }
 

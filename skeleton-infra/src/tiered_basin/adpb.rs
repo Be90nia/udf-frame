@@ -58,7 +58,7 @@ impl AdaptiveQControlConfig {
             probe_gap_jitter_windows: 4,
             switch_budget_per_epoch: 8,
             epoch_valid_windows: 64,
-            pressure_fair_ratio_permille: 250,
+            pressure_fair_ratio_permille: 5,
             q_bind_switch_permille_min: 20,
             seed: 0x9E37_79B9_7F4A_7C15,
         }
@@ -267,6 +267,8 @@ pub(crate) struct AdpQRuntime {
     pub(crate) cfg: AdaptiveQControlConfig,
     /// 长度 `k` 的当前窗口各类 pop 计数（预分配一次，闭合时原地清零，零堆分配）。
     pub(crate) tag_pops: Vec<u64>,
+    /// 各 tag 在窗口起点时的排队积压（剔除窗末新到未服务伪影；建执行器时队列全空故初值全 0）。
+    pub(crate) tag_backlog_start: Vec<u64>,
     /// 窗口起点 `s.hot.0.basin_switches` 基线。
     pub(crate) win_start_basin_switches: u64,
     pub(crate) state: AdpQState,
@@ -282,6 +284,7 @@ impl AdpQRuntime {
             state: AdpQState::new(cfg.seed),
             cfg,
             tag_pops: vec![0; k],
+            tag_backlog_start: vec![0; k],
             win_start_basin_switches,
         }
     }
@@ -462,7 +465,7 @@ pub(crate) fn evaluate_q_window(
         >= u128::from(input.win_pops) * u128::from(cfg.q_bind_switch_permille_min);
     if state.cur_idx + 1 < cfg.q_ladder.len()
         && state.cooldown_left == 0
-        && state.codel_quiet_streak >= 3
+        && state.codel_quiet_streak >= 1
         && state.probe_gap_left == 0
         && input.active_tags >= 2
         && input.win_pops > 0
@@ -558,7 +561,7 @@ mod tests {
         assert_eq!(cfg.probe_gap_jitter_windows, 4);
         assert_eq!(cfg.switch_budget_per_epoch, 8);
         assert_eq!(cfg.epoch_valid_windows, 64);
-        assert_eq!(cfg.pressure_fair_ratio_permille, 250);
+        assert_eq!(cfg.pressure_fair_ratio_permille, 5);
         assert_eq!(cfg.q_bind_switch_permille_min, 20);
         assert_eq!(cfg.seed, 0x9E37_79B9_7F4A_7C15);
 
@@ -674,6 +677,8 @@ mod tests {
         let mut cfg = base_cfg();
         cfg.min_dwell_valid_windows = 0;
         cfg.cooldown_valid_windows = 0;
+        // 纯压力连续计数测试关闭探测试次干扰（本测试不考核探测分支）
+        cfg.q_bind_switch_permille_min = 1000;
         let mut state = AdpQState::new(cfg.seed);
         state.cur_idx = 2;
 
@@ -1166,5 +1171,26 @@ mod tests {
         assert_eq!(t.probe_committed, 0, "Coalesced must never commit a trial");
         assert!(t.trial_active);
         assert_eq!(t.trial_valid_done, 0);
+    }
+
+    #[test]
+    fn qcfg_intermittent_pressure_never_wedges_probes() {
+        // 真-假交替的间歇压力永远凑不齐 persist_down=2（不该误降），
+        // 但也绝不允许把探测永久楔死（旧 codel_quiet_streak>=3 在此模式下 probe_started 恒 0）。
+        let cfg = base_cfg();
+        let mut state = AdpQState::new(cfg.seed);
+        for i in 0..200 {
+            let mut input = valid_input(1_000, 400); // 400‰ 换盆，q 强绑定
+            input.under_served = i % 2 == 0;
+            let _ = evaluate_q_window(&mut state, input, &cfg);
+        }
+        assert_eq!(
+            state.pressure_downs, 0,
+            "alternating single pressure windows must never reach persist_down"
+        );
+        assert!(
+            state.probe_started > 0,
+            "intermittent non-consecutive pressure must not wedge probes forever"
+        );
     }
 }
