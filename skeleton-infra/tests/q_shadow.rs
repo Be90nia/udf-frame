@@ -526,9 +526,10 @@ fn q_shadow_coexists_with_adp_a() {
         );
     }
     assert!(ex.close(CloseMode::Drain));
-    wait_until("dual-shadow windows produced", || {
+    // 必须等 close_flush 快照本身落环（快照非空可能仅来自 close 前的普通窗口，CI 实测会抢跑误红）
+    wait_until("dual-shadow windows produced and q_obs close-flushed", || {
         let (written, _) = ex.adaptive_policy_log_stats();
-        written > 0 && !ex.q_shadow_snapshots().is_empty()
+        written > 0 && ex.q_shadow_snapshots().iter().any(|s| s.close_flush)
     });
     let (written, _) = ex.adaptive_policy_log_stats();
     assert!(written > 0, "ADP-A 仍正常产窗（close 后 log 仍公开可读）");

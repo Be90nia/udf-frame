@@ -14,7 +14,9 @@
 //! 检查到期与关闭态（非热路径）。运行期窗口闭合只做普通整数拷贝/清零 +
 //! 写预分配定容环形（满即拒绝并锁存 `overflow_latched`，绝不扩容分配）。
 //! 到期判断用闭窗时预计算的 `win_due_at: Instant` 整数比较，热路径绝不做
-//! `checked_duration_since` / `Duration::as_nanos()`。
+//! `checked_duration_since` / `Duration::as_nanos()`。16-pop 摊销使闭合滞后至多
+//! 15 pop；慢流（pop 间距大于 window/15）的窗口可能以 `>= 2×window` 闭合而判
+//! `Coalesced`（排除失真拉长样本，属预期分类语义）。
 //!
 //! # 联合 (tier, class) 构成画像（Rev.3）
 //!
