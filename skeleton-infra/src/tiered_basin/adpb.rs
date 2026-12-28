@@ -59,7 +59,7 @@ impl AdaptiveQControlConfig {
             switch_budget_per_epoch: 8,
             epoch_valid_windows: 64,
             pressure_fair_ratio_permille: 250,
-            q_bind_switch_permille_min: 250,
+            q_bind_switch_permille_min: 20,
             seed: 0x9E37_79B9_7F4A_7C15,
         }
     }
@@ -559,7 +559,7 @@ mod tests {
         assert_eq!(cfg.switch_budget_per_epoch, 8);
         assert_eq!(cfg.epoch_valid_windows, 64);
         assert_eq!(cfg.pressure_fair_ratio_permille, 250);
-        assert_eq!(cfg.q_bind_switch_permille_min, 250);
+        assert_eq!(cfg.q_bind_switch_permille_min, 20);
         assert_eq!(cfg.seed, 0x9E37_79B9_7F4A_7C15);
 
         assert_eq!(
@@ -855,17 +855,19 @@ mod tests {
     fn qcfg_q_binding_gate_blocks_probe() {
         let cfg = base_cfg();
         let mut state = AdpQState::new(cfg.seed);
+        let bound = cfg.q_bind_switch_permille_min;
+        let below = bound.saturating_sub(5);
         for _ in 0..300 {
-            let q = evaluate_q_window(&mut state, valid_input(1_000, 100), &cfg);
+            let q = evaluate_q_window(&mut state, valid_input(10_000, u64::from(below) * 10), &cfg);
             assert_eq!(q, cfg.q_ladder[0]);
         }
         assert_eq!(
             state.probe_started, 0,
-            "100 permille switch rate must block probe"
+            "switch rate below binding threshold must block probe"
         );
 
-        // 恰好 250‰ 边界（>= 门限）：codel_quiet_streak 与 ref_init 早已就绪，立即触发探测。
-        let q = evaluate_q_window(&mut state, valid_input(1_000, 250), &cfg);
+        // 恰好门限边界（>= 门限）：codel_quiet_streak 与 ref_init 早已就绪，立即触发探测。
+        let q = evaluate_q_window(&mut state, valid_input(10_000, u64::from(bound) * 10), &cfg);
         assert_eq!(
             state.probe_started, 1,
             "q binding boundary 250 permille must pass"
@@ -873,10 +875,10 @@ mod tests {
         assert!(state.trial_active);
         assert_eq!(q, cfg.q_ladder[1]);
 
-        // 249‰ 在独立干净状态必须挡住
+        // 低于门限的换盆率在独立干净状态必须挡住
         let mut low = AdpQState::new(cfg.seed);
         for _ in 0..50 {
-            let _ = evaluate_q_window(&mut low, valid_input(1_000, 249), &cfg);
+            let _ = evaluate_q_window(&mut low, valid_input(10_000, u64::from(below) * 10), &cfg);
         }
         assert_eq!(low.probe_started, 0);
     }
