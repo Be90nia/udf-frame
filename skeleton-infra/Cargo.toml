@@ -41,6 +41,11 @@ class-basin = ["pool"]
 # class-basin（本 feature 单开而 class-basin 关闭时为静默空面，与 [[test]]
 # adaptive_shadow 的 required-features 组合使用）。
 adaptive-policy = []
+# wlocal-obs：独立 worker-local 观测 PoC（默认关，opt-in）。不附带 class-basin，
+# 单开而 class-basin 关闭时模块不编译（同 adaptive-policy 先例）。
+wlocal-obs = []
+# 测试钩子面：仅供正确性逐窗口对账测试使用，正式性能二进制严禁开启（W4.5 双二进制分离）。
+wlocal-obs-test-hooks = ["wlocal-obs"]
 memgov = []
 # unsafe-evidence：DrainExclusive 的差分对照变体（Mutex 版）与不变量证据门（蓝图
 # §9 / bd udf-frame-83c）。默认关、**不在 `full` 并集内**——采用方开 `full` 不应
@@ -515,4 +520,11 @@ required-features = ["pool"]
 # 仅依赖 class-basin feature 面（hollow gate 纪律：required-features 取实际用量并集）。
 [[test]]
 name = "gate1_static_arbitration"
+required-features = ["class-basin"]
+# worker-local 观测 PoC 正确性测试：文件内再以 #![cfg(feature = "wlocal-obs")]
+# 门控，故 required-features 只钉死模块本体依赖的 class-basin，保证
+# `--features class-basin --test wlocal_obs`（0 测空面）与开启 wlocal-obs 均可跑。
+[[test]]
+name = "wlocal_obs"
+path = "tests/wlocal_obs.rs"
 required-features = ["class-basin"]

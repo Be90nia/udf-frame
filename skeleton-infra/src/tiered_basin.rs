@@ -82,6 +82,10 @@ pub use adaptive::{
 mod auto_tier;
 mod core;
 mod handle;
+#[cfg(feature = "wlocal-obs")]
+pub(crate) mod wlocal_obs;
+#[cfg(feature = "wlocal-obs")]
+pub use wlocal_obs::{WorkerLocalObsSnapshot, WorkerObsWindowKind, WorkerObsWindowSample};
 /// FP-1 预冻结纯 std 通知原语（V4.0 §2.5.3）：Wave 1 交付实现与单测，Wave 2A
 /// `async_bridge` 事件唤醒路径消费。
 #[cfg(feature = "tokio")]
@@ -1063,6 +1067,8 @@ pub struct ExecutorBuilder {
     clock: Option<Arc<dyn BasinClock>>,
     #[cfg(feature = "adaptive-policy")]
     adaptive_policy_cfg: Option<TieredBasinAdaptivePolicy>,
+    #[cfg(feature = "wlocal-obs")]
+    worker_local_obs_window: Option<Duration>,
     #[cfg(test)]
     test_worker_start_gate: Option<Arc<core::ParkGate>>,
 }
@@ -1097,9 +1103,23 @@ impl ExecutorBuilder {
             clock: None,
             #[cfg(feature = "adaptive-policy")]
             adaptive_policy_cfg: None,
+            #[cfg(feature = "wlocal-obs")]
+            worker_local_obs_window: None,
             #[cfg(test)]
             test_worker_start_gate: None,
         }
+    }
+
+    /// 开启独立 worker-local 观测 PoC（opt-in，默认关闭；feature `wlocal-obs`）。
+    ///
+    /// 只记录计数与闭窗聚合样本，绝不修改 `sticky.q_limit`、队列顺序或任何调度
+    /// 决策。`window_ns` 为标称窗口时长（预注册正式值为 50 ms），`Duration::ZERO`
+    /// 在 [`Self::build`] 复用既有 [`ConfigError::InvalidAutoTierConfig`] 拒绝
+    /// （不新增 `ConfigError` 变体）。
+    #[cfg(feature = "wlocal-obs")]
+    pub fn with_worker_local_obs(mut self, window_ns: Duration) -> Self {
+        self.worker_local_obs_window = Some(window_ns);
+        self
     }
 
     /// [`Self::new`] 的自解释别名：`k_tags` = tag 类别桶数，`weight_tiers` =
@@ -1356,6 +1376,10 @@ impl ExecutorBuilder {
         if self.fairness_cap == Some(0) {
             return Err(ConfigError::InvalidFairnessCap);
         }
+        #[cfg(feature = "wlocal-obs")]
+        if self.worker_local_obs_window.is_some_and(|w| w.is_zero()) {
+            return Err(ConfigError::InvalidAutoTierConfig);
+        }
         #[allow(deprecated)]
         if let ExecutorMode::DynamicTierPlugin { cfg } = self.mode {
             if cfg.fall_threshold >= cfg.rise_threshold {
@@ -1490,6 +1514,8 @@ impl ExecutorBuilder {
                 }),
                 #[cfg(feature = "adaptive-policy")]
                 adp: None,
+                #[cfg(feature = "wlocal-obs")]
+                wl_obs: None,
             }),
             cv_sched: std::sync::Condvar::new(),
             pool_policy: close_pool_policy_shared,
@@ -1519,6 +1545,18 @@ impl ExecutorBuilder {
                 now,
                 policy,
                 initial_backlog,
+            )));
+        }
+
+        // worker-local 观测在 sched_mu 内、worker 启动前一次性预分配槽数组与环形缓冲。
+        #[cfg(feature = "wlocal-obs")]
+        if let Some(window_ns) = self.worker_local_obs_window {
+            let mut g = core.sched_mu.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = core.clock.now();
+            g.wl_obs = Some(Box::new(wlocal_obs::ObsCore::new(
+                now,
+                window_ns,
+                self.worker_count,
             )));
         }
 
@@ -1842,6 +1880,54 @@ impl Executor {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         g.adp.as_ref().map_or((0, 0), |a| a.ring.log_stats())
+    }
+
+    /// worker-local 观测 PoC 诊断摘要（未开启时为全零）：
+    /// `(windows_closed, avg_scan_ns, max_scan_ns, kind_counts)`，其中 `kind_counts`
+    /// 顺序固定为 `[BacklogSaturated, SupplyLimited, Insufficient, Stale, Coalesced, CloseFlush]`。
+    #[cfg(feature = "wlocal-obs")]
+    pub fn worker_local_obs_debug_summary(&self) -> (u64, f64, u64, [u64; 6]) {
+        let g = self
+            .core
+            .sched_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        g.wl_obs.as_ref().map_or((0, 0.0, 0, [0; 6]), |obs| {
+            let avg_scan_ns = if obs.windows_closed == 0 {
+                0.0
+            } else {
+                obs.total_scan_ns as f64 / obs.windows_closed as f64
+            };
+            (
+                obs.windows_closed,
+                avg_scan_ns,
+                obs.max_scan_ns,
+                obs.kind_counts,
+            )
+        })
+    }
+
+    /// worker-local 观测 PoC 只读窗口快照（含跨环形覆盖的累计守恒账与最新存活样本；
+    /// 未配置 `with_worker_local_obs` 时返回 `None`）。
+    #[cfg(feature = "wlocal-obs")]
+    pub fn worker_local_obs_snapshot(&self) -> Option<WorkerLocalObsSnapshot> {
+        let g = self
+            .core
+            .sched_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        g.wl_obs.as_ref().map(|obs| obs.snapshot())
+    }
+
+    /// 仅供 `wlocal-obs-test-hooks` 正确性对账测试安装/卸载进程级事件钩子。
+    ///
+    /// 回调参数为 `(epoch, is_pop)`：`is_pop = true` 表示一次成功 pop，`false`
+    /// 表示一次持锁空 claim（`tier_mask == 0`）。回调在 `sched_mu` 内原计数写点同步
+    /// 触发；正式性能二进制编译时不存在本函数与任何回调代码。
+    #[doc(hidden)]
+    #[cfg(feature = "wlocal-obs-test-hooks")]
+    pub fn set_worker_local_obs_test_hook(hook: Option<Arc<dyn Fn(u64, bool) + Send + Sync>>) {
+        wlocal_obs::set_test_event_hook(hook);
     }
 
     /// 当前在途任务快照：`(task_id, 已运行真实/注入时钟时长)`。

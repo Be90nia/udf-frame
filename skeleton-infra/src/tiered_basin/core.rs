@@ -28,6 +28,8 @@ use super::auto_tier::{
     LegacyAutoState, class_depth_locked, class_depths_locked, eval_all_fall_and_hygiene_locked,
     eval_class_rise_only_locked,
 };
+#[cfg(feature = "wlocal-obs")]
+use super::wlocal_obs;
 use super::{
     BasinClock, CancelToken, CloseMode, ExecutorMetrics, ExecutorMode, K_MAX, MAX_FLOOR_GROUPS,
     SLOT_META_OVERHEAD_BYTES, StickyMode, SubmitErrorKind, SubmitErrorOf, SubmitItem, TaskExit,
@@ -329,6 +331,9 @@ pub(crate) struct SchedState {
     /// ADP-A shadow 状态（V4.0 §5.2）：未开 feature 零字节增量；开了但未配策略恒 `None`。
     #[cfg(feature = "adaptive-policy")]
     pub(crate) adp: Option<Box<AdaptiveState>>,
+    /// worker-local 观测 PoC 状态（未开 feature 零字节增量；开启但未配窗口恒 None）。
+    #[cfg(feature = "wlocal-obs")]
+    pub(crate) wl_obs: Option<Box<wlocal_obs::ObsCore>>,
 }
 
 impl SchedState {
@@ -565,6 +570,12 @@ fn pop_bucket_and_account_locked(
     s.pending_total -= 1;
     refresh_masks_locked(s, t, c);
     let now = core.clock.now();
+    #[cfg(feature = "wlocal-obs")]
+    if let Some(obs) = s.wl_obs.as_deref_mut() {
+        // 复用上方刚读出的 now（零新增读钟）：先按到期检查闭窗，再把本次 pop 记入当前 epoch。
+        let close_open = matches!(s.close_state, CloseState::Open);
+        wlocal_obs::on_pop_locked(obs, &*core.clock, w, now, s.pending_total, close_open);
+    }
     #[cfg(feature = "adaptive-policy")]
     if s.adp.is_some() {
         let workers_alive = s.workers_alive;
@@ -1676,7 +1687,9 @@ fn maybe_notify_all_done(core: &SharedCore, s: &SchedState) {
     }
 }
 
-fn run_claimed_outside_lock(core: &SharedCore, mut claimed: Envelope) {
+/// 返回 `true` 表示用户闭包 panic 已被截停（调用方在重拿 `sched_mu` 后标记观测异常退出，
+/// 不在本函数内额外获取 `sched_mu`，保持锁纪律与热路径零增量锁开销）。
+fn run_claimed_outside_lock(core: &SharedCore, mut claimed: Envelope) -> bool {
     #[cfg(not(test))]
     let _ = core;
     if claimed.cancellable && claimed.cancel_token.is_cancelled() {
@@ -1684,7 +1697,7 @@ fn run_claimed_outside_lock(core: &SharedCore, mut claimed: Envelope) {
             drop(run);
         }
         write_terminal_once(&claimed.slot, TaskOutcome::CancelledBeforeStart, None);
-        return;
+        return false;
     }
 
     mark_running(&claimed.slot);
@@ -1696,6 +1709,7 @@ fn run_claimed_outside_lock(core: &SharedCore, mut claimed: Envelope) {
         cb(claimed.task_id);
     }
 
+    let mut task_panicked = false;
     if let Some(run_fn) = claimed.run.take() {
         let token = claimed.cancel_token.clone();
         match catch_unwind(AssertUnwindSafe(|| run_fn(token))) {
@@ -1704,12 +1718,14 @@ fn run_claimed_outside_lock(core: &SharedCore, mut claimed: Envelope) {
             }
             Err(payload) => {
                 drop(payload);
+                task_panicked = true;
                 write_terminal_once(&claimed.slot, TaskOutcome::Panicked, None);
             }
         }
     }
     // claimed（含其持有的 slot Arc）在本函数返回栈帧时于锁外析构；此后若 TaskHandle 已 drop，
     // inflight[w] 中的 Arc 即末个强引用，外层清理段负责在锁外释放它。
+    task_panicked
 }
 
 pub(crate) fn worker_main(w: usize, core: Arc<SharedCore>) {
@@ -1732,6 +1748,9 @@ pub(crate) fn worker_main(w: usize, core: Arc<SharedCore>) {
             sticky_started_at: core.clock.now(),
             pops_since_clock: 0,
         };
+        // 本 worker 独占栈局部计数器（每 64 次 claim 摊销一次 clock.now() 检查点），不碰共享内存。
+        #[cfg(feature = "wlocal-obs")]
+        let mut wl_claims_since_check: u32 = 0;
         // 上一任务的 inflight 记录（已 take 出簿记、已扣 running_total），只在锁外析构（MUT-19）。
         // 声明必须先于 g：局部变量逆序 drop ⇒ unwind 路径上 g（sched_mu）先释放、
         // 记录（含用户结果 R）在锁外析构，绝不在持锁状态下析构用户数据。
@@ -1739,12 +1758,45 @@ pub(crate) fn worker_main(w: usize, core: Arc<SharedCore>) {
         let mut g = lock(&core.sched_mu);
         // 不变式：进入每轮循环体时 g 必须在持（park 返回路径保证）
         loop {
+            // worker-local 观测顺序（预注册 §3）：持锁 → 摊销到期检查 → tier_mask==0 记空 claim → claim_locked。
+            #[cfg(feature = "wlocal-obs")]
+            if g.wl_obs.is_some() {
+                wl_claims_since_check = wl_claims_since_check.saturating_add(1);
+                if wl_claims_since_check >= wlocal_obs::CLAIM_CHECK_INTERVAL {
+                    wl_claims_since_check = 0;
+                    let now = core.clock.now();
+                    let pending_total = g.pending_total;
+                    let close_open = matches!(g.close_state, CloseState::Open);
+                    if let Some(obs) = g.wl_obs.as_deref_mut() {
+                        obs.close_due_if_needed_locked(
+                            &*core.clock,
+                            now,
+                            pending_total,
+                            close_open,
+                        );
+                    }
+                }
+                if g.tier_mask == 0 {
+                    if let Some(obs) = g.wl_obs.as_deref_mut() {
+                        wlocal_obs::on_claim_empty_locked(obs, w);
+                    }
+                }
+            }
             let claimed = claim_locked(&core, &mut g, w, &mut local);
             if let Some(env) = claimed {
                 drop(g);
                 drop(prev_done.take());
-                run_claimed_outside_lock(&core, env);
+                let task_panicked = run_claimed_outside_lock(&core, env);
                 g = lock(&core.sched_mu);
+                #[cfg(feature = "wlocal-obs")]
+                if task_panicked {
+                    // 用户任务 panic：本 epoch 已累加计数保留，abnormal_exit 锁存使本窗及后续窗归 Stale。
+                    if let Some(obs) = g.wl_obs.as_deref_mut() {
+                        obs.slots[w].abnormal_exit = 1;
+                    }
+                }
+                #[cfg(not(feature = "wlocal-obs"))]
+                let _ = task_panicked;
                 // 结算本次任务：take 到栈局部并立即扣账，析构推迟到下一轮锁外（热路径
                 // 「结算上一任务 + 认领下一任务」合并为单次持锁临界区）
                 #[cfg(feature = "adaptive-policy")]
@@ -1860,6 +1912,23 @@ impl Drop for WorkerExitGuard {
                 let now = self.core.clock.now();
                 adp_check_window_locked(&mut s, now);
             }
+            #[cfg(feature = "wlocal-obs")]
+            {
+                let abnormal = std::thread::panicking() || rec.is_some();
+                let all_gone = s.workers_alive == 0;
+                let close_open = matches!(s.close_state, CloseState::Open);
+                let pending_total = s.pending_total;
+                if let Some(obs) = s.wl_obs.as_deref_mut() {
+                    if abnormal {
+                        obs.slots[self.w].abnormal_exit = 1;
+                    }
+                    if all_gone {
+                        // 末个 worker 退出时强制闭合残留开着的窗口，保证全部已 pop 计数归档入总账。
+                        let now = self.core.clock.now();
+                        obs.close_epoch_locked(&*self.core.clock, now, pending_total, close_open);
+                    }
+                }
+            }
             self.core.cv_sched.notify_all();
             rec
         };
@@ -1921,6 +1990,15 @@ pub(crate) fn close_core(core: &Arc<SharedCore>, mode: CloseMode) -> bool {
             return false;
         }
         g.close_state = CloseState::Closing(mode);
+        #[cfg(feature = "wlocal-obs")]
+        if g.wl_obs.is_some() {
+            // 关闭开始时刻立即闭合当前开着的窗口并标 CloseFlush；关闭后仍排空任务的后续窗同样归 CloseFlush。
+            let now = core.clock.now();
+            let pending_total = g.pending_total;
+            if let Some(obs) = g.wl_obs.as_deref_mut() {
+                obs.close_epoch_locked(&*core.clock, now, pending_total, false);
+            }
+        }
         #[cfg(feature = "adaptive-policy")]
         if g.adp.is_some() {
             // 关闭态立即产出唯一一条收尾观测窗，随后不再开启新窗
