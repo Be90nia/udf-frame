@@ -586,10 +586,11 @@ fn pop_bucket_and_account_locked(
         }
     }
     #[cfg(feature = "q-adaptive")]
-    // Gate 2 观测：复用本次 pop 已读的 `now`（零额外读钟），先闭合到期窗口，再把
-    // 本次 pop 记入当前窗。只观测——绝不写 `sticky.q_limit`、不改任务选择。
+    // Gate 2 观测：复用本次 pop 已读的 `now`（零额外读钟），先把本次 pop 按
+    // (t, c) 桶记入当前窗 `joint_pops` 再闭合到期窗口（先记账后闭合，保守恒精确
+    // 成立）。只观测——绝不写 `sticky.q_limit`、不改任务选择。
     if s.q_obs.is_some() {
-        q_obs::q_obs_note_pop_locked(s, now);
+        q_obs::q_obs_note_pop_locked(s, now, t, c);
     }
     s.running_total += 1;
     let floor_group = note_floor_claim_locked(s, c);
@@ -1660,9 +1661,11 @@ where
         }
     }
     #[cfg(feature = "q-adaptive")]
-    // Gate 2 观测：单任务入桶 tier arrivals 累加（不读钟、不用原子）。
+    // Gate 2 观测：单任务入桶联合 (t, c) 桶 arrivals 累加（不读钟、不用原子；
+    // idx = t·K_MAX + c，与批次路径同一槽位布局）。
     if let Some(q) = g.q_obs.as_mut() {
-        q.win_tier_arrivals[t] = q.win_tier_arrivals[t].saturating_add(1);
+        let idx = t * K_MAX + c;
+        q.win_joint_arrivals[idx] = q.win_joint_arrivals[idx].saturating_add(1);
     }
     refresh_masks_locked(&mut g, t, c);
     let handle = TaskHandle::new(task_id, prebuilt_slot, options.cancellable);
@@ -1827,7 +1830,9 @@ pub(crate) fn worker_main(w: usize, core: Arc<SharedCore>) {
             if let (Some(q_rem), true) = (q_park_rem, g.adp.is_some()) {
                 // 双影同开（ADP-A ∥ q_obs）：park 余量取 min，一次限时唤醒后各自在
                 // 同一持锁内闭合到期窗口。此处仅编排（调用双方各自的既有检查函数）；
-                // q_obs 观测路径绝不读写 adp 状态（ADR-A 隔离）。
+                // q_obs 观测路径绝不读写 adp 状态（ADR-A 隔离）。idle 冷路径含 3 次
+                // 时钟读取（本分支 now/now_after + 冷分支特许 1 次）——仅观测用，
+                // 非热路径调度输入（M-4）。
                 let now = core.clock.now();
                 if adp_check_window_locked(&mut g, now) {
                     continue;
@@ -1929,6 +1934,14 @@ impl Drop for WorkerExitGuard {
             if s.adp.is_some() {
                 let now = self.core.clock.now();
                 adp_check_window_locked(&mut s, now);
+            }
+            #[cfg(feature = "q-adaptive")]
+            // M-2：q_obs 与 ADP-A 对等的异常退出兜底——最后 worker 退出（或已进
+            // Closing）时补一次窗口闭合，产出 close_flush 终端中性快照，unwind
+            // 路径终窗不丢失。
+            if s.q_obs.is_some() {
+                let now = self.core.clock.now();
+                q_obs::q_obs_check_window_locked(&mut s, now);
             }
             self.core.cv_sched.notify_all();
             rec

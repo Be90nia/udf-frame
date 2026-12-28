@@ -1332,8 +1332,9 @@ impl ExecutorBuilder {
     /// [`Self::build`] 执行，校验失败复用既有 [`ConfigError`] 变体防 semver 破坏：
     /// - `sticky_mode` 非 `BoundedStickyImmersion` ⇒ [`ConfigError::InvalidStickyBatch`]；
     /// - `fairness_dispatch_cap` 非 `Some(M >= 1)` ⇒ [`ConfigError::InvalidFairnessCap`]；
-    /// - 数值域非法（`5ms <= window <= 10s`、`min_pops >= 1`、
-    ///   `1 <= drift_threshold_pm <= 1000`）⇒ [`ConfigError::InvalidAutoTierConfig`]。
+    /// - 数值域非法（`5ms <= window <= 10s`、`min_pops >= 1`、`min_arrivals >= 1`、
+    ///   `1 <= drift_threshold_pm <= 2000`（概率分布 L1 距离 permille 上限）、
+    ///   `64 <= ring_capacity <= 1024`）⇒ [`ConfigError::InvalidAutoTierConfig`]。
     ///
     /// # Examples
     ///
@@ -1922,8 +1923,9 @@ impl Executor {
 
     /// 读取已闭合观测窗快照（老 → 新）。锁内仅拷贝固定尺寸 POD 记录，释放锁后
     /// 返回；不修改控制状态或调度。未配置 q_shadow 时返回空 `Vec`。环形定容
-    /// 4096：满后新闭合快照被拒绝（计入 [`Self::q_shadow_ring_dropped`]）且后续
-    /// 快照恒 [`WindowQualification::Stale`]，绝不覆盖未读旧数据。
+    /// `QShadowConfig::ring_capacity`（默认 512，域 64..=1024；≈8.3KB/槽）：满后
+    /// 新闭合快照被拒绝（计入 [`Self::q_shadow_ring_dropped`]）且后续快照恒
+    /// [`WindowQualification::Stale`]，绝不覆盖未读旧数据。
     #[cfg(feature = "q-adaptive")]
     pub fn q_shadow_snapshots(&self) -> Vec<QWindowSnapshot> {
         let g = self

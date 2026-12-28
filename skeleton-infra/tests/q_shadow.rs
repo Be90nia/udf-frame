@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use skeleton_infra::tiered_basin::{
-    CancelToken, ClassId, CloseMode, ClosePoolPolicy, ConfigError, ExecutorBuilder, QShadowConfig,
-    StickyMode, SubmitItem, SubmitOptions, TaskExit, WindowQualification,
+    CancelToken, ClassId, CloseMode, ClosePoolPolicy, ConfigError, Executor, ExecutorBuilder,
+    QShadowConfig, StickyMode, SubmitItem, SubmitOptions, TaskExit, WindowQualification,
 };
 
 const LONG: Duration = Duration::from_secs(3600);
@@ -49,6 +49,72 @@ fn wait_until(what: &str, mut pred: impl FnMut() -> bool) {
         assert!(start.elapsed() < BOUND, "timeout waiting for: {what}");
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// 自旋任务（50k 迭代，≈百 µs 级 debug）：单个批次消耗时长跨多个窗界，保证
+/// 跨窗残留积压（Rev.3 合格窗候选需要 `backlog_start ≥ 1`）。
+fn spin_item(
+    cid: ClassId,
+    tier: u8,
+    id: usize,
+) -> SubmitItem<usize, impl FnOnce(CancelToken, usize) -> TaskExit<()>> {
+    SubmitItem {
+        options: opts(cid, tier),
+        handle: id,
+        job: move |_tok, h: usize| {
+            let mut acc = 0u64;
+            for k in 0..50_000u64 {
+                acc = acc.wrapping_add(k ^ h as u64);
+            }
+            std::hint::black_box(acc);
+            TaskExit::Completed(())
+        },
+    }
+}
+
+/// 分批持续供给直到谓词满足（Rev.3 合格窗需 `arrivals ≥ min_arrivals`：arrivals
+/// 只在提交时记账，纯排空窗 arrivals=0 恒判 `Insufficient`；且「排空→再供」
+/// 节奏会让批界窗带 `claim_empty ≥ 1` 恒判 `SupplyLimited`——饱和/漂移窗必须
+/// 跨窗持续供料）。事件驱动步进：**不等排空**，每批提交后只等一个新窗闭合
+/// （≈5ms pop 路径到期闭合）即供下一批——队列全程非空（`claim_empty` 恒 0）
+/// 且每窗恰含一批的入桶构成（mix 按类精确、无采样噪声）。句柄在谓词满足后
+/// 统一等待，返回累计提交任务数。
+fn feed_until(
+    ex: &Executor,
+    max_batches: usize,
+    per_batch: usize,
+    pick: impl Fn(usize) -> (ClassId, u8),
+    mut pred: impl FnMut() -> bool,
+    what: &str,
+) -> usize {
+    let mut fed = 0usize;
+    let mut handles = Vec::new();
+    for _ in 0..max_batches {
+        if pred() {
+            break;
+        }
+        let windows_before = ex.q_shadow_snapshots().len();
+        let batch: Vec<_> = (0..per_batch)
+            .map(|i| {
+                let (cid, tier) = pick(fed + i);
+                spin_item(cid, tier, fed + i)
+            })
+            .collect();
+        fed += per_batch;
+        handles.extend(ex.submit_batch(batch).expect("feed submit").handles);
+        wait_until("window advanced for sustained supply", || {
+            ex.q_shadow_snapshots().len() > windows_before
+        });
+    }
+    for h in handles {
+        assert_eq!(
+            h.wait_timeout(Duration::from_secs(30)),
+            skeleton_infra::tiered_basin::WaitOutcome::Completed(()),
+            "feed task completed"
+        );
+    }
+    assert!(pred(), "timeout: {what}");
+    fed
 }
 
 struct Hold {
@@ -239,7 +305,7 @@ fn q_shadow_ledger_conservation_and_single_close_flush() {
     assert_eq!(report.completed_total, N_PLAIN + 1);
 }
 
-/// 饱和段识别：闸门锁住全部 worker 塞满积压（远超 B_min）再放开跑，断言出现
+/// 饱和段识别：跨窗持续供给（每批 200，t0c0/t1c1 各 100），断言出现
 /// `BacklogSaturated` 窗且这些窗 `claim_empty == 0`；任何 `claim_empty > 0` 的窗
 /// 绝不标 `BacklogSaturated`（无假阳性）。
 #[test]
@@ -254,41 +320,18 @@ fn q_shadow_backlog_saturated_windows_have_zero_claim_empty() {
         .expect("build");
     let c0 = ex.class_id(0).expect("class 0");
     let c1 = ex.class_id(1).expect("class 1");
-    // 4 个 hold 占满全部 worker，随后静态塞 3000 个自旋任务（积压远超 B_min）
-    let mut holds = Vec::new();
-    for i in 0..4u32 {
-        let (h, item) = hold_item(&Arc::new(Mutex::new(Vec::new())), 10_000 + i, c0, 0);
-        let _ = ex.submit(item).expect("hold submit");
-        holds.push(h);
-    }
-    const SPIN: u64 = 3000;
-    let mut batch = Vec::new();
-    for i in 0..SPIN {
-        let cid = if i % 2 == 0 { c0 } else { c1 };
-        batch.push(SubmitItem {
-            options: opts(cid, (i % 2) as u8),
-            handle: i,
-            job: move |_tok, v: u64| {
-                let mut acc = 0u64;
-                for k in 0..30_000u64 {
-                    acc = acc.wrapping_add(k ^ v);
-                }
-                std::hint::black_box(acc);
-                TaskExit::Completed(v)
-            },
-        });
-    }
-    let _ = ex.submit_batch(batch).expect("batch submit");
-    wait_until("all 4 holds entered", || holds.iter().all(|h| h.entered()));
-    for h in holds {
-        h.release.send(()).expect("release");
-    }
-    // 饱和段开跑：出现 claim_empty == 0 的饱和窗（burst ≫ 窗长 ⇒ 必有多窗闭合）
-    wait_until("backlog saturated window produced", || {
-        ex.q_shadow_snapshots()
-            .iter()
-            .any(|s| s.qualification == WindowQualification::BacklogSaturated)
-    });
+    let fed = feed_until(
+        &ex,
+        64,
+        200,
+        |i| if i % 2 == 0 { (c0, 0) } else { (c1, 1) },
+        || {
+            ex.q_shadow_snapshots()
+                .iter()
+                .any(|s| s.qualification == WindowQualification::BacklogSaturated)
+        },
+        "backlog saturated window produced",
+    );
     assert!(ex.close(CloseMode::Drain));
     let snaps = ex.q_shadow_snapshots();
     let saturated: Vec<_> = snaps
@@ -299,9 +342,10 @@ fn q_shadow_backlog_saturated_windows_have_zero_claim_empty() {
     for s in &saturated {
         assert_eq!(s.claim_empty, 0, "饱和窗认领空转必为 0");
         assert!(s.pops >= 8, "饱和窗 pops 达 min_pops");
+        assert!(s.arrivals >= 8, "饱和窗 arrivals 达 min_arrivals");
         assert!(
-            s.backlog_start >= 4 && s.backlog_end >= 4,
-            "饱和窗积压 ≥ B_min"
+            s.backlog_start >= 1 && s.backlog_end >= 1,
+            "饱和窗积压 ≥ B_min(1，Rev.3 固定)"
         );
     }
     for s in &snaps {
@@ -314,7 +358,7 @@ fn q_shadow_backlog_saturated_windows_have_zero_claim_empty() {
         }
     }
     let report = ex.join();
-    assert_eq!(report.completed_total, SPIN + 4);
+    assert_eq!(report.completed_total, fed as u64, "账本守恒");
 }
 
 /// 供给不足识别：只提交远低于窗口完成能力的任务，排空后 worker 空转/park，
@@ -412,6 +456,12 @@ fn q_shadow_builder_validation_maps_config_errors() {
 
 /// 与 ADP-A 同开互不干扰：两者各自产窗、任务守恒（q_limit 不变由 lib 内部测试
 /// 佐证；本测试用公开面证明共存可用）。
+///
+/// I-2/M-7 修复：全部 handle 断言非超时终态（`WaitOutcome::Completed`）后先
+/// `close(Drain)` 收尾（q_obs 在 claim-None 分支 close-flush、ADP-A 经退出守卫
+/// 对 closing 态强制 flush，两影确定闭合最后的窗），再用 `wait_until` 有界轮询
+/// 等双影产窗——消除「任务先于 10ms 窗到期完成」的时序假设（CI 实红根因）；
+/// close 后读 ADP-A log 仍公开可读。
 #[cfg(feature = "adaptive-policy")]
 #[test]
 fn q_shadow_coexists_with_adp_a() {
@@ -458,13 +508,156 @@ fn q_shadow_coexists_with_adp_a() {
     }
     let receipt = ex.submit_batch(batch).expect("batch submit");
     handles.extend(receipt.handles);
-    for h in handles {
-        let _ = h.wait_timeout(Duration::from_secs(30));
+    for (i, h) in handles.into_iter().enumerate() {
+        assert_eq!(
+            h.wait_timeout(Duration::from_secs(30)),
+            skeleton_infra::tiered_basin::WaitOutcome::Completed(i as u64),
+            "task {i} 非超时终态（M-7）"
+        );
     }
+    assert!(ex.close(CloseMode::Drain));
+    wait_until("dual-shadow windows produced", || {
+        let (written, _) = ex.adaptive_policy_log_stats();
+        written > 0 && !ex.q_shadow_snapshots().is_empty()
+    });
     let (written, _) = ex.adaptive_policy_log_stats();
-    assert!(written > 0, "ADP-A 仍正常产窗");
-    assert!(!ex.q_shadow_snapshots().is_empty(), "q_obs 仍正常产窗");
+    assert!(written > 0, "ADP-A 仍正常产窗（close 后 log 仍公开可读）");
+    let snaps = ex.q_shadow_snapshots();
+    assert!(!snaps.is_empty(), "q_obs 仍正常产窗");
+    assert!(
+        snaps.iter().any(|s| s.close_flush),
+        "q_obs 收尾 close-flush 快照存在"
+    );
     assert_eq!(ex.q_shadow_ring_dropped(), 0);
     let report = ex.join();
     assert_eq!(report.completed_total, 200, "双影同开任务守恒");
+}
+
+/// Rev.3 核心验收：**同 tier 内 class mix 变化**被 `CompositionChanged` 识别。
+/// 两阶段真实提交（全部即时任务、同一 tier 0、k=2 类）：阶段 A 按类精确
+/// [50, 50]（各 3000）喂出滚动基线（tier 0 总量 6000），阶段 B 翻转为
+/// [95, 5]（5700/300，tier 0 总量仍 6000）——tier 级聚合 drift 恒 0（旧
+/// tier 级聚合形态完全不可见），联合 (t, c) 向量 L1 距离 = 900‰ > 200‰。
+///
+/// 确定性：跨窗持续供给（每批 200，等窗界推进即供下一批、不等排空）⇒ 每窗
+/// arrivals 恰为一批的类构成（phase A [100, 100] = [50, 50]、phase B
+/// [190, 10] = [95, 5]，mix 按类精确无采样噪声）；供给快于消耗 ⇒ 残留积压使
+/// `backlog_start ≥ 1`（build 首窗 `backlog_start == 0` 必判 `SupplyLimited`
+/// 不入基线，由后续窗补基线）。以「翻转后的 CompositionChanged 计数增长」
+/// 为判据，阶段 A 的任何意外漂移窗不干扰。
+#[test]
+fn q_shadow_joint_composition_detects_class_mix_change() {
+    let ex = ExecutorBuilder::with_shape(2, 1)
+        .sticky_mode(bounded(4))
+        .fairness_dispatch_cap(Some(16))
+        .close_pool_policy(ClosePoolPolicy::DropOnReturn)
+        .worker_count(4)
+        .with_q_shadow(QShadowConfig::new(Duration::from_millis(5), 1, 200))
+        .build()
+        .expect("build");
+    let c0 = ex.class_id(0).expect("class 0");
+    let c1 = ex.class_id(1).expect("class 1");
+    // 阶段 A：c0/c1 各 100/批（[50, 50]，同 tier 0）→ 滚动基线 [100, 100]
+    let fed_a = feed_until(
+        &ex,
+        64,
+        200,
+        |i| if i % 2 == 0 { (c0, 0) } else { (c1, 0) },
+        || {
+            ex.q_shadow_snapshots()
+                .iter()
+                .any(|s| s.qualification == WindowQualification::BacklogSaturated)
+        },
+        "phase A baseline windows produced",
+    );
+    let cc_before = ex
+        .q_shadow_snapshots()
+        .iter()
+        .filter(|s| s.qualification == WindowQualification::CompositionChanged)
+        .count();
+    // 阶段 B：c0 190 / c1 10（[95, 5]，每批 tier 0 总量仍 200）
+    // ⇒ 联合向量 drift = |190·200−100·200|+|10·200−100·200| / 200² = 900‰ > 200‰
+    // （tier 级聚合 drift 恒 0——Rev.3 强制 joint profile 的核心验收点）
+    let fed_b = feed_until(
+        &ex,
+        64,
+        200,
+        |i| if i < 190 { (c0, 0) } else { (c1, 0) },
+        || {
+            ex.q_shadow_snapshots()
+                .iter()
+                .filter(|s| s.qualification == WindowQualification::CompositionChanged)
+                .count()
+                > cc_before
+        },
+        "class-mix drift detected after flip",
+    );
+    // 翻转后的 CompositionChanged 窗必为纯 burst 窗（饱和合格基座 + 超阈漂移）
+    let changed = ex
+        .q_shadow_snapshots()
+        .iter()
+        .rfind(|s| s.qualification == WindowQualification::CompositionChanged)
+        .copied()
+        .expect("composition changed window");
+    assert_eq!(changed.claim_empty, 0, "漂移窗无认领空转");
+    assert!(
+        changed.backlog_start >= 1 && changed.backlog_end >= 1,
+        "漂移窗积压充足"
+    );
+    assert_eq!(changed.arrivals, 200, "漂移窗恰含一整批供给");
+    assert_eq!(
+        changed.joint_arrivals[0] + changed.joint_arrivals[1],
+        200,
+        "联合向量 arrivals 之和 == 窗 arrivals"
+    );
+    // 全程账本守恒：两阶段全部任务完成，close 时无残留
+    assert!(ex.close(CloseMode::Drain));
+    let report = ex.join();
+    assert_eq!(report.completed_total, (fed_a + fed_b) as u64, "账本守恒");
+}
+
+/// 自定义小环形容量（`ring_capacity = 64`）：空闲期窗口按墙钟逐个闭合，第 65
+/// 个闭合快照起定容拒写——`ring_dropped` 增长并锁存 `overflow_latched`；已存
+/// 64 份快照全部是拒写前闭合的（无锁存位、无 `Stale`）。锁存位进快照后由分类
+/// 器规则 1 判 `Stale` 的语义由 lib 单测 `ring_full_rejects_and_latches_stale`
+/// 钉死（环满后不再接受写入，执行器级不可见带锁存位的快照）。
+#[test]
+fn q_shadow_small_ring_capacity_rejects_and_latches() {
+    let ex = ExecutorBuilder::with_shape(2, 1)
+        .sticky_mode(bounded(4))
+        .fairness_dispatch_cap(Some(16))
+        .close_pool_policy(ClosePoolPolicy::DropOnReturn)
+        .worker_count(1)
+        .with_q_shadow(QShadowConfig::new(Duration::from_millis(5), 1, 1000).with_ring_capacity(64))
+        .build()
+        .expect("build");
+    // 无任务提交：worker park 限时唤醒 → claim None → 每 ~5ms 闭合 1 窗；
+    // 65 窗 ≈ 325ms，有界轮询等拒写与连续拒写。
+    wait_until("ring overflow latched (65th window rejected)", || {
+        ex.q_shadow_ring_dropped() > 0
+    });
+    wait_until("repeated rejection grows ring_dropped", || {
+        ex.q_shadow_ring_dropped() >= 2
+    });
+    let snaps = ex.q_shadow_snapshots();
+    assert_eq!(snaps.len(), 64, "环形恰存 ring_capacity 份，第 65 窗起拒写");
+    assert!(ex.q_shadow_ring_dropped() >= 2);
+    let mut indices: Vec<u64> = snaps.iter().map(|s| s.window_index).collect();
+    indices.sort_unstable();
+    indices.dedup();
+    assert_eq!(indices.len(), 64, "已存快照窗序号互异");
+    assert_eq!(indices[63], 64, "已存快照恰为第 1..=64 窗");
+    for s in &snaps {
+        assert!(!s.overflow_latched, "已存快照先于锁存闭合");
+        assert_ne!(
+            s.qualification,
+            WindowQualification::Stale,
+            "拒写前闭合窗不判失真"
+        );
+        assert_eq!(s.pops, 0, "空闲窗零 pop");
+        assert_eq!(s.arrivals, 0, "空闲窗零入桶");
+    }
+    assert_eq!(ex.q_shadow_snapshots().len(), 64, "join 前仍恰 64 份");
+    let report = ex.join();
+    assert_eq!(report.completed_total, 0);
 }
