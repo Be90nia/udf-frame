@@ -510,3 +510,9 @@ name = "tiered_budget_snapshot_allocs"
 path = "tests/tiered_budget_snapshot_allocs.rs"
 harness = false
 required-features = ["pool"]
+
+# #363 Rev.2 Gate 1：静态二维调度契约交错测试（纯公开 API、真实 OS worker）。
+# 仅依赖 class-basin feature 面（hollow gate 纪律：required-features 取实际用量并集）。
+[[test]]
+name = "gate1_static_arbitration"
+required-features = ["class-basin"]
