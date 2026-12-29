@@ -36,6 +36,8 @@ runtime = []
 # memgov 纯 std 零三方增量不变（--no-default-features --features memgov 仍独立）。
 pool = ["memgov"]
 class-basin = ["pool"]
+# experiment-policy：实验基座 PoC 门控（不进 default/full；H-ISO-OFF/F-ISO 隔离）。
+experiment-policy = ["class-basin"]
 # adaptive-policy：ADP-A shadow 接口预留（FP-1 冻结，V4.0 §2.5.2）。非默认、不附带
 # tokio；Wave 2/3 一律不再改本表。tiered_basin::adaptive 模块自身 gated 于
 # class-basin（本 feature 单开而 class-basin 关闭时为静默空面，与 [[test]]
@@ -516,3 +518,10 @@ required-features = ["pool"]
 [[test]]
 name = "gate1_static_arbitration"
 required-features = ["class-basin"]
+[[test]]
+name = "task_outcome_exhaustive_default"
+required-features = ["class-basin"]
+
+[[test]]
+name = "experiment_external_api"
+required-features = ["experiment-policy"]
