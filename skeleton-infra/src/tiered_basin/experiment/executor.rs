@@ -49,7 +49,10 @@ const DEFAULT_METADATA_BUDGET: usize = 64 * 1024 * 1024;
 static ALWAYS_LEASE_OK: AtomicBool = AtomicBool::new(true);
 
 #[cfg(test)]
-static EXP_CLOCK_READS: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static EXP_CLOCK_READS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) static BUILD_THREAD_SPAWNS: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
 fn read_pop_now() -> Instant {
@@ -129,6 +132,7 @@ pub(crate) struct ExperimentExecutorCore {
     pub(crate) running_total: AtomicUsize,
     pub(crate) workers_alive: AtomicUsize,
     pub(crate) g_shared: Mutex<GSharedState>,
+    pub(crate) seq_mu: Mutex<()>,
     pub(crate) handles_state: Mutex<HandlesState>,
     pub(crate) hk_stop: Arc<AtomicBool>,
     pub(crate) joined: AtomicBool,
@@ -855,6 +859,7 @@ impl ExperimentExecutor {
                 c_rr_cursor: [0; 8],
                 on_claim_event: None,
             }),
+            seq_mu: Mutex::new(()),
             handles_state: Mutex::new(HandlesState {
                 worker_handles: Vec::with_capacity(worker_count),
                 housekeeper: None,
@@ -875,7 +880,11 @@ impl ExperimentExecutor {
                 cw.workers_alive.fetch_sub(1, Ordering::AcqRel);
                 cw.park_hub.notify_all_lifecycle();
             }) {
-                Ok(h) => spawned_handles.push(h),
+                Ok(h) => {
+                    #[cfg(test)]
+                    BUILD_THREAD_SPAWNS.fetch_add(1, Ordering::Relaxed);
+                    spawned_handles.push(h)
+                }
                 Err(_) => {
                     core.workers_alive.store(spawned_handles.len(), Ordering::Release);
                     close_core_mode(&core, CloseMode::Cancel);
@@ -920,6 +929,8 @@ impl ExperimentExecutor {
                     }
                 });
             if let Ok(h) = hk_handle {
+                #[cfg(test)]
+                BUILD_THREAD_SPAWNS.fetch_add(1, Ordering::Relaxed);
                 lock_plain(&core.handles_state).housekeeper = Some(h);
             }
         }
@@ -938,6 +949,8 @@ impl ExperimentExecutor {
                     (cur.saturating_sub(prev), Some(20_000_000u64))
                 };
                 let c_thread = spawn_c_controller(ctrl, Arc::clone(gate), reader, Arc::new(comp_reader));
+                #[cfg(test)]
+                BUILD_THREAD_SPAWNS.fetch_add(1, Ordering::Relaxed);
                 lock_plain(&core.handles_state).c_thread = Some(c_thread);
             }
         }
@@ -997,6 +1010,8 @@ impl ExperimentExecutor {
             });
         }
 
+        // seq_mu（纯 std 叶子锁）串行化「发号 + 入队 push」区间，保证每桶物理队列顺序与 enqueue_seq 严格一致。
+        let seq_guard = lock_plain(&core.seq_mu);
         let seq = match core.next_enqueue_seq.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| cur.checked_add(1)) {
             Ok(s) => s,
             Err(_) => {
@@ -1042,6 +1057,7 @@ impl ExperimentExecutor {
                 out_handle = Some(TaskHandle::new(seq, Arc::clone(&slot), cancellable));
             });
         }
+        drop(seq_guard);
 
         if rejected {
             core.budget.release_one(charge);
@@ -1054,12 +1070,12 @@ impl ExperimentExecutor {
         }
 
         core.note_watermark();
-        let target = if core.park_hub.layout.is_single_group {
-            vec![0]
+        let target = [if core.park_hub.layout.is_single_group {
+            0
         } else {
-            vec![stripe_of(g, core.park_hub.layout.p_resp.max(1))]
-        };
-        if matches!(core.park_hub.publish_enqueue_and_notify(&target), EnqueueNotifyResult::HelperGenExhausted) {
+            stripe_of(g, core.park_hub.layout.p_resp.max(1))
+        }];
+        if matches!(core.park_hub.publish_enqueue_and_notify(&target[..]), EnqueueNotifyResult::HelperGenExhausted) {
             close_core_mode(core, CloseMode::Cancel);
         }
 
@@ -1132,6 +1148,7 @@ impl ExperimentExecutor {
         };
 
         // 序号整批预领：u64 溢出时整批原样拒绝并进入 Drain 关闭门（已入队任务正常排空）。
+        let seq_guard = lock_plain(&core.seq_mu);
         let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
         let seq_start = match core.next_enqueue_seq.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| cur.checked_add(n_u64)) {
             Ok(start) => start,
@@ -1202,6 +1219,7 @@ impl ExperimentExecutor {
                 }
             });
         }
+        drop(seq_guard);
 
         if rejected_closed {
             rollback_budget();
@@ -1329,7 +1347,7 @@ impl ExperimentExecutor {
     pub fn memory_report(&self) -> ExperimentMemoryReport {
         let core = &self.inner;
         let m = self.metrics_snapshot();
-        let p_eff = if matches!(core.topology, TopologyKind::GPoc | TopologyKind::GWin) { core.park_hub.layout.p_park } else { core.park_hub.layout.p_park };
+        let p_eff = core.park_hub.layout.p_park;
         make_memory_report(
             core.topology,
             core.tables.group_count(),
@@ -1354,8 +1372,6 @@ impl ExperimentExecutor {
     pub(crate) fn set_next_enqueue_seq_for_test(&self, v: u64) { self.inner.next_enqueue_seq.store(v, Ordering::Release); }
     #[cfg(test)]
     pub(crate) fn fatal_reason_code(&self) -> u8 { self.inner.park_hub.fatal_reason.load(Ordering::Acquire) }
-
-    fn max_pending_tasks(&self) -> usize { self.inner.budget.max_pending_tasks }
 
     fn join_all_workers(&self) -> ExperimentJoinReport {
         let (handles, hk, c_thread, prejoined) = {
