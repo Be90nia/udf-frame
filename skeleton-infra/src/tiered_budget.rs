@@ -37,17 +37,25 @@
 //! total 逐点封顶，C1 证明 §3），[`TieredByteBudget::rejected_global_cap`] 恒 0；
 //! 计数恒等式、回卷对称契约与来源判别语义三形态一致。
 //!
-//! # 已知限制：参与者源账槽未做缓存行隔离（伪共享）
-//!
-//! `reserved_held` 采用 ADR §3.2 伪码的 `Vec<AtomicUsize>` 裸槽，未做 cache-line 对齐：
-//! 相邻多个参与者的原子计数可能落在同一 64B 缓存行（与 ADR §1.2 散文「各自独立线」的
-//! 表述存在张力，伪码与散文不一致）。多线程高频并发更新不同参与者槽位时存在伪共享
-//! 开销。本票（票①）不改内存布局，留待扩展比基准（ADR §7.6）实测裁决是否引入
-//! `#[repr(align(64))]` 槽封装。
 
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// 参与者源账槽的缓存行隔离封装：`#[repr(align(64))]` 让 `Vec<AlignedSlot>` 的元素
+/// 步长恒为 64B 倍数，相邻参与者的 admit/give_back CAS 不再互相踢行。
+///
+/// 同族先例（同 crate 内已验证形态）：`objpool::Shard` 的 `#[repr(align(64))]`——
+/// 「相邻片挤同一行会让多线程各记各的账时互相踢行（伪共享），实测足以把扩展比
+/// 压到 1 以下」。本仓消费方（xray-buf 分片账本）2026-12-29 布局探针同族实证：
+/// 裸 `Mutex<Shard>` 步长 168B（非 64 倍数），分片 i 的记账尾字段与分片 i+1 的
+/// 锁字实测同处一条 64B 缓存行；对齐后步长 256B、行隔离复测为 false。
+///
+/// 收益口径（诚实登记）：伪共享轴需要 ≥2 参与者高频并发写相邻槽才能行使；单
+/// participant 形态（xray 侧现网 harness）结构上测不出收益。多参与者的扩展比
+/// 收益数字归 udf 侧自建基准（ADR 0013 §8），本改动只消除已知的布局伪共享面。
+#[repr(align(64))]
+struct AlignedSlot(AtomicUsize);
 
 /// 参与者数量上界（构造期防不受信无限注册；纯字节接口不含动态注册）。
 pub const MAX_PARTICIPANTS: usize = 64;
@@ -210,8 +218,9 @@ pub struct TieredByteBudget {
     // Aggregated 下热路径零写、恒保持构造初值 0（读数一律走聚合 Self::held，
     // Debug 亦然）。保留字段避免三形态结构布局分叉；T2 下读它恒 0，勿当真值。
     mode: LedgerMode,
-    // 注意（已知限制）：相邻 AtomicUsize 槽未做 cache-line 隔离，伪共享开销归票③评估。
-    reserved_held: Vec<AtomicUsize>,
+    // 参与者源账槽：`AlignedSlot` 每槽独占一条 cache line（原 `Vec<AtomicUsize>` 裸槽
+    // 8B 步长，相邻参与者的高频 CAS 互相踢行——伪共享）。隔离依据见 `AlignedSlot` 文档。
+    reserved_held: Vec<AlignedSlot>,
     elastic_held: AtomicUsize,
     granted_reserve: AtomicUsize,
     granted_elastic: AtomicUsize,
@@ -305,7 +314,7 @@ impl TieredByteBudget {
             tiers: tiers.to_vec(),
             mode,
             held: AtomicUsize::new(0),
-            reserved_held: (0..tiers.len()).map(|_| AtomicUsize::new(0)).collect(),
+            reserved_held: (0..tiers.len()).map(|_| AlignedSlot(AtomicUsize::new(0))).collect(),
             elastic_held: AtomicUsize::new(0),
             granted_reserve: AtomicUsize::new(0),
             granted_elastic: AtomicUsize::new(0),
@@ -421,7 +430,7 @@ impl TieredByteBudget {
                 .expect("TieredByteBudget::give_back_for: held underflow (bookkeeping bug)");
         }
         let source_result = match source {
-            ClaimSource::Reserve => self.reserved_held[participant].fetch_update(
+            ClaimSource::Reserve => self.reserved_held[participant].0.fetch_update(
                 Ordering::AcqRel,
                 Ordering::Relaxed,
                 |r| r.checked_sub(n),
@@ -476,7 +485,7 @@ impl TieredByteBudget {
         let mut sum = self.elastic_held.load(Ordering::Relaxed);
         for slot in &self.reserved_held {
             sum = sum
-                .checked_add(slot.load(Ordering::Relaxed))
+                .checked_add(slot.0.load(Ordering::Relaxed))
                 .expect("TieredByteBudget: aggregated held overflow (bookkeeping bug)");
         }
         sum
@@ -517,7 +526,7 @@ impl TieredByteBudget {
     ///
     /// `participant >= participant_count()`。
     pub fn reserved_held(&self, participant: usize) -> usize {
-        self.reserved_held[participant].load(Ordering::Relaxed)
+        self.reserved_held[participant].0.load(Ordering::Relaxed)
     }
 
     /// 参与者 `participant` 当前剩余保底字节。
@@ -622,7 +631,7 @@ impl TieredByteBudget {
             return Ok(ClaimSource::Reserve);
         }
         let reserved_limit = self.tiers[participant].reserved_bytes;
-        let reserved_slot = &self.reserved_held[participant];
+        let reserved_slot = &self.reserved_held[participant].0;
         if reserved_slot
             .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |r| {
                 r.checked_add(n).filter(|&end| end <= reserved_limit)
@@ -1514,7 +1523,7 @@ mod ledger_mode_tests {
         assert!(std::panic::catch_unwind(|| budget.held()).is_err());
         // 毒化 reserved 源账超静态容量：1 + usize::MAX 溢出 ⇒ panic（不做饱和掩盖）。
         budget.elastic_held.store(1, Ordering::Relaxed);
-        budget.reserved_held[0].store(usize::MAX, Ordering::Relaxed);
+        budget.reserved_held[0].0.store(usize::MAX, Ordering::Relaxed);
         assert!(std::panic::catch_unwind(|| budget.held()).is_err());
     }
 }
