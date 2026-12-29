@@ -1,15 +1,68 @@
-use std::sync::Arc;
-use std::time::Duration;
+#[cfg(test)]
+use std::cell::RefCell;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
+use crate::tiered_basin::core::{self as tb_core, Envelope, JobRun, SlotPhase, TaskSlot, WorkerLocal};
 use crate::tiered_basin::{
-    CancelToken, ClassId, ClassIdError, ClassRegistry, CloseMode, SubmitErrorOf, SubmitItem, TaskExit, TaskOutcome,
+    CancelToken, ClassId, ClassIdError, ClassRegistry, CloseMode, SubmitErrorKind, SubmitErrorOf, SubmitItem,
+    TaskExit, TaskOutcome, TaskHandle,
 };
 
 use super::builder::{ExperimentPolicyConfig, TopologyKind};
-use super::lease_gate::GateStats;
-use super::metrics::ExperimentMetrics;
-use super::park_hub::TopologyConfigError;
-use super::types::{ExperimentMemoryReport, ExperimentTaskHandle};
+use super::controller_c::{
+    spawn_c_controller, CController, CControllerThread, ControllerParams, QdReader,
+};
+use super::cursor::{
+    apply_cursor_action, decide_cursor_action, policy_key_of, rollback_pops_on_failure, select_bucket_p,
+    BucketCandidate, PolicyImpl, PolicyKey, PolicySpec, SelectOutcome, SelectionInput,
+};
+use super::gcst::{
+    gcst_claim, is_floor_due, pick_oldest_candidate, GcstClaimEventHook, GcstCommitter,
+};
+use super::lease_gate::{mono_now_ms, mono_now_ns, GateStats, LeasePermit, WindowGate};
+use super::metrics::{compute_delta_h_fixed_bytes, ExperimentMetrics};
+use super::park_hub::{
+    compute_park_layout, stripe_of, EnqueueNotifyResult, ParkHub, ParkLayout, PredDiagMode, PredGroupRef,
+    StripePredInline, TopologyConfigError, WorkerParkState,
+};
+use super::topology_g::GQueues;
+use super::topology_h::{HControlSlot, HQueues, PolicySnapshot};
+use super::topology_o::OQueues;
+use super::topology_s::SQueues;
+use super::types::{
+    make_slot_for_experiment, ExpBudgetLedger, ExperimentMemoryReport, ExperimentTaskHandle, GroupShardData,
+    TopologyQueues,
+};
+use super::types::ClaimedTask;
+
+const CLOSE_OPEN: u8 = 0;
+const CLOSE_DRAIN: u8 = 1;
+const CLOSE_CANCEL: u8 = 2;
+const MAX_G_CANDS: usize = 512;
+const FIXED_H_LIMIT: usize = 65_536;
+const DEFAULT_METADATA_BUDGET: usize = 64 * 1024 * 1024;
+
+static ALWAYS_LEASE_OK: AtomicBool = AtomicBool::new(true);
+
+#[cfg(test)]
+static EXP_CLOCK_READS: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn read_pop_now() -> Instant {
+    #[cfg(test)]
+    EXP_CLOCK_READS.fetch_add(1, Ordering::Relaxed);
+    Instant::now()
+}
+
+#[cfg(test)]
+thread_local! {
+    static NEXT_BUILD_HELPER_GEN: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
+    static NEXT_BUILD_HOOKS: RefCell<Option<super::builder::ExperimentTestHooks>> = const { RefCell::new(None) };
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExperimentJoinReport {
@@ -29,20 +82,639 @@ impl ExperimentJoinReport {
     }
 }
 
-pub(crate) struct ExperimentExecutorCore; // I-topo 在 executor.rs 内展开字段实现
+pub(crate) struct GSharedState {
+    pub(crate) since_last_floor_pop: u64,
+    pub(crate) basin_switches: u64,
+    pub(crate) committed_total: u64,
+    pub(crate) tier_rr_cursor: u32,
+    pub(crate) c_rr_cursor: [u32; 8],
+    pub(crate) on_claim_event: Option<GcstClaimEventHook>,
+}
+
+pub(crate) struct HandlesState {
+    worker_handles: Vec<JoinHandle<()>>,
+    housekeeper: Option<JoinHandle<()>>,
+    c_thread: Option<CControllerThread>,
+    prejoined_workers: usize,
+}
+
+pub(crate) struct ExperimentExecutorCore {
+    pub(crate) k: usize,
+    pub(crate) w: usize,
+    pub(crate) topology: TopologyKind,
+    pub(crate) policy: ExperimentPolicyConfig,
+    pub(crate) worker_count: usize,
+    pub(crate) registry: ClassRegistry,
+    pub(crate) registry_tag: u64,
+    pub(crate) tables: TopologyQueues,
+    pub(crate) budget: Arc<ExpBudgetLedger>,
+    pub(crate) capacity_bytes: AtomicUsize,
+    pub(crate) peak_queue_watermark: AtomicUsize,
+    pub(crate) park_hub: Arc<ParkHub>,
+    pub(crate) window_gate: Option<Arc<WindowGate>>,
+    pub(crate) gcst_committer: GcstCommitter,
+    pub(crate) requires_downstream: Vec<bool>,
+    pub(crate) has_downstream_classes: bool,
+    pub(crate) close_state: AtomicU8,
+    pub(crate) cached_mono_ms: AtomicU64,
+    pub(crate) next_enqueue_seq: AtomicU64,
+    pub(crate) seq_exhausted_events: AtomicU64,
+    pub(crate) admitted_total: AtomicU64,
+    pub(crate) submit_rejected_total: AtomicU64,
+    pub(crate) completed_total: AtomicU64,
+    pub(crate) cancelled_before_start_total: AtomicU64,
+    pub(crate) cancelled_coop_total: AtomicU64,
+    pub(crate) panicked_total: AtomicU64,
+    pub(crate) worker_exit_total: AtomicU64,
+    pub(crate) running_total: AtomicUsize,
+    pub(crate) workers_alive: AtomicUsize,
+    pub(crate) g_shared: Mutex<GSharedState>,
+    pub(crate) handles_state: Mutex<HandlesState>,
+    pub(crate) hk_stop: Arc<AtomicBool>,
+    pub(crate) joined: AtomicBool,
+    #[cfg(test)]
+    pub(crate) test_hooks: Option<super::builder::ExperimentTestHooks>,
+}
+
+impl ExperimentExecutorCore {
+    fn five_outcomes_sum(&self) -> u64 {
+        self.completed_total.load(Ordering::Acquire)
+            + self.cancelled_before_start_total.load(Ordering::Acquire)
+            + self.cancelled_coop_total.load(Ordering::Acquire)
+            + self.panicked_total.load(Ordering::Acquire)
+            + self.worker_exit_total.load(Ordering::Acquire)
+    }
+
+    fn h_ctrl_slot(&self) -> Option<&HControlSlot> {
+        match &self.tables {
+            TopologyQueues::H(q) => Some(&q.ctrl_slot),
+            _ => None,
+        }
+    }
+
+    fn note_watermark(&self) {
+        let cur = self.budget.live_bytes().saturating_add(self.capacity_bytes.load(Ordering::Relaxed));
+        let prev = self.peak_queue_watermark.load(Ordering::Relaxed);
+        if cur > prev {
+            self.peak_queue_watermark.fetch_max(cur, Ordering::Relaxed);
+        }
+    }
+}
+
+fn lock_plain<'a, T>(m: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn record_terminal(
+    core: &ExperimentExecutorCore,
+    slot: &Arc<TaskSlot>,
+    outcome: TaskOutcome,
+    result: Option<Box<dyn std::any::Any + Send>>,
+) {
+    if tb_core::write_terminal_once(slot, outcome, result) {
+        match outcome {
+            TaskOutcome::Completed => &core.completed_total,
+            TaskOutcome::CancelledBeforeStart => &core.cancelled_before_start_total,
+            TaskOutcome::CancelledCooperative => &core.cancelled_coop_total,
+            TaskOutcome::Panicked => &core.panicked_total,
+            TaskOutcome::WorkerExit => &core.worker_exit_total,
+        }
+        .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn bucket_local_pos(gd: &GroupShardData, t: usize, c: usize, k: usize) -> Option<usize> {
+    if let Some(&p) = gd.pos_of.get(t * k + c) {
+        if p != u32::MAX && (p as usize) < gd.buckets.len() {
+            return Some(p as usize);
+        }
+    }
+    gd.buckets.iter().position(|b| b.t as usize == t && b.c as usize == c)
+}
+
+fn push_envelope_locked(gd: &mut GroupShardData, t: usize, c: usize, k: usize, env: Envelope, capacity_bytes: &AtomicUsize) {
+    if let Some(pos) = bucket_local_pos(gd, t, c, k) {
+        let b = &mut gd.buckets[pos];
+        let old_cap = b.q.capacity();
+        b.q.push_back(env);
+        let new_cap = b.q.capacity();
+        if new_cap != old_cap {
+            capacity_bytes.fetch_add((new_cap - old_cap) * std::mem::size_of::<Envelope>(), Ordering::Relaxed);
+        }
+        b.tag_len += 1;
+        gd.pending_in_group += 1;
+        if pos < 64 {
+            gd.non_empty_hint |= 1u64 << pos;
+        }
+    }
+}
+
+fn pop_bucket_at_locked(gd: &mut GroupShardData, t: usize, c: usize, k: usize) -> Option<Envelope> {
+    let pos = bucket_local_pos(gd, t, c, k)?;
+    let (env, tag_left) = {
+        let b = &mut gd.buckets[pos];
+        let e = b.q.pop_front()?;
+        b.tag_len = b.tag_len.saturating_sub(1);
+        (e, b.tag_len)
+    };
+    gd.pending_in_group = gd.pending_in_group.saturating_sub(1);
+    if pos < 64 {
+        if tag_left == 0 {
+            gd.non_empty_hint &= !(1u64 << pos);
+        } else {
+            gd.non_empty_hint |= 1u64 << pos;
+        }
+    }
+    Some(env)
+}
+
+fn remove_cancellable_from_shard(gd: &mut GroupShardData, removed: &mut Vec<Envelope>) {
+    let mut i = 0usize;
+    while i < gd.buckets.len() {
+        let mut j = 0usize;
+        while j < gd.buckets[i].q.len() {
+            if gd.buckets[i].q[j].cancellable {
+                if let Some(env) = gd.buckets[i].q.remove(j) {
+                    removed.push(env);
+                    gd.buckets[i].tag_len = gd.buckets[i].tag_len.saturating_sub(1);
+                    gd.pending_in_group = gd.pending_in_group.saturating_sub(1);
+                }
+            } else {
+                j += 1;
+            }
+        }
+        if gd.buckets[i].tag_len == 0 && i < 64 {
+            gd.non_empty_hint &= !(1u64 << i);
+        }
+        i += 1;
+    }
+}
+
+fn close_core_mode(core: &Arc<ExperimentExecutorCore>, mode: CloseMode) -> bool {
+    let target_u8 = if mode == CloseMode::Cancel { CLOSE_CANCEL } else { CLOSE_DRAIN };
+    if core
+        .close_state
+        .compare_exchange(CLOSE_OPEN, target_u8, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        core.park_hub.notify_all_lifecycle();
+        return false;
+    }
+
+    if mode == CloseMode::Cancel {
+        let mut removed: Vec<Envelope> = Vec::new();
+        if matches!(core.topology, TopologyKind::GPoc | TopologyKind::GWin) {
+            core.tables.with_group(0, |gd| remove_cancellable_from_shard(gd, &mut removed));
+        } else {
+            core.gcst_committer.with_commit(|_| {
+                for g in 0..core.tables.group_count() {
+                    core.tables.with_group(g, |gd| remove_cancellable_from_shard(gd, &mut removed));
+                }
+            });
+        }
+        // 全部队列锁与 commit_mu 已释放：终态写入与用户闭包/Drop 均在零锁外执行。
+        for mut env in removed {
+            let run = env.run.take();
+            record_terminal(core, &env.slot, TaskOutcome::CancelledBeforeStart, None);
+            let _ = catch_unwind(AssertUnwindSafe(|| drop(run)));
+        }
+    }
+
+    // 停止后台控制线程（C 控制器内部 stop + join，最多一个采样周期），唤醒全部停车 worker。
+    let c_thread = {
+        let mut hs = lock_plain(&core.handles_state);
+        hs.c_thread.take()
+    };
+    core.hk_stop.store(true, Ordering::Release);
+    drop(c_thread);
+    core.park_hub.notify_all_lifecycle();
+    true
+}
+
+struct ExecutorQdReader {
+    core: Weak<ExperimentExecutorCore>,
+}
+
+impl QdReader for ExecutorQdReader {
+    fn read_qd_ns(&self) -> (u64, u64, u64) {
+        let t0 = mono_now_ns();
+        let mut q_d = 0u64;
+        if let Some(core) = self.core.upgrade() {
+            for g in 0..core.tables.group_count() {
+                q_d = q_d.saturating_add(core.tables.with_group(g, |gd| {
+                    gd.buckets
+                        .iter()
+                        .filter(|b| core.requires_downstream.get(b.c as usize).copied().unwrap_or(false))
+                        .map(|b| b.tag_len as u64)
+                        .sum::<u64>()
+                }));
+            }
+        }
+        let t1 = mono_now_ns();
+        (q_d, t0, t1)
+    }
+}
+
+fn build_join_report(core: &ExperimentExecutorCore, workers_joined: usize) -> ExperimentJoinReport {
+    ExperimentJoinReport {
+        workers_joined,
+        admitted_total: core.admitted_total.load(Ordering::Acquire),
+        completed_total: core.completed_total.load(Ordering::Acquire),
+        cancelled_before_start_total: core.cancelled_before_start_total.load(Ordering::Acquire),
+        cancelled_cooperative_total: core.cancelled_coop_total.load(Ordering::Acquire),
+        panicked_total: core.panicked_total.load(Ordering::Acquire),
+        worker_exit_total: core.worker_exit_total.load(Ordering::Acquire),
+    }
+}
+
+fn execute_claimed(core: &Arc<ExperimentExecutorCore>, claimed: ClaimedTask) {
+    let ClaimedTask { mut env, lease_permit, .. } = claimed;
+    let close_u8 = core.close_state.load(Ordering::Acquire);
+    let cancelled_before_start = env.cancellable
+        && (env.cancel_token.is_cancelled() || close_u8 == CLOSE_CANCEL);
+
+    if cancelled_before_start {
+        let run = env.run.take();
+        drop(lease_permit);
+        record_terminal(core, &env.slot, TaskOutcome::CancelledBeforeStart, None);
+        core.running_total.fetch_sub(1, Ordering::AcqRel);
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(run)));
+        drop(env);
+    } else {
+        {
+            let mut inner = env.slot.mu.lock().unwrap_or_else(PoisonError::into_inner);
+            if inner.phase == SlotPhase::Queued {
+                inner.phase = SlotPhase::Running;
+            }
+        }
+        #[cfg(test)]
+        if lease_permit.is_some() {
+            let pause = core.test_hooks.as_ref().and_then(|h| h.svc_permit_acquired_pause.clone());
+            if let Some(b) = pause {
+                b.wait();
+            }
+        }
+        let outcome_pair = match env.run.take() {
+            Some(run_fn) => {
+                let token = env.cancel_token.clone();
+                match catch_unwind(AssertUnwindSafe(|| run_fn(token))) {
+                    Ok(pair) => pair,
+                    Err(payload) => {
+                        let _ = catch_unwind(AssertUnwindSafe(|| drop(payload)));
+                        (TaskOutcome::Panicked, None)
+                    }
+                }
+            }
+            None => (TaskOutcome::WorkerExit, None),
+        };
+        let (outcome, result) = outcome_pair;
+        if let Some(mut permit) = lease_permit {
+            if outcome == TaskOutcome::Completed {
+                let on_time = result
+                    .as_deref()
+                    .and_then(|r| r.downcast_ref::<bool>())
+                    .copied()
+                    .unwrap_or(true);
+                if on_time {
+                    permit.mark_on_time();
+                }
+            }
+            drop(permit); // LeaseMu + ParkMu 通知均在零其它锁持有下完成
+        }
+        record_terminal(core, &env.slot, outcome, result);
+        core.running_total.fetch_sub(1, Ordering::AcqRel);
+        drop(env);
+    }
+
+    if core.close_state.load(Ordering::Acquire) != CLOSE_OPEN {
+        core.park_hub.notify_all_lifecycle();
+    }
+}
+
+fn g_claim_p<P: PolicySpec>(
+    core: &Arc<ExperimentExecutorCore>,
+    local: &mut WorkerLocal,
+    cached_mono_ms: u64,
+) -> Option<ClaimedTask> {
+    let saved_pops = local.pops_since_clock;
+    let gate_opt = if core.has_downstream_classes { core.window_gate.as_ref() } else { None };
+    let mut leftover_permit: Option<LeasePermit> = None;
+    let policy = core.policy;
+    let k = core.k;
+
+    let result = core.tables.with_group(0, |gd| {
+        let mut gex = lock_plain(&core.g_shared);
+        let d_lease_ok = match gate_opt {
+            Some(g) => g.lease_ok_snapshot(),
+            None => true,
+        };
+        const EMPTY_C: BucketCandidate = BucketCandidate { t: 0, c: 0, head_seq: 0, tag_len: 0, is_d_bucket: false };
+        let mut cands = [EMPTY_C; MAX_G_CANDS];
+        let mut n_cands = 0usize;
+        for b in &gd.buckets {
+            if n_cands >= MAX_G_CANDS {
+                break;
+            }
+            let t = b.t as usize;
+            let c = b.c as usize;
+            let is_d = core.requires_downstream.get(c).copied().unwrap_or(false);
+            if is_floor_eligible(b.tag_len, is_d, d_lease_ok) {
+                cands[n_cands] = BucketCandidate {
+                    t,
+                    c,
+                    head_seq: b.q.front().map_or(u64::MAX, |e| e.enqueue_seq),
+                    tag_len: b.tag_len,
+                    is_d_bucket: is_d,
+                };
+                n_cands += 1;
+            }
+        }
+        if n_cands == 0 {
+            return None;
+        }
+
+        let now = read_pop_now();
+        let floor_due = is_floor_due(gex.since_last_floor_pop, policy.fairness_cap);
+        let (sel, is_floor) = if floor_due {
+            let cand = pick_oldest_candidate(&cands[..n_cands])?;
+            (SelectOutcome::KeepCurrent { coord: (cand.t, cand.c) }, true)
+        } else {
+            let amort_due = !P::NONSTICKY
+                && policy.t_limit != Duration::MAX
+                && policy.clock_check_interval > 0
+                && local.pops_since_clock.saturating_add(1) >= policy.clock_check_interval;
+            let t_expired_now = amort_due
+                && now.saturating_duration_since(local.sticky_started_at) >= policy.t_limit;
+            let input = SelectionInput {
+                candidates: &cands[..n_cands],
+                local,
+                sticky_q_bounded: policy.sticky_q_bounded,
+                q_limit: policy.q_limit,
+                t_limit: policy.t_limit,
+                now,
+                tier_rr_cursor: gex.tier_rr_cursor,
+                c_rr_cursor: gex.c_rr_cursor,
+            };
+            let sel = select_bucket_p::<P>(&input, t_expired_now, core.w as u32, core.k as u32);
+            if matches!(sel, SelectOutcome::Empty) {
+                return None;
+            }
+            (sel, false)
+        };
+
+        let coord = match sel {
+            SelectOutcome::Empty => return None,
+            SelectOutcome::KeepCurrent { coord } | SelectOutcome::Reselect { coord, .. } => coord,
+        };
+        let coord_is_d = core.requires_downstream.get(coord.1).copied().unwrap_or(false);
+        let permit = match gate_opt {
+            Some(g) if coord_is_d => match g.try_acquire(cached_mono_ms) {
+                Some(p) => Some(p),
+                None => return None,
+            },
+            _ => None,
+        };
+
+        let Some(env) = pop_bucket_at_locked(gd, coord.0, coord.1, k) else {
+            leftover_permit = permit;
+            return None;
+        };
+
+        gex.committed_total = gex.committed_total.saturating_add(1);
+        if local.cur_basin != Some(coord) {
+            gex.basin_switches = gex.basin_switches.saturating_add(1);
+        }
+        if is_floor {
+            gex.since_last_floor_pop = 0;
+        } else {
+            gex.since_last_floor_pop = gex.since_last_floor_pop.saturating_add(1);
+            if let SelectOutcome::Reselect { next_tier_rr, next_c_rr, .. } = sel {
+                gex.tier_rr_cursor = next_tier_rr;
+                gex.c_rr_cursor = next_c_rr;
+            }
+        }
+        let action = decide_cursor_action::<P>(&sel, is_floor)
+            .unwrap_or(super::cursor::CursorAction::AdoptSlice { basin: coord });
+        apply_cursor_action(&action, local, now, policy.clock_check_interval.max(1));
+        if let Some(hook) = &gex.on_claim_event {
+            hook(coord.0, coord.1, env.enqueue_seq);
+        }
+        Some(ClaimedTask { env, pop_now: now, lease_permit: permit })
+    });
+
+    drop(leftover_permit);
+    if result.is_none() {
+        rollback_pops_on_failure(local, saved_pops);
+    }
+    result
+}
+
+#[inline]
+fn is_floor_eligible(tag_len: usize, is_d: bool, d_lease_ok: bool) -> bool {
+    tag_len > 0 && (!is_d || d_lease_ok)
+}
+
+macro_rules! with_policy_spec {
+    ($policy:expr, $f:ident, $($arg:expr),* $(,)?) => {{
+        match policy_key_of($policy.sticky, $policy.tier_highest, $policy.preserve_on_floor) {
+            PolicyKey::A1B1D0 => $f::<PolicyImpl<false, false, false>>($($arg),*),
+            PolicyKey::A1B1D1 => $f::<PolicyImpl<false, false, true>>($($arg),*),
+            PolicyKey::A1B0D0 => $f::<PolicyImpl<false, true, false>>($($arg),*),
+            PolicyKey::A1B0D1 => $f::<PolicyImpl<false, true, true>>($($arg),*),
+            PolicyKey::A0B1D0 => $f::<PolicyImpl<true, false, false>>($($arg),*),
+            PolicyKey::A0B1D1 => $f::<PolicyImpl<true, false, true>>($($arg),*),
+            PolicyKey::A0B0D0 => $f::<PolicyImpl<true, true, false>>($($arg),*),
+            PolicyKey::A0B0D1 => $f::<PolicyImpl<true, true, true>>($($arg),*),
+        }
+    }};
+}
+
+fn claim_once(
+    core: &Arc<ExperimentExecutorCore>,
+    worker_id: usize,
+    local: &mut WorkerLocal,
+    wp: &mut WorkerParkState,
+) -> Option<ClaimedTask> {
+    let cached = core.cached_mono_ms.load(Ordering::Relaxed);
+    if matches!(core.topology, TopologyKind::GPoc | TopologyKind::GWin) {
+        with_policy_spec!(&core.policy, g_claim_p, core, local, cached)
+    } else {
+        with_policy_spec!(
+            &core.policy,
+            gcst_claim,
+            &core.gcst_committer,
+            &core.park_hub,
+            &core.tables,
+            if core.has_downstream_classes { core.window_gate.as_ref() } else { None },
+            worker_id,
+            local,
+            wp,
+            core.policy.q_limit,
+            core.policy.t_limit,
+            core.policy.clock_check_interval,
+            core.policy.fairness_cap,
+            cached
+        )
+    }
+}
+
+fn worker_loop(core: Arc<ExperimentExecutorCore>, worker_id: usize) {
+    let now0 = Instant::now();
+    let mut local = WorkerLocal {
+        cur_basin: None,
+        consumed_in_sticky: 0,
+        sticky_started_at: now0,
+        pops_since_clock: 0,
+    };
+    let p_park = core.park_hub.layout.p_park.max(1);
+    let mut wp = WorkerParkState {
+        tls_seen_gen: vec![0; p_park],
+        help_hint_wakes_local: 0,
+        help_hint_claims_local: 0,
+        parks_local: 0,
+    };
+    #[cfg(test)]
+    core.park_hub.init_worker_seen_for_test(&mut wp);
+
+    let s = worker_id % p_park;
+    let d_lease_atomic = core
+        .window_gate
+        .as_ref()
+        .map_or(&ALWAYS_LEASE_OK, |g| &g.d_lease_avail.0);
+    let mut h_snap = PolicySnapshot { epoch: 0, expires_at_ms: 0, policy_mirror: 0, flags: 0 };
+    let mut h_tick = 0u32;
+
+    loop {
+        let claimed = claim_once(&core, worker_id, &mut local, &mut wp);
+        if core.topology == TopologyKind::H && claimed.is_some() {
+            h_tick = h_tick.wrapping_add(1);
+            if h_tick % 16 == 0 {
+                if let Some(slot) = core.h_ctrl_slot() {
+                    let _ = slot.read_into(&mut h_snap);
+                }
+            }
+        }
+
+        if let Some(c) = claimed {
+            core.running_total.fetch_add(1, Ordering::AcqRel);
+            core.note_watermark();
+            execute_claimed(&core, c);
+            continue;
+        }
+
+        let close_u8 = core.close_state.load(Ordering::Acquire);
+        if close_u8 != CLOSE_OPEN {
+            if core.tables.total_pending_items() == 0
+                && core.running_total.load(Ordering::Acquire) == 0
+                && core.five_outcomes_sum() >= core.admitted_total.load(Ordering::Acquire)
+            {
+                break;
+            }
+            std::thread::yield_now();
+            continue;
+        }
+
+        if core.park_hub.helper_exhausted() || core.park_hub.fatal_reason.load(Ordering::Acquire) != 0 {
+            close_core_mode(&core, CloseMode::Cancel);
+            continue;
+        }
+
+        #[cfg(test)]
+        {
+            let hook = core.test_hooks.as_ref().and_then(|h| h.before_park_enter.clone());
+            if let Some(cb) = hook {
+                cb(worker_id);
+            }
+        }
+
+        core.park_hub
+            .wait_until_work(s, &core.tables, d_lease_atomic, &mut wp, &core.close_state);
+    }
+}
+
+fn single_group_fallback_layout(
+    n_workers: usize,
+    k: usize,
+    _w: usize,
+    group0_coords: &[(usize, usize)],
+    is_d_class: &[bool],
+) -> ParkLayout {
+    let mut flat = Vec::with_capacity(group0_coords.len());
+    for (local_idx, &(_, c)) in group0_coords.iter().enumerate() {
+        let is_d = is_d_class.get(c).copied().unwrap_or(false);
+        flat.push((local_idx as u32) | ((is_d as u32) << 16));
+    }
+    let has_d = is_d_class.iter().any(|&d| d);
+    ParkLayout {
+        n_workers,
+        g_cnt: 1,
+        k,
+        p_park: 1,
+        p_resp: 1,
+        is_single_group: true,
+        d_s: vec![vec![0]],
+        s_d: if has_d { vec![0] } else { Vec::new() },
+        w_d: vec![0],
+        help_targets: vec![Vec::new()],
+        helper_source_set: vec![Vec::new()],
+        helper_candidate_groups: vec![Vec::new()],
+        c_cand: vec![0],
+        c_cand_max: 0,
+        l_pred_max: 1,
+        d_s_max: 1,
+        b_reads_max: group0_coords.len(),
+        pred_inline: vec![StripePredInline {
+            entries: [
+                PredGroupRef { group_id: 0, entry_start: 0, entry_len: group0_coords.len() as u32 },
+                PredGroupRef::default(),
+                PredGroupRef::default(),
+                PredGroupRef::default(),
+                PredGroupRef::default(),
+                PredGroupRef::default(),
+                PredGroupRef::default(),
+                PredGroupRef::default(),
+                PredGroupRef::default(),
+                PredGroupRef::default(),
+                PredGroupRef::default(),
+                PredGroupRef::default(),
+                PredGroupRef::default(),
+                PredGroupRef::default(),
+                PredGroupRef::default(),
+                PredGroupRef::default(),
+                PredGroupRef::default(),
+                PredGroupRef::default(),
+                PredGroupRef::default(),
+                PredGroupRef::default(),
+                PredGroupRef::default(),
+                PredGroupRef::default(),
+                PredGroupRef::default(),
+                PredGroupRef::default(),
+            ],
+            count: 1,
+            own_len: 1,
+        }],
+        pred_flat: flat.into_boxed_slice(),
+        d_group_set: if has_d { vec![0] } else { Vec::new() },
+        bucket_group_set: vec![0],
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_next_build_helper_gen_init(vals: Vec<u64>) {
+    NEXT_BUILD_HELPER_GEN.with(|c| *c.borrow_mut() = Some(vals));
+}
+
+#[cfg(test)]
+pub(crate) fn set_next_build_test_hooks(hooks: super::builder::ExperimentTestHooks) {
+    NEXT_BUILD_HOOKS.with(|c| *c.borrow_mut() = Some(hooks));
+}
 
 pub struct ExperimentExecutor {
     pub(crate) inner: Arc<ExperimentExecutorCore>,
 }
 
-#[cfg(test)]
-pub(crate) fn set_next_build_helper_gen_init(vals: Vec<u64>) { todo!() }
-
-#[cfg(test)]
-pub(crate) fn set_next_build_test_hooks(hooks: super::builder::ExperimentTestHooks) { todo!() }
-
 impl ExperimentExecutor {
-    pub fn builder(k: u32, w: u8) -> super::ExperimentBuilder { todo!() }
+    pub fn builder(k: u32, w: u8) -> super::ExperimentBuilder { super::ExperimentBuilder::new(k, w) }
 
     pub(crate) fn from_config(
         k: u32,
@@ -55,43 +727,936 @@ impl ExperimentExecutor {
         initial_bucket_cap: usize,
         p_park: usize,
         requires_downstream: Vec<bool>,
-    ) -> Result<Self, TopologyConfigError> { todo!() }
+    ) -> Result<Self, TopologyConfigError> {
+        #[cfg(test)]
+        let test_hooks = NEXT_BUILD_HOOKS.with(|c| c.borrow_mut().take());
+        #[cfg(test)]
+        let helper_init = NEXT_BUILD_HELPER_GEN.with(|c| c.borrow_mut().take());
+        #[cfg(not(test))]
+        let helper_init: Option<Vec<u64>> = None;
 
-    pub fn topology(&self) -> TopologyKind { todo!() }
-    pub fn policy_config(&self) -> ExperimentPolicyConfig { todo!() }
-    pub fn worker_count(&self) -> usize { todo!() }
-    pub fn class_registry(&self) -> &ClassRegistry { todo!() }
-    pub fn class_id(&self, slot_index: u32) -> Result<ClassId, ClassIdError> { todo!() }
+        let k_us = k as usize;
+        let w_us = w as usize;
+        let Some(_p_nz) = std::num::NonZeroUsize::new(p_park) else {
+            return Err(TopologyConfigError::InvalidGeometry);
+        };
+        if !(1..=crate::tiered_basin::K_MAX as u32).contains(&k)
+            || !(1..=crate::tiered_basin::W_MAX as u8).contains(&w)
+            || worker_count == 0
+            || worker_count > tb_core::MAX_WORKERS
+            || requires_downstream.len() != k_us
+            || policy.clock_check_interval != 16
+            || (policy.sticky && policy.sticky_q_bounded && policy.q_limit == 0)
+        {
+            return Err(TopologyConfigError::InvalidGeometry);
+        }
+
+        let registry = ClassRegistry::new(k).map_err(|_| TopologyConfigError::InvalidGeometry)?;
+        let registry_tag = registry.id(0).map(|id| id.registry_tag).unwrap_or(0);
+        let is_g = matches!(topology, TopologyKind::GPoc | TopologyKind::GWin);
+        let tables = match topology {
+            TopologyKind::GPoc | TopologyKind::GWin => GQueues::new_g(w_us, k_us, initial_bucket_cap).into_topology_queues(),
+            TopologyKind::S => SQueues::new_s(worker_count, w_us, k_us, initial_bucket_cap).into_topology_queues(),
+            TopologyKind::O => OQueues::new_o(worker_count, w_us, k_us, initial_bucket_cap).into_topology_queues(),
+            TopologyKind::H => HQueues::new_h(w_us, k_us, initial_bucket_cap).into_topology_queues(),
+        };
+
+        let g_cnt = tables.group_count();
+        let group_to_buckets: Vec<Vec<(usize, usize)>> = (0..g_cnt)
+            .map(|g| {
+                tables.with_group(g, |gd| {
+                    gd.buckets.iter().map(|b| (b.t as usize, b.c as usize)).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let layout_p = if is_g { 1 } else { p_park };
+        let layout_nz = std::num::NonZeroUsize::new(layout_p).ok_or(TopologyConfigError::InvalidGeometry)?;
+        let layout = match compute_park_layout(
+            worker_count,
+            g_cnt,
+            k_us,
+            layout_nz,
+            is_g,
+            &group_to_buckets,
+            &requires_downstream,
+        ) {
+            Ok(l) => l,
+            Err(TopologyConfigError::PredicateFanoutExceeded { .. }) if is_g => {
+                single_group_fallback_layout(worker_count, k_us, w_us, &group_to_buckets[0], &requires_downstream)
+            }
+            Err(e) => return Err(e),
+        };
+
+        let park_hub = ParkHub::new(layout, helper_init.as_deref(), PredDiagMode::Clean);
+        let has_d = requires_downstream.iter().any(|&d| d);
+        let window_gate = if has_d || policy.c_enabled {
+            let n_static = if policy.static_window_n == 0 { worker_count as u64 } else { policy.static_window_n as u64 };
+            Some(WindowGate::new(n_static, Arc::clone(&park_hub)))
+        } else {
+            None
+        };
+        if topology == TopologyKind::H {
+            if let TopologyQueues::H(q) = &tables {
+                q.ctrl_slot.publish(PolicySnapshot {
+                    epoch: 1,
+                    expires_at_ms: mono_now_ms().saturating_add(100),
+                    policy_mirror: policy_mirror_of(&policy),
+                    flags: 0,
+                });
+            }
+        }
+
+        let mut gcst_committer = GcstCommitter::new(park_hub.layout.p_park);
+        gcst_committer.configure_gcst(requires_downstream.clone(), policy.sticky_q_bounded);
+
+        let mut initial_cap_bytes = 0usize;
+        for g in 0..g_cnt {
+            initial_cap_bytes = initial_cap_bytes.saturating_add(tables.with_group(g, |gd| {
+                gd.buckets.iter().map(|b| b.q.capacity() * std::mem::size_of::<Envelope>()).sum::<usize>()
+            }));
+        }
+        let budget = Arc::new(ExpBudgetLedger::new(metadata_budget, max_pending_tasks));
+        let peak_init = initial_cap_bytes;
+        let core = Arc::new(ExperimentExecutorCore {
+            k: k_us,
+            w: w_us,
+            topology,
+            policy,
+            worker_count,
+            registry,
+            registry_tag,
+            tables,
+            budget,
+            capacity_bytes: AtomicUsize::new(initial_cap_bytes),
+            peak_queue_watermark: AtomicUsize::new(peak_init),
+            park_hub,
+            window_gate,
+            gcst_committer,
+            requires_downstream,
+            has_downstream_classes: has_d,
+            close_state: AtomicU8::new(CLOSE_OPEN),
+            cached_mono_ms: AtomicU64::new(mono_now_ms()),
+            next_enqueue_seq: AtomicU64::new(0),
+            seq_exhausted_events: AtomicU64::new(0),
+            admitted_total: AtomicU64::new(0),
+            submit_rejected_total: AtomicU64::new(0),
+            completed_total: AtomicU64::new(0),
+            cancelled_before_start_total: AtomicU64::new(0),
+            cancelled_coop_total: AtomicU64::new(0),
+            panicked_total: AtomicU64::new(0),
+            worker_exit_total: AtomicU64::new(0),
+            running_total: AtomicUsize::new(0),
+            workers_alive: AtomicUsize::new(worker_count),
+            g_shared: Mutex::new(GSharedState {
+                since_last_floor_pop: 0,
+                basin_switches: 0,
+                committed_total: 0,
+                tier_rr_cursor: 0,
+                c_rr_cursor: [0; 8],
+                on_claim_event: None,
+            }),
+            handles_state: Mutex::new(HandlesState {
+                worker_handles: Vec::with_capacity(worker_count),
+                housekeeper: None,
+                c_thread: None,
+                prejoined_workers: 0,
+            }),
+            hk_stop: Arc::new(AtomicBool::new(false)),
+            joined: AtomicBool::new(false),
+            #[cfg(test)]
+            test_hooks,
+        });
+
+        let mut spawned_handles = Vec::with_capacity(worker_count);
+        for worker_id in 0..worker_count {
+            let cw = Arc::clone(&core);
+            match std::thread::Builder::new().name(format!("exp-exec-{worker_id}")).spawn(move || {
+                let _ = catch_unwind(AssertUnwindSafe(|| worker_loop(cw.clone(), worker_id)));
+                cw.workers_alive.fetch_sub(1, Ordering::AcqRel);
+                cw.park_hub.notify_all_lifecycle();
+            }) {
+                Ok(h) => spawned_handles.push(h),
+                Err(_) => {
+                    core.workers_alive.store(spawned_handles.len(), Ordering::Release);
+                    close_core_mode(&core, CloseMode::Cancel);
+                    for h in spawned_handles {
+                        let _ = h.join();
+                    }
+                    return Err(TopologyConfigError::InvalidGeometry);
+                }
+            }
+        }
+
+        lock_plain(&core.handles_state).worker_handles = spawned_handles;
+
+        if policy.c_enabled || topology == TopologyKind::H {
+            let weak: Weak<ExperimentExecutorCore> = Arc::downgrade(&core);
+            let hk_stop = Arc::clone(&core.hk_stop);
+            let is_h = topology == TopologyKind::H;
+            let p_mirror = policy_mirror_of(&policy);
+            let hk_handle = std::thread::Builder::new()
+                .name("exp-housekeeper".to_string())
+                .spawn(move || {
+                    let mut epoch = 1u64;
+                    while !hk_stop.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(2));
+                        if hk_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let Some(c) = weak.upgrade() else { break };
+                        let now_ms = mono_now_ms();
+                        c.cached_mono_ms.store(now_ms, Ordering::Relaxed);
+                        if is_h {
+                            if let Some(slot) = c.h_ctrl_slot() {
+                                epoch = epoch.wrapping_add(1);
+                                slot.publish(PolicySnapshot {
+                                    epoch,
+                                    expires_at_ms: now_ms.saturating_add(100),
+                                    policy_mirror: p_mirror,
+                                    flags: 0,
+                                });
+                            }
+                        }
+                    }
+                });
+            if let Ok(h) = hk_handle {
+                lock_plain(&core.handles_state).housekeeper = Some(h);
+            }
+        }
+
+        if policy.c_enabled {
+            if let Some(gate) = core.window_gate.as_ref() {
+                let n_static = policy.static_window_n.max(1).min(worker_count as u32);
+                let n_w = worker_count as u32;
+                let ctrl = CController::new(n_w, n_static, 0.02, ControllerParams::formal_defaults());
+                let reader = Arc::new(ExecutorQdReader { core: Arc::downgrade(&core) });
+                let last_comp = AtomicU64::new(0);
+                let gate_c = Arc::clone(gate);
+                let comp_reader = move || {
+                    let cur = gate_c.stats().comp_total_on_time;
+                    let prev = last_comp.swap(cur, Ordering::Relaxed);
+                    (cur.saturating_sub(prev), Some(20_000_000u64))
+                };
+                let c_thread = spawn_c_controller(ctrl, Arc::clone(gate), reader, Arc::new(comp_reader));
+                lock_plain(&core.handles_state).c_thread = Some(c_thread);
+            }
+        }
+
+        Ok(Self { inner: core })
+    }
+
+    pub fn topology(&self) -> TopologyKind { self.inner.topology }
+    pub fn policy_config(&self) -> ExperimentPolicyConfig { self.inner.policy }
+    pub fn worker_count(&self) -> usize { self.inner.worker_count }
+    pub fn class_registry(&self) -> &ClassRegistry { &self.inner.registry }
+    pub fn class_id(&self, slot_index: u32) -> Result<ClassId, ClassIdError> { self.inner.registry.id(slot_index) }
 
     pub fn submit<H, F, R>(&self, item: SubmitItem<H, F>) -> Result<ExperimentTaskHandle<R>, SubmitErrorOf<SubmitItem<H, F>>>
     where
         H: 'static + Send + Sync,
         R: Send + 'static,
         F: FnOnce(CancelToken, H) -> TaskExit<R> + Send + 'static,
-    { todo!() }
+    {
+        let core = &self.inner;
+        if core.close_state.load(Ordering::Acquire) != CLOSE_OPEN || core.park_hub.helper_exhausted() {
+            core.submit_rejected_total.fetch_add(1, Ordering::Relaxed);
+            if core.park_hub.helper_exhausted() {
+                close_core_mode(core, CloseMode::Cancel);
+            }
+            return Err(SubmitErrorOf { kind: SubmitErrorKind::Closed, item });
+        }
+        if item.options.class_id.registry_tag != core.registry_tag {
+            core.submit_rejected_total.fetch_add(1, Ordering::Relaxed);
+            return Err(SubmitErrorOf { kind: SubmitErrorKind::ForeignClassRegistry, item });
+        }
+        if item.options.class_id.slot() >= core.k as u32 {
+            let got = item.options.class_id.slot();
+            core.submit_rejected_total.fetch_add(1, Ordering::Relaxed);
+            return Err(SubmitErrorOf { kind: SubmitErrorKind::InvalidClass { got, max_k: core.k as u32 }, item });
+        }
+        if usize::from(item.options.weight_tier) >= core.w {
+            let got = item.options.weight_tier;
+            core.submit_rejected_total.fetch_add(1, Ordering::Relaxed);
+            return Err(SubmitErrorOf { kind: SubmitErrorKind::InvalidTier { got, max_w: core.w as u8 }, item });
+        }
+
+        let charge = tb_core::live_charge::<F>();
+        if core.budget.pending_queued.load(Ordering::Acquire).saturating_add(1) > core.budget.max_pending_tasks {
+            core.submit_rejected_total.fetch_add(1, Ordering::Relaxed);
+            return Err(SubmitErrorOf {
+                kind: SubmitErrorKind::QueueSoftCapExceeded { cap: core.budget.max_pending_tasks },
+                item,
+            });
+        }
+        if !core.budget.try_reserve_batch(charge, 1) {
+            core.submit_rejected_total.fetch_add(1, Ordering::Relaxed);
+            let avail = core.budget.metadata_budget.saturating_sub(core.budget.live_bytes());
+            return Err(SubmitErrorOf {
+                kind: SubmitErrorKind::MetadataBudgetExhausted { need: charge, avail },
+                item,
+            });
+        }
+
+        let seq = match core.next_enqueue_seq.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| cur.checked_add(1)) {
+            Ok(s) => s,
+            Err(_) => {
+                core.budget.release_one(charge);
+                core.seq_exhausted_events.fetch_add(1, Ordering::Relaxed);
+                close_core_mode(core, CloseMode::Drain);
+                core.submit_rejected_total.fetch_add(1, Ordering::Relaxed);
+                return Err(SubmitErrorOf { kind: SubmitErrorKind::Closed, item });
+            }
+        };
+
+        let t = usize::from(item.options.weight_tier);
+        let c = item.options.class_id.slot() as usize;
+        let g = core.tables.group_of(t, c);
+        let ct = CancelToken::new();
+        let slot = make_slot_for_experiment(charge, ct);
+        let mut item_opt = Some(item);
+        let mut rejected = false;
+        let mut out_handle: Option<TaskHandle<R>> = None;
+
+        if matches!(core.topology, TopologyKind::GPoc | TopologyKind::GWin) {
+            core.tables.with_group(0, |gd| {
+                if core.close_state.load(Ordering::Acquire) != CLOSE_OPEN || core.park_hub.helper_exhausted() {
+                    rejected = true;
+                    return;
+                }
+                let it = item_opt.take().expect("item taken once after admission pass");
+                let cancellable = it.options.cancellable;
+                core.admitted_total.fetch_add(1, Ordering::Relaxed);
+                push_envelope_locked(gd, t, c, core.k, build_envelope::<H, F, R>(it, &slot, seq), &core.capacity_bytes);
+                out_handle = Some(TaskHandle::new(seq, Arc::clone(&slot), cancellable));
+            });
+        } else {
+            core.tables.with_group(g, |gd| {
+                if core.close_state.load(Ordering::Acquire) != CLOSE_OPEN || core.park_hub.helper_exhausted() {
+                    rejected = true;
+                    return;
+                }
+                let it = item_opt.take().expect("item taken once after admission pass");
+                let cancellable = it.options.cancellable;
+                core.admitted_total.fetch_add(1, Ordering::Relaxed);
+                push_envelope_locked(gd, t, c, core.k, build_envelope::<H, F, R>(it, &slot, seq), &core.capacity_bytes);
+                out_handle = Some(TaskHandle::new(seq, Arc::clone(&slot), cancellable));
+            });
+        }
+
+        if rejected {
+            core.budget.release_one(charge);
+            core.submit_rejected_total.fetch_add(1, Ordering::Relaxed);
+            if core.park_hub.helper_exhausted() {
+                close_core_mode(core, CloseMode::Cancel);
+            }
+            let original = item_opt.take().expect("rejected item still owned");
+            return Err(SubmitErrorOf { kind: SubmitErrorKind::Closed, item: original });
+        }
+
+        core.note_watermark();
+        let target = if core.park_hub.layout.is_single_group {
+            vec![0]
+        } else {
+            vec![stripe_of(g, core.park_hub.layout.p_resp.max(1))]
+        };
+        if matches!(core.park_hub.publish_enqueue_and_notify(&target), EnqueueNotifyResult::HelperGenExhausted) {
+            close_core_mode(core, CloseMode::Cancel);
+        }
+
+        Ok(ExperimentTaskHandle::new(
+            out_handle.expect("admitted single handle present"),
+            Arc::clone(&core.budget),
+            charge,
+        ))
+    }
 
     pub fn submit_batch<H, F, R>(&self, items: Vec<SubmitItem<H, F>>) -> Result<Vec<ExperimentTaskHandle<R>>, SubmitErrorOf<Vec<SubmitItem<H, F>>>>
     where
         H: 'static + Send + Sync,
         R: Send + 'static,
         F: FnOnce(CancelToken, H) -> TaskExit<R> + Send + 'static,
-    { todo!() }
+    {
+        let core = &self.inner;
+        let n = items.len();
+        if core.close_state.load(Ordering::Acquire) != CLOSE_OPEN || core.park_hub.helper_exhausted() {
+            core.submit_rejected_total.fetch_add(1, Ordering::Relaxed);
+            if core.park_hub.helper_exhausted() {
+                close_core_mode(core, CloseMode::Cancel);
+            }
+            return Err(SubmitErrorOf { kind: SubmitErrorKind::Closed, item: items });
+        }
+        for item in &items {
+            if item.options.class_id.registry_tag != core.registry_tag {
+                core.submit_rejected_total.fetch_add(1, Ordering::Relaxed);
+                return Err(SubmitErrorOf { kind: SubmitErrorKind::ForeignClassRegistry, item: items });
+            }
+            if item.options.class_id.slot() >= core.k as u32 {
+                let got = item.options.class_id.slot();
+                core.submit_rejected_total.fetch_add(1, Ordering::Relaxed);
+                return Err(SubmitErrorOf { kind: SubmitErrorKind::InvalidClass { got, max_k: core.k as u32 }, item: items });
+            }
+            if usize::from(item.options.weight_tier) >= core.w {
+                let got = item.options.weight_tier;
+                core.submit_rejected_total.fetch_add(1, Ordering::Relaxed);
+                return Err(SubmitErrorOf { kind: SubmitErrorKind::InvalidTier { got, max_w: core.w as u8 }, item: items });
+            }
+        }
+        if n == 0 {
+            return Ok(Vec::new());
+        }
 
-    pub fn window_gate_stats(&self) -> Option<GateStats> { todo!() }
+        let charge = tb_core::live_charge::<F>();
+        let total_charge = charge.saturating_mul(n);
+        let cur_p = core.budget.pending_queued.load(Ordering::Acquire);
+        let would_cap = cur_p.saturating_add(n) > core.budget.max_pending_tasks;
+        if would_cap {
+            core.submit_rejected_total.fetch_add(1, Ordering::Relaxed);
+            return Err(SubmitErrorOf {
+                kind: SubmitErrorKind::QueueSoftCapExceeded { cap: core.budget.max_pending_tasks },
+                item: items,
+            });
+        }
+        if !core.budget.try_reserve_batch(total_charge, n) {
+            core.submit_rejected_total.fetch_add(1, Ordering::Relaxed);
+            let avail = core.budget.metadata_budget.saturating_sub(core.budget.live_bytes());
+            return Err(SubmitErrorOf {
+                kind: SubmitErrorKind::MetadataBudgetExhausted { need: total_charge, avail },
+                item: items,
+            });
+        }
 
-    pub fn close(&self, mode: CloseMode) -> bool { todo!() }
-    pub fn join(self) -> ExperimentJoinReport { todo!() }
-    pub fn join_timeout(&mut self, dur: Duration) -> Option<ExperimentJoinReport> { todo!() }
+        let rollback_budget = || {
+            for _ in 0..n {
+                core.budget.release_one(charge);
+            }
+        };
 
-    pub fn metrics_snapshot(&self) -> ExperimentMetrics { todo!() }
-    pub fn memory_report(&self) -> ExperimentMemoryReport { todo!() }
+        // 序号整批预领：u64 溢出时整批原样拒绝并进入 Drain 关闭门（已入队任务正常排空）。
+        let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
+        let seq_start = match core.next_enqueue_seq.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| cur.checked_add(n_u64)) {
+            Ok(start) => start,
+            Err(_) => {
+                core.seq_exhausted_events.fetch_add(1, Ordering::Relaxed);
+                rollback_budget();
+                close_core_mode(core, CloseMode::Drain);
+                core.submit_rejected_total.fetch_add(1, Ordering::Relaxed);
+                return Err(SubmitErrorOf { kind: SubmitErrorKind::Closed, item: items });
+            }
+        };
 
-    pub fn abi_size_report(topology: TopologyKind, n_groups: usize, n_workers: usize, w: usize, k: usize, p_park: usize) -> ExperimentMemoryReport { todo!() }
+        // 锁外预构建槽位（不消费 items 闭包；若入队闸拒绝可零副作用释放）。
+        let mut prebuilt: Vec<(Arc<TaskSlot>, usize, usize)> = Vec::with_capacity(n);
+        for item in &items {
+            let t = usize::from(item.options.weight_tier);
+            let c = item.options.class_id.slot() as usize;
+            let ct = CancelToken::new();
+            prebuilt.push((make_slot_for_experiment(charge, ct), t, c));
+        }
+
+        let is_g = matches!(core.topology, TopologyKind::GPoc | TopologyKind::GWin);
+        let mut items_opt = Some(items);
+        let mut rejected_closed = false;
+        let mut target_stripes: Vec<usize> = Vec::new();
+        let mut out_handles: Vec<TaskHandle<R>> = Vec::with_capacity(n);
+
+        if is_g {
+            core.tables.with_group(0, |gd| {
+                if core.close_state.load(Ordering::Acquire) != CLOSE_OPEN || core.park_hub.helper_exhausted() {
+                    rejected_closed = true;
+                    return;
+                }
+                let owned_items = items_opt.take().expect("batch taken once").into_iter();
+                core.admitted_total.fetch_add(n as u64, Ordering::Relaxed);
+                let mut seq = seq_start;
+                for ((slot, t, c), item_box) in prebuilt.iter().zip(owned_items) {
+                    let cancellable = item_box.options.cancellable;
+                    let env = build_envelope::<H, F, R>(item_box, slot, seq);
+                    push_envelope_locked(gd, *t, *c, core.k, env, &core.capacity_bytes);
+                    out_handles.push(TaskHandle::new(seq, Arc::clone(slot), cancellable));
+                    seq += 1;
+                }
+            });
+            target_stripes.push(0);
+        } else {
+            core.gcst_committer.with_commit(|_| {
+                if core.close_state.load(Ordering::Acquire) != CLOSE_OPEN || core.park_hub.helper_exhausted() {
+                    rejected_closed = true;
+                    return;
+                }
+                let owned_items = items_opt.take().expect("batch taken once").into_iter();
+                core.admitted_total.fetch_add(n as u64, Ordering::Relaxed);
+                let mut seq = seq_start;
+                for ((slot, t, c), item_box) in prebuilt.iter().zip(owned_items) {
+                    let cancellable = item_box.options.cancellable;
+                    let g = core.tables.group_of(*t, *c);
+                    let env = build_envelope::<H, F, R>(item_box, slot, seq);
+                    core.tables.with_group(g, |gd| {
+                        push_envelope_locked(gd, *t, *c, core.k, env, &core.capacity_bytes);
+                    });
+                    let stripe = stripe_of(g, core.park_hub.layout.p_resp.max(1));
+                    if !target_stripes.contains(&stripe) {
+                        target_stripes.push(stripe);
+                    }
+                    out_handles.push(TaskHandle::new(seq, Arc::clone(slot), cancellable));
+                    seq += 1;
+                }
+            });
+        }
+
+        if rejected_closed {
+            rollback_budget();
+            core.submit_rejected_total.fetch_add(1, Ordering::Relaxed);
+            if core.park_hub.helper_exhausted() {
+                close_core_mode(core, CloseMode::Cancel);
+            }
+            let original = items_opt.take().expect("rejected batch still owned");
+            return Err(SubmitErrorOf { kind: SubmitErrorKind::Closed, item: original });
+        }
+        core.note_watermark();
+        if is_g {
+            target_stripes.push(0);
+        }
+        target_stripes.sort_unstable();
+        target_stripes.dedup();
+        if matches!(core.park_hub.publish_enqueue_and_notify(&target_stripes), EnqueueNotifyResult::HelperGenExhausted) {
+            close_core_mode(core, CloseMode::Cancel);
+        }
+
+        Ok(out_handles
+            .into_iter()
+            .map(|h| ExperimentTaskHandle::new(h, Arc::clone(&core.budget), charge))
+            .collect())
+    }
+
+    pub fn window_gate_stats(&self) -> Option<GateStats> { self.inner.window_gate.as_ref().map(|g| g.stats()) }
+
+    pub fn close(&self, mode: CloseMode) -> bool { close_core_mode(&self.inner, mode) }
+
+    pub fn join(self) -> ExperimentJoinReport {
+        self.close(CloseMode::Drain);
+        let out = self.join_all_workers();
+        self.inner.joined.store(true, Ordering::Release);
+        out
+    }
+
+    pub fn join_timeout(&mut self, dur: Duration) -> Option<ExperimentJoinReport> {
+        let start = Instant::now();
+        loop {
+            if self.inner.workers_alive.load(Ordering::Acquire) == 0 {
+                let mut hs = lock_plain(&self.inner.handles_state);
+                let handles = std::mem::take(&mut hs.worker_handles);
+                let mut still = Vec::new();
+                for h in handles {
+                    if h.is_finished() {
+                        let _ = h.join();
+                        hs.prejoined_workers += 1;
+                    } else {
+                        still.push(h);
+                    }
+                }
+                hs.worker_handles = still;
+                if hs.worker_handles.is_empty() {
+                    let joined_n = hs.prejoined_workers;
+                    drop(hs);
+                    self.inner.joined.store(true, Ordering::Release);
+                    return Some(build_join_report(&self.inner, joined_n));
+                }
+            }
+            let elapsed = start.elapsed();
+            if elapsed >= dur {
+                return None;
+            }
+            std::thread::sleep((dur - elapsed).min(Duration::from_millis(2)));
+        }
+    }
+
+    pub fn metrics_snapshot(&self) -> ExperimentMetrics {
+        let core = &self.inner;
+        let mut depths = [0usize; 64];
+        let mut pending_total = 0usize;
+        let mut cap_bytes = 0usize;
+        for g in 0..core.tables.group_count() {
+            let (pend, cap) = core.tables.with_group(g, |gd| {
+                for b in &gd.buckets {
+                    let idx = b.c as usize;
+                    if idx < depths.len() {
+                        depths[idx] += b.tag_len;
+                    }
+                }
+                (gd.pending_in_group as usize, gd.buckets.iter().map(|b| b.q.capacity() * std::mem::size_of::<Envelope>()).sum::<usize>())
+            });
+            pending_total = pending_total.saturating_add(pend);
+            cap_bytes = cap_bytes.saturating_add(cap);
+        }
+        core.capacity_bytes.store(cap_bytes, Ordering::Relaxed);
+        core.note_watermark();
+
+        let (since_last_floor_pop, basin_switches, committed_total) = if matches!(core.topology, TopologyKind::GPoc | TopologyKind::GWin) {
+            let g = lock_plain(&core.g_shared);
+            (g.since_last_floor_pop, g.basin_switches, g.committed_total)
+        } else {
+            core.gcst_committer.with_commit(|s| (s.since_last_floor_pop, s.basin_switches, s.committed_total))
+        };
+        let live_bytes_used = core.budget.live_bytes();
+        ExperimentMetrics {
+            pending_total,
+            running_total: core.running_total.load(Ordering::Acquire),
+            inflight_count: core.running_total.load(Ordering::Acquire),
+            workers_alive: core.workers_alive.load(Ordering::Acquire),
+            since_last_floor_pop,
+            basin_switches,
+            committed_total,
+            admitted_total: core.admitted_total.load(Ordering::Acquire),
+            completed_total: core.completed_total.load(Ordering::Acquire),
+            cancelled_before_start_total: core.cancelled_before_start_total.load(Ordering::Acquire),
+            cancelled_coop_total: core.cancelled_coop_total.load(Ordering::Acquire),
+            panicked_total: core.panicked_total.load(Ordering::Acquire),
+            worker_exit_total: core.worker_exit_total.load(Ordering::Acquire),
+            result_unobserved: 0,
+            submit_rejected_total: core.submit_rejected_total.load(Ordering::Acquire),
+            seq_exhausted_events: core.seq_exhausted_events.load(Ordering::Acquire),
+            capacity_bytes_used: cap_bytes,
+            live_bytes_used,
+            metadata_used_total: cap_bytes.saturating_add(live_bytes_used),
+            metadata_budget: core.budget.metadata_budget,
+            max_pending_tasks: core.budget.max_pending_tasks,
+            peak_high_watermark: core.peak_queue_watermark.load(Ordering::Acquire).max(core.budget.peak_high_watermark.load(Ordering::Acquire)),
+            class_queue_depth: depths[..core.k.min(64)].to_vec(),
+            helper_exhausted: core.park_hub.helper_exhausted(),
+        }
+    }
+
+    pub fn memory_report(&self) -> ExperimentMemoryReport {
+        let core = &self.inner;
+        let m = self.metrics_snapshot();
+        let p_eff = if matches!(core.topology, TopologyKind::GPoc | TopologyKind::GWin) { core.park_hub.layout.p_park } else { core.park_hub.layout.p_park };
+        make_memory_report(
+            core.topology,
+            core.tables.group_count(),
+            core.worker_count,
+            core.w,
+            core.k,
+            p_eff,
+            m.capacity_bytes_used,
+            m.live_bytes_used,
+            m.peak_high_watermark,
+            core.budget.metadata_budget,
+        )
+    }
+
+    pub fn abi_size_report(topology: TopologyKind, n_groups: usize, n_workers: usize, w: usize, k: usize, p_park: usize) -> ExperimentMemoryReport {
+        make_memory_report(topology, n_groups, n_workers, w, k, p_park, 0, 0, 0, DEFAULT_METADATA_BUDGET)
+    }
 
     #[cfg(test)]
-    pub(crate) fn next_enqueue_seq_value(&self) -> u64 { todo!() }
+    pub(crate) fn next_enqueue_seq_value(&self) -> u64 { self.inner.next_enqueue_seq.load(Ordering::Acquire) }
     #[cfg(test)]
-    pub(crate) fn set_next_enqueue_seq_for_test(&self, v: u64) { todo!() }
+    pub(crate) fn set_next_enqueue_seq_for_test(&self, v: u64) { self.inner.next_enqueue_seq.store(v, Ordering::Release); }
     #[cfg(test)]
-    pub(crate) fn fatal_reason_code(&self) -> u8 { todo!() }
+    pub(crate) fn fatal_reason_code(&self) -> u8 { self.inner.park_hub.fatal_reason.load(Ordering::Acquire) }
+
+    fn max_pending_tasks(&self) -> usize { self.inner.budget.max_pending_tasks }
+
+    fn join_all_workers(&self) -> ExperimentJoinReport {
+        let (handles, hk, c_thread, prejoined) = {
+            let mut hs = lock_plain(&self.inner.handles_state);
+            (
+                std::mem::take(&mut hs.worker_handles),
+                hs.housekeeper.take(),
+                hs.c_thread.take(),
+                hs.prejoined_workers,
+            )
+        };
+        drop(c_thread);
+        if let Some(h) = hk {
+            let _ = h.join();
+        }
+        let mut joined_now = 0usize;
+        for h in handles {
+            let _ = h.join();
+            joined_now += 1;
+        }
+        self.inner.joined.store(true, Ordering::Release);
+        build_join_report(&self.inner, prejoined + joined_now)
+    }
+}
+
+impl Drop for ExperimentExecutor {
+    fn drop(&mut self) {
+        if !self.inner.joined.load(Ordering::Acquire) {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                if self.inner.close_state.load(Ordering::Acquire) == CLOSE_OPEN {
+                    close_core_mode(&self.inner, CloseMode::Cancel);
+                }
+                self.join_all_workers();
+            }));
+        }
+    }
+}
+
+fn policy_mirror_of(policy: &ExperimentPolicyConfig) -> u32 {
+    (u32::from(policy.sticky)) | (u32::from(policy.tier_highest) << 1) | (u32::from(policy.c_enabled) << 2)
+}
+
+fn build_envelope<H, F, R>(item: SubmitItem<H, F>, slot: &Arc<TaskSlot>, seq: u64) -> Envelope
+where
+    H: 'static + Send + Sync,
+    R: Send + 'static,
+    F: FnOnce(CancelToken, H) -> TaskExit<R> + Send + 'static,
+{
+    let SubmitItem { options, handle, job } = item;
+    let cancel_token = slot.cancel_token.clone();
+    let run: JobRun = Box::new(move |token: CancelToken| match job(token, handle) {
+        TaskExit::Completed(v) => (TaskOutcome::Completed, Some(Box::new(v) as Box<dyn std::any::Any + Send>)),
+        TaskExit::Cancelled => (TaskOutcome::CancelledCooperative, None),
+    });
+    Envelope {
+        task_id: seq,
+        enqueue_seq: seq,
+        cancellable: options.cancellable,
+        cancel_token,
+        slot: Arc::clone(slot),
+        run: Some(run),
+    }
+}
+
+fn make_memory_report(
+    topology: TopologyKind,
+    n_groups: usize,
+    n_workers: usize,
+    w: usize,
+    k: usize,
+    p_park: usize,
+    cap_now: usize,
+    live_now: usize,
+    peak: usize,
+    budget: usize,
+) -> ExperimentMemoryReport {
+    let delta = compute_delta_h_fixed_bytes(topology, n_groups, n_workers, w, k, p_park);
+    ExperimentMemoryReport {
+        delta_h_fixed_bytes: delta,
+        delta_h_fixed_limit_bytes: FIXED_H_LIMIT,
+        h_fixed_gate_ok: delta <= FIXED_H_LIMIT,
+        capacity_bytes_used_now: cap_now,
+        live_bytes_used_now: live_now,
+        topology_queue_budget_now: cap_now.saturating_add(live_now),
+        peak_high_watermark: peak.max(cap_now.saturating_add(live_now)),
+        metadata_budget: budget,
+        budget_gate_ok: peak.max(cap_now.saturating_add(live_now)) <= budget,
+        size_of_local_bucket: std::mem::size_of::<super::types::LocalBucket>(),
+        size_of_envelope: std::mem::size_of::<Envelope>(),
+        size_of_mutex_unit: std::mem::size_of::<super::lock_audit::AuditMutex<GroupShardData>>(),
+        size_of_condvar: std::mem::size_of::<Condvar>(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tiered_basin::{SubmitOptions, WaitOutcome};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+
+    fn submit_opts(cid: ClassId, tier: u8) -> SubmitOptions {
+        SubmitOptions { weight_tier: tier, class_id: cid, cancellable: true }
+    }
+
+    #[test]
+    fn t_executor_public_outcome_five_variants_and_join_conservation() {
+        let _serial = crate::tiered_basin::experiment::serial_test_guard();
+        let exec = ExperimentExecutor::builder(4, 4).worker_count(4).build().expect("valid");
+        let c0 = exec.class_id(0).unwrap();
+
+        let h_done = exec.submit(SubmitItem {
+            options: submit_opts(c0, 0),
+            handle: 10usize,
+            job: |_ct, x| TaskExit::Completed(x + 32),
+        }).unwrap();
+        let h_coop = exec.submit(SubmitItem {
+            options: submit_opts(c0, 1),
+            handle: 0u32,
+            job: |_ct, _| -> TaskExit<u32> { TaskExit::Cancelled },
+        }).unwrap();
+        let h_panic = exec.submit(SubmitItem {
+            options: submit_opts(c0, 2),
+            handle: (),
+            job: |_ct, _| -> TaskExit<()> { panic!("injected user panic") },
+        }).unwrap();
+
+        exec.close(CloseMode::Drain);
+        assert_eq!(h_done.wait_timeout(Duration::from_secs(5)), WaitOutcome::Completed(42));
+        assert_eq!(h_coop.wait_timeout(Duration::from_secs(5)), WaitOutcome::Cancelled(crate::tiered_basin::CancelKind::Cooperative));
+        assert_eq!(h_panic.wait_timeout(Duration::from_secs(5)), WaitOutcome::Panicked);
+        assert_eq!(h_done.outcome(), Some(TaskOutcome::Completed));
+        assert_eq!(h_coop.outcome(), Some(TaskOutcome::CancelledCooperative));
+        assert_eq!(h_panic.outcome(), Some(TaskOutcome::Panicked));
+        drop((h_done, h_coop, h_panic));
+        let rep1 = exec.join();
+        assert_eq!(rep1.five_outcome_sum(), 3);
+        assert_eq!(rep1.workers_joined, 4);
+
+        let exec2 = ExperimentExecutor::builder(4, 4).worker_count(1).build().expect("valid");
+        let c0b = exec2.class_id(0).unwrap();
+        let (tx, rx) = mpsc::channel::<()>();
+        let first = exec2.submit(SubmitItem {
+            options: submit_opts(c0b, 0),
+            handle: (),
+            job: move |_ct, _| {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+                TaskExit::Completed(())
+            },
+        }).unwrap();
+        let queued = exec2.submit(SubmitItem {
+            options: submit_opts(c0b, 0),
+            handle: (),
+            job: |_ct, _| TaskExit::Completed(()),
+        }).unwrap();
+        let t0 = Instant::now();
+        while exec2.metrics_snapshot().running_total == 0 && t0.elapsed() < Duration::from_secs(2) {
+            std::thread::yield_now();
+        }
+        exec2.close(CloseMode::Cancel);
+        tx.send(()).unwrap();
+        assert_eq!(first.wait_timeout(Duration::from_secs(5)), WaitOutcome::Completed(()));
+        assert_eq!(queued.wait_timeout(Duration::from_secs(5)), WaitOutcome::Cancelled(crate::tiered_basin::CancelKind::BeforeStart));
+        assert_eq!(queued.outcome(), Some(TaskOutcome::CancelledBeforeStart));
+        drop((first, queued));
+        let rep = exec2.join();
+        assert_eq!(rep.workers_joined, 1);
+        assert_eq!(rep.admitted_total, 2);
+        assert_eq!(rep.five_outcome_sum(), rep.admitted_total);
+        assert_eq!(rep.completed_total, 1);
+        assert_eq!(rep.cancelled_before_start_total, 1);
+
+        let ct = CancelToken::new();
+        let slot = make_slot_for_experiment(128, ct);
+        assert!(tb_core::write_terminal_once(&slot, TaskOutcome::WorkerExit, None));
+        assert!(!tb_core::write_terminal_once(&slot, TaskOutcome::Completed, None));
+        assert_eq!(slot.outcome(), Some(TaskOutcome::WorkerExit));
+        let rep_w = ExperimentJoinReport {
+            workers_joined: 1,
+            admitted_total: 1,
+            completed_total: 0,
+            cancelled_before_start_total: 0,
+            cancelled_cooperative_total: 0,
+            panicked_total: 0,
+            worker_exit_total: 1,
+        };
+        assert_eq!(rep_w.five_outcome_sum(), rep_w.admitted_total);
+    }
+
+    struct PanicOnDropHandle(Arc<AtomicUsize>);
+    impl Drop for PanicOnDropHandle {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            panic!("user handle Drop panic");
+        }
+    }
+
+    #[test]
+    fn t_executor_close_cancel_drop_panic_safety_unit() {
+        let _serial = crate::tiered_basin::experiment::serial_test_guard();
+        let exec = ExperimentExecutor::builder(4, 4).worker_count(1).build().expect("valid");
+        let cid = exec.class_id(0).unwrap();
+        let (tx, rx) = mpsc::channel::<()>();
+        let running = exec.submit(SubmitItem {
+            options: submit_opts(cid, 0),
+            handle: (),
+            job: move |_ct, _| {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+                TaskExit::Completed(())
+            },
+        }).unwrap();
+        let t0 = Instant::now();
+        while exec.metrics_snapshot().running_total == 0 && t0.elapsed() < Duration::from_secs(2) {
+            std::thread::yield_now();
+        }
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut queued_handles = Vec::new();
+        for _ in 0..4 {
+            let d = Arc::clone(&drops);
+            queued_handles.push(exec.submit(SubmitItem {
+                options: submit_opts(cid, 0),
+                handle: PanicOnDropHandle(d),
+                job: |_ct, h| {
+                    drop(h);
+                    TaskExit::Completed(())
+                },
+            }).unwrap());
+        }
+        assert!(exec.close(CloseMode::Cancel));
+        assert!(!exec.close(CloseMode::Cancel), "close must be idempotent");
+        tx.send(()).unwrap();
+        assert_eq!(running.wait_timeout(Duration::from_secs(5)), WaitOutcome::Completed(()));
+        for h in &queued_handles {
+            assert_eq!(h.wait_timeout(Duration::from_secs(5)), WaitOutcome::Cancelled(crate::tiered_basin::CancelKind::BeforeStart));
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), 4, "all 4 cancelled closure handles dropped");
+        drop((running, queued_handles));
+        let rep = exec.join();
+        assert_eq!(rep.five_outcome_sum(), rep.admitted_total);
+        assert_eq!(rep.cancelled_before_start_total, 4);
+        assert_eq!(rep.completed_total, 1);
+    }
+
+    #[test]
+    fn t_executor_admission_retry_kinds_and_open_rejection_counter() {
+        let _serial = crate::tiered_basin::experiment::serial_test_guard();
+        let exec = ExperimentExecutor::builder(2, 2)
+            .worker_count(2)
+            .max_pending_tasks(3)
+            .build()
+            .expect("valid");
+        let cid = exec.class_id(0).unwrap();
+        let mk = || SubmitItem {
+            options: submit_opts(cid, 0),
+            handle: 7u32,
+            job: |_ct: CancelToken, v: u32| TaskExit::Completed(v),
+        };
+        let h1 = exec.submit(mk()).expect("1 admitted");
+        let h2 = exec.submit(mk()).expect("2 admitted");
+        let h3 = exec.submit(mk()).expect("3 admitted");
+        let err = exec.submit(mk()).err().expect("4th rejected by soft cap");
+        assert_eq!(err.kind(), &SubmitErrorKind::QueueSoftCapExceeded { cap: 3 });
+        assert_eq!(err.item_ref().handle, 7);
+        let retry_item = err.into_item();
+        drop((h1, h2, h3));
+        let h4 = exec.submit(retry_item).expect("retry after handle drop succeeds");
+        drop(h4);
+        assert!(exec.metrics_snapshot().submit_rejected_total >= 1);
+        exec.close(CloseMode::Drain);
+        let closed_err = exec.submit(mk()).err().expect("closed rejects");
+        assert_eq!(closed_err.kind(), &SubmitErrorKind::Closed);
+        let rep = exec.join();
+        assert_eq!(rep.five_outcome_sum(), rep.admitted_total);
+
+        let small = ExperimentExecutor::builder(2, 2)
+            .worker_count(2)
+            .metadata_budget(512)
+            .max_pending_tasks(10_000)
+            .build()
+            .expect("valid small budget");
+        let scid = small.class_id(0).unwrap();
+        let smk = || SubmitItem {
+            options: submit_opts(scid, 0),
+            handle: 7u32,
+            job: |_ct: CancelToken, v: u32| TaskExit::Completed(v),
+        };
+        let mut kept = Vec::new();
+        let mut got_budget_err = false;
+        for _ in 0..20 {
+            match small.submit(smk()) {
+                Ok(h) => kept.push(h),
+                Err(e) => {
+                    assert!(matches!(e.kind(), SubmitErrorKind::MetadataBudgetExhausted { .. }), "unexpected kind: {:?}", e.kind());
+                    got_budget_err = true;
+                    break;
+                }
+            }
+        }
+        assert!(got_budget_err, "tight budget must produce MetadataBudgetExhausted");
+        drop(kept);
+        small.close(CloseMode::Cancel);
+        let _ = small.join();
+    }
 }
