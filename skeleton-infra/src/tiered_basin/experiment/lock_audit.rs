@@ -13,12 +13,22 @@ thread_local! {
 static AUDIT_VIOLATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
+static GLOBAL_RECENT_PAIRS: std::sync::Mutex<Vec<(LockId, LockId)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
 fn audit_record_lock(id: LockId) {
     HELD_STACK.with(|cell| {
         let mut stack = cell.borrow_mut();
         for &outer in stack.iter() {
             if outer == id || !is_allowed_edge(outer, id) {
                 AUDIT_VIOLATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                {
+                    let mut gp = GLOBAL_RECENT_PAIRS.lock().unwrap_or_else(PoisonError::into_inner);
+                    if gp.len() < 256 {
+                        gp.push((outer, id));
+                    }
+                }
                 RECENT_VIOLATIONS.with(|rv| {
                     let mut v = rv.borrow_mut();
                     if v.len() < 64 {
@@ -193,6 +203,14 @@ pub(crate) fn audit_violation_count() -> usize {
 }
 
 #[cfg(test)]
+pub(crate) fn global_violation_pairs_for_test() -> Vec<(LockId, LockId)> {
+    GLOBAL_RECENT_PAIRS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+#[cfg(test)]
 pub(crate) fn reset_audit_for_thread() {
     HELD_STACK.with(|cell| {
         if let Ok(mut stack) = cell.try_borrow_mut() {
@@ -204,6 +222,10 @@ pub(crate) fn reset_audit_for_thread() {
             v.clear();
         }
     });
+    {
+        let mut gp = GLOBAL_RECENT_PAIRS.lock().unwrap_or_else(PoisonError::into_inner);
+        gp.clear();
+    }
     AUDIT_VIOLATIONS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -555,6 +577,15 @@ mod tests {
         }
         assert_eq!(audit_violation_count(), 4);
 
+        // 全局诊断缓冲精确记录预期违规有向对（在 reset 后累计、无子线程干扰）。
+        let pairs = global_violation_pairs_for_test();
+        assert_eq!(pairs.len(), 4, "unexpected pairs: {pairs:?}");
+        assert!(pairs.contains(&(LockId::ShardSMu(0), LockId::CommitMu)), "{pairs:?}");
+        assert!(pairs.contains(&(LockId::ParkMu(0), LockId::ParkMu(1))), "{pairs:?}");
+        assert!(pairs.contains(&(LockId::ShardSMu(0), LockId::ShardSMu(1))), "{pairs:?}");
+        assert!(pairs.contains(&(LockId::LeaseMu, LockId::LeaseMu)), "{pairs:?}");
+        assert!(!pairs.contains(&(LockId::CommitMu, LockId::LeaseMu)));
+
         // cv_wait_timeout keeps logical stack consistent and never panics.
         reset_audit_for_thread();
         let cv = Condvar::new();
@@ -575,15 +606,19 @@ mod tests {
         let s1_arc = std::sync::Arc::new(shard1);
         reset_audit_for_thread();
         let (tx, rx) = std::sync::mpsc::channel();
+        let mut thread_handles = Vec::new();
         for shard in [s0_arc, s1_arc] {
             let b = barrier.clone();
             let tx = tx.clone();
-            std::thread::spawn(move || {
-                let _g = shard.lock();
-                b.wait();
-                b.wait();
-                tx.send(audit_violation_count()).unwrap();
-            });
+            thread_handles.push(std::thread::spawn(move || {
+                let cnt = {
+                    let _g = shard.lock();
+                    b.wait();
+                    b.wait();
+                    audit_violation_count()
+                }; // _g 在发送前已释放，子线程发送后不再持任何 AuditMutex
+                tx.send(cnt).unwrap();
+            }));
         }
         let mut thread_sums = 0usize;
         for _ in 0..2 {
@@ -591,8 +626,11 @@ mod tests {
                 .recv_timeout(Duration::from_secs(5))
                 .expect("worker audit count recv_timeout");
         }
+        for h in thread_handles {
+            h.join().expect("worker thread joined before releasing serial guard");
+        }
         assert_eq!(thread_sums, 0);
-        assert_eq!(audit_violation_count(), 0);
+        assert_eq!(audit_violation_count(), 0, "pairs: {:?}", global_violation_pairs_for_test());
         reset_audit_for_thread();
     }
 }

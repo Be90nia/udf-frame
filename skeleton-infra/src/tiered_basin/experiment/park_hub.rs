@@ -643,7 +643,7 @@ impl ParkHub {
 mod tests {
     use super::*;
     use crate::tiered_basin::experiment::lock_audit::{
-        audit_violation_count, reset_audit_for_thread,
+        audit_violation_count, global_violation_pairs_for_test, reset_audit_for_thread,
     };
     use crate::tiered_basin::experiment::topology_g::GQueues;
     use crate::tiered_basin::experiment::topology_s::SQueues;
@@ -1179,7 +1179,12 @@ mod tests {
         let ev_g_d = g_hub.eval_park_pred(0, &g_tables, &g_lease, &g_worker, 0);
         assert!(ev_g_d.ready && ev_g_d.leaf_locks_acquired == 1);
 
-        assert_eq!(audit_violation_count(), 0, "ParkHub lock graph must have zero F10 violations");
+        assert_eq!(
+            audit_violation_count(),
+            0,
+            "ParkHub lock graph must have zero F10 violations, pairs: {:?}",
+            global_violation_pairs_for_test()
+        );
     }
 
     #[test]
@@ -1248,7 +1253,7 @@ mod tests {
         assert_eq!(one_calls[2], 1 + 4);
         assert_eq!(one_calls[1], 0);
         assert_eq!(one_calls[3], 0);
-        assert_eq!(audit_violation_count(), 0);
+        assert_eq!(audit_violation_count(), 0, "pairs: {:?}", global_violation_pairs_for_test());
     }
 
     #[test]
@@ -1324,7 +1329,7 @@ mod tests {
         assert!(matches!(hub.publish_enqueue_and_notify(&[0]), EnqueueNotifyResult::HelperGenExhausted));
         assert_eq!(hub.helper_gen(0), u64::MAX);
         assert_eq!(hub.fatal_reason.load(Ordering::Acquire), 1);
-        assert_eq!(audit_violation_count(), 0);
+        assert_eq!(audit_violation_count(), 0, "pairs: {:?}", global_violation_pairs_for_test());
     }
 
     #[test]
@@ -1373,7 +1378,7 @@ mod tests {
         assert_eq!(g_hub.helper_gen(0), u64::MAX);
         assert!(!g_hub.helper_exhausted());
         assert_eq!(g_hub.fatal_reason.load(Ordering::Acquire), 0);
-        assert_eq!(audit_violation_count(), 0);
+        assert_eq!(audit_violation_count(), 0, "pairs: {:?}", global_violation_pairs_for_test());
     }
 
     #[test]
@@ -1595,6 +1600,11 @@ mod tests {
         for h in close_handles {
             h.join().unwrap();
         }
-        assert_eq!(audit_violation_count(), 0, "end-to-end F10 runtime audit must be zero");
+        assert_eq!(
+            audit_violation_count(),
+            0,
+            "end-to-end F10 runtime audit must be zero, pairs: {:?}",
+            global_violation_pairs_for_test()
+        );
     }
 }
