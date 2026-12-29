@@ -64,6 +64,7 @@ mod tests {
 
     #[test]
     fn t_o_owner_of_mapping_and_sparse_owner_disclosure() {
+        let _serial = crate::tiered_basin::experiment::serial_test_guard();
         for (n, w, k) in [(8usize, 4usize, 4usize), (4, 4, 8), (8, 4, 3), (16, 4, 8)] {
             let q = OQueues::new_o(n, w, k, 16);
             assert_eq!(q.owners.len(), n);
@@ -116,10 +117,13 @@ mod tests {
             assert_eq!(total_buckets, w * k, "global bucket count must equal W*k");
 
             // Every class c has all W tier buckets in owner c % N and nowhere else.
+            // 每次只持 1 把 OwnerMu 短锁（独立作用域立即放锁后再读下一组），零多锁嵌套。
             for c in 0..k {
-                let owner_c = q.owners[c % n].lock();
-                let count_for_c = owner_c.buckets.iter().filter(|b| b.c as usize == c).count();
-                assert_eq!(count_for_c, w);
+                {
+                    let owner_c = q.owners[c % n].lock();
+                    let count_for_c = owner_c.buckets.iter().filter(|b| b.c as usize == c).count();
+                    assert_eq!(count_for_c, w);
+                }
                 for (g, mu) in q.owners.iter().enumerate() {
                     if g != c % n {
                         let gd = mu.lock();
@@ -141,6 +145,7 @@ mod tests {
 
     #[test]
     fn t_o_bucket_fifo_seq_order_in_group() {
+        let _serial = crate::tiered_basin::experiment::serial_test_guard();
         let q = OQueues::new_o(4, 4, 4, 4);
         // Push interleaved sequences across buckets; per-bucket FIFO must be exact.
         let mut next_seq = 1u64;
