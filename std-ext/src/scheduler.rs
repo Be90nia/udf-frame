@@ -3772,7 +3772,6 @@ mod tests {
     // 的独立证明见 reports/2026-12-14-275b-mutation-runner-accounting.md。
     mod reclaim_mutation_anchors {
         use super::*;
-        use std::sync::mpsc;
 
         /// 轮询等条件（1ms 步进、2s 上限——驱动线程是真实时钟面，测试骨架）。
         fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
@@ -3953,9 +3952,15 @@ mod tests {
         ///
         /// 语义守卫（对 #273 六只 missed 不构成判据——清扫 O(1) 早退时通知门
         /// 根本不可达）：钉死「早退路径零虚假唤醒」这一独立不变式。若未来有人
-        /// 把 notify 挪进早退路径或加发空闲唤醒，park 驱动会在窗口内多走一圈
-        /// ⇒ 红。负向有界窗口（SETTER_BLOCK_LIMIT 同型，OS 实钟）：正确实现
-        /// 无任何唤醒源（仿钟冻结、无取消、无到期）⇒ 圈数冻结。
+        /// 把 notify 挪进早退路径或加发空闲唤醒，`unpark_node` 计数必然增长
+        /// ⇒ 红。
+        ///
+        /// 观测面用 `unpark_count`（`unpark_node` 唯一驱动唤醒入口的 `cfg(test)`
+        /// 因果计数），不用 `worker_passes`：后者统计 worker 循环的全部圈数，
+        /// 含 OS 合法 spurious wakeup；CI 高负载窗内出现 ≥2 次环境圈增量会被
+        /// 误判成 tick 唤醒（2026-12-24 / 2026-12-28 windows CI 三挂实证，
+        /// `scheduler.rs` 零改动）。因果计数断言零增量，比旧「容忍 ≤1 次圈数」
+        /// 更强且不受环境噪声影响。
         #[test]
         fn reclaim_zero_tick_does_not_wake_parked_driver() {
             let sched = Arc::new(Scheduler::new(Arc::new(MockClock::new())));
@@ -3971,46 +3976,26 @@ mod tests {
             // 首圈锚计算真正进入 park（µs 级尾段）——否则 tick 的变异 notify 落在
             // 驱动半途被吞，红方向失真。
             std::thread::sleep(Duration::from_millis(50));
-            let before = sched.worker_passes();
+            let unparks_before = worker.node.unpark_count.load(AtomicOrd::SeqCst);
             // std `thread::park[_timeout]` 文档明示允许 spurious wakeup（驱动按粘滞
             // token 复检后重入睡，属合法行为；本测试族另有 ForceSpurious 注入分支把
-            // spurious 当一等公民）。因此「圈数严格冻结」在数百毫秒窗上会被合法
-            // spurious 误伤（2026-12-24 windows CI 实录）。改为判别式设计：
-            //   - 窗内发 3 次 spaced 零回收 tick（各隔 SETTER_BLOCK_LIMIT；驱动 µs 级
-            //     重入睡 ⇒ 早退路径若加发 notify，每次 tick 必然各自 +1 圈 = 确定性
-            //     3 次唤醒）；
-            //   - 容忍 ≤1 次（孤立 spurious），≥2 即红；
-            //   - 正确实现误红率 = 窗内出现 ≥2 次孤立 spurious 的概率（≈p²，可忽略）。
-            assert_eq!(
-                sched.tick(),
-                0,
-                "无人取消 ⇒ 清扫 O(1) 早退（reclaimed==0）；堆顶远期 ⇒ 不点火"
-            );
-            let (wake_tx, wake_rx) = mpsc::channel::<usize>();
-            let watcher_sched = Arc::clone(&sched);
-            let watcher = std::thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_millis(1500);
-                let mut last = before;
-                let mut wakes = 0usize;
-                while Instant::now() < deadline {
-                    let now = watcher_sched.worker_passes();
-                    if now != last {
-                        wakes += (now - last) as usize;
-                        last = now;
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                let _ = wake_tx.send(wakes);
-            });
+            // spurious 当一等公民）。因此不能以「worker 圈数冻结」做断言：那是环境
+            // 敏感观测面。改用因果面——3 次 spaced 零回收 tick 期间，驱动唤醒唯一
+            // 入口 `unpark_node` 的计数必须严格零增量：
+            //   - 正确实现：早退路径无 notify/unpark ⇒ 计数冻结；
+            //   - 变异实现：早退路径任一次 notify ⇒ 每次必然 +1（无容忍）⇒ 红。
             for _ in 0..3 {
-                assert_eq!(sched.tick(), 0, "窗口内每次 tick 都必须是零回收早退");
+                assert_eq!(
+                    sched.tick(),
+                    0,
+                    "无人取消 ⇒ 清扫 O(1) 早退（reclaimed==0）；堆顶远期 ⇒ 不点火"
+                );
                 std::thread::sleep(SETTER_BLOCK_LIMIT);
             }
-            let wakes = wake_rx.recv().expect("观察线程必发唤醒计数");
-            watcher.join().expect("观察线程退出");
-            assert!(
-                wakes <= 1,
-                "reclaimed==0 的 tick 不得唤醒 park 中的驱动：窗内 {wakes} 次唤醒，超出孤立 spurious 容忍（≤1）"
+            let unparks_after = worker.node.unpark_count.load(AtomicOrd::SeqCst);
+            assert_eq!(
+                unparks_after, unparks_before,
+                "reclaimed==0 的 tick 不得唤醒 park 中的驱动：3 次 tick 窗口内 unpark 计数 {unparks_before}→{unparks_after}"
             );
             stop_worker_node(&sched.shared, &worker.node);
             if let Some(thread) = worker.thread.take() {
