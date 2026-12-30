@@ -281,6 +281,177 @@ pub(crate) fn select_bucket_p<P: PolicySpec>(input: &SelectionInput<'_>, t_expir
     }
 }
 
+#[inline]
+fn pick_class_in_tier_bits(bits: u64, lens: &[usize; 512], t: usize, k_classes: u32, rr_start: u32, exclude_c: Option<usize>) -> Option<usize> {
+    if k_classes == 0 {
+        return None;
+    }
+    let k = k_classes as u64;
+    let start = (rr_start % k_classes) as u64;
+    let mut best: Option<usize> = None;
+    let mut best_len = 0usize;
+    for off in 0..k {
+        let c = ((start + off) % k) as usize;
+        if Some(c) == exclude_c {
+            continue;
+        }
+        if (bits >> c) & 1 != 0 {
+            let l = lens[t * 64 + c];
+            if l > best_len {
+                best_len = l;
+                best = Some(c);
+            }
+        }
+    }
+    best
+}
+
+/// 与 `select_bucket_p` 逐分支同构的位索引版：把候选非空位图与桶深装入 `class_bits`/`lens` 后零线性 find 选桶。
+/// 仅减少候选扫描方式，决策语义、游标回写与平局打破顺序与 `select_bucket_p` 完全一致；越界几何回退原函数。
+pub(crate) fn select_bucket_p_indexed<P: PolicySpec>(input: &SelectionInput<'_>, t_expired_now: bool, w_tiers: u32, k_classes: u32) -> SelectOutcome {
+    if w_tiers == 0 || k_classes == 0 {
+        return SelectOutcome::Empty;
+    }
+    if w_tiers > 8 || k_classes > 64 {
+        return select_bucket_p::<P>(input, t_expired_now, w_tiers, k_classes);
+    }
+    // 畸形 prev 坐标（c >= k_classes）在原函数尾部兜底分支里有特殊语义，直接回退保证绝对等价；生产 cur_basin 恒合法零触发。
+    if let Some((pt, pc)) = input.local.cur_basin {
+        if pt >= w_tiers as usize || pc >= k_classes as usize {
+            return select_bucket_p::<P>(input, t_expired_now, w_tiers, k_classes);
+        }
+    }
+
+    let mut class_bits = [0u64; 8];
+    let mut lens = [0usize; 512];
+    let mut tier_mask = 0u64;
+    let wt_cap = w_tiers.min(64);
+    let kc_cap = k_classes.min(64);
+    for cd in input.candidates.iter() {
+        if cd.tag_len == 0 {
+            continue;
+        }
+        let t = cd.t as usize;
+        let c = cd.c as usize;
+        if (t as u32) >= wt_cap {
+            continue;
+        }
+        if (c as u32) < kc_cap {
+            let bit = 1u64 << c;
+            // 与 candidates.iter().find(...) 取首个匹配项同义：重复坐标只记录首个出现的桶深。
+            if class_bits[t] & bit == 0 {
+                lens[t * 64 + c] = cd.tag_len;
+            }
+            class_bits[t] |= bit;
+        }
+        tier_mask |= 1u64 << t;
+    }
+    if tier_mask == 0 {
+        return SelectOutcome::Empty;
+    }
+
+    if P::NONSTICKY {
+        let Some(t) = pick_tier_b(tier_mask, w_tiers, input.tier_rr_cursor, P::TIER_NEUTRAL) else {
+            return SelectOutcome::Empty;
+        };
+        let class_mask = class_bits[t];
+        let rr_c = input.c_rr_cursor.get(t).copied().unwrap_or(0);
+        let Some(c) = pick_rotated_u64(class_mask, k_classes, rr_c) else {
+            return SelectOutcome::Empty;
+        };
+        let mut next_c_rr = input.c_rr_cursor;
+        if t < next_c_rr.len() {
+            next_c_rr[t] = (c as u32 + 1) % k_classes;
+        }
+        let next_tier_rr = if P::TIER_NEUTRAL { (t as u32 + 1) % w_tiers } else { input.tier_rr_cursor };
+        return SelectOutcome::Reselect {
+            coord: (t, c),
+            limit_hit: false,
+            next_tier_rr,
+            next_c_rr,
+        };
+    }
+
+    let prev = input.local.cur_basin;
+    let q_exhausted = input.sticky_q_bounded && input.local.consumed_in_sticky >= input.q_limit;
+    if let Some((pt, pc)) = prev {
+        if pt < w_tiers as usize && pc < k_classes as usize && !(q_exhausted || t_expired_now) && ((class_bits[pt] >> pc) & 1 != 0) {
+            return SelectOutcome::KeepCurrent { coord: (pt, pc) };
+        }
+    }
+
+    let Some(t_start) = pick_tier_b(tier_mask, w_tiers, input.tier_rr_cursor, P::TIER_NEUTRAL) else {
+        return SelectOutcome::Empty;
+    };
+
+    let limit_hit = (q_exhausted || t_expired_now) && prev.is_some();
+    let prev_c = prev.map(|(_, c)| c);
+    let mut chosen: Option<(usize, usize)> = None;
+
+    if limit_hit {
+        if let Some(c) = pick_class_in_tier_bits(class_bits[t_start], &lens, t_start, k_classes, input.c_rr_cursor.get(t_start).copied().unwrap_or(0), prev_c) {
+            chosen = Some((t_start, c));
+        } else if P::TIER_NEUTRAL {
+            let mut rem = tier_mask & !(1u64 << t_start);
+            let mut cur = (t_start as u32 + 1) % w_tiers;
+            while let Some(ti) = pick_rotated_u64(rem, w_tiers, cur) {
+                rem &= !(1u64 << ti);
+                cur = (ti as u32 + 1) % w_tiers;
+                let start_c = input.c_rr_cursor.get(ti).copied().unwrap_or(0);
+                if let Some(c) = pick_class_in_tier_bits(class_bits[ti], &lens, ti, k_classes, start_c, prev_c) {
+                    chosen = Some((ti, c));
+                    break;
+                }
+            }
+        } else {
+            for ti in (0..w_tiers as usize).rev() {
+                if ti == t_start || (tier_mask & (1u64 << ti)) == 0 {
+                    continue;
+                }
+                let start_c = input.c_rr_cursor.get(ti).copied().unwrap_or(0);
+                if let Some(c) = pick_class_in_tier_bits(class_bits[ti], &lens, ti, k_classes, start_c, prev_c) {
+                    chosen = Some((ti, c));
+                    break;
+                }
+            }
+        }
+        if chosen.is_none() {
+            if let Some(pc) = prev_c {
+                if pc < 64 && ((class_bits[t_start] >> pc) & 1 != 0) {
+                    chosen = Some((t_start, pc));
+                }
+            }
+            if chosen.is_none() {
+                if let Some(c) = pick_class_in_tier_bits(class_bits[t_start], &lens, t_start, k_classes, input.c_rr_cursor.get(t_start).copied().unwrap_or(0), None) {
+                    chosen = Some((t_start, c));
+                }
+            }
+        }
+    } else {
+        if let Some(pc) = prev_c {
+            if pc < 64 && ((class_bits[t_start] >> pc) & 1 != 0) {
+                chosen = Some((t_start, pc));
+            }
+        }
+        if chosen.is_none() {
+            if let Some(c) = pick_class_in_tier_bits(class_bits[t_start], &lens, t_start, k_classes, input.c_rr_cursor.get(t_start).copied().unwrap_or(0), None) {
+                chosen = Some((t_start, c));
+            }
+        }
+    }
+
+    let Some((ct, cc)) = chosen.or_else(|| input.candidates.first().map(|cd| (cd.t, cd.c))) else {
+        return SelectOutcome::Empty;
+    };
+    let next_tier_rr = if P::TIER_NEUTRAL { (ct as u32 + 1) % w_tiers } else { input.tier_rr_cursor };
+    SelectOutcome::Reselect {
+        coord: (ct, cc),
+        limit_hit,
+        next_tier_rr,
+        next_c_rr: input.c_rr_cursor,
+    }
+}
+
 /// 把选桶结果映射为 §4.2 `CursorAction`；`None` 表示未发生 committed pop（不提交游标，外层回滚 `saved_pops`）。
 pub(crate) fn decide_cursor_action<P: PolicySpec>(sel: &SelectOutcome, is_step0_floor: bool) -> Option<CursorAction> {
     let coord = match *sel {
@@ -699,5 +870,72 @@ mod tests {
         let empty_sel = select_bucket_p::<StickyB1>(&sel_input(&[], &empty_local, 64, true, 0, [0; 8], now), false, 4, 4);
         assert_eq!(empty_sel, SelectOutcome::Empty);
         assert_eq!(decide_cursor_action::<StickyB1>(&empty_sel, false), None);
+    }
+
+    #[test]
+    fn t_select_bucket_indexed_matches_linear_exhaustive() {
+        // 确定性 PRNG（与 PRNG 模块无关，独立简单 xorshift 保证本地可复现）
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let now = Instant::now();
+        for case in 0..40_000usize {
+            let w = 1 + (next_u64() % 8) as u32;
+            let k = 1 + (next_u64() % 16) as u32;
+            let n_cands = (next_u64() % 40) as usize;
+            let mut cands = Vec::with_capacity(n_cands);
+            for _ in 0..n_cands {
+                // 允许少量 tag_len == 0 与重复坐标，检验过滤与首项兜底语义
+                let t = if next_u64() % 16 == 0 { (next_u64() % 12) as usize } else { (next_u64() % w as u64) as usize };
+                let c = if next_u64() % 16 == 0 { (next_u64() % 20) as usize } else { (next_u64() % k as u64) as usize };
+                let tag_len = if next_u64() % 4 == 0 { 0 } else { 1 + (next_u64() % 9) as usize };
+                cands.push(BucketCandidate { t, c, head_seq: 0, tag_len, is_d_bucket: false });
+            }
+            let cur_basin = match next_u64() % 4 {
+                0 => None,
+                _ => Some(((next_u64() % 10) as usize, (next_u64() % 20) as usize)),
+            };
+            let local = WorkerLocal {
+                cur_basin,
+                consumed_in_sticky: (next_u64() % 80) as u32,
+                sticky_started_at: now,
+                pops_since_clock: (next_u64() % 32) as u32,
+            };
+            let mut c_rr = [0u32; 8];
+            for v in c_rr.iter_mut() {
+                *v = (next_u64() % 16) as u32;
+            }
+            let q_limit = [1u32, 4, 32, 64][case % 4];
+            let bounded = next_u64() % 2 == 0;
+            let tier_rr = (next_u64() % 12) as u32;
+            let t_exp = next_u64() % 3 == 0;
+            let input = sel_input(&cands, &local, q_limit, bounded, tier_rr, c_rr, now);
+
+            macro_rules! check_all {
+                ($ty:ty) => {{
+                    let a = select_bucket_p::<$ty>(&input, t_exp, w, k);
+                    let b = select_bucket_p_indexed::<$ty>(&input, t_exp, w, k);
+                    assert_eq!(a, b, "case {case} w={w} k={k} mismatch for {}", stringify!($ty));
+                }};
+            }
+            check_all!(PolicyImpl<false, false, false>);
+            check_all!(PolicyImpl<false, true, false>);
+            check_all!(PolicyImpl<true, false, false>);
+            check_all!(PolicyImpl<true, true, false>);
+        }
+        // 越界几何回退分支：w > 8 与 k > 64 与原函数逐值一致
+        let cands = [BucketCandidate { t: 9, c: 70, head_seq: 0, tag_len: 5, is_d_bucket: false }, BucketCandidate { t: 0, c: 0, head_seq: 0, tag_len: 3, is_d_bucket: false }];
+        let local = WorkerLocal { cur_basin: Some((9, 70)), consumed_in_sticky: 64, sticky_started_at: now, pops_since_clock: 0 };
+        let input = sel_input(&cands, &local, 64, true, 0, [0; 8], now);
+        for &(w, k) in &[(9u32, 4u32), (16, 80), (1, 65), (64, 64)] {
+            assert_eq!(
+                select_bucket_p::<PolicyImpl<false, true, false>>(&input, true, w, k),
+                select_bucket_p_indexed::<PolicyImpl<false, true, false>>(&input, true, w, k)
+            );
+        }
     }
 }

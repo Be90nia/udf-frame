@@ -18,7 +18,7 @@ use super::controller_c::{
     spawn_c_controller, CController, CControllerThread, ControllerParams, QdReader,
 };
 use super::cursor::{
-    apply_cursor_action, decide_cursor_action, policy_key_of, rollback_pops_on_failure, select_bucket_p,
+    apply_cursor_action, decide_cursor_action, policy_key_of, rollback_pops_on_failure, select_bucket_p_indexed,
     BucketCandidate, CursorAction, PolicyImpl, PolicyKey, PolicySpec, SelectOutcome, SelectionInput,
 };
 use super::gcst::{
@@ -579,7 +579,7 @@ fn g_claim_p<P: PolicySpec>(
                     tier_rr_cursor: core.g_tier_rr_cursor.load(Ordering::Relaxed),
                     c_rr_cursor: std::array::from_fn(|i| core.g_c_rr_cursor[i].load(Ordering::Relaxed)),
                 };
-                let sel = select_bucket_p::<P>(&input, t_expired_now, core.w as u32, core.k as u32);
+                let sel = select_bucket_p_indexed::<P>(&input, t_expired_now, core.w as u32, core.k as u32);
                 if matches!(sel, SelectOutcome::Empty) {
                     return None;
                 }
@@ -1983,7 +1983,7 @@ mod tests {
                     tier_rr_cursor: core.g_tier_rr_cursor.load(Ordering::Relaxed),
                     c_rr_cursor: std::array::from_fn(|i| core.g_c_rr_cursor[i].load(Ordering::Relaxed)),
                 };
-                let sel = select_bucket_p::<P>(&input, t_expired_now, core.w as u32, core.k as u32);
+                let sel = select_bucket_p_indexed::<P>(&input, t_expired_now, core.w as u32, core.k as u32);
                 if matches!(sel, SelectOutcome::Empty) {
                     return None;
                 }

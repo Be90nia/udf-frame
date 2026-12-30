@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use crate::tiered_basin::core::{Envelope, WorkerLocal};
 
 use super::cursor::{
-    apply_cursor_action, decide_cursor_action, rollback_pops_on_failure, select_bucket_p, BucketCandidate,
+    apply_cursor_action, decide_cursor_action, rollback_pops_on_failure, select_bucket_p_indexed, BucketCandidate,
     CursorAction, PolicySpec, SelectOutcome, SelectionInput,
 };
 use super::lease_gate::{LeasePermit, WindowGate};
@@ -247,7 +247,7 @@ impl GcstEnv<'_> {
             tier_rr_cursor: state.tier_rr_cursor,
             c_rr_cursor: state.c_rr_cursor,
         };
-        select_bucket_p::<P>(&input, t_expired_now, self.w as u32, self.k as u32)
+        select_bucket_p_indexed::<P>(&input, t_expired_now, self.w as u32, self.k as u32)
     }
 
     fn read_d_lease_ok(&self) -> bool {
@@ -403,7 +403,7 @@ impl GcstEnv<'_> {
                     for &g in groups {
                         if g < self.group_count {
                             self.tables.with_group(g, |gd| {
-                                collect_candidates_into(gd, d_lease_ok, &excluded[..excl_len], excl_len == 0, self.committer, self.gate_present, &mut buf);
+                                collect_candidates_into(gd, d_lease_ok, &excluded[..excl_len], false, self.committer, self.gate_present, &mut buf);
                             });
                         }
                     }
