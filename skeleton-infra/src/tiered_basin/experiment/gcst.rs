@@ -332,6 +332,42 @@ impl GcstEnv<'_> {
             && self.t_limit != Duration::MAX
             && self.clock_check_interval > 0
             && local.pops_since_clock.saturating_add(1) >= self.clock_check_interval;
+
+        // O(1) 粘性直通：非 floor、q/t 配额未耗尽且 cur_basin 属于本条纹候选域时，跳过候选收集直接 pop。
+        'sticky_fastpath: {
+            if P::NONSTICKY || floor_due { break 'sticky_fastpath; }
+            let Some((t, c)) = local.cur_basin else { break 'sticky_fastpath };
+            if self.sticky_q_bounded && local.consumed_in_sticky >= self.q_limit { break 'sticky_fastpath; }
+            let target_group = self.tables.group_of(t, c);
+            let in_domain = target_group < self.group_count
+                && self.park_hub.layout.d_s.get(s_w).map_or(false, |gs| gs.contains(&target_group));
+            if !in_domain { break 'sticky_fastpath; }
+            // 取 permit 前先验目标桶非空（持 commit_mu 期间无其它消费者能抽空），避免空桶白耗 permit。
+            let bucket_non_empty = self.tables.with_group(target_group, |gd| {
+                find_bucket_local_index(gd, t, c, self.k).map_or(false, |i| gd.buckets[i].tag_len > 0)
+            });
+            if !bucket_non_empty { break 'sticky_fastpath; }
+            // 与 select_from_buf 同式摊销判到期；非摊销点不读钟。
+            let t_exp = amort_due && {
+                let now = *now_slot.get_or_insert_with(Instant::now);
+                now.saturating_duration_since(local.sticky_started_at) >= self.t_limit
+            };
+            if t_exp || (self.committer.class_is_d(c, self.gate_present) && !d_lease_ok) {
+                break 'sticky_fastpath;
+            }
+            // permit 失败或未 pop 出不写 excluded，落入慢路径走原生 lease 重试与重选。
+            let Ok(permit) = self.try_permit(c) else { break 'sticky_fastpath };
+            let popped = self.tables.with_group(target_group, |gd| pop_bucket_fifo(gd, t, c, self.k));
+            match popped {
+                Some(env) => {
+                    let sel = SelectOutcome::KeepCurrent { coord: (t, c) };
+                    self.commit_pop::<P>(state, &sel, false, (t, c), env.enqueue_seq, now_slot, local);
+                    let pop_now = now_slot.unwrap_or(local.sticky_started_at);
+                    return Some(ClaimedTask { env, pop_now, lease_permit: permit });
+                }
+                None => *leftover_permit = permit,
+            }
+        }
         // 候选缓冲跨尝试/跨帮助步骤复用：整条 claim 只初始化一次（MaybeUninit 零擦写）。
         let mut buf = CandidateBuf::new();
 
