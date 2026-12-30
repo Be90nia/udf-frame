@@ -1678,9 +1678,12 @@ fn t_fair_global_m64_oracle_all_topologies() {
             }
         });
         if matches!(topo, TopologyKind::GPoc | TopologyKind::GWin) {
-            let mut g = exec.inner.g_shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            g.since_last_floor_pop = 0; // 清零预填 blocker 已消耗的 floor 计数，使 replay 起点严格为 0
-            g.on_claim_event = Some(hook);
+            exec.inner.g_since_last_floor_pop.store(0, Ordering::Relaxed); // 清零预填 blocker 已消耗的 floor 计数，使 replay 起点严格为 0
+            {
+                let mut g = exec.inner.g_shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                g.on_claim_event = Some(hook);
+            }
+            exec.inner.g_has_hook.store(true, Ordering::Release);
         } else {
             exec.inner.gcst_committer.with_commit(|st| {
                 st.since_last_floor_pop = 0;

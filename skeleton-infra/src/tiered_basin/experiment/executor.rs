@@ -2,7 +2,7 @@
 use std::cell::RefCell;
 use std::mem::MaybeUninit;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -87,11 +87,6 @@ impl ExperimentJoinReport {
 }
 
 pub(crate) struct GSharedState {
-    pub(crate) since_last_floor_pop: u64,
-    pub(crate) basin_switches: u64,
-    pub(crate) committed_total: u64,
-    pub(crate) tier_rr_cursor: u32,
-    pub(crate) c_rr_cursor: [u32; 8],
     pub(crate) on_claim_event: Option<GcstClaimEventHook>,
 }
 
@@ -132,6 +127,12 @@ pub(crate) struct ExperimentExecutorCore {
     pub(crate) worker_exit_total: AtomicU64,
     pub(crate) running_total: AtomicUsize,
     pub(crate) workers_alive: AtomicUsize,
+    pub(crate) g_since_last_floor_pop: AtomicU64,
+    pub(crate) g_basin_switches: AtomicU64,
+    pub(crate) g_committed_total: AtomicU64,
+    pub(crate) g_tier_rr_cursor: AtomicU32,
+    pub(crate) g_c_rr_cursor: [AtomicU32; 8],
+    pub(crate) g_has_hook: AtomicBool,
     pub(crate) g_shared: Mutex<GSharedState>,
     /// 真实公平帽 M 违例计数：非 floor 提交使 `since_last_floor_pop` 越过 M 时 +1（正确实现恒 0）。
     pub(crate) m_violation_total: Arc<AtomicU64>,
@@ -409,7 +410,7 @@ fn g_claim_p<P: PolicySpec>(
     let k = core.k;
     let fallback_now = local.sticky_started_at;
 
-    // 时钟摊销（W1-A 游标约定）：仅在 16-pop 检查点读钟一次，且在进入分组锁/g_shared 之前读；
+    // 时钟摊销（W1-A 游标约定）：仅在 16-pop 检查点读钟一次，且在进入分组锁之前读；
     // 非摊销 pop 复用缓存值（fallback_now）或完全不读钟。
     let amort_due = !P::NONSTICKY
         && policy.t_limit != Duration::MAX
@@ -439,14 +440,12 @@ fn g_claim_p<P: PolicySpec>(
             })
         };
 
-        let mut locked_gex = None;
         let mut fast_sel = None;
         if let Some(coord) = fast_coord {
             if amort_due {
                 now_opt = Some(read_pop_now());
             }
-            let gex = lock_plain(&core.g_shared);
-            let floor_due = is_floor_due(gex.since_last_floor_pop, policy.fairness_cap);
+            let floor_due = is_floor_due(core.g_since_last_floor_pop.load(Ordering::Relaxed), policy.fairness_cap);
             let t_expired_now = match now_opt {
                 // 仅摊销检查点判定 t_limit 超时；未读钟的 pop 不做超时检查（缓存语义）。
                 Some(now) => now.saturating_duration_since(local.sticky_started_at) >= policy.t_limit,
@@ -455,7 +454,6 @@ fn g_claim_p<P: PolicySpec>(
             if !floor_due && !t_expired_now {
                 fast_sel = Some(SelectOutcome::KeepCurrent { coord });
             }
-            locked_gex = Some(gex);
         }
 
         let slow_sel = if fast_sel.is_none() {
@@ -506,25 +504,18 @@ fn g_claim_p<P: PolicySpec>(
                 }
             }
             if n_cands == 0 {
-                // 空组快速路径：无候选时不写 gex 状态，交尾部统一回滚 local.pops_since_clock。
+                // 空组快速路径：无候选时不写提交计数，交尾部统一回滚 local.pops_since_clock。
                 return None;
             }
             let cands_slice: &[BucketCandidate] =
                 // 1.96 移除了 MaybeUninit::slice_assume_init_ref 关联函数，改用等价的 from_raw_parts 惯用法。
                 unsafe { std::slice::from_raw_parts(cands.as_ptr() as *const BucketCandidate, n_cands) };
 
-            // 确有候选才读钟：空组快速路径零读钟；摊销检查点的读钟发生在进入 g_shared 之前。
+            // 确有候选才读钟：空组快速路径零读钟；摊销检查点的读钟仅在确有候选时发生。
             if amort_due && now_opt.is_none() {
                 now_opt = Some(read_pop_now());
             }
-            if locked_gex.is_none() {
-                locked_gex = Some(lock_plain(&core.g_shared));
-            }
-            let gex = match locked_gex.as_ref() {
-                Some(g) => g,
-                None => return None,
-            };
-            let floor_due = is_floor_due(gex.since_last_floor_pop, policy.fairness_cap);
+            let floor_due = is_floor_due(core.g_since_last_floor_pop.load(Ordering::Relaxed), policy.fairness_cap);
             if floor_due {
                 let cand = match pick_oldest_candidate(cands_slice) {
                     Some(cand) => cand,
@@ -545,8 +536,8 @@ fn g_claim_p<P: PolicySpec>(
                     q_limit: policy.q_limit,
                     t_limit: policy.t_limit,
                     now: now_opt.unwrap_or(fallback_now),
-                    tier_rr_cursor: gex.tier_rr_cursor,
-                    c_rr_cursor: gex.c_rr_cursor,
+                    tier_rr_cursor: core.g_tier_rr_cursor.load(Ordering::Relaxed),
+                    c_rr_cursor: std::array::from_fn(|i| core.g_c_rr_cursor[i].load(Ordering::Relaxed)),
                 };
                 let sel = select_bucket_p::<P>(&input, t_expired_now, core.w as u32, core.k as u32);
                 if matches!(sel, SelectOutcome::Empty) {
@@ -558,10 +549,6 @@ fn g_claim_p<P: PolicySpec>(
             None
         };
 
-        let gex = match locked_gex.as_mut() {
-            Some(g) => g,
-            None => return None,
-        };
         let (sel, is_floor) = match (fast_sel, slow_sel) {
             (Some(sel), _) => (sel, false),
             (None, Some(pair)) => pair,
@@ -586,23 +573,26 @@ fn g_claim_p<P: PolicySpec>(
             return None;
         };
 
-        gex.committed_total = gex.committed_total.saturating_add(1);
+        core.g_committed_total.store(core.g_committed_total.load(Ordering::Relaxed).saturating_add(1), Ordering::Relaxed);
         if local.cur_basin != Some(coord) {
-            gex.basin_switches = gex.basin_switches.saturating_add(1);
+            core.g_basin_switches.store(core.g_basin_switches.load(Ordering::Relaxed).saturating_add(1), Ordering::Relaxed);
         }
         if is_floor {
-            gex.since_last_floor_pop = 0;
+            core.g_since_last_floor_pop.store(0, Ordering::Relaxed);
         } else {
-            gex.since_last_floor_pop = gex.since_last_floor_pop.saturating_add(1);
+            let next_since = core.g_since_last_floor_pop.load(Ordering::Relaxed).saturating_add(1);
+            core.g_since_last_floor_pop.store(next_since, Ordering::Relaxed);
             // 真实公平帽 M 违例审计：正确实现里 floor 在 since>=M 即触发，非 floor 提交后 since 不可能越 M。
             if let Some(m) = policy.fairness_cap {
-                if gex.since_last_floor_pop > m {
+                if next_since > m {
                     core.m_violation_total.fetch_add(1, Ordering::Relaxed);
                 }
             }
             if let SelectOutcome::Reselect { next_tier_rr, next_c_rr, .. } = sel {
-                gex.tier_rr_cursor = next_tier_rr;
-                gex.c_rr_cursor = next_c_rr;
+                core.g_tier_rr_cursor.store(next_tier_rr, Ordering::Relaxed);
+                for (i, &v) in next_c_rr.iter().enumerate() {
+                    core.g_c_rr_cursor[i].store(v, Ordering::Relaxed);
+                }
             }
         }
         let action = decide_cursor_action::<P>(&sel, is_floor)
@@ -613,8 +603,11 @@ fn g_claim_p<P: PolicySpec>(
             _ => now_opt.unwrap_or(fallback_now),
         };
         apply_cursor_action(&action, local, pop_now, policy.clock_check_interval.max(1));
-        if let Some(hook) = &gex.on_claim_event {
-            hook(coord.0, coord.1, env.enqueue_seq);
+        if core.g_has_hook.load(Ordering::Acquire) {
+            let g = lock_plain(&core.g_shared);
+            if let Some(hook) = &g.on_claim_event {
+                hook(coord.0, coord.1, env.enqueue_seq);
+            }
         }
         Some(ClaimedTask { env, pop_now, lease_permit: permit })
     });
@@ -966,12 +959,13 @@ impl ExperimentExecutor {
             worker_exit_total: AtomicU64::new(0),
             running_total: AtomicUsize::new(0),
             workers_alive: AtomicUsize::new(worker_count),
+            g_since_last_floor_pop: AtomicU64::new(0),
+            g_basin_switches: AtomicU64::new(0),
+            g_committed_total: AtomicU64::new(0),
+            g_tier_rr_cursor: AtomicU32::new(0),
+            g_c_rr_cursor: std::array::from_fn(|_| AtomicU32::new(0)),
+            g_has_hook: AtomicBool::new(false),
             g_shared: Mutex::new(GSharedState {
-                since_last_floor_pop: 0,
-                basin_switches: 0,
-                committed_total: 0,
-                tier_rr_cursor: 0,
-                c_rr_cursor: [0; 8],
                 on_claim_event: None,
             }),
             m_violation_total: Arc::clone(&m_violation_total),
@@ -1385,7 +1379,7 @@ impl ExperimentExecutor {
     pub fn window_gate_stats(&self) -> Option<GateStats> { self.inner.window_gate.as_ref().map(|g| g.stats()) }
 
     /// 本实例自启动以来违反公平帽 M 的真实次数（`fairness_cap == None` 恒 0；正确实现恒 0）。
-    /// 计数点：G 的 g_shared 提交域与 GCST 的 commit_mu 提交域中，非 floor 提交使
+    /// 计数点：G 的分组锁提交域与 GCST 的 commit_mu 提交域中，非 floor 提交使
     /// `since_last_floor_pop` 越过 M 的时刻（`fetch_add` 一次一个机器字，热路径零额外扫描）。
     pub fn m_violation_count(&self) -> u64 { self.inner.m_violation_total.load(Ordering::Relaxed) }
 
@@ -1456,8 +1450,11 @@ impl ExperimentExecutor {
         core.note_watermark();
 
         let (since_last_floor_pop, basin_switches, committed_total) = if matches!(core.topology, TopologyKind::GPoc | TopologyKind::GWin) {
-            let g = lock_plain(&core.g_shared);
-            (g.since_last_floor_pop, g.basin_switches, g.committed_total)
+            (
+                core.g_since_last_floor_pop.load(Ordering::Relaxed),
+                core.g_basin_switches.load(Ordering::Relaxed),
+                core.g_committed_total.load(Ordering::Relaxed),
+            )
         } else {
             core.gcst_committer.with_commit(|s| (s.since_last_floor_pop, s.basin_switches, s.committed_total))
         };
@@ -1873,8 +1870,7 @@ mod tests {
             if amort_due {
                 now_opt = Some(read_pop_now());
             }
-            let mut gex = lock_plain(&core.g_shared);
-            let floor_due = is_floor_due(gex.since_last_floor_pop, policy.fairness_cap);
+            let floor_due = is_floor_due(core.g_since_last_floor_pop.load(Ordering::Relaxed), policy.fairness_cap);
             let (sel, is_floor) = if floor_due {
                 let cand = pick_oldest_candidate(cands_slice)?;
                 (SelectOutcome::KeepCurrent { coord: (cand.t, cand.c) }, true)
@@ -1890,8 +1886,8 @@ mod tests {
                     q_limit: policy.q_limit,
                     t_limit: policy.t_limit,
                     now: now_opt.unwrap_or(fallback_now),
-                    tier_rr_cursor: gex.tier_rr_cursor,
-                    c_rr_cursor: gex.c_rr_cursor,
+                    tier_rr_cursor: core.g_tier_rr_cursor.load(Ordering::Relaxed),
+                    c_rr_cursor: std::array::from_fn(|i| core.g_c_rr_cursor[i].load(Ordering::Relaxed)),
                 };
                 let sel = select_bucket_p::<P>(&input, t_expired_now, core.w as u32, core.k as u32);
                 if matches!(sel, SelectOutcome::Empty) {
@@ -1915,22 +1911,25 @@ mod tests {
                 leftover_permit = permit;
                 return None;
             };
-            gex.committed_total = gex.committed_total.saturating_add(1);
+            core.g_committed_total.store(core.g_committed_total.load(Ordering::Relaxed).saturating_add(1), Ordering::Relaxed);
             if local.cur_basin != Some(coord) {
-                gex.basin_switches = gex.basin_switches.saturating_add(1);
+                core.g_basin_switches.store(core.g_basin_switches.load(Ordering::Relaxed).saturating_add(1), Ordering::Relaxed);
             }
             if is_floor {
-                gex.since_last_floor_pop = 0;
+                core.g_since_last_floor_pop.store(0, Ordering::Relaxed);
             } else {
-                gex.since_last_floor_pop = gex.since_last_floor_pop.saturating_add(1);
+                let next_since = core.g_since_last_floor_pop.load(Ordering::Relaxed).saturating_add(1);
+                core.g_since_last_floor_pop.store(next_since, Ordering::Relaxed);
                 if let Some(m) = policy.fairness_cap {
-                    if gex.since_last_floor_pop > m {
+                    if next_since > m {
                         core.m_violation_total.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 if let SelectOutcome::Reselect { next_tier_rr, next_c_rr, .. } = sel {
-                    gex.tier_rr_cursor = next_tier_rr;
-                    gex.c_rr_cursor = next_c_rr;
+                    core.g_tier_rr_cursor.store(next_tier_rr, Ordering::Relaxed);
+                    for (i, &v) in next_c_rr.iter().enumerate() {
+                        core.g_c_rr_cursor[i].store(v, Ordering::Relaxed);
+                    }
                 }
             }
             let action = decide_cursor_action::<P>(&sel, is_floor)
@@ -1940,8 +1939,11 @@ mod tests {
                 _ => now_opt.unwrap_or(fallback_now),
             };
             apply_cursor_action(&action, local, pop_now, policy.clock_check_interval.max(1));
-            if let Some(hook) = &gex.on_claim_event {
-                hook(coord.0, coord.1, env.enqueue_seq);
+            if core.g_has_hook.load(Ordering::Acquire) {
+                let g = lock_plain(&core.g_shared);
+                if let Some(hook) = &g.on_claim_event {
+                    hook(coord.0, coord.1, env.enqueue_seq);
+                }
             }
             Some(ClaimedTask { env, pop_now, lease_permit: permit })
         });
@@ -2004,12 +2006,13 @@ mod tests {
             let events = Arc::new(std::sync::Mutex::new(Vec::new()));
             let events_h = Arc::clone(&events);
             {
+                exec.inner.g_since_last_floor_pop.store(0, Ordering::Relaxed); // 清零 blocker 预填已消耗的 floor 计数，使 64 次连续直通起点严格为 0
+                exec.inner.g_basin_switches.store(0, Ordering::Relaxed);
                 let mut gex = lock_plain(&exec.inner.g_shared);
-                gex.since_last_floor_pop = 0; // 清零 blocker 预填已消耗的 floor 计数，使 64 次连续直通起点严格为 0
-                gex.basin_switches = 0;
                 gex.on_claim_event = Some(Arc::new(move |t, c, seq| {
                     events_h.lock().unwrap_or_else(PoisonError::into_inner).push((t, c, seq));
                 }));
+                exec.inner.g_has_hook.store(true, Ordering::Release);
             }
             (exec, release_tx, blocker, events)
         };
@@ -2037,12 +2040,9 @@ mod tests {
             assert_eq!(local.consumed_in_sticky, 64);
             assert_eq!(local.sticky_started_at, t0, "ContinueSlice must not reset sticky_started_at");
             let pops_clock = local.pops_since_clock;
-            {
-                let gex = lock_plain(&exec.inner.g_shared);
-                assert_eq!(gex.basin_switches, 0);
-                assert_eq!(gex.since_last_floor_pop, 64, "all 64 pops must be non-floor");
-                assert_eq!(exec.inner.m_violation_total.load(Ordering::Relaxed), 0);
-            }
+            assert_eq!(exec.inner.g_basin_switches.load(Ordering::Relaxed), 0);
+            assert_eq!(exec.inner.g_since_last_floor_pop.load(Ordering::Relaxed), 64, "all 64 pops must be non-floor");
+            assert_eq!(exec.inner.m_violation_total.load(Ordering::Relaxed), 0);
             let logged = events.lock().unwrap_or_else(PoisonError::into_inner).clone();
             assert_eq!(logged.len(), 64);
             assert!(logged.iter().all(|&(t, c, _)| (t, c) == (1, 1)));
