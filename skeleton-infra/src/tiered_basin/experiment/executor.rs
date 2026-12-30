@@ -422,92 +422,150 @@ fn g_claim_p<P: PolicySpec>(
             Some(g) => g.lease_ok_snapshot(),
             None => true,
         };
-        // 候选数组按需写入（MaybeUninit 免 512 项整片初始化）；读侧仅访问 [0, n_cands) 已写区间。
-        // 安全性：下标 < n_cands 的槽位在 slice_assume_init_ref 之前已逐项 write，且期间无 &mut 别名。
-        let mut cands = [MaybeUninit::uninit(); MAX_G_CANDS];
-        let mut n_cands = 0usize;
-        if gd.buckets.len() <= 64 {
-            // non_empty_hint 对 pos<64 恒等于 (tag_len > 0)：按位直查非空桶，跳过空桶线性扫。
-            let mut bits = gd.non_empty_hint;
-            while bits != 0 && n_cands < MAX_G_CANDS {
-                let i = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let b = &gd.buckets[i];
-                let t = b.t as usize;
-                let c = b.c as usize;
-                let is_d = core.requires_downstream.get(c).copied().unwrap_or(false);
-                if is_floor_eligible(b.tag_len, is_d, d_lease_ok) {
-                    cands[n_cands].write(BucketCandidate {
-                        t,
-                        c,
-                        head_seq: b.q.front().map_or(u64::MAX, |e| e.enqueue_seq),
-                        tag_len: b.tag_len,
-                        is_d_bucket: is_d,
-                    });
-                    n_cands += 1;
-                }
-            }
-        } else {
-            // >64 桶时提示位图不完整，保持全量线性扫（冻结几何 W_MAX*K_MAX = 512 恰为上限）。
-            for b in &gd.buckets {
-                if n_cands >= MAX_G_CANDS {
-                    break;
-                }
-                let t = b.t as usize;
-                let c = b.c as usize;
-                let is_d = core.requires_downstream.get(c).copied().unwrap_or(false);
-                if is_floor_eligible(b.tag_len, is_d, d_lease_ok) {
-                    cands[n_cands].write(BucketCandidate {
-                        t,
-                        c,
-                        head_seq: b.q.front().map_or(u64::MAX, |e| e.enqueue_seq),
-                        tag_len: b.tag_len,
-                        is_d_bucket: is_d,
-                    });
-                    n_cands += 1;
-                }
-            }
-        }
-        if n_cands == 0 {
-            // 空组快速路径：g_shared 全局锁只在确有候选时才需要。
-            return None;
-        }
-        let cands_slice: &[BucketCandidate] =
-            // 1.96 移除了 MaybeUninit::slice_assume_init_ref 关联函数，改用等价的 from_raw_parts 惯用法。
-            unsafe { std::slice::from_raw_parts(cands.as_ptr() as *const BucketCandidate, n_cands) };
 
-        // 确有候选才读钟：空组快速路径零读钟；摊销检查点的读钟发生在进入 g_shared 之前。
-        if amort_due {
-            now_opt = Some(read_pop_now());
-        }
-
-        let mut gex = lock_plain(&core.g_shared);
-        let floor_due = is_floor_due(gex.since_last_floor_pop, policy.fairness_cap);
-        let (sel, is_floor) = if floor_due {
-            let cand = pick_oldest_candidate(cands_slice)?;
-            (SelectOutcome::KeepCurrent { coord: (cand.t, cand.c) }, true)
+        // L3 粘性直通预检（O(1)）：与 select_bucket_p 的 KeepCurrent 分支同条件，
+        // 并用 bucket_local_pos（与 pop_bucket_at_locked 同一桶定位）确认目标桶非空且租约可用。
+        let fast_coord = if P::NONSTICKY || (policy.sticky_q_bounded && local.consumed_in_sticky >= policy.q_limit) {
+            None
         } else {
+            local.cur_basin.filter(|&(t, c)| {
+                t < core.w
+                    && c < core.k
+                    && bucket_local_pos(gd, t, c, k).map_or(false, |pos| {
+                        let b = &gd.buckets[pos];
+                        let is_d = core.requires_downstream.get(c).copied().unwrap_or(false);
+                        is_floor_eligible(b.tag_len, is_d, d_lease_ok)
+                    })
+            })
+        };
+
+        let mut locked_gex = None;
+        let mut fast_sel = None;
+        if let Some(coord) = fast_coord {
+            if amort_due {
+                now_opt = Some(read_pop_now());
+            }
+            let gex = lock_plain(&core.g_shared);
+            let floor_due = is_floor_due(gex.since_last_floor_pop, policy.fairness_cap);
             let t_expired_now = match now_opt {
                 // 仅摊销检查点判定 t_limit 超时；未读钟的 pop 不做超时检查（缓存语义）。
                 Some(now) => now.saturating_duration_since(local.sticky_started_at) >= policy.t_limit,
                 None => false,
             };
-            let input = SelectionInput {
-                // select_bucket_p 不消费 input.now（纯位图轮转），摊销点外的值仅作占位。
-                candidates: cands_slice,
-                local,
-                sticky_q_bounded: policy.sticky_q_bounded,
-                q_limit: policy.q_limit,
-                t_limit: policy.t_limit,
-                now: now_opt.unwrap_or(fallback_now),
-                tier_rr_cursor: gex.tier_rr_cursor,
-                c_rr_cursor: gex.c_rr_cursor,
-            };
-            let sel = select_bucket_p::<P>(&input, t_expired_now, core.w as u32, core.k as u32);
-            if matches!(sel, SelectOutcome::Empty) {
+            if !floor_due && !t_expired_now {
+                fast_sel = Some(SelectOutcome::KeepCurrent { coord });
+            }
+            locked_gex = Some(gex);
+        }
+
+        let slow_sel = if fast_sel.is_none() {
+            // 候选数组按需写入（MaybeUninit 免 512 项整片初始化）；读侧仅访问 [0, n_cands) 已写区间。
+            // 安全性：下标 < n_cands 的槽位在 slice_assume_init_ref 之前已逐项 write，且期间无 &mut 别名。
+            let mut cands = [MaybeUninit::uninit(); MAX_G_CANDS];
+            let mut n_cands = 0usize;
+            if gd.buckets.len() <= 64 {
+                // non_empty_hint 对 pos<64 恒等于 (tag_len > 0)：按位直查非空桶，跳过空桶线性扫。
+                let mut bits = gd.non_empty_hint;
+                while bits != 0 && n_cands < MAX_G_CANDS {
+                    let i = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let b = &gd.buckets[i];
+                    let t = b.t as usize;
+                    let c = b.c as usize;
+                    let is_d = core.requires_downstream.get(c).copied().unwrap_or(false);
+                    if is_floor_eligible(b.tag_len, is_d, d_lease_ok) {
+                        cands[n_cands].write(BucketCandidate {
+                            t,
+                            c,
+                            head_seq: b.q.front().map_or(u64::MAX, |e| e.enqueue_seq),
+                            tag_len: b.tag_len,
+                            is_d_bucket: is_d,
+                        });
+                        n_cands += 1;
+                    }
+                }
+            } else {
+                // >64 桶时提示位图不完整，保持全量线性扫（冻结几何 W_MAX*K_MAX = 512 恰为上限）。
+                for b in &gd.buckets {
+                    if n_cands >= MAX_G_CANDS {
+                        break;
+                    }
+                    let t = b.t as usize;
+                    let c = b.c as usize;
+                    let is_d = core.requires_downstream.get(c).copied().unwrap_or(false);
+                    if is_floor_eligible(b.tag_len, is_d, d_lease_ok) {
+                        cands[n_cands].write(BucketCandidate {
+                            t,
+                            c,
+                            head_seq: b.q.front().map_or(u64::MAX, |e| e.enqueue_seq),
+                            tag_len: b.tag_len,
+                            is_d_bucket: is_d,
+                        });
+                        n_cands += 1;
+                    }
+                }
+            }
+            if n_cands == 0 {
+                // 空组快速路径：无候选时不写 gex 状态，交尾部统一回滚 local.pops_since_clock。
                 return None;
             }
-            (sel, false)
+            let cands_slice: &[BucketCandidate] =
+                // 1.96 移除了 MaybeUninit::slice_assume_init_ref 关联函数，改用等价的 from_raw_parts 惯用法。
+                unsafe { std::slice::from_raw_parts(cands.as_ptr() as *const BucketCandidate, n_cands) };
+
+            // 确有候选才读钟：空组快速路径零读钟；摊销检查点的读钟发生在进入 g_shared 之前。
+            if amort_due && now_opt.is_none() {
+                now_opt = Some(read_pop_now());
+            }
+            if locked_gex.is_none() {
+                locked_gex = Some(lock_plain(&core.g_shared));
+            }
+            let gex = match locked_gex.as_ref() {
+                Some(g) => g,
+                None => return None,
+            };
+            let floor_due = is_floor_due(gex.since_last_floor_pop, policy.fairness_cap);
+            if floor_due {
+                let cand = match pick_oldest_candidate(cands_slice) {
+                    Some(cand) => cand,
+                    None => return None,
+                };
+                Some((SelectOutcome::KeepCurrent { coord: (cand.t, cand.c) }, true))
+            } else {
+                let t_expired_now = match now_opt {
+                    // 仅摊销检查点判定 t_limit 超时；未读钟的 pop 不做超时检查（缓存语义）。
+                    Some(now) => now.saturating_duration_since(local.sticky_started_at) >= policy.t_limit,
+                    None => false,
+                };
+                let input = SelectionInput {
+                    // select_bucket_p 不消费 input.now（纯位图轮转），摊销点外的值仅作占位。
+                    candidates: cands_slice,
+                    local,
+                    sticky_q_bounded: policy.sticky_q_bounded,
+                    q_limit: policy.q_limit,
+                    t_limit: policy.t_limit,
+                    now: now_opt.unwrap_or(fallback_now),
+                    tier_rr_cursor: gex.tier_rr_cursor,
+                    c_rr_cursor: gex.c_rr_cursor,
+                };
+                let sel = select_bucket_p::<P>(&input, t_expired_now, core.w as u32, core.k as u32);
+                if matches!(sel, SelectOutcome::Empty) {
+                    return None;
+                }
+                Some((sel, false))
+            }
+        } else {
+            None
+        };
+
+        let gex = match locked_gex.as_mut() {
+            Some(g) => g,
+            None => return None,
+        };
+        let (sel, is_floor) = match (fast_sel, slow_sel) {
+            (Some(sel), _) => (sel, false),
+            (None, Some(pair)) => pair,
+            (None, None) => return None,
         };
 
         let coord = match sel {
@@ -1762,5 +1820,244 @@ mod tests {
         drop(kept);
         small.close(CloseMode::Cancel);
         let _ = small.join();
+    }
+
+    // 原慢路径参考实现（直通改动前算法原样保留于测试）：用于逐 pop 对拍验证 L3 直通等价性。
+    fn g_claim_p_slow_ref<P: PolicySpec>(
+        core: &Arc<ExperimentExecutorCore>,
+        local: &mut WorkerLocal,
+        cached_mono_ms: u64,
+    ) -> Option<ClaimedTask> {
+        let saved_pops = local.pops_since_clock;
+        let gate_opt = if core.has_downstream_classes { core.window_gate.as_ref() } else { None };
+        let mut leftover_permit: Option<LeasePermit> = None;
+        let policy = core.policy;
+        let k = core.k;
+        let fallback_now = local.sticky_started_at;
+        let amort_due = !P::NONSTICKY
+            && policy.t_limit != Duration::MAX
+            && policy.clock_check_interval > 0
+            && local.pops_since_clock.saturating_add(1) >= policy.clock_check_interval;
+        let mut now_opt: Option<Instant> = None;
+
+        let result = core.tables.with_group(0, |gd| {
+            let d_lease_ok = match gate_opt {
+                Some(g) => g.lease_ok_snapshot(),
+                None => true,
+            };
+            let mut cands = [MaybeUninit::uninit(); MAX_G_CANDS];
+            let mut n_cands = 0usize;
+            for b in &gd.buckets {
+                if n_cands >= MAX_G_CANDS {
+                    break;
+                }
+                let t = b.t as usize;
+                let c = b.c as usize;
+                let is_d = core.requires_downstream.get(c).copied().unwrap_or(false);
+                if is_floor_eligible(b.tag_len, is_d, d_lease_ok) {
+                    cands[n_cands].write(BucketCandidate {
+                        t,
+                        c,
+                        head_seq: b.q.front().map_or(u64::MAX, |e| e.enqueue_seq),
+                        tag_len: b.tag_len,
+                        is_d_bucket: is_d,
+                    });
+                    n_cands += 1;
+                }
+            }
+            if n_cands == 0 {
+                return None;
+            }
+            let cands_slice: &[BucketCandidate] =
+                unsafe { std::slice::from_raw_parts(cands.as_ptr() as *const BucketCandidate, n_cands) };
+            if amort_due {
+                now_opt = Some(read_pop_now());
+            }
+            let mut gex = lock_plain(&core.g_shared);
+            let floor_due = is_floor_due(gex.since_last_floor_pop, policy.fairness_cap);
+            let (sel, is_floor) = if floor_due {
+                let cand = pick_oldest_candidate(cands_slice)?;
+                (SelectOutcome::KeepCurrent { coord: (cand.t, cand.c) }, true)
+            } else {
+                let t_expired_now = match now_opt {
+                    Some(now) => now.saturating_duration_since(local.sticky_started_at) >= policy.t_limit,
+                    None => false,
+                };
+                let input = SelectionInput {
+                    candidates: cands_slice,
+                    local,
+                    sticky_q_bounded: policy.sticky_q_bounded,
+                    q_limit: policy.q_limit,
+                    t_limit: policy.t_limit,
+                    now: now_opt.unwrap_or(fallback_now),
+                    tier_rr_cursor: gex.tier_rr_cursor,
+                    c_rr_cursor: gex.c_rr_cursor,
+                };
+                let sel = select_bucket_p::<P>(&input, t_expired_now, core.w as u32, core.k as u32);
+                if matches!(sel, SelectOutcome::Empty) {
+                    return None;
+                }
+                (sel, false)
+            };
+            let coord = match sel {
+                SelectOutcome::Empty => return None,
+                SelectOutcome::KeepCurrent { coord } | SelectOutcome::Reselect { coord, .. } => coord,
+            };
+            let coord_is_d = core.requires_downstream.get(coord.1).copied().unwrap_or(false);
+            let permit = match gate_opt {
+                Some(g) if coord_is_d => match g.try_acquire(cached_mono_ms) {
+                    Some(p) => Some(p),
+                    None => return None,
+                },
+                _ => None,
+            };
+            let Some(env) = pop_bucket_at_locked(gd, coord.0, coord.1, k) else {
+                leftover_permit = permit;
+                return None;
+            };
+            gex.committed_total = gex.committed_total.saturating_add(1);
+            if local.cur_basin != Some(coord) {
+                gex.basin_switches = gex.basin_switches.saturating_add(1);
+            }
+            if is_floor {
+                gex.since_last_floor_pop = 0;
+            } else {
+                gex.since_last_floor_pop = gex.since_last_floor_pop.saturating_add(1);
+                if let Some(m) = policy.fairness_cap {
+                    if gex.since_last_floor_pop > m {
+                        core.m_violation_total.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if let SelectOutcome::Reselect { next_tier_rr, next_c_rr, .. } = sel {
+                    gex.tier_rr_cursor = next_tier_rr;
+                    gex.c_rr_cursor = next_c_rr;
+                }
+            }
+            let action = decide_cursor_action::<P>(&sel, is_floor)
+                .unwrap_or(CursorAction::AdoptSlice { basin: coord });
+            let pop_now = match action {
+                CursorAction::AdoptSlice { .. } => *now_opt.get_or_insert_with(read_pop_now),
+                _ => now_opt.unwrap_or(fallback_now),
+            };
+            apply_cursor_action(&action, local, pop_now, policy.clock_check_interval.max(1));
+            if let Some(hook) = &gex.on_claim_event {
+                hook(coord.0, coord.1, env.enqueue_seq);
+            }
+            Some(ClaimedTask { env, pop_now, lease_permit: permit })
+        });
+        drop(leftover_permit);
+        if result.is_none() {
+            rollback_pops_on_failure(local, saved_pops);
+        }
+        result
+    }
+
+    #[test]
+    fn t_g_claim_l3_sticky_fastpath_64_pops_match_slow_reference() {
+        type StickyP = PolicyImpl<false, false, false>;
+        let _serial = crate::tiered_basin::experiment::serial_test_guard();
+        let mut policy = ExperimentPolicyConfig::stage_a();
+        policy.q_limit = 128;
+        policy.t_limit = Duration::from_secs(60);
+
+        // 先用 blocker 占住唯一 worker，再向 4 个不同桶装不同负载；目标桶选 (t=1, c=1)，
+        // 一旦游标重选 HighestNonEmpty 就会漂到 t=0 桶，从而对漂移具鉴别力。
+        let make_case = || {
+            let exec = ExperimentExecutor::builder(4, 2)
+                .topology(TopologyKind::GPoc)
+                .worker_count(1)
+                .policy(policy)
+                .build()
+                .expect("valid G executor");
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let (entered_tx, entered_rx) = mpsc::channel::<()>();
+            let cid = exec.class_id(0).unwrap();
+            let blocker = exec.submit(SubmitItem {
+                options: submit_opts(cid, 0),
+                handle: (),
+                job: move |_ct, _| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(15));
+                    TaskExit::Completed(())
+                },
+            }).unwrap();
+            entered_rx.recv_timeout(Duration::from_secs(5)).expect("blocker running");
+
+            let mut seq = 100u64;
+            for (t, c, count) in [(0usize, 0usize, 80usize), (1, 1, 96), (0, 2, 40), (1, 3, 30)] {
+                exec.inner.tables.with_group(0, |gd| {
+                    for _ in 0..count {
+                        seq += 1;
+                        let env = Envelope {
+                            task_id: seq,
+                            enqueue_seq: seq,
+                            cancellable: true,
+                            cancel_token: CancelToken::new(),
+                            slot: make_slot_for_experiment(64, CancelToken::new()),
+                            run: None,
+                        };
+                        push_envelope_locked(gd, t, c, exec.inner.k, env, &exec.inner.capacity_bytes);
+                    }
+                });
+            }
+
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let events_h = Arc::clone(&events);
+            {
+                let mut gex = lock_plain(&exec.inner.g_shared);
+                gex.since_last_floor_pop = 0; // 清零 blocker 预填已消耗的 floor 计数，使 64 次连续直通起点严格为 0
+                gex.basin_switches = 0;
+                gex.on_claim_event = Some(Arc::new(move |t, c, seq| {
+                    events_h.lock().unwrap_or_else(PoisonError::into_inner).push((t, c, seq));
+                }));
+            }
+            (exec, release_tx, blocker, events)
+        };
+
+        let run_case = |use_fast: bool| {
+            let (exec, release_tx, blocker, events) = make_case();
+            let t0 = Instant::now();
+            let mut local = WorkerLocal {
+                cur_basin: Some((1, 1)),
+                consumed_in_sticky: 0,
+                sticky_started_at: t0,
+                pops_since_clock: 0,
+            };
+            for step in 0..64u32 {
+                let claimed = if use_fast {
+                    g_claim_p::<StickyP>(&exec.inner, &mut local, 0)
+                } else {
+                    g_claim_p_slow_ref::<StickyP>(&exec.inner, &mut local, 0)
+                }
+                .expect("sticky bucket non-empty for 64 pops");
+                assert_eq!(local.cur_basin, Some((1, 1)), "cur_basin drifted at step {step} (fast={use_fast})");
+                assert_eq!(claimed.env.enqueue_seq, 181 + u64::from(step), "FIFO seq mismatch at step {step}");
+                drop(claimed);
+            }
+            assert_eq!(local.consumed_in_sticky, 64);
+            assert_eq!(local.sticky_started_at, t0, "ContinueSlice must not reset sticky_started_at");
+            let pops_clock = local.pops_since_clock;
+            {
+                let gex = lock_plain(&exec.inner.g_shared);
+                assert_eq!(gex.basin_switches, 0);
+                assert_eq!(gex.since_last_floor_pop, 64, "all 64 pops must be non-floor");
+                assert_eq!(exec.inner.m_violation_total.load(Ordering::Relaxed), 0);
+            }
+            let logged = events.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            assert_eq!(logged.len(), 64);
+            assert!(logged.iter().all(|&(t, c, _)| (t, c) == (1, 1)));
+
+            exec.close(CloseMode::Cancel);
+            let _ = release_tx.send(());
+            let _ = blocker.wait_timeout(Duration::from_secs(5));
+            drop((release_tx, blocker));
+            let _ = exec.join();
+            (logged, pops_clock)
+        };
+
+        let (fast_log, fast_pops_clock) = run_case(true);
+        let (slow_log, slow_pops_clock) = run_case(false);
+        assert_eq!(fast_log, slow_log, "L3 fast path sequence must match slow-path reference");
+        assert_eq!(fast_pops_clock, slow_pops_clock, "clock-amortization cursor must match");
     }
 }
