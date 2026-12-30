@@ -1,5 +1,6 @@
 #[cfg(test)]
 use std::cell::RefCell;
+use std::mem::MaybeUninit;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
@@ -18,7 +19,7 @@ use super::controller_c::{
 };
 use super::cursor::{
     apply_cursor_action, decide_cursor_action, policy_key_of, rollback_pops_on_failure, select_bucket_p,
-    BucketCandidate, PolicyImpl, PolicyKey, PolicySpec, SelectOutcome, SelectionInput,
+    BucketCandidate, CursorAction, PolicyImpl, PolicyKey, PolicySpec, SelectOutcome, SelectionInput,
 };
 use super::gcst::{
     gcst_claim, is_floor_due, pick_oldest_candidate, GcstClaimEventHook, GcstCommitter,
@@ -132,7 +133,8 @@ pub(crate) struct ExperimentExecutorCore {
     pub(crate) running_total: AtomicUsize,
     pub(crate) workers_alive: AtomicUsize,
     pub(crate) g_shared: Mutex<GSharedState>,
-    pub(crate) seq_mu: Mutex<()>,
+    /// 真实公平帽 M 违例计数：非 floor 提交使 `since_last_floor_pop` 越过 M 时 +1（正确实现恒 0）。
+    pub(crate) m_violation_total: Arc<AtomicU64>,
     pub(crate) handles_state: Mutex<HandlesState>,
     pub(crate) hk_stop: Arc<AtomicBool>,
     pub(crate) joined: AtomicBool,
@@ -405,57 +407,99 @@ fn g_claim_p<P: PolicySpec>(
     let mut leftover_permit: Option<LeasePermit> = None;
     let policy = core.policy;
     let k = core.k;
+    let fallback_now = local.sticky_started_at;
+
+    // 时钟摊销（W1-A 游标约定）：仅在 16-pop 检查点读钟一次，且在进入分组锁/g_shared 之前读；
+    // 非摊销 pop 复用缓存值（fallback_now）或完全不读钟。
+    let amort_due = !P::NONSTICKY
+        && policy.t_limit != Duration::MAX
+        && policy.clock_check_interval > 0
+        && local.pops_since_clock.saturating_add(1) >= policy.clock_check_interval;
+    let mut now_opt: Option<Instant> = None;
 
     let result = core.tables.with_group(0, |gd| {
-        let mut gex = lock_plain(&core.g_shared);
         let d_lease_ok = match gate_opt {
             Some(g) => g.lease_ok_snapshot(),
             None => true,
         };
-        const EMPTY_C: BucketCandidate = BucketCandidate { t: 0, c: 0, head_seq: 0, tag_len: 0, is_d_bucket: false };
-        let mut cands = [EMPTY_C; MAX_G_CANDS];
+        // 候选数组按需写入（MaybeUninit 免 512 项整片初始化）；读侧仅访问 [0, n_cands) 已写区间。
+        // 安全性：下标 < n_cands 的槽位在 slice_assume_init_ref 之前已逐项 write，且期间无 &mut 别名。
+        let mut cands = [MaybeUninit::uninit(); MAX_G_CANDS];
         let mut n_cands = 0usize;
-        for b in &gd.buckets {
-            if n_cands >= MAX_G_CANDS {
-                break;
+        if gd.buckets.len() <= 64 {
+            // non_empty_hint 对 pos<64 恒等于 (tag_len > 0)：按位直查非空桶，跳过空桶线性扫。
+            let mut bits = gd.non_empty_hint;
+            while bits != 0 && n_cands < MAX_G_CANDS {
+                let i = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let b = &gd.buckets[i];
+                let t = b.t as usize;
+                let c = b.c as usize;
+                let is_d = core.requires_downstream.get(c).copied().unwrap_or(false);
+                if is_floor_eligible(b.tag_len, is_d, d_lease_ok) {
+                    cands[n_cands].write(BucketCandidate {
+                        t,
+                        c,
+                        head_seq: b.q.front().map_or(u64::MAX, |e| e.enqueue_seq),
+                        tag_len: b.tag_len,
+                        is_d_bucket: is_d,
+                    });
+                    n_cands += 1;
+                }
             }
-            let t = b.t as usize;
-            let c = b.c as usize;
-            let is_d = core.requires_downstream.get(c).copied().unwrap_or(false);
-            if is_floor_eligible(b.tag_len, is_d, d_lease_ok) {
-                cands[n_cands] = BucketCandidate {
-                    t,
-                    c,
-                    head_seq: b.q.front().map_or(u64::MAX, |e| e.enqueue_seq),
-                    tag_len: b.tag_len,
-                    is_d_bucket: is_d,
-                };
-                n_cands += 1;
+        } else {
+            // >64 桶时提示位图不完整，保持全量线性扫（冻结几何 W_MAX*K_MAX = 512 恰为上限）。
+            for b in &gd.buckets {
+                if n_cands >= MAX_G_CANDS {
+                    break;
+                }
+                let t = b.t as usize;
+                let c = b.c as usize;
+                let is_d = core.requires_downstream.get(c).copied().unwrap_or(false);
+                if is_floor_eligible(b.tag_len, is_d, d_lease_ok) {
+                    cands[n_cands].write(BucketCandidate {
+                        t,
+                        c,
+                        head_seq: b.q.front().map_or(u64::MAX, |e| e.enqueue_seq),
+                        tag_len: b.tag_len,
+                        is_d_bucket: is_d,
+                    });
+                    n_cands += 1;
+                }
             }
         }
         if n_cands == 0 {
+            // 空组快速路径：g_shared 全局锁只在确有候选时才需要。
             return None;
         }
+        let cands_slice: &[BucketCandidate] =
+            // 1.96 移除了 MaybeUninit::slice_assume_init_ref 关联函数，改用等价的 from_raw_parts 惯用法。
+            unsafe { std::slice::from_raw_parts(cands.as_ptr() as *const BucketCandidate, n_cands) };
 
-        let now = read_pop_now();
+        // 确有候选才读钟：空组快速路径零读钟；摊销检查点的读钟发生在进入 g_shared 之前。
+        if amort_due {
+            now_opt = Some(read_pop_now());
+        }
+
+        let mut gex = lock_plain(&core.g_shared);
         let floor_due = is_floor_due(gex.since_last_floor_pop, policy.fairness_cap);
         let (sel, is_floor) = if floor_due {
-            let cand = pick_oldest_candidate(&cands[..n_cands])?;
+            let cand = pick_oldest_candidate(cands_slice)?;
             (SelectOutcome::KeepCurrent { coord: (cand.t, cand.c) }, true)
         } else {
-            let amort_due = !P::NONSTICKY
-                && policy.t_limit != Duration::MAX
-                && policy.clock_check_interval > 0
-                && local.pops_since_clock.saturating_add(1) >= policy.clock_check_interval;
-            let t_expired_now = amort_due
-                && now.saturating_duration_since(local.sticky_started_at) >= policy.t_limit;
+            let t_expired_now = match now_opt {
+                // 仅摊销检查点判定 t_limit 超时；未读钟的 pop 不做超时检查（缓存语义）。
+                Some(now) => now.saturating_duration_since(local.sticky_started_at) >= policy.t_limit,
+                None => false,
+            };
             let input = SelectionInput {
-                candidates: &cands[..n_cands],
+                // select_bucket_p 不消费 input.now（纯位图轮转），摊销点外的值仅作占位。
+                candidates: cands_slice,
                 local,
                 sticky_q_bounded: policy.sticky_q_bounded,
                 q_limit: policy.q_limit,
                 t_limit: policy.t_limit,
-                now,
+                now: now_opt.unwrap_or(fallback_now),
                 tier_rr_cursor: gex.tier_rr_cursor,
                 c_rr_cursor: gex.c_rr_cursor,
             };
@@ -492,18 +536,29 @@ fn g_claim_p<P: PolicySpec>(
             gex.since_last_floor_pop = 0;
         } else {
             gex.since_last_floor_pop = gex.since_last_floor_pop.saturating_add(1);
+            // 真实公平帽 M 违例审计：正确实现里 floor 在 since>=M 即触发，非 floor 提交后 since 不可能越 M。
+            if let Some(m) = policy.fairness_cap {
+                if gex.since_last_floor_pop > m {
+                    core.m_violation_total.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             if let SelectOutcome::Reselect { next_tier_rr, next_c_rr, .. } = sel {
                 gex.tier_rr_cursor = next_tier_rr;
                 gex.c_rr_cursor = next_c_rr;
             }
         }
         let action = decide_cursor_action::<P>(&sel, is_floor)
-            .unwrap_or(super::cursor::CursorAction::AdoptSlice { basin: coord });
-        apply_cursor_action(&action, local, now, policy.clock_check_interval.max(1));
+            .unwrap_or(CursorAction::AdoptSlice { basin: coord });
+        // 读钟摊销：仅 AdoptSlice 需要真实时间戳；ContinueSlice/PreserveCursor 复用缓存值不读钟。
+        let pop_now = match action {
+            CursorAction::AdoptSlice { .. } => *now_opt.get_or_insert_with(read_pop_now),
+            _ => now_opt.unwrap_or(fallback_now),
+        };
+        apply_cursor_action(&action, local, pop_now, policy.clock_check_interval.max(1));
         if let Some(hook) = &gex.on_claim_event {
             hook(coord.0, coord.1, env.enqueue_seq);
         }
-        Some(ClaimedTask { env, pop_now: now, lease_permit: permit })
+        Some(ClaimedTask { env, pop_now, lease_permit: permit })
     });
 
     drop(leftover_permit);
@@ -812,6 +867,8 @@ impl ExperimentExecutor {
 
         let mut gcst_committer = GcstCommitter::new(park_hub.layout.p_park);
         gcst_committer.configure_gcst(requires_downstream.clone(), policy.sticky_q_bounded);
+        let m_violation_total = Arc::new(AtomicU64::new(0));
+        gcst_committer.m_violation = Some(Arc::clone(&m_violation_total));
 
         let mut initial_cap_bytes = 0usize;
         for g in 0..g_cnt {
@@ -859,7 +916,7 @@ impl ExperimentExecutor {
                 c_rr_cursor: [0; 8],
                 on_claim_event: None,
             }),
-            seq_mu: Mutex::new(()),
+            m_violation_total: Arc::clone(&m_violation_total),
             handles_state: Mutex::new(HandlesState {
                 worker_handles: Vec::with_capacity(worker_count),
                 housekeeper: None,
@@ -1010,19 +1067,6 @@ impl ExperimentExecutor {
             });
         }
 
-        // seq_mu（纯 std 叶子锁）串行化「发号 + 入队 push」区间，保证每桶物理队列顺序与 enqueue_seq 严格一致。
-        let seq_guard = lock_plain(&core.seq_mu);
-        let seq = match core.next_enqueue_seq.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| cur.checked_add(1)) {
-            Ok(s) => s,
-            Err(_) => {
-                core.budget.release_one(charge);
-                core.seq_exhausted_events.fetch_add(1, Ordering::Relaxed);
-                close_core_mode(core, CloseMode::Drain);
-                core.submit_rejected_total.fetch_add(1, Ordering::Relaxed);
-                return Err(SubmitErrorOf { kind: SubmitErrorKind::Closed, item });
-            }
-        };
-
         let t = usize::from(item.options.weight_tier);
         let c = item.options.class_id.slot() as usize;
         let g = core.tables.group_of(t, c);
@@ -1030,34 +1074,39 @@ impl ExperimentExecutor {
         let slot = make_slot_for_experiment(charge, ct);
         let mut item_opt = Some(item);
         let mut rejected = false;
+        let mut seq_exhausted = false;
         let mut out_handle: Option<TaskHandle<R>> = None;
 
-        if matches!(core.topology, TopologyKind::GPoc | TopologyKind::GWin) {
-            core.tables.with_group(0, |gd| {
-                if core.close_state.load(Ordering::Acquire) != CLOSE_OPEN || core.park_hub.helper_exhausted() {
-                    rejected = true;
-                    return;
-                }
-                let it = item_opt.take().expect("item taken once after admission pass");
-                let cancellable = it.options.cancellable;
-                core.admitted_total.fetch_add(1, Ordering::Relaxed);
-                push_envelope_locked(gd, t, c, core.k, build_envelope::<H, F, R>(it, &slot, seq), &core.capacity_bytes);
-                out_handle = Some(TaskHandle::new(seq, Arc::clone(&slot), cancellable));
-            });
-        } else {
-            core.tables.with_group(g, |gd| {
-                if core.close_state.load(Ordering::Acquire) != CLOSE_OPEN || core.park_hub.helper_exhausted() {
-                    rejected = true;
-                    return;
-                }
-                let it = item_opt.take().expect("item taken once after admission pass");
-                let cancellable = it.options.cancellable;
-                core.admitted_total.fetch_add(1, Ordering::Relaxed);
-                push_envelope_locked(gd, t, c, core.k, build_envelope::<H, F, R>(it, &slot, seq), &core.capacity_bytes);
-                out_handle = Some(TaskHandle::new(seq, Arc::clone(&slot), cancellable));
-            });
+        // 发号移入分组锁内：同桶提交的 seq 序 == push 序（每桶物理队列顺序与 enqueue_seq 严格一致），
+        // 且消除 seq_mu 全局串行——单点提交全程只取 1 次目标分组锁。
+        let gsel = if matches!(core.topology, TopologyKind::GPoc | TopologyKind::GWin) { 0 } else { g };
+        core.tables.with_group(gsel, |gd| {
+            if core.close_state.load(Ordering::Acquire) != CLOSE_OPEN || core.park_hub.helper_exhausted() {
+                rejected = true;
+                return;
+            }
+            let Ok(seq) = core
+                .next_enqueue_seq
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| cur.checked_add(1))
+            else {
+                seq_exhausted = true;
+                return;
+            };
+            let it = item_opt.take().expect("item taken once after admission pass");
+            let cancellable = it.options.cancellable;
+            core.admitted_total.fetch_add(1, Ordering::Relaxed);
+            push_envelope_locked(gd, t, c, core.k, build_envelope::<H, F, R>(it, &slot, seq), &core.capacity_bytes);
+            out_handle = Some(TaskHandle::new(seq, Arc::clone(&slot), cancellable));
+        });
+
+        if seq_exhausted {
+            core.budget.release_one(charge);
+            core.seq_exhausted_events.fetch_add(1, Ordering::Relaxed);
+            close_core_mode(core, CloseMode::Drain);
+            core.submit_rejected_total.fetch_add(1, Ordering::Relaxed);
+            let original = item_opt.take().expect("rejected item still owned");
+            return Err(SubmitErrorOf { kind: SubmitErrorKind::Closed, item: original });
         }
-        drop(seq_guard);
 
         if rejected {
             core.budget.release_one(charge);
@@ -1147,8 +1196,8 @@ impl ExperimentExecutor {
             }
         };
 
-        // 序号整批预领：u64 溢出时整批原样拒绝并进入 Drain 关闭门（已入队任务正常排空）。
-        let seq_guard = lock_plain(&core.seq_mu);
+        // 序号整批原子预领：u64 溢出时整批原样拒绝并进入 Drain 关闭门（已入队任务正常排空）。
+        // fetch_update 替代 seq_mu：发号区间只剩一次 CAS，无全局互斥串行。
         let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
         let seq_start = match core.next_enqueue_seq.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| cur.checked_add(n_u64)) {
             Ok(start) => start,
@@ -1195,31 +1244,60 @@ impl ExperimentExecutor {
             });
             target_stripes.push(0);
         } else {
+            // 按目标分组稳定归集（稳定排序保持同组内原始顺序 ⇒ 同桶 seq 序 == push 序），
+            // commit_mu 内每非空组只取放一次分组锁（替代逐任务 128 次锁操作）。
+            let mut order: Vec<u32> = (0..n as u32).collect();
+            order.sort_by_key(|&i| {
+                let (t, c) = (prebuilt[i as usize].1, prebuilt[i as usize].2);
+                core.tables.group_of(t, c)
+            });
+            let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+            let mut idx = 0usize;
+            while idx < order.len() {
+                let (t0, c0) = (prebuilt[order[idx] as usize].1, prebuilt[order[idx] as usize].2);
+                let g0 = core.tables.group_of(t0, c0);
+                let mut end = idx + 1;
+                while end < order.len() {
+                    let (t, c) = (prebuilt[order[end] as usize].1, prebuilt[order[end] as usize].2);
+                    if core.tables.group_of(t, c) != g0 {
+                        break;
+                    }
+                    end += 1;
+                }
+                runs.push((g0, idx, end));
+                idx = end;
+            }
             core.gcst_committer.with_commit(|_| {
                 if core.close_state.load(Ordering::Acquire) != CLOSE_OPEN || core.park_hub.helper_exhausted() {
                     rejected_closed = true;
                     return;
                 }
-                let owned_items = items_opt.take().expect("batch taken once").into_iter();
                 core.admitted_total.fetch_add(n as u64, Ordering::Relaxed);
-                let mut seq = seq_start;
-                for ((slot, t, c), item_box) in prebuilt.iter().zip(owned_items) {
-                    let cancellable = item_box.options.cancellable;
-                    let g = core.tables.group_of(*t, *c);
-                    let env = build_envelope::<H, F, R>(item_box, slot, seq);
+                // 批内任务按原始下标 O(1) 移动消费（Vec<Option<_>> 槽位，零逐元素 clone）。
+                let mut slots: Vec<Option<SubmitItem<H, F>>> =
+                    items_opt.take().expect("batch taken once").into_iter().map(Some).collect();
+                let mut handles_by_pos: Vec<Option<TaskHandle<R>>> = (0..n).map(|_| None).collect();
+                for &(g, s0, s1) in &runs {
                     core.tables.with_group(g, |gd| {
-                        push_envelope_locked(gd, *t, *c, core.k, env, &core.capacity_bytes);
+                        for &i in &order[s0..s1] {
+                            let i = i as usize;
+                            let (slot_i, t_i, c_i) = (&prebuilt[i].0, prebuilt[i].1, prebuilt[i].2);
+                            let it = slots[i].take().expect("item consumed exactly once");
+                            let cancellable = it.options.cancellable;
+                            let seq_i = seq_start + i as u64;
+                            let env = build_envelope::<H, F, R>(it, slot_i, seq_i);
+                            push_envelope_locked(gd, t_i, c_i, core.k, env, &core.capacity_bytes);
+                            handles_by_pos[i] = Some(TaskHandle::new(seq_i, Arc::clone(slot_i), cancellable));
+                        }
+                        let stripe = stripe_of(g, core.park_hub.layout.p_resp.max(1));
+                        if !target_stripes.contains(&stripe) {
+                            target_stripes.push(stripe);
+                        }
                     });
-                    let stripe = stripe_of(g, core.park_hub.layout.p_resp.max(1));
-                    if !target_stripes.contains(&stripe) {
-                        target_stripes.push(stripe);
-                    }
-                    out_handles.push(TaskHandle::new(seq, Arc::clone(slot), cancellable));
-                    seq += 1;
                 }
+                out_handles.extend(handles_by_pos.into_iter().map(|h| h.expect("admitted item produced handle")));
             });
         }
-        drop(seq_guard);
 
         if rejected_closed {
             rollback_budget();
@@ -1247,6 +1325,16 @@ impl ExperimentExecutor {
     }
 
     pub fn window_gate_stats(&self) -> Option<GateStats> { self.inner.window_gate.as_ref().map(|g| g.stats()) }
+
+    /// 本实例自启动以来违反公平帽 M 的真实次数（`fairness_cap == None` 恒 0；正确实现恒 0）。
+    /// 计数点：G 的 g_shared 提交域与 GCST 的 commit_mu 提交域中，非 floor 提交使
+    /// `since_last_floor_pop` 越过 M 的时刻（`fetch_add` 一次一个机器字，热路径零额外扫描）。
+    pub fn m_violation_count(&self) -> u64 { self.inner.m_violation_total.load(Ordering::Relaxed) }
+
+    #[cfg(test)]
+    pub(crate) fn force_m_violation_tick_for_test(&self) {
+        self.inner.m_violation_total.fetch_add(1, Ordering::Relaxed);
+    }
 
     pub fn close(&self, mode: CloseMode) -> bool { close_core_mode(&self.inner, mode) }
 

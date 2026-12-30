@@ -1517,6 +1517,42 @@ fn t_seq_exhausted_u64_max_rejects_closed_and_drains_existing() {
     }
 }
 
+#[test]
+fn t_executor_m_violation_counter_real_zero_and_hook_tick() {
+    let _serial = super::serial_test_guard();
+    // fairness_cap=Some(2) 高优先级持续流量：floor 在 since>=M 即触发，
+    // 正确实现下任何非 floor 提交都无法把 since 推过 M ⇒ 真实违例计数恒 0。
+    let exec = ExperimentBuilder::new(4, 4)
+        .topology(TopologyKind::GPoc)
+        .worker_count(2)
+        .fairness_dispatch_cap(Some(2))
+        .build()
+        .expect("M=2 build ok");
+    assert_eq!(exec.m_violation_count(), 0u64);
+    let cid = exec.class_id(0).unwrap();
+    let mk = |i: u32| SubmitItem {
+        options: opts(cid, (i % 4) as u8, true),
+        handle: i,
+        job: |_ct, v| TaskExit::Completed(v),
+    };
+    let hs = exec.submit_batch((0..512u32).map(mk).collect()).unwrap();
+    assert_eq!(hs.len(), 512);
+    for h in &hs {
+        assert!(matches!(h.wait_timeout(Duration::from_secs(10)), WaitOutcome::Completed(_)));
+    }
+    drop(hs);
+    assert_eq!(exec.m_violation_count(), 0, "floor accounting must keep since_last_floor_pop <= M=2");
+
+    // 人为注入超界状态测试钩子：计数器能加一且公开方法读取一致（join 消费所有权前完成断言）。
+    exec.force_m_violation_tick_for_test();
+    assert_eq!(exec.m_violation_count(), 1);
+
+    exec.close(CloseMode::Drain);
+    let rep = exec.join();
+    assert_eq!(rep.completed_total, 512);
+    assert_eq!(rep.five_outcome_sum(), rep.admitted_total);
+}
+
 struct CountingClock {
     calls: Arc<AtomicUsize>,
 }

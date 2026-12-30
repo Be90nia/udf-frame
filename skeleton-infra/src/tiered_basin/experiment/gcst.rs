@@ -1,3 +1,5 @@
+use std::mem::MaybeUninit;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -38,6 +40,8 @@ pub(crate) struct GcstCommitter {
     pub commit_mu: AuditMutex<GcstState>,
     is_d_class: Vec<bool>,
     sticky_q_bounded: Option<bool>,
+    /// 提交域公平帽 M 违例计数（由执行器在装配时注入；None 时计数点为零开销直穿）。
+    pub(crate) m_violation: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl GcstCommitter {
@@ -58,6 +62,7 @@ impl GcstCommitter {
             ),
             is_d_class: Vec::new(),
             sticky_q_bounded: None,
+            m_violation: None,
         }
     }
 
@@ -101,27 +106,32 @@ pub(crate) fn pick_oldest_candidate(cands: &[BucketCandidate]) -> Option<BucketC
 }
 
 struct CandidateBuf {
-    items: [BucketCandidate; MAX_GCST_CANDIDATES],
+    // MaybeUninit：免 256 项整片栈擦写；读侧只访问 [0, len) 已写区间。
+    // 安全性：下标 < len 的槽位均在 slice_assume_init_ref 前逐项 write，且读取期间无 &mut 别名。
+    items: [MaybeUninit<BucketCandidate>; MAX_GCST_CANDIDATES],
     len: usize,
 }
 
 impl CandidateBuf {
     fn new() -> Self {
-        Self {
-            items: [BucketCandidate { t: 0, c: 0, head_seq: 0, tag_len: 0, is_d_bucket: false }; MAX_GCST_CANDIDATES],
-            len: 0,
-        }
+        Self { items: [MaybeUninit::uninit(); MAX_GCST_CANDIDATES], len: 0 }
     }
+
+    /// 复用同一缓冲：只重置有效长度，不再重复初始化数组。
+    fn reset(&mut self) { self.len = 0; }
 
     fn push(&mut self, cand: BucketCandidate) {
         debug_assert!(self.len < MAX_GCST_CANDIDATES, "candidate stack buffer overflow");
         if self.len < MAX_GCST_CANDIDATES {
-            self.items[self.len] = cand;
+            self.items[self.len].write(cand);
             self.len += 1;
         }
     }
 
-    fn slice(&self) -> &[BucketCandidate] { &self.items[..self.len] }
+    fn slice(&self) -> &[BucketCandidate] {
+        // 1.96 移除了 MaybeUninit::slice_assume_init_ref 关联函数，改用等价的 from_raw_parts 惯用法。
+        unsafe { std::slice::from_raw_parts(self.items.as_ptr() as *const BucketCandidate, self.len) }
+    }
 }
 
 fn find_bucket_local_index(gd: &GroupShardData, t: usize, c: usize, k: usize) -> Option<usize> {
@@ -160,18 +170,36 @@ fn collect_candidates_into(
     gate_present: bool,
     out: &mut CandidateBuf,
 ) {
-    for b in &gd.buckets {
-        let t = b.t as usize;
-        let c = b.c as usize;
-        let is_d = committer.class_is_d(c, gate_present);
-        if !candidate_is_lease_eligible(b.tag_len, is_d, d_lease_ok) {
-            continue;
+    // 提示位图直查：pos<64 时 non_empty_hint 恒等于 (tag_len > 0)，跳过空桶线性扫；
+    // >64 桶的组退回全量线性扫描保持旧覆盖面。
+    if gd.buckets.len() <= 64 {
+        let mut bits = gd.non_empty_hint;
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let b = &gd.buckets[i];
+            let t = b.t as usize;
+            let c = b.c as usize;
+            let is_d = committer.class_is_d(c, gate_present);
+            if candidate_is_lease_eligible(b.tag_len, is_d, d_lease_ok) && !excluded.contains(&(t, c)) {
+                let head_seq = b.q.front().map_or(u64::MAX, |e| e.enqueue_seq);
+                out.push(BucketCandidate { t, c, head_seq, tag_len: b.tag_len, is_d_bucket: is_d });
+            }
         }
-        if excluded.contains(&(t, c)) {
-            continue;
+    } else {
+        for b in &gd.buckets {
+            let t = b.t as usize;
+            let c = b.c as usize;
+            let is_d = committer.class_is_d(c, gate_present);
+            if !candidate_is_lease_eligible(b.tag_len, is_d, d_lease_ok) {
+                continue;
+            }
+            if excluded.contains(&(t, c)) {
+                continue;
+            }
+            let head_seq = b.q.front().map_or(u64::MAX, |e| e.enqueue_seq);
+            out.push(BucketCandidate { t, c, head_seq, tag_len: b.tag_len, is_d_bucket: is_d });
         }
-        let head_seq = b.q.front().map_or(u64::MAX, |e| e.enqueue_seq);
-        out.push(BucketCandidate { t, c, head_seq, tag_len: b.tag_len, is_d_bucket: is_d });
     }
 }
 
@@ -242,7 +270,7 @@ impl GcstEnv<'_> {
         is_floor: bool,
         coord: (usize, usize),
         env_seq: u64,
-        pop_now: Instant,
+        now_slot: &mut Option<Instant>,
         local: &mut WorkerLocal,
     ) {
         state.committed_total = state.committed_total.saturating_add(1);
@@ -253,6 +281,14 @@ impl GcstEnv<'_> {
             state.since_last_floor_pop = 0;
         } else {
             state.since_last_floor_pop = state.since_last_floor_pop.saturating_add(1);
+            // 真实公平帽 M 违例审计：floor 在 since>=M 即触发，正确实现下非 floor 提交后不可能越 M。
+            if let Some(m) = self.fairness_cap {
+                if state.since_last_floor_pop > m {
+                    if let Some(counter) = &self.committer.m_violation {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
             if let SelectOutcome::Reselect { next_tier_rr, next_c_rr, .. } = *sel {
                 state.tier_rr_cursor = next_tier_rr;
                 state.c_rr_cursor = next_c_rr;
@@ -261,6 +297,12 @@ impl GcstEnv<'_> {
         // 调用前 pop 已发生（已提交 dispatch），cursor action 必存在；Empty 兜底不会走到此处。
         let action = decide_cursor_action::<P>(sel, is_floor)
             .unwrap_or(CursorAction::AdoptSlice { basin: coord });
+        // 读钟摊销：仅 AdoptSlice 需要真实时间戳；ContinueSlice/PreserveCursor 复用缓存值不读钟。
+        let fallback_now = local.sticky_started_at;
+        let pop_now = match action {
+            CursorAction::AdoptSlice { .. } => *now_slot.get_or_insert_with(Instant::now),
+            _ => now_slot.unwrap_or(fallback_now),
+        };
         apply_cursor_action(&action, local, pop_now, self.clock_check_interval.max(1));
         if let Some(hook) = &state.on_claim_event {
             hook(coord.0, coord.1, env_seq);
@@ -275,6 +317,7 @@ impl GcstEnv<'_> {
         local: &mut WorkerLocal,
         worker_park: &mut WorkerParkState,
         leftover_permit: &mut Option<LeasePermit>,
+        now_slot: &mut Option<Instant>,
     ) -> Option<ClaimedTask> {
         if self.group_count == 0 {
             return None;
@@ -284,10 +327,16 @@ impl GcstEnv<'_> {
         let mut d_lease_ok = self.read_d_lease_ok();
         let mut excluded = [(usize::MAX, usize::MAX); MAX_EXCLUDED_COORDS];
         let mut excl_len = 0usize;
+        // 时钟摊销判定（P 单态化常量折叠）：仅 16-pop 检查点需要真实时间戳。
+        let amort_due = !P::NONSTICKY
+            && self.t_limit != Duration::MAX
+            && self.clock_check_interval > 0
+            && local.pops_since_clock.saturating_add(1) >= self.clock_check_interval;
+        // 候选缓冲跨尝试/跨帮助步骤复用：整条 claim 只初始化一次（MaybeUninit 零擦写）。
+        let mut buf = CandidateBuf::new();
 
         for _attempt in 0..MAX_LEASE_ATTEMPTS {
-            let now = Instant::now();
-            let mut buf = CandidateBuf::new();
+            buf.reset();
             let selection: Option<(SelectOutcome, bool)> = if floor_due {
                 // 步骤 0 floor：全局 0..group_count 选 lease-eligible 最老桶 argmin(head_seq, t, c)。
                 for g in 0..self.group_count {
@@ -311,6 +360,9 @@ impl GcstEnv<'_> {
                 if buf.len == 0 {
                     None
                 } else {
+                    // 确有候选才读钟：仅摊销检查点取真实时间戳（select_bucket_p 不消费该值，
+                    // 仅 select_from_buf 内部的 t_expired 判定消费，非摊销点传占位值即恒 false）。
+                    let now = if amort_due { *now_slot.get_or_insert_with(Instant::now) } else { local.sticky_started_at };
                     let sel = self.select_from_buf::<P>(&buf, state, local, now);
                     match sel {
                         SelectOutcome::Empty => None,
@@ -343,8 +395,9 @@ impl GcstEnv<'_> {
             let popped = self.tables.with_group(target_group, |gd| pop_bucket_fifo(gd, coord.0, coord.1, self.k));
             match popped {
                 Some(env) => {
-                    self.commit_pop::<P>(state, &sel, is_floor, coord, env.enqueue_seq, now, local);
-                    return Some(ClaimedTask { env, pop_now: now, lease_permit: permit });
+                    self.commit_pop::<P>(state, &sel, is_floor, coord, env.enqueue_seq, now_slot, local);
+                    let pop_now = now_slot.unwrap_or(local.sticky_started_at);
+                    return Some(ClaimedTask { env, pop_now, lease_permit: permit });
                 }
                 None => {
                     // commit_mu 内其它消费者被互斥不可能抽空；防御性回退：放 commit_mu 后再 drop permit。
@@ -363,7 +416,7 @@ impl GcstEnv<'_> {
             return None;
         }
 
-        self.help_scan::<P>(state, s_w, local, worker_park, leftover_permit)
+        self.help_scan::<P>(state, s_w, local, worker_park, leftover_permit, now_slot)
     }
 
     fn help_scan<P: PolicySpec>(
@@ -373,7 +426,12 @@ impl GcstEnv<'_> {
         local: &mut WorkerLocal,
         worker_park: &mut WorkerParkState,
         leftover_permit: &mut Option<LeasePermit>,
+        now_slot: &mut Option<Instant>,
     ) -> Option<ClaimedTask> {
+        let amort_due = !P::NONSTICKY
+            && self.t_limit != Duration::MAX
+            && self.clock_check_interval > 0
+            && local.pops_since_clock.saturating_add(1) >= self.clock_check_interval;
         let layout = &self.park_hub.layout;
         let help_targets = layout.help_targets.get(s_w).map(Vec::as_slice).unwrap_or(&[]);
         let c_cand = layout.c_cand.get(s_w).copied().unwrap_or(0);
@@ -398,19 +456,21 @@ impl GcstEnv<'_> {
         }
 
         let d_lease_ok = self.read_d_lease_ok();
+        let mut buf = CandidateBuf::new();
         for _step in 0..c_cand {
             let idx = state.help_rr.get(s_w).copied().unwrap_or(0) % c_cand;
             let next_rr = advance_help_rr(idx, c_cand);
-            let mut hit: Option<(Envelope, SelectOutcome, (usize, usize), Option<LeasePermit>, Instant)> = None;
+            let mut hit: Option<(Envelope, SelectOutcome, (usize, usize), Option<LeasePermit>)> = None;
 
             if let Some(&g) = cand_groups.get(idx) {
                 if g < self.group_count {
-                    let mut buf = CandidateBuf::new();
+                    buf.reset();
                     self.tables.with_group(g, |gd| {
                         collect_candidates_into(gd, d_lease_ok, &[], self.committer, self.gate_present, &mut buf);
                     });
                     if buf.len > 0 {
-                        let now = Instant::now();
+                        // 帮助扫描同样只在摊销检查点读钟（确有候选）。
+                        let now = if amort_due { *now_slot.get_or_insert_with(Instant::now) } else { local.sticky_started_at };
                         let sel = self.select_from_buf::<P>(&buf, state, local, now);
                         if let SelectOutcome::KeepCurrent { coord } | SelectOutcome::Reselect { coord, .. } = sel {
                             match self.try_permit(coord.1) {
@@ -418,7 +478,7 @@ impl GcstEnv<'_> {
                                     // 先放组锁 → lease_mu try_acquire（已在 try_permit 内完成并放 lease_mu）→ 组锁 FIFO pop。
                                     let popped = self.tables.with_group(g, |gd| pop_bucket_fifo(gd, coord.0, coord.1, self.k));
                                     match popped {
-                                        Some(env) => hit = Some((env, sel, coord, permit, now)),
+                                        Some(env) => hit = Some((env, sel, coord, permit)),
                                         None => *leftover_permit = permit,
                                     }
                                 }
@@ -434,11 +494,13 @@ impl GcstEnv<'_> {
                 state.help_rr[s_w] = next_rr;
             }
 
-            if let Some((env, sel, coord, permit, pop_now)) = hit {
+            if let Some((env, sel, coord, permit)) = hit {
                 // 一旦 pop 出 1 个外部任务立即停：更新计数/游标/help 计数；绝不写 tls_seen_gen。
-                self.commit_pop::<P>(state, &sel, false, coord, env.enqueue_seq, pop_now, local);
+                // AdoptSlice 的真实时间戳由 commit_pop 经 now_slot 惰性解析，ClaimedTask.pop_now 与之一致。
+                self.commit_pop::<P>(state, &sel, false, coord, env.enqueue_seq, now_slot, local);
                 state.help_hint_claims_total = state.help_hint_claims_total.saturating_add(1);
                 worker_park.help_hint_claims_local = worker_park.help_hint_claims_local.saturating_add(1);
+                let pop_now = now_slot.unwrap_or(local.sticky_started_at);
                 return Some(ClaimedTask { env, pop_now, lease_permit: permit });
             }
         }
@@ -469,6 +531,8 @@ pub(crate) fn gcst_claim<P: PolicySpec>(
     cached_mono_ms: u64,
 ) -> Option<ClaimedTask> {
     let saved_pops = local.pops_since_clock;
+    // 时钟摊销（与 G 路径同语义）：读钟推迟到确有候选之后，空扫零读钟。
+    let mut now_slot: Option<Instant> = None;
     let gate_present = gate.is_some();
     let sticky_q_bounded = committer.sticky_q_bounded.unwrap_or(q_limit != u32::MAX);
     let k = tables.bucket_k().max(1);
@@ -493,7 +557,7 @@ pub(crate) fn gcst_claim<P: PolicySpec>(
             w,
             group_count,
         };
-        let res = env.run_under_commit::<P>(&mut state, worker_id, local, worker_park, &mut leftover_permit);
+        let res = env.run_under_commit::<P>(&mut state, worker_id, local, worker_park, &mut leftover_permit, &mut now_slot);
         // commit_mu guard 与 leftover_permit 都在本块末尾析构——先显式 drop guard 保证 leftover permit 在无锁态 drop。
         drop(state);
         drop(leftover_permit);
