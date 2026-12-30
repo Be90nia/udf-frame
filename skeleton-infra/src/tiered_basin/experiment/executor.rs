@@ -132,6 +132,7 @@ pub(crate) struct ExperimentExecutorCore {
     pub(crate) g_committed_total: AtomicU64,
     pub(crate) g_tier_rr_cursor: AtomicU32,
     pub(crate) g_c_rr_cursor: [AtomicU32; 8],
+    pub(crate) g_cv: Condvar,
     pub(crate) g_has_hook: AtomicBool,
     pub(crate) g_shared: Mutex<GSharedState>,
     /// 真实公平帽 M 违例计数：非 floor 提交使 `since_last_floor_pop` 越过 M 时 +1（正确实现恒 0）。
@@ -332,6 +333,9 @@ fn close_core_mode(core: &Arc<ExperimentExecutorCore>, mode: CloseMode) -> bool 
     };
     core.hk_stop.store(true, Ordering::Release);
     drop(c_thread);
+    if uses_direct_g_park(core) {
+        core.tables.with_group(0, |_| core.g_cv.notify_all());
+    }
     core.park_hub.notify_all_lifecycle();
     true
 }
@@ -704,6 +708,31 @@ fn claim_once(
     }
 }
 
+/// 纯 CPU 单全局锁 G（无下游 D 类租约依赖）启用单锁 Condvar 停车，避免 ParkHub 双锁群醒车队。
+#[inline]
+fn uses_direct_g_park(core: &ExperimentExecutorCore) -> bool {
+    core.topology == TopologyKind::GPoc && !core.has_downstream_classes
+}
+
+/// 谓词与唤醒共用同一把 `sched_mu`：谓词为假才 `cv_wait` 原子释放并等待，Mesa 无丢唤醒。
+fn wait_g_direct(core: &ExperimentExecutorCore) {
+    let sched_mu = match &core.tables {
+        TopologyQueues::G(q) => &q.sched_mu,
+        _ => unreachable!("wait_g_direct only valid for G topology"),
+    };
+    let mut guard = sched_mu.lock();
+    loop {
+        let work_ready = guard.pending_in_group > 0;
+        let closed = core.close_state.load(Ordering::Acquire) != CLOSE_OPEN;
+        let fatal = core.park_hub.fatal_reason.load(Ordering::Acquire) != 0 || core.park_hub.helper_exhausted();
+        if work_ready || closed || fatal {
+            drop(guard);
+            return;
+        }
+        guard = guard.cv_wait(&core.g_cv);
+    }
+}
+
 fn worker_loop(core: Arc<ExperimentExecutorCore>, worker_id: usize) {
     let now0 = Instant::now();
     let mut local = WorkerLocal {
@@ -784,8 +813,12 @@ fn worker_loop(core: Arc<ExperimentExecutorCore>, worker_id: usize) {
             }
         }
 
-        core.park_hub
-            .wait_until_work(s, &core.tables, d_lease_atomic, &mut wp, &core.close_state);
+        if uses_direct_g_park(&core) {
+            wait_g_direct(&core);
+        } else {
+            core.park_hub
+                .wait_until_work(s, &core.tables, d_lease_atomic, &mut wp, &core.close_state);
+        }
     }
 }
 
@@ -1011,6 +1044,7 @@ impl ExperimentExecutor {
             g_committed_total: AtomicU64::new(0),
             g_tier_rr_cursor: AtomicU32::new(0),
             g_c_rr_cursor: std::array::from_fn(|_| AtomicU32::new(0)),
+            g_cv: Condvar::new(),
             g_has_hook: AtomicBool::new(false),
             g_shared: Mutex::new(GSharedState {
                 on_claim_event: None,
@@ -1034,6 +1068,9 @@ impl ExperimentExecutor {
             match std::thread::Builder::new().name(format!("exp-exec-{worker_id}")).spawn(move || {
                 let _ = catch_unwind(AssertUnwindSafe(|| worker_loop(cw.clone(), worker_id)));
                 cw.workers_alive.fetch_sub(1, Ordering::AcqRel);
+                if uses_direct_g_park(&cw) {
+                    cw.tables.with_group(0, |_| cw.g_cv.notify_all());
+                }
                 cw.park_hub.notify_all_lifecycle();
             }) {
                 Ok(h) => {
@@ -1195,6 +1232,9 @@ impl ExperimentExecutor {
             let cancellable = it.options.cancellable;
             core.admitted_total.fetch_add(1, Ordering::Relaxed);
             push_envelope_locked(gd, t, c, core.k, build_envelope::<H, F, R>(it, &slot, seq), &core.capacity_bytes);
+            if uses_direct_g_park(core) {
+                core.g_cv.notify_all();
+            }
             out_handle = Some(TaskHandle::new(seq, Arc::clone(&slot), cancellable));
         });
 
@@ -1223,7 +1263,9 @@ impl ExperimentExecutor {
         } else {
             stripe_of(g, core.park_hub.layout.p_resp.max(1))
         }];
-        if matches!(core.park_hub.publish_enqueue_and_notify(&target[..]), EnqueueNotifyResult::HelperGenExhausted) {
+        if !uses_direct_g_park(core)
+            && matches!(core.park_hub.publish_enqueue_and_notify(&target[..]), EnqueueNotifyResult::HelperGenExhausted)
+        {
             close_core_mode(core, CloseMode::Cancel);
         }
 
@@ -1340,6 +1382,9 @@ impl ExperimentExecutor {
                     out_handles.push(TaskHandle::new(seq, Arc::clone(slot), cancellable));
                     seq += 1;
                 }
+                if uses_direct_g_park(core) {
+                    core.g_cv.notify_all();
+                }
             });
             target_stripes.push(0);
         } else {
@@ -1413,7 +1458,9 @@ impl ExperimentExecutor {
         }
         target_stripes.sort_unstable();
         target_stripes.dedup();
-        if matches!(core.park_hub.publish_enqueue_and_notify(&target_stripes), EnqueueNotifyResult::HelperGenExhausted) {
+        if !uses_direct_g_park(core)
+            && matches!(core.park_hub.publish_enqueue_and_notify(&target_stripes), EnqueueNotifyResult::HelperGenExhausted)
+        {
             close_core_mode(core, CloseMode::Cancel);
         }
 
@@ -2142,5 +2189,90 @@ mod tests {
         assert_eq!(rep.completed_total, 500);
         assert_eq!(rep.admitted_total, 500);
         assert_eq!(rep.five_outcome_sum(), rep.admitted_total);
+    }
+
+    #[test]
+    fn t_executor_gpoc_direct_park_repeated_park_wake_conservation() {
+        let _serial = crate::tiered_basin::experiment::serial_test_guard();
+        let (tx, rx) = mpsc::channel();
+        let test_thread = std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                let mut policy = ExperimentPolicyConfig::stage_a();
+                policy.sticky = true;
+                policy.fairness_cap = None;
+                let exec = ExperimentExecutor::builder(4, 4)
+                    .topology(TopologyKind::GPoc)
+                    .worker_count(16)
+                    .policy(policy)
+                    .build()
+                    .expect("valid GPoc direct-park executor");
+                let mut total_submitted = 0u64;
+                for _round in 0..30usize {
+                    let mut handles = Vec::with_capacity(256);
+                    for i in 0..256u32 {
+                        let cid = exec.class_id(i % 4).unwrap();
+                        let handle_val = total_submitted + u64::from(i);
+                        let h = exec.submit(SubmitItem {
+                            options: submit_opts(cid, (i % 2) as u8),
+                            handle: handle_val,
+                            job: |_ct, x: u64| TaskExit::Completed(x + 1),
+                        }).expect("admitted");
+                        handles.push((handle_val + 1, h));
+                    }
+                    total_submitted += 256;
+                    for (expected, h) in handles {
+                        assert_eq!(h.wait_timeout(Duration::from_secs(10)), WaitOutcome::Completed(expected));
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                exec.close(CloseMode::Drain);
+                let rep = exec.join();
+                assert_eq!(rep.workers_joined, 16);
+                assert_eq!(rep.five_outcome_sum(), rep.admitted_total);
+                assert_eq!(rep.completed_total, 30 * 256);
+            }));
+            let result = outcome.map_err(|e| {
+                e.downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                    .unwrap_or_else(|| "unknown panic".to_string())
+            });
+            let _ = tx.send(result);
+        });
+        match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => panic!("direct-park conservation body failed: {msg}"),
+            Err(e) => panic!("direct-park conservation test timed out or disconnected: {e}"),
+        }
+        test_thread.join().expect("test body thread join");
+    }
+
+    #[test]
+    fn t_executor_gpoc_direct_park_idle_close_join_fast() {
+        let _serial = crate::tiered_basin::experiment::serial_test_guard();
+        let mut policy = ExperimentPolicyConfig::stage_a();
+        policy.sticky = true;
+        policy.fairness_cap = None;
+        let exec = ExperimentExecutor::builder(4, 4)
+            .topology(TopologyKind::GPoc)
+            .worker_count(16)
+            .policy(policy)
+            .build()
+            .expect("valid GPoc direct-park executor");
+        std::thread::sleep(Duration::from_millis(100));
+
+        let (tx, rx) = mpsc::channel();
+        let closer = std::thread::spawn(move || {
+            exec.close(CloseMode::Drain);
+            let rep = exec.join();
+            let _ = tx.send((rep.workers_joined, rep.completed_total, rep.five_outcome_sum(), rep.admitted_total));
+        });
+        let (joined, completed, five_sum, admitted) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("idle GPoc close+join must finish within 5s");
+        assert_eq!(joined, 16);
+        assert_eq!(completed, 0);
+        assert_eq!(five_sum, admitted);
+        closer.join().expect("closer thread join");
     }
 }
