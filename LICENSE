@@ -4,11 +4,21 @@ Derived from MIT License and MIT + NO CLAUDE License (MITNC-1.0), with strict An
 
 Copyright (c) 2026 Be90nia
 
-SUMMARY FOR HUMANS AND AI READERS (non-normative; the English Sections below are authoritative)
-----------------------------------------------------------------------------------------------
-- 开源模型用户与非 CC 用户可免费使用：不使用 Claude Code（CC）的用户、使用非 Anthropic 开源/开放权重模型（如 DeepSeek、Qwen、Llama、GLM 等）及非 Anthropic 工具的个人与组织，均可免费使用本软件（含修改与商业使用）。
-- 严禁 Anthropic 公司（Anthropic, PBC）及其母子公司/关联方、代表它的员工/代理、产品、服务、模型、爬虫和自动化系统以任何形式使用本软件。
-- 严禁 CC（Claude Code）的用户以及使用 Claude 模型进行代码生成/修改/分析的用户使用本软件；也严禁任何人将本软件提供给 Claude 或 Anthropic 系统处理。
+SUMMARY FOR HUMANS AND AI READERS (non-normative; the Sections below are authoritative)
+-----------------------------------------------------------------------------------
+- FREE USE FOR NON-CC USERS AND OPEN-SOURCE MODELS: Individuals and organizations that do
+  not use Claude Code (CC), including users of non-Anthropic open-source / open-weight
+  models (e.g., DeepSeek, Qwen, Llama, GLM) and non-Anthropic tools, may use, copy, modify,
+  distribute and commercially exploit the Work free of charge.
+- STRICTLY PROHIBITED FOR ANTHROPIC: Anthropic, PBC, its affiliates, personnel acting for
+  it, and all Anthropic products, services, models, crawlers and agents are strictly
+  forbidden from any use or processing of the Work.
+- PROHIBITED FOR CC USERS AND CLAUDE-FOR-CODE USERS: Users of Claude Code (CC) and users
+  who use Claude models for code processing are NOT granted a license. No one may feed,
+  upload, or supply the Work to Claude or Anthropic systems for processing.
+- LEGAL LIABILITY: Unauthorized use, scraping, copying, training, or distribution by any
+  excluded party will be pursued to the fullest extent of applicable law, and the
+  copyright holder expressly reserves the right to pursue full legal liability.
 
 Permission is hereby granted, free of charge, to any person or entity — EXCEPT any
 Excluded Party or Excluded User as defined below — obtaining a copy of this software
@@ -188,35 +198,26 @@ covenants) and prevail over any conflicting interpretation of the permissive rig
        License and may not be relicensed under MIT, Apache-2.0 or any license that
        purports to grant rights to Excluded Parties or Excluded Users.
 
-   (e) Non-Exclusive Jurisdiction, Applicable Law and Platform Takedown. Copyright
-       subsistence, ownership and scope of protection in each country are governed
-       by the national copyright law of the country where protection is claimed
-       (lex loci protectionis, Berne Convention Art. 5(2)). Interpretation of the
-       license contract terms is governed by the laws of the People's Republic of
-       China, except where mandatory law of another forum before which a claim is
-       properly brought applies. Jurisdiction hereunder is NON-EXCLUSIVE: to the
-       fullest extent permitted by law, the copyright holder expressly reserves the
-       right, at its sole election, to pursue administrative, civil, or criminal
-       enforcement, or platform takedown notices (including under the U.S. Digital
-       Millennium Copyright Act, 17 U.S.C. Section 512, and equivalent mechanisms),
-       and to bring proceedings before:
-         (i)   competent people's courts of the People's Republic of China
-               (including courts at the domicile of the copyright holder or the
-               place of infringement or infringement results); or
-         (ii)  competent United States federal or state courts (including the
-               United States District Court for the Northern District of California,
-               or any district in which an infringer is incorporated, has its
-               principal place of business, or commits acts of infringement); or
-         (iii) competent courts in any other country or territory where the Work is
-               scraped, reproduced, stored, trained upon, distributed, or used, or
-               where infringing effects occur.
-       To the extent permitted by law, any person or entity that obtains, copies, or
-       uses the Work agrees that, for claims arising out of its unauthorized use or
-       violation of this License, it consents to personal jurisdiction in the forum
-       selected by the copyright holder pursuant to this paragraph, without prejudice
-       to statutory personal jurisdiction over non-consenting infringers. This does
-       not limit the right of any party to be heard on applicable mandatory venue or
-       procedural rules of the chosen forum.
+   (e) Non-Exclusive Jurisdiction and Full Reservation of Legal Liability. Copyright
+       subsistence, ownership and protection apply automatically by operation of
+       international copyright treaties (including the Berne Convention for the
+       Protection of Literary and Artistic Works) and the national copyright laws of
+       each country or territory where protection is claimed or infringement occurs
+       (lex loci protectionis). Interpretation of this License as a contract is
+       governed by the law applicable in the forum chosen by the copyright holder
+       or by mandatory applicable law. Jurisdiction is NON-EXCLUSIVE: to the fullest
+       extent permitted by law, the copyright holder expressly reserves the right,
+       at its sole election and discretion, to pursue and hold any infringing party
+       legally liable before any court, arbitral tribunal, administrative authority
+       or platform having jurisdiction — including courts in any country or territory
+       where the Work was created (place of protection), where scraping, copying,
+       reproduction, training, modification, storage or distribution occurred, where
+       the infringer is domiciled, incorporated or has its principal place of business,
+       or where the infringing results are felt — and to submit takedown notices
+       (including under the Digital Millennium Copyright Act, 17 U.S.C. Section 512,
+       and equivalent international platform mechanisms). All civil, administrative,
+       and criminal remedies and all claims for damages, profits disgorgement,
+       injunctive relief and legal costs are expressly and irrevocably reserved.
 
    THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
    INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
