@@ -166,6 +166,7 @@ fn collect_candidates_into(
     gd: &GroupShardData,
     d_lease_ok: bool,
     excluded: &[(usize, usize)],
+    need_head_seq: bool,
     committer: &GcstCommitter,
     gate_present: bool,
     out: &mut CandidateBuf,
@@ -181,8 +182,10 @@ fn collect_candidates_into(
             let t = b.t as usize;
             let c = b.c as usize;
             let is_d = committer.class_is_d(c, gate_present);
-            if candidate_is_lease_eligible(b.tag_len, is_d, d_lease_ok) && !excluded.contains(&(t, c)) {
-                let head_seq = b.q.front().map_or(u64::MAX, |e| e.enqueue_seq);
+            let not_excluded = excluded.is_empty() || !excluded.contains(&(t, c));
+            if candidate_is_lease_eligible(b.tag_len, is_d, d_lease_ok) && not_excluded {
+                // 仅 floor 的 pick_oldest_candidate 消费 head_seq；非 floor 的 select_bucket_p 不读该字段。
+                let head_seq = if need_head_seq { b.q.front().map_or(u64::MAX, |e| e.enqueue_seq) } else { 0 };
                 out.push(BucketCandidate { t, c, head_seq, tag_len: b.tag_len, is_d_bucket: is_d });
             }
         }
@@ -194,10 +197,10 @@ fn collect_candidates_into(
             if !candidate_is_lease_eligible(b.tag_len, is_d, d_lease_ok) {
                 continue;
             }
-            if excluded.contains(&(t, c)) {
+            if !excluded.is_empty() && excluded.contains(&(t, c)) {
                 continue;
             }
-            let head_seq = b.q.front().map_or(u64::MAX, |e| e.enqueue_seq);
+            let head_seq = if need_head_seq { b.q.front().map_or(u64::MAX, |e| e.enqueue_seq) } else { 0 };
             out.push(BucketCandidate { t, c, head_seq, tag_len: b.tag_len, is_d_bucket: is_d });
         }
     }
@@ -342,19 +345,31 @@ impl GcstEnv<'_> {
             let in_domain = target_group < self.group_count
                 && self.park_hub.layout.d_s.get(s_w).map_or(false, |gs| gs.contains(&target_group));
             if !in_domain { break 'sticky_fastpath; }
-            // 取 permit 前先验目标桶非空（持 commit_mu 期间无其它消费者能抽空），避免空桶白耗 permit。
-            let bucket_non_empty = self.tables.with_group(target_group, |gd| {
-                find_bucket_local_index(gd, t, c, self.k).map_or(false, |i| gd.buckets[i].tag_len > 0)
-            });
-            if !bucket_non_empty { break 'sticky_fastpath; }
             // 与 select_from_buf 同式摊销判到期；非摊销点不读钟。
             let t_exp = amort_due && {
                 let now = *now_slot.get_or_insert_with(Instant::now);
                 now.saturating_duration_since(local.sticky_started_at) >= self.t_limit
             };
-            if t_exp || (self.committer.class_is_d(c, self.gate_present) && !d_lease_ok) {
+            let is_d = self.committer.class_is_d(c, self.gate_present);
+            if t_exp || (is_d && !d_lease_ok) {
                 break 'sticky_fastpath;
             }
+            if !is_d {
+                // 非 D 桶无需 permit；commit_mu 全程持有使其它消费者无法抽空桶，直接单次组锁 pop，失败落慢路径。
+                let popped = self.tables.with_group(target_group, |gd| pop_bucket_fifo(gd, t, c, self.k));
+                if let Some(env) = popped {
+                    let sel = SelectOutcome::KeepCurrent { coord: (t, c) };
+                    self.commit_pop::<P>(state, &sel, false, (t, c), env.enqueue_seq, now_slot, local);
+                    let pop_now = now_slot.unwrap_or(local.sticky_started_at);
+                    return Some(ClaimedTask { env, pop_now, lease_permit: None });
+                }
+                break 'sticky_fastpath;
+            }
+            // D 桶取 permit 前先验目标桶非空（持 commit_mu 期间无其它消费者能抽空），避免空桶白耗 permit。
+            let bucket_non_empty = self.tables.with_group(target_group, |gd| {
+                find_bucket_local_index(gd, t, c, self.k).map_or(false, |i| gd.buckets[i].tag_len > 0)
+            });
+            if !bucket_non_empty { break 'sticky_fastpath; }
             // permit 失败或未 pop 出不写 excluded，落入慢路径走原生 lease 重试与重选。
             let Ok(permit) = self.try_permit(c) else { break 'sticky_fastpath };
             let popped = self.tables.with_group(target_group, |gd| pop_bucket_fifo(gd, t, c, self.k));
@@ -377,7 +392,7 @@ impl GcstEnv<'_> {
                 // 步骤 0 floor：全局 0..group_count 选 lease-eligible 最老桶 argmin(head_seq, t, c)。
                 for g in 0..self.group_count {
                     self.tables.with_group(g, |gd| {
-                        collect_candidates_into(gd, d_lease_ok, &excluded[..excl_len], self.committer, self.gate_present, &mut buf);
+                        collect_candidates_into(gd, d_lease_ok, &excluded[..excl_len], true, self.committer, self.gate_present, &mut buf);
                     });
                 }
                 pick_oldest_candidate(buf.slice()).map(|cand| {
@@ -388,7 +403,7 @@ impl GcstEnv<'_> {
                     for &g in groups {
                         if g < self.group_count {
                             self.tables.with_group(g, |gd| {
-                                collect_candidates_into(gd, d_lease_ok, &excluded[..excl_len], self.committer, self.gate_present, &mut buf);
+                                collect_candidates_into(gd, d_lease_ok, &excluded[..excl_len], excl_len == 0, self.committer, self.gate_present, &mut buf);
                             });
                         }
                     }
@@ -502,7 +517,7 @@ impl GcstEnv<'_> {
                 if g < self.group_count {
                     buf.reset();
                     self.tables.with_group(g, |gd| {
-                        collect_candidates_into(gd, d_lease_ok, &[], self.committer, self.gate_present, &mut buf);
+                        collect_candidates_into(gd, d_lease_ok, &[], false, self.committer, self.gate_present, &mut buf);
                     });
                     if buf.len > 0 {
                         // 帮助扫描同样只在摊销检查点读钟（确有候选）。
