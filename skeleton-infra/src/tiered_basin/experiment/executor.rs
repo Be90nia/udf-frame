@@ -190,6 +190,44 @@ fn record_terminal(
     }
 }
 
+#[inline]
+fn outcome_index(outcome: TaskOutcome) -> usize {
+    match outcome {
+        TaskOutcome::Completed => 0,
+        TaskOutcome::CancelledBeforeStart => 1,
+        TaskOutcome::CancelledCooperative => 2,
+        TaskOutcome::Panicked => 3,
+        TaskOutcome::WorkerExit => 4,
+    }
+}
+
+fn record_terminal_local(
+    local_outcomes: &mut [u64; 5],
+    slot: &Arc<TaskSlot>,
+    outcome: TaskOutcome,
+    result: Option<Box<dyn std::any::Any + Send>>,
+) {
+    if tb_core::write_terminal_once(slot, outcome, result) {
+        local_outcomes[outcome_index(outcome)] += 1;
+    }
+}
+
+fn flush_worker_local_counters(core: &ExperimentExecutorCore, counts: &mut [u64; 5]) {
+    let targets = [
+        &core.completed_total,
+        &core.cancelled_before_start_total,
+        &core.cancelled_coop_total,
+        &core.panicked_total,
+        &core.worker_exit_total,
+    ];
+    for (target, count) in targets.into_iter().zip(counts.iter()) {
+        if *count != 0 {
+            target.fetch_add(*count, Ordering::Relaxed);
+        }
+    }
+    *counts = [0; 5];
+}
+
 fn bucket_local_pos(gd: &GroupShardData, t: usize, c: usize, k: usize) -> Option<usize> {
     if let Some(&p) = gd.pos_of.get(t * k + c) {
         if p != u32::MAX && (p as usize) < gd.buckets.len() {
@@ -334,7 +372,7 @@ fn build_join_report(core: &ExperimentExecutorCore, workers_joined: usize) -> Ex
     }
 }
 
-fn execute_claimed(core: &Arc<ExperimentExecutorCore>, claimed: ClaimedTask) {
+fn execute_claimed(core: &Arc<ExperimentExecutorCore>, claimed: ClaimedTask, local_outcomes: &mut [u64; 5]) {
     let ClaimedTask { mut env, lease_permit, .. } = claimed;
     let close_u8 = core.close_state.load(Ordering::Acquire);
     let cancelled_before_start = env.cancellable
@@ -343,8 +381,7 @@ fn execute_claimed(core: &Arc<ExperimentExecutorCore>, claimed: ClaimedTask) {
     if cancelled_before_start {
         let run = env.run.take();
         drop(lease_permit);
-        record_terminal(core, &env.slot, TaskOutcome::CancelledBeforeStart, None);
-        core.running_total.fetch_sub(1, Ordering::AcqRel);
+        record_terminal_local(local_outcomes, &env.slot, TaskOutcome::CancelledBeforeStart, None);
         let _ = catch_unwind(AssertUnwindSafe(|| drop(run)));
         drop(env);
     } else {
@@ -388,8 +425,7 @@ fn execute_claimed(core: &Arc<ExperimentExecutorCore>, claimed: ClaimedTask) {
             }
             drop(permit); // LeaseMu + ParkMu 通知均在零其它锁持有下完成
         }
-        record_terminal(core, &env.slot, outcome, result);
-        core.running_total.fetch_sub(1, Ordering::AcqRel);
+        record_terminal_local(local_outcomes, &env.slot, outcome, result);
         drop(env);
     }
 
@@ -693,6 +729,8 @@ fn worker_loop(core: Arc<ExperimentExecutorCore>, worker_id: usize) {
         .map_or(&ALWAYS_LEASE_OK, |g| &g.d_lease_avail.0);
     let mut h_snap = PolicySnapshot { epoch: 0, expires_at_ms: 0, policy_mirror: 0, flags: 0 };
     let mut h_tick = 0u32;
+    let mut local_outcomes = [0u64; 5usize];
+    let mut counted_running = false;
 
     loop {
         let claimed = claim_once(&core, worker_id, &mut local, &mut wp);
@@ -706,10 +744,19 @@ fn worker_loop(core: Arc<ExperimentExecutorCore>, worker_id: usize) {
         }
 
         if let Some(c) = claimed {
-            core.running_total.fetch_add(1, Ordering::AcqRel);
-            core.note_watermark();
-            execute_claimed(&core, c);
+            if !counted_running {
+                core.running_total.fetch_add(1, Ordering::Relaxed);
+                counted_running = true;
+            }
+            execute_claimed(&core, c, &mut local_outcomes);
             continue;
+        }
+
+        // 顺序铁律：先合并本地终态计数再扣 running_total，杜绝关闭判定看到「running 已清零但终态未落账」的假完成窗口。
+        flush_worker_local_counters(&core, &mut local_outcomes);
+        if counted_running {
+            core.running_total.fetch_sub(1, Ordering::Relaxed);
+            counted_running = false;
         }
 
         let close_u8 = core.close_state.load(Ordering::Acquire);
@@ -2059,5 +2106,41 @@ mod tests {
         let (slow_log, slow_pops_clock) = run_case(false);
         assert_eq!(fast_log, slow_log, "L3 fast path sequence must match slow-path reference");
         assert_eq!(fast_pops_clock, slow_pops_clock, "clock-amortization cursor must match");
+    }
+
+    #[test]
+    fn t_executor_l6_local_outcome_flush_and_running_conservation() {
+        let _serial = crate::tiered_basin::experiment::serial_test_guard();
+        let exec = ExperimentExecutor::builder(4, 4).worker_count(4).build().expect("valid");
+        let cid = exec.class_id(0).unwrap();
+        let mut handles = Vec::new();
+        for i in 0..500u32 {
+            handles.push(exec.submit(SubmitItem {
+                options: submit_opts(cid, (i % 4) as u8),
+                handle: i,
+                job: |_ct, v: u32| {
+                    for _ in 0..2_000 {
+                        std::hint::spin_loop();
+                    }
+                    TaskExit::Completed(v)
+                },
+            }).unwrap());
+        }
+        for (i, h) in handles.iter().enumerate() {
+            assert_eq!(h.wait_timeout(Duration::from_secs(10)), WaitOutcome::Completed(i as u32));
+        }
+        let t0 = Instant::now();
+        while exec.metrics_snapshot().running_total != 0 && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::yield_now();
+        }
+        let m = exec.metrics_snapshot();
+        assert_eq!(m.running_total, 0);
+        assert_eq!(m.admitted_total, 500);
+        drop(handles);
+        exec.close(CloseMode::Drain);
+        let rep = exec.join();
+        assert_eq!(rep.completed_total, 500);
+        assert_eq!(rep.admitted_total, 500);
+        assert_eq!(rep.five_outcome_sum(), rep.admitted_total);
     }
 }
