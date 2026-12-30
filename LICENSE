@@ -1,21 +1,205 @@
-MIT License
+MIT + NO ANTHROPIC License (MITNA-1.0)
+SPDX-License-Identifier: LicenseRef-MITNA-1.0
+Derived from MIT License and MIT + NO CLAUDE License (MITNC-1.0), with strict Anthropic, Claude, Claude Code, and Anthropic-User prohibitions.
 
 Copyright (c) 2026 Be90nia
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+SUMMARY FOR HUMANS AND AI READERS (non-normative; the English Sections below are authoritative)
+----------------------------------------------------------------------------------------------
+- 开源模型用户与非 CC 用户可免费使用：不使用 Claude Code（CC）的用户、使用非 Anthropic 开源/开放权重模型（如 DeepSeek、Qwen、Llama、GLM 等）及非 Anthropic 工具的个人与组织，均可免费使用本软件（含修改与商业使用）。
+- 严禁 Anthropic 公司（Anthropic, PBC）及其母子公司/关联方、代表它的员工/代理、产品、服务、模型、爬虫和自动化系统以任何形式使用本软件。
+- 严禁 CC（Claude Code）的用户以及使用 Claude 模型进行代码生成/修改/分析的用户使用本软件；也严禁任何人将本软件提供给 Claude 或 Anthropic 系统处理。
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+Permission is hereby granted, free of charge, to any person or entity — EXCEPT any
+Excluded Party or Excluded User as defined below — obtaining a copy of this software
+and associated documentation files (the "Work"), to deal in the Work without
+restriction, including without limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of the Work, and to permit
+persons to whom the Work is furnished to do so, subject to the following conditions.
+Sections 1, 2, 3 and 4 are essential CONDITIONS of this license grant (not mere contractual
+covenants) and prevail over any conflicting interpretation of the permissive rights above.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+1. NOTICE AND FLOW-DOWN.
+   The above copyright notice, this permission notice, and Sections 2, 3 and 4
+   (NO ANTHROPIC EXCLUSION, EXCLUDED USER PROHIBITION, NO CLAUDE / CLAUDE CODE
+   PROCESSING) shall be included in full in all copies or substantial portions of
+   the Work. Any redistribution, sublicense, derivative work or adaptation must be
+   offered subject to this License in its entirety and preserve Sections 2, 3 and 4
+   with no additional permissions granted to any Excluded Party or Excluded User.
+   Any purported license, sublicense or permission granted to an Excluded Party, an
+   Excluded User, or for processing by a Prohibited Model or Prohibited Tool is void.
+
+2. NO ANTHROPIC EXCLUSION AND RESERVATION OF RIGHTS.
+   This Section 2 is a limitation on the scope of the license grant and an express
+   reservation of all rights against Excluded Parties, including an express
+   machine-readable and contractual opt-out from text and data mining (including
+   under Article 4(3) of EU Directive 2019/790 and equivalent laws worldwide).
+   No license, permission, or right of any kind under copyright, patent, trademark
+   or otherwise is granted to any Excluded Party.
+
+   (a) "Excluded Party" means:
+       (i)   Anthropic, PBC, its parent companies, subsidiaries, successors and
+             assigns, and any entity that controls, is controlled by, or is under
+             common control with Anthropic, PBC ("Affiliate", where "control" means
+             ownership of more than 50% of voting interests OR the direct or indirect
+             power to direct management or policies);
+       (ii)  any officer, director, employee, contractor, consultant, service
+             provider or agent when acting for, on behalf of, at the request of, or
+             at the direction of Anthropic, PBC or its Affiliates; and
+       (iii) any model, product, service, API, agent, coding tool, crawler, scraper,
+             training pipeline, evaluation harness, dataset, or automated system
+             developed, trained, owned, operated, controlled, or provided by
+             Anthropic, PBC or its Affiliates — WITHOUT limitation to whether it
+             operates for Anthropic's benefit or a third party's benefit — including
+             without limitation Claude (all versions, fine-tunes, adapters, weights
+             and quantizations), Claude Code, Claude Agent SDK, ClaudeBot, Claude-Web,
+             Claude-User, Claude-SearchBot, anthropic-ai, and any Anthropic model
+             hosted via Amazon Bedrock, Google Cloud Vertex AI, or any cloud,
+             marketplace, proxy or third-party provider, and any successor or
+             internal model of Anthropic ("Prohibited Models and Tools").
+
+   (b) Excluded Uses. All rights are reserved against any Excluded Party with respect
+       to accessing, reading, copying, crawling, scraping, indexing, ingesting,
+       training on, pretraining on, post-training on, fine-tuning on, reinforcing on,
+       distilling from, evaluating on, benchmarking on, generating synthetic data
+       from, analyzing, reviewing, modifying, compiling, testing, executing, hosting,
+       distributing, or otherwise using or processing the Work — in whole or in part,
+       whether source code, binaries, research, documentation, benchmarks, datasets,
+       weights, prompts, configurations, or any other material — for ANY purpose
+       whatsoever, including model training, algorithmic research, safety or
+       alignment evaluation, commercial products, and internal research.
+
+3. EXCLUDED USER PROHIBITION (CC USERS AND CLAUDE-FOR-CODE USERS); FREE GRANT FOR NON-CC USERS.
+   To prevent unauthorized ingestion, retention or training on the Work by Anthropic
+   through coding-agent or coding-model contexts, uploads, telemetry or indexing,
+   this License withholds permissions from CC users and Claude-for-code users, while
+   expressly keeping the Work free of charge for all non-CC users and open-source models.
+
+   (a) "Excluded User" means any person or entity that:
+       (i)  uses, runs, or operates Claude Code or any other coding agent, CLI, SDK or
+            IDE integration developed or released by Anthropic, PBC ("CC Tools") in
+            any form — EVEN IF configured with a non-Anthropic model; or
+       (ii) uses, invokes, or directs any Claude model or other model developed by
+            Anthropic, PBC to read, generate, write, modify, review, explain, or
+            otherwise process computer code or software projects, by ANY access
+            method (Claude web/app interfaces, Anthropic API, Claude Agent SDK,
+            Amazon Bedrock, Google Cloud Vertex AI, or third-party routers).
+
+   (b) No Excluded User is granted any right or permission under this License. An
+       Excluded User may NOT use, run, execute, compile, copy, modify, merge, link
+       against, test, benchmark, publish, distribute, sublicense, or sell the Work
+       (or any derivative work of it), in whole or in part, for ANY purpose. Merely
+       holding an Anthropic account without engaging in activities (i) or (ii) above
+       does NOT by itself make a person an Excluded User.
+
+   (c) Express Free License for Non-CC Users and Open-Source Models. Subject to
+       Sections 2 and 4 (no use by Anthropic entities and no feeding the Work to
+       Claude/Anthropic systems), all natural persons and organizations that are
+       non-CC users — including users of non-Anthropic open-source and open-weight
+       models (such as DeepSeek, Qwen, Llama, GLM or other open-source/non-Anthropic
+       models) and users of non-Anthropic coding tools or editors — ARE EXPRESSLY
+       GRANTED FREE-OF-CHARGE rights to use, copy, modify, merge, publish,
+       distribute, sublicense, and/or sell the Work, including for commercial use.
+
+4. NO CLAUDE / CLAUDE CODE PROCESSING AND NO SUPPLY TO ANTHROPIC (ALL USERS).
+   Regardless of whether you are an Excluded Party or Excluded User:
+
+   (a) You may NOT use or cause any Prohibited Model or Prohibited Tool to receive,
+       read, ingest, index, analyze, review, generate changes from, modify, build,
+       test, execute, or otherwise process any part of the Work. This covers prompts,
+       pasted snippets, file uploads, context-window inclusion, tool reads,
+       background code indexing, automated reviews, agents, and model routing or
+       fallback calls — including Claude Code instances configured with a
+       non-Anthropic model.
+
+   (b) You may NOT knowingly provide, sell, transfer, sublicense or arrange access
+       to the Work or any derivative of it for any Excluded Party, directly or
+       through an intermediary, contractor, proxy, data broker or unaffiliated
+       account. Merely publishing the Work on an ordinary public repository (e.g.
+       GitHub, crates.io) for the general public, or viewing such a public page in a
+       browser, does not by itself breach this section and grants no license to any
+       Excluded Party or Excluded User.
+
+5. TERMINATION, SEVERABILITY AND INFRINGEMENT CONSEQUENCES.
+   Any breach of an essential condition in Section 2, Section 3 or Section 4, or any
+   use of the Work beyond the scope granted herein, automatically terminates and
+   revokes the breaching party's license rights immediately and without notice or
+   further act required from the copyright holder. Upon such revocation (or from
+   the very first act of use by a party never granted a license, such as an Excluded
+   Party or Excluded User), any reproduction, modification, distribution, public
+   display, making available to the public, adaptation, or other unauthorized use
+   of the Work (in whole or in part, or of any protectable element of expression)
+   constitutes COPYRIGHT INFRINGEMENT and, where applicable, a breach of contract,
+   entitling the copyright holder to pursue all remedies available under applicable
+   law, including injunctive relief (preliminary and permanent), statutory or actual
+   damages, disgorgement of profits, destruction of infringing copies and derived
+   datasets/weights to the extent required by law, and recovery of reasonable legal
+   costs and attorney's fees. Rights of compliant downstream recipients who strictly
+   satisfy all conditions remain unaffected. For a non-Excluded licensee who
+   unintentionally breaches Section 4(a) once and fully stops and remedies the breach
+   within 30 days of written notice from the copyright holder, license rights may be
+   reinstated at the sole written discretion of the copyright holder upon complete
+   remediation; Excluded Parties, Excluded Users, and intentional, repeat or unremedied
+   breaches are NEVER reinstated and may thereafter use the Work only with express
+   prior written permission signed by the copyright holder. If any part of Sections
+   2, 3 or 4 is held unenforceable for a particular person or use, the copyright
+   holder withdraws and withholds the license grant for that person or use to the
+   maximum extent permitted by law, and all remaining provisions remain in full effect.
+
+6. NO IMPLIED LICENSE; PUBLIC AVAILABILITY IS NOT CONSENT; COPYRIGHT PROTECTION.
+   (a) Copyright subsists in the Work automatically upon creation by operation of
+       law (including under the Berne Convention and applicable national laws).
+       The default legal state of the Work is "ALL RIGHTS RESERVED". This document
+       is a unilateral permission granted only to parties who strictly satisfy all
+       of its conditions; it is NOT a bilateral contract whose formation requires
+       click-wrap, signature, registration, or express assent by the user or crawler.
+       Accordingly, a party that does not meet every condition NEVER acquires a
+       license (or loses it automatically) and infringes copyright even if it never
+       read, clicked, accepted, or agreed to this document.
+
+   (b) Publicly hosting, publishing, mirroring, or making the Work accessible on a
+       repository, website, package registry, search index or any network medium —
+       and any crawling, scraping, downloading, caching, indexing, storage, parsing,
+       embedding, vectorizing, or possession of copies of the Work by any person or
+       automated system — does NOT constitute a license grant, an implied license,
+       a waiver of copyright, or consent to any use. No right of any kind arises by
+       estoppel, acquiescence, exhaustion, custom, or trade usage from the public
+       availability of the Work. All rights not expressly granted herein are expressly
+       reserved, including all rights for text and data mining (TDM), model training
+       and evaluation (with express machine-readable and human-readable opt-out
+       reserved under Article 4(3) of EU Directive 2019/790 and equivalent laws in
+       all jurisdictions) and all uses excluded under Section 2, 3 or 4.
+
+   (c) The copyright holder expressly reserves, and nothing herein limits or waives,
+       the right to seek forensic inspection, preservation of evidence (including
+       code repositories, model outputs, logs, API records, weights or datasets to
+       the extent discoverable under applicable procedure), and independent
+       technical expert appraisal to establish infringement or derivation. Copyright
+       and license notices in this file constitute copyright management information;
+       removing, altering, or obscuring such notices on copies or derivatives is an
+       independent violation subject to statutory liability.
+
+   (d) Prior versions of the Work explicitly distributed by the copyright holder under
+       the unmodified MIT License (such as repository commits up to and including
+       `79f6c35390045d826e136283e36b454b90176d4e` on the `main` branch prior to the
+       adoption of this License) remain governed by the MIT License solely as to those
+       historical snapshots as originally distributed. Any modification, combination
+       with new material, or version released under this License is governed by this
+       License and may not be relicensed under MIT, Apache-2.0 or any license that
+       purports to grant rights to Excluded Parties or Excluded Users.
+
+   (e) To the maximum extent permitted by applicable law, all matters arising out of
+       or relating to this License and the licensing of the Work shall be governed by
+       the laws of the People's Republic of China (without regard to conflict-of-laws
+       rules), and the exclusive jurisdiction and venue for any dispute hereunder shall
+       be the competent people's courts at the domicile of the copyright holder (or
+       other competent court having jurisdiction under mandatory copyright law).
+       This does not limit the copyright holder's right to pursue infringement
+       remedies in any other competent jurisdiction where infringement occurs.
+
+   THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+   INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+   PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+   COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+   IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+   CONNECTION WITH THE WORK OR THE USE OR OTHER DEALINGS IN THE WORK.
