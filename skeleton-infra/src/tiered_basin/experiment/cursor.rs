@@ -281,27 +281,52 @@ pub(crate) fn select_bucket_p<P: PolicySpec>(input: &SelectionInput<'_>, t_expir
     }
 }
 
+struct LensBuf {
+    items: [std::mem::MaybeUninit<usize>; 512],
+}
+
+impl LensBuf {
+    fn new() -> Self { Self { items: [std::mem::MaybeUninit::uninit(); 512] } }
+
+    #[inline]
+    fn write(&mut self, i: usize, val: usize) { self.items[i].write(val); }
+
+    #[inline]
+    fn get(&self, i: usize) -> usize {
+        // SAFETY: lens 仅在被对应 (t, c) 位图位（class_bits[t] 对应 bit）置位的分支里读取；
+        // 每个被置位的 bit 在写入循环里必先执行过 lens.write(t * 64 + c, cd.tag_len)，故读取槽位均已初始化。
+        unsafe { self.items[i].assume_init() }
+    }
+}
+
 #[inline]
-fn pick_class_in_tier_bits(bits: u64, lens: &[usize; 512], t: usize, k_classes: u32, rr_start: u32, exclude_c: Option<usize>) -> Option<usize> {
+fn pick_class_in_tier_bits(bits: u64, lens: &LensBuf, t: usize, k_classes: u32, rr_start: u32, exclude_c: Option<usize>) -> Option<usize> {
     if k_classes == 0 {
         return None;
     }
-    let k = k_classes as u64;
-    let start = (rr_start % k_classes) as u64;
+    debug_assert!(k_classes <= 64);
+    let k = k_classes;
+    let start = rr_start % k;
+    let mask_k = if k == 64 { u64::MAX } else { (1u64 << k) - 1 };
+    let m = bits & mask_k;
+    // k 位环内旋转：把原 bit start 移到 bit 0（u64::rotate_right 按 64 位回绕会错位，故用移位对实现 k 位回绕）。
+    let rot = if start == 0 { m } else { ((m >> start) | (m << (k - start))) & mask_k };
+    let mut rem = rot;
     let mut best: Option<usize> = None;
     let mut best_len = 0usize;
-    for off in 0..k {
-        let c = ((start + off) % k) as usize;
-        if Some(c) == exclude_c {
-            continue;
-        }
-        if (bits >> c) & 1 != 0 {
-            let l = lens[t * 64 + c];
+    while rem != 0 {
+        let off = rem.trailing_zeros();
+        // start < k 且 off < k => start + off < 2k，一次减法替代取模。
+        let sum = start + off;
+        let c = (if sum >= k { sum - k } else { sum }) as usize;
+        if Some(c) != exclude_c {
+            let l = lens.get(t * 64 + c);
             if l > best_len {
                 best_len = l;
                 best = Some(c);
             }
         }
+        rem &= rem - 1;
     }
     best
 }
@@ -323,7 +348,7 @@ pub(crate) fn select_bucket_p_indexed<P: PolicySpec>(input: &SelectionInput<'_>,
     }
 
     let mut class_bits = [0u64; 8];
-    let mut lens = [0usize; 512];
+    let mut lens = LensBuf::new();
     let mut tier_mask = 0u64;
     let wt_cap = w_tiers.min(64);
     let kc_cap = k_classes.min(64);
@@ -340,7 +365,7 @@ pub(crate) fn select_bucket_p_indexed<P: PolicySpec>(input: &SelectionInput<'_>,
             let bit = 1u64 << c;
             // 与 candidates.iter().find(...) 取首个匹配项同义：重复坐标只记录首个出现的桶深。
             if class_bits[t] & bit == 0 {
-                lens[t * 64 + c] = cd.tag_len;
+                lens.write(t * 64 + c, cd.tag_len);
             }
             class_bits[t] |= bit;
         }
@@ -936,6 +961,56 @@ mod tests {
                 select_bucket_p::<PolicyImpl<false, true, false>>(&input, true, w, k),
                 select_bucket_p_indexed::<PolicyImpl<false, true, false>>(&input, true, w, k)
             );
+        }
+    }
+
+    #[test]
+    fn t_pick_class_in_tier_bits_rotated_matches_naive_reference() {
+        let mut state: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for case in 0..50_000usize {
+            let k_classes = 1 + (next_u64() % 64) as u32;
+            let mask_k = if k_classes == 64 { u64::MAX } else { (1u64 << k_classes) - 1 };
+            // 偶数轮混入 >= k 的高位噪声，验证只扫描 0..k 类
+            let bits = if case % 2 == 0 { next_u64() } else { next_u64() & mask_k };
+            let rr_start = (next_u64() % 501) as u32;
+            let exclude_c = match next_u64() % 3 {
+                0 => None,
+                _ => Some((next_u64() % k_classes as u64) as usize),
+            };
+            let t = (next_u64() % 8) as usize;
+            let mut lens = LensBuf::new();
+            let mut ref_lens = [0usize; 512];
+            for i in 0..512 {
+                let v = (next_u64() % 32) as usize;
+                lens.write(i, v);
+                ref_lens[i] = v;
+            }
+
+            let got = pick_class_in_tier_bits(bits, &lens, t, k_classes, rr_start, exclude_c);
+
+            let start = (rr_start % k_classes) as usize;
+            let mut expected: Option<usize> = None;
+            let mut best_len = 0usize;
+            for off in 0..k_classes as usize {
+                let c = (start + off) % k_classes as usize;
+                if Some(c) == exclude_c {
+                    continue;
+                }
+                if (bits >> c) & 1 != 0 {
+                    let l = ref_lens[t * 64 + c];
+                    if l > best_len {
+                        best_len = l;
+                        expected = Some(c);
+                    }
+                }
+            }
+            assert_eq!(got, expected, "case {case} k={k_classes} bits={bits:#x} rr={rr_start} excl={exclude_c:?}");
         }
     }
 }
