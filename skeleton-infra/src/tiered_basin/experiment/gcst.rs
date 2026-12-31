@@ -40,6 +40,7 @@ pub(crate) struct GcstCommitter {
     pub commit_mu: AuditMutex<GcstState>,
     is_d_class: Vec<bool>,
     sticky_q_bounded: Option<bool>,
+    pub(crate) floor_heads: Arc<[std::sync::atomic::AtomicU64]>,
     /// 提交域公平帽 M 违例计数（由执行器在装配时注入；None 时计数点为零开销直穿）。
     pub(crate) m_violation: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
@@ -62,8 +63,13 @@ impl GcstCommitter {
             ),
             is_d_class: Vec::new(),
             sticky_q_bounded: None,
+            floor_heads: Arc::from(Vec::new().into_boxed_slice()),
             m_violation: None,
         }
+    }
+
+    pub(crate) fn configure_floor_heads(&mut self, heads: Arc<[std::sync::atomic::AtomicU64]>) {
+        self.floor_heads = heads;
     }
 
     /// I-topo 在包 `Arc` 前配置下游 D 类掩码（长度 k）与 `sticky_q_bounded`（StickyFIFO 传 false，有界粘滞传 true）。
@@ -147,7 +153,13 @@ fn find_bucket_local_index(gd: &GroupShardData, t: usize, c: usize, k: usize) ->
 }
 
 /// 锁内 FIFO pop 并同步桶 `tag_len` / 组 `pending_in_group`（调用方已持分组锁，不持 lease_mu）。
-fn pop_bucket_fifo(gd: &mut GroupShardData, t: usize, c: usize, k: usize) -> Option<Envelope> {
+fn pop_bucket_fifo(
+    gd: &mut GroupShardData,
+    t: usize,
+    c: usize,
+    k: usize,
+    floor_heads: &[std::sync::atomic::AtomicU64],
+) -> Option<Envelope> {
     let idx = find_bucket_local_index(gd, t, c, k)?;
     let env = gd.buckets[idx].q.pop_front()?;
     gd.buckets[idx].tag_len = gd.buckets[idx].tag_len.saturating_sub(1);
@@ -157,6 +169,12 @@ fn pop_bucket_fifo(gd: &mut GroupShardData, t: usize, c: usize, k: usize) -> Opt
             gd.non_empty_hint &= !(1u64 << idx);
         } else {
             gd.non_empty_hint |= 1u64 << idx;
+        }
+    }
+    if let Some(bidx) = t.checked_mul(k).and_then(|v| v.checked_add(c)) {
+        if bidx < floor_heads.len() {
+            let next_seq = gd.buckets[idx].q.front().map_or(u64::MAX, |e| e.enqueue_seq);
+            floor_heads[bidx].store(next_seq, Ordering::Release);
         }
     }
     Some(env)
@@ -356,7 +374,9 @@ impl GcstEnv<'_> {
             }
             if !is_d {
                 // 非 D 桶无需 permit；commit_mu 全程持有使其它消费者无法抽空桶，直接单次组锁 pop，失败落慢路径。
-                let popped = self.tables.with_group(target_group, |gd| pop_bucket_fifo(gd, t, c, self.k));
+                let popped = self.tables.with_group(target_group, |gd| {
+                    pop_bucket_fifo(gd, t, c, self.k, &self.committer.floor_heads)
+                });
                 if let Some(env) = popped {
                     let sel = SelectOutcome::KeepCurrent { coord: (t, c) };
                     self.commit_pop::<P>(state, &sel, false, (t, c), env.enqueue_seq, now_slot, local);
@@ -372,7 +392,9 @@ impl GcstEnv<'_> {
             if !bucket_non_empty { break 'sticky_fastpath; }
             // permit 失败或未 pop 出不写 excluded，落入慢路径走原生 lease 重试与重选。
             let Ok(permit) = self.try_permit(c) else { break 'sticky_fastpath };
-            let popped = self.tables.with_group(target_group, |gd| pop_bucket_fifo(gd, t, c, self.k));
+            let popped = self.tables.with_group(target_group, |gd| {
+                pop_bucket_fifo(gd, t, c, self.k, &self.committer.floor_heads)
+            });
             match popped {
                 Some(env) => {
                     let sel = SelectOutcome::KeepCurrent { coord: (t, c) };
@@ -385,19 +407,39 @@ impl GcstEnv<'_> {
         }
         // 候选缓冲跨尝试/跨帮助步骤复用：整条 claim 只初始化一次（MaybeUninit 零擦写）。
         let mut buf = CandidateBuf::new();
+        let heads: &[std::sync::atomic::AtomicU64] = &self.committer.floor_heads;
 
         for _attempt in 0..MAX_LEASE_ATTEMPTS {
             buf.reset();
             let selection: Option<(SelectOutcome, bool)> = if floor_due {
                 // 步骤 0 floor：全局 0..group_count 选 lease-eligible 最老桶 argmin(head_seq, t, c)。
-                for g in 0..self.group_count {
-                    self.tables.with_group(g, |gd| {
-                        collect_candidates_into(gd, d_lease_ok, &excluded[..excl_len], true, self.committer, self.gate_present, &mut buf);
-                    });
+                let mirror_usable = excl_len == 0
+                    && (!self.gate_present || d_lease_ok)
+                    && self.k > 0
+                    && self.w.checked_mul(self.k) == Some(heads.len())
+                    && heads.len() % self.k == 0;
+                if mirror_usable {
+                    let mut best: Option<(u64, usize)> = None;
+                    for (idx, head) in heads.iter().enumerate() {
+                        let seq = head.load(Ordering::Acquire);
+                        if seq != u64::MAX && best.map_or(true, |(bseq, bidx)| (seq, idx) < (bseq, bidx)) {
+                            best = Some((seq, idx));
+                        }
+                    }
+                    best.map(|(_, best_idx)| {
+                        let coord = (best_idx / self.k, best_idx % self.k);
+                        (SelectOutcome::KeepCurrent { coord }, true)
+                    })
+                } else {
+                    for g in 0..self.group_count {
+                        self.tables.with_group(g, |gd| {
+                            collect_candidates_into(gd, d_lease_ok, &excluded[..excl_len], true, self.committer, self.gate_present, &mut buf);
+                        });
+                    }
+                    pick_oldest_candidate(buf.slice()).map(|cand| {
+                        (SelectOutcome::KeepCurrent { coord: (cand.t, cand.c) }, true)
+                    })
                 }
-                pick_oldest_candidate(buf.slice()).map(|cand| {
-                    (SelectOutcome::KeepCurrent { coord: (cand.t, cand.c) }, true)
-                })
             } else {
                 if let Some(groups) = self.park_hub.layout.d_s.get(s_w) {
                     for &g in groups {
@@ -443,7 +485,9 @@ impl GcstEnv<'_> {
 
             let target_group = self.tables.group_of(coord.0, coord.1);
             // 仅持 commit_mu（lease_mu 已由 try_acquire 内部释放）锁目标分组短锁 FIFO pop。
-            let popped = self.tables.with_group(target_group, |gd| pop_bucket_fifo(gd, coord.0, coord.1, self.k));
+            let popped = self.tables.with_group(target_group, |gd| {
+                pop_bucket_fifo(gd, coord.0, coord.1, self.k, &self.committer.floor_heads)
+            });
             match popped {
                 Some(env) => {
                     self.commit_pop::<P>(state, &sel, is_floor, coord, env.enqueue_seq, now_slot, local);
@@ -527,7 +571,9 @@ impl GcstEnv<'_> {
                             match self.try_permit(coord.1) {
                                 Ok(permit) => {
                                     // 先放组锁 → lease_mu try_acquire（已在 try_permit 内完成并放 lease_mu）→ 组锁 FIFO pop。
-                                    let popped = self.tables.with_group(g, |gd| pop_bucket_fifo(gd, coord.0, coord.1, self.k));
+                                    let popped = self.tables.with_group(g, |gd| {
+                                        pop_bucket_fifo(gd, coord.0, coord.1, self.k, &self.committer.floor_heads)
+                                    });
                                     match popped {
                                         Some(env) => hit = Some((env, sel, coord, permit)),
                                         None => *leftover_permit = permit,
@@ -790,15 +836,15 @@ mod tests {
         gd.non_empty_hint |= 1u64 << local_idx;
         drop(gd);
         let mut gd = oq.owners[1].lock();
-        assert_eq!(pop_bucket_fifo(&mut gd, t, c, 4).map(|e| e.enqueue_seq), Some(10));
+        assert_eq!(pop_bucket_fifo(&mut gd, t, c, 4, &[]).map(|e| e.enqueue_seq), Some(10));
         assert_eq!(gd.buckets[local_idx].tag_len, 1);
         assert_eq!(gd.pending_in_group, 1);
         assert_ne!(gd.non_empty_hint & (1 << local_idx), 0);
-        assert_eq!(pop_bucket_fifo(&mut gd, t, c, 4).map(|e| e.enqueue_seq), Some(11));
+        assert_eq!(pop_bucket_fifo(&mut gd, t, c, 4, &[]).map(|e| e.enqueue_seq), Some(11));
         assert_eq!(gd.buckets[local_idx].tag_len, 0);
         assert_eq!(gd.pending_in_group, 0);
         assert_eq!(gd.non_empty_hint & (1 << local_idx), 0);
-        assert!(pop_bucket_fifo(&mut gd, t, c, 4).is_none());
+        assert!(pop_bucket_fifo(&mut gd, t, c, 4, &[]).is_none());
         assert_eq!(gd.pending_in_group, 0);
     }
 

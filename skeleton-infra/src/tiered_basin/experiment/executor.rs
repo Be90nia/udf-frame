@@ -112,6 +112,7 @@ pub(crate) struct ExperimentExecutorCore {
     pub(crate) park_hub: Arc<ParkHub>,
     pub(crate) window_gate: Option<Arc<WindowGate>>,
     pub(crate) gcst_committer: GcstCommitter,
+    pub(crate) floor_heads: Arc<[AtomicU64]>,
     pub(crate) requires_downstream: Vec<bool>,
     pub(crate) has_downstream_classes: bool,
     pub(crate) close_state: AtomicU8,
@@ -238,9 +239,19 @@ fn bucket_local_pos(gd: &GroupShardData, t: usize, c: usize, k: usize) -> Option
     gd.buckets.iter().position(|b| b.t as usize == t && b.c as usize == c)
 }
 
-fn push_envelope_locked(gd: &mut GroupShardData, t: usize, c: usize, k: usize, env: Envelope, capacity_bytes: &AtomicUsize) {
+fn push_envelope_locked(
+    gd: &mut GroupShardData,
+    t: usize,
+    c: usize,
+    k: usize,
+    env: Envelope,
+    capacity_bytes: &AtomicUsize,
+    floor_heads: &[AtomicU64],
+) {
     if let Some(pos) = bucket_local_pos(gd, t, c, k) {
         let b = &mut gd.buckets[pos];
+        let was_empty = b.tag_len == 0;
+        let pushed_seq = env.enqueue_seq;
         let old_cap = b.q.capacity();
         b.q.push_back(env);
         let new_cap = b.q.capacity();
@@ -252,16 +263,30 @@ fn push_envelope_locked(gd: &mut GroupShardData, t: usize, c: usize, k: usize, e
         if pos < 64 {
             gd.non_empty_hint |= 1u64 << pos;
         }
+        if was_empty {
+            if let Some(bidx) = t.checked_mul(k).and_then(|v| v.checked_add(c)) {
+                if bidx < floor_heads.len() {
+                    floor_heads[bidx].store(pushed_seq, Ordering::Release);
+                }
+            }
+        }
     }
 }
 
-fn pop_bucket_at_locked(gd: &mut GroupShardData, t: usize, c: usize, k: usize) -> Option<Envelope> {
+fn pop_bucket_at_locked(
+    gd: &mut GroupShardData,
+    t: usize,
+    c: usize,
+    k: usize,
+    floor_heads: &[AtomicU64],
+) -> Option<Envelope> {
     let pos = bucket_local_pos(gd, t, c, k)?;
-    let (env, tag_left) = {
+    let (env, tag_left, next_seq) = {
         let b = &mut gd.buckets[pos];
         let e = b.q.pop_front()?;
         b.tag_len = b.tag_len.saturating_sub(1);
-        (e, b.tag_len)
+        let next_seq = b.q.front().map_or(u64::MAX, |next| next.enqueue_seq);
+        (e, b.tag_len, next_seq)
     };
     gd.pending_in_group = gd.pending_in_group.saturating_sub(1);
     if pos < 64 {
@@ -271,10 +296,20 @@ fn pop_bucket_at_locked(gd: &mut GroupShardData, t: usize, c: usize, k: usize) -
             gd.non_empty_hint |= 1u64 << pos;
         }
     }
+    if let Some(bidx) = t.checked_mul(k).and_then(|v| v.checked_add(c)) {
+        if bidx < floor_heads.len() {
+            floor_heads[bidx].store(next_seq, Ordering::Release);
+        }
+    }
     Some(env)
 }
 
-fn remove_cancellable_from_shard(gd: &mut GroupShardData, removed: &mut Vec<Envelope>) {
+fn remove_cancellable_from_shard(
+    gd: &mut GroupShardData,
+    removed: &mut Vec<Envelope>,
+    k: usize,
+    floor_heads: &[AtomicU64],
+) {
     let mut i = 0usize;
     while i < gd.buckets.len() {
         let mut j = 0usize;
@@ -291,6 +326,14 @@ fn remove_cancellable_from_shard(gd: &mut GroupShardData, removed: &mut Vec<Enve
         }
         if gd.buckets[i].tag_len == 0 && i < 64 {
             gd.non_empty_hint &= !(1u64 << i);
+        }
+        let b = &gd.buckets[i];
+        let bidx = (b.t as usize).checked_mul(k).and_then(|v| v.checked_add(b.c as usize));
+        if let Some(bidx) = bidx {
+            if bidx < floor_heads.len() {
+                let next_seq = b.q.front().map_or(u64::MAX, |next| next.enqueue_seq);
+                floor_heads[bidx].store(next_seq, Ordering::Release);
+            }
         }
         i += 1;
     }
@@ -310,11 +353,15 @@ fn close_core_mode(core: &Arc<ExperimentExecutorCore>, mode: CloseMode) -> bool 
     if mode == CloseMode::Cancel {
         let mut removed: Vec<Envelope> = Vec::new();
         if matches!(core.topology, TopologyKind::GPoc | TopologyKind::GWin) {
-            core.tables.with_group(0, |gd| remove_cancellable_from_shard(gd, &mut removed));
+            core.tables.with_group(0, |gd| {
+                remove_cancellable_from_shard(gd, &mut removed, core.k, &core.floor_heads)
+            });
         } else {
             core.gcst_committer.with_commit(|_| {
                 for g in 0..core.tables.group_count() {
-                    core.tables.with_group(g, |gd| remove_cancellable_from_shard(gd, &mut removed));
+                    core.tables.with_group(g, |gd| {
+                        remove_cancellable_from_shard(gd, &mut removed, core.k, &core.floor_heads)
+                    });
                 }
             });
         }
@@ -608,7 +655,7 @@ fn g_claim_p<P: PolicySpec>(
             _ => None,
         };
 
-        let Some(env) = pop_bucket_at_locked(gd, coord.0, coord.1, k) else {
+        let Some(env) = pop_bucket_at_locked(gd, coord.0, coord.1, k, &core.floor_heads) else {
             leftover_permit = permit;
             return None;
         };
@@ -996,8 +1043,15 @@ impl ExperimentExecutor {
             }
         }
 
+        let floor_heads: Arc<[AtomicU64]> = Arc::from(
+            (0..w_us * k_us)
+                .map(|_| AtomicU64::new(u64::MAX))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
         let mut gcst_committer = GcstCommitter::new(park_hub.layout.p_park);
         gcst_committer.configure_gcst(requires_downstream.clone(), policy.sticky_q_bounded);
+        gcst_committer.configure_floor_heads(Arc::clone(&floor_heads));
         let m_violation_total = Arc::new(AtomicU64::new(0));
         gcst_committer.m_violation = Some(Arc::clone(&m_violation_total));
 
@@ -1024,6 +1078,7 @@ impl ExperimentExecutor {
             park_hub,
             window_gate,
             gcst_committer,
+            floor_heads,
             requires_downstream,
             has_downstream_classes: has_d,
             close_state: AtomicU8::new(CLOSE_OPEN),
@@ -1231,7 +1286,15 @@ impl ExperimentExecutor {
             let it = item_opt.take().expect("item taken once after admission pass");
             let cancellable = it.options.cancellable;
             core.admitted_total.fetch_add(1, Ordering::Relaxed);
-            push_envelope_locked(gd, t, c, core.k, build_envelope::<H, F, R>(it, &slot, seq), &core.capacity_bytes);
+            push_envelope_locked(
+                gd,
+                t,
+                c,
+                core.k,
+                build_envelope::<H, F, R>(it, &slot, seq),
+                &core.capacity_bytes,
+                &core.floor_heads,
+            );
             if uses_direct_g_park(core) {
                 core.g_cv.notify_all();
             }
@@ -1378,7 +1441,7 @@ impl ExperimentExecutor {
                 for ((slot, t, c), item_box) in prebuilt.iter().zip(owned_items) {
                     let cancellable = item_box.options.cancellable;
                     let env = build_envelope::<H, F, R>(item_box, slot, seq);
-                    push_envelope_locked(gd, *t, *c, core.k, env, &core.capacity_bytes);
+                    push_envelope_locked(gd, *t, *c, core.k, env, &core.capacity_bytes, &core.floor_heads);
                     out_handles.push(TaskHandle::new(seq, Arc::clone(slot), cancellable));
                     seq += 1;
                 }
@@ -1430,7 +1493,15 @@ impl ExperimentExecutor {
                             let cancellable = it.options.cancellable;
                             let seq_i = seq_start + i as u64;
                             let env = build_envelope::<H, F, R>(it, slot_i, seq_i);
-                            push_envelope_locked(gd, t_i, c_i, core.k, env, &core.capacity_bytes);
+                            push_envelope_locked(
+                                gd,
+                                t_i,
+                                c_i,
+                                core.k,
+                                env,
+                                &core.capacity_bytes,
+                                &core.floor_heads,
+                            );
                             handles_by_pos[i] = Some(TaskHandle::new(seq_i, Arc::clone(slot_i), cancellable));
                         }
                         let stripe = stripe_of(g, core.park_hub.layout.p_resp.max(1));
@@ -2001,7 +2072,7 @@ mod tests {
                 },
                 _ => None,
             };
-            let Some(env) = pop_bucket_at_locked(gd, coord.0, coord.1, k) else {
+            let Some(env) = pop_bucket_at_locked(gd, coord.0, coord.1, k, &core.floor_heads) else {
                 leftover_permit = permit;
                 return None;
             };
@@ -2092,7 +2163,15 @@ mod tests {
                             slot: make_slot_for_experiment(64, CancelToken::new()),
                             run: None,
                         };
-                        push_envelope_locked(gd, t, c, exec.inner.k, env, &exec.inner.capacity_bytes);
+                        push_envelope_locked(
+                            gd,
+                            t,
+                            c,
+                            exec.inner.k,
+                            env,
+                            &exec.inner.capacity_bytes,
+                            &exec.inner.floor_heads,
+                        );
                     }
                 });
             }
@@ -2274,5 +2353,118 @@ mod tests {
         assert_eq!(completed, 0);
         assert_eq!(five_sum, admitted);
         closer.join().expect("closer thread join");
+    }
+
+    #[test]
+    fn t_floor_heads_mirror_tracks_push_pop_cancel_across_s_o_g() {
+        let _serial = crate::tiered_basin::experiment::serial_test_guard();
+
+        fn assert_mirror_matches(core: &ExperimentExecutorCore) {
+            assert!(Arc::ptr_eq(&core.floor_heads, &core.gcst_committer.floor_heads));
+            assert_eq!(core.floor_heads.len(), core.w * core.k);
+            for t in 0..core.w {
+                for c in 0..core.k {
+                    let expected = core.tables.with_group(core.tables.group_of(t, c), |gd| {
+                        let pos = bucket_local_pos(gd, t, c, core.k).expect("bucket exists");
+                        gd.buckets[pos].q.front().map_or(u64::MAX, |env| env.enqueue_seq)
+                    });
+                    assert_eq!(
+                        core.floor_heads[t * core.k + c].load(Ordering::Acquire),
+                        expected,
+                        "mirror mismatch at topology={:?} bucket=({t},{c})",
+                        core.topology,
+                    );
+                }
+            }
+        }
+
+        for topology in [TopologyKind::S, TopologyKind::O, TopologyKind::GPoc] {
+            let exec = ExperimentExecutor::builder(4, 4)
+                .topology(topology)
+                .worker_count(1)
+                .p_park(4)
+                .build()
+                .expect("valid executor");
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let (entered_tx, entered_rx) = mpsc::channel::<()>();
+            let mut blocker_opts = submit_opts(exec.class_id(0).unwrap(), 0);
+            blocker_opts.cancellable = false;
+            let blocker = exec.submit(SubmitItem {
+                options: blocker_opts,
+                handle: (),
+                job: move |_ct, _| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(15));
+                    TaskExit::Completed(())
+                },
+            }).unwrap();
+            entered_rx.recv_timeout(Duration::from_secs(5)).expect("blocker entered");
+            assert_mirror_matches(&exec.inner);
+
+            let job = |_ct: CancelToken, _v: usize| TaskExit::Completed(());
+            let mut handles = Vec::new();
+            for batch in 0..3usize {
+                for i in 0..16usize {
+                    let t = (i / 4 + batch) % 4;
+                    let c = (i + batch * 3) % 4;
+                    let opts = SubmitOptions {
+                        weight_tier: t as u8,
+                        class_id: exec.class_id(c as u32).unwrap(),
+                        cancellable: (i + batch) % 2 == 0,
+                    };
+                    handles.push(exec.submit(SubmitItem { options: opts, handle: i, job }).unwrap());
+                }
+                assert_mirror_matches(&exec.inner);
+            }
+
+            assert!(exec.close(CloseMode::Cancel));
+            assert_mirror_matches(&exec.inner);
+
+            let mut local = WorkerLocal {
+                cur_basin: None,
+                consumed_in_sticky: 0,
+                sticky_started_at: Instant::now(),
+                pops_since_clock: 0,
+            };
+            let mut wp = WorkerParkState {
+                tls_seen_gen: vec![0; exec.inner.park_hub.layout.p_park.max(1)],
+                help_hint_wakes_local: 0,
+                help_hint_claims_local: 0,
+                parks_local: 0,
+            };
+            let mut local_outcomes = [0u64; 5];
+            for _ in 0..6 {
+                if matches!(topology, TopologyKind::GPoc) {
+                    exec.inner.g_since_last_floor_pop.store(64, Ordering::Relaxed);
+                } else {
+                    exec.inner.gcst_committer.with_commit(|st| st.since_last_floor_pop = 64);
+                }
+                let mut oldest: Option<(u64, usize)> = None;
+                for t in 0..4usize {
+                    for c in 0..4usize {
+                        let seq = exec.inner.tables.with_group(exec.inner.tables.group_of(t, c), |gd| {
+                            let pos = bucket_local_pos(gd, t, c, 4).unwrap();
+                            gd.buckets[pos].q.front().map_or(u64::MAX, |env| env.enqueue_seq)
+                        });
+                        if seq != u64::MAX && oldest.map_or(true, |(oseq, oidx)| (seq, t * 4 + c) < (oseq, oidx)) {
+                            oldest = Some((seq, t * 4 + c));
+                        }
+                    }
+                }
+                let claimed = claim_once(&exec.inner, 0, &mut local, &mut wp).expect("non-cancellable work remains");
+                assert_eq!(Some(claimed.env.enqueue_seq), oldest.map(|(seq, _)| seq));
+                execute_claimed(&exec.inner, claimed, &mut local_outcomes);
+                assert_mirror_matches(&exec.inner);
+            }
+            flush_worker_local_counters(&exec.inner, &mut local_outcomes);
+
+            release_tx.send(()).unwrap();
+            assert_eq!(blocker.wait_timeout(Duration::from_secs(5)), WaitOutcome::Completed(()));
+            let core_for_final_check = Arc::clone(&exec.inner);
+            let rep = exec.join();
+            assert_eq!(rep.five_outcome_sum(), rep.admitted_total);
+            assert_mirror_matches(&core_for_final_check);
+            drop((handles, blocker, release_tx));
+        }
     }
 }
