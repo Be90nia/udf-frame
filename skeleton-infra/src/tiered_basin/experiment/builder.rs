@@ -103,6 +103,8 @@ pub struct ExperimentBuilder {
     pub(crate) requires_downstream: Vec<bool>,
     pub(crate) close_pool_policy_set: bool,
     pub(crate) static_window_set: bool,
+    main_style_groups: bool,
+    kind_class_map: Vec<(u8, u32)>,
     #[cfg(test)]
     pub(crate) test_hooks: Option<ExperimentTestHooks>,
     #[cfg(test)]
@@ -124,6 +126,8 @@ impl ExperimentBuilder {
             requires_downstream: vec![false; k as usize],
             close_pool_policy_set: true,
             static_window_set: false,
+            main_style_groups: true,
+            kind_class_map: Vec::new(),
             #[cfg(test)]
             test_hooks: None,
             #[cfg(test)]
@@ -160,6 +164,10 @@ impl ExperimentBuilder {
     pub fn initial_queue_capacity_per_bucket(mut self, n: usize) -> Self { self.initial_queue_capacity_per_bucket = n; self }
     pub fn p_park(mut self, p_park: usize) -> Self { self.p_park = p_park; self }
     pub fn requires_downstream_classes(mut self, mask: Vec<bool>) -> Self { self.requires_downstream = mask; self }
+    /// S/O/H 是否启用「main 方式组内 mini-main 认领」；默认 true，设 false 切回 GCST 对照臂。
+    pub fn main_style_groups(mut self, enabled: bool) -> Self { self.main_style_groups = enabled; self }
+    /// 预注册 `kind` 到 `(weight_tier, class_slot)` 的映射；索引即 `kind` 值。
+    pub fn kind_class_map(mut self, map: Vec<(u8, u32)>) -> Self { self.kind_class_map = map; self }
 
     pub fn build(self) -> Result<ExperimentExecutor, ExperimentBuildError> {
         let max_w = crate::tiered_basin::core::MAX_WORKERS;
@@ -186,6 +194,9 @@ impl ExperimentBuilder {
                 k: self.k as usize,
             });
         }
+        if self.kind_class_map.iter().any(|&(wt, cs)| usize::from(wt) >= usize::from(self.w) || (cs as usize) >= self.k as usize) {
+            return Err(ExperimentBuildError::InvalidLimiters);
+        }
         let mut eff_policy = self.policy;
         if !self.static_window_set {
             eff_policy.static_window_n = self.worker_count as u32;
@@ -210,18 +221,35 @@ impl ExperimentBuilder {
             }
         }
 
-        ExperimentExecutor::from_config(
-            self.k,
-            self.w,
-            self.topology,
-            eff_policy,
-            self.worker_count,
-            self.metadata_budget,
-            self.max_pending_tasks,
-            self.initial_queue_capacity_per_bucket,
-            self.p_park,
-            self.requires_downstream,
-        )
+        if self.main_style_groups && self.kind_class_map.is_empty() {
+            ExperimentExecutor::from_config(
+                self.k,
+                self.w,
+                self.topology,
+                eff_policy,
+                self.worker_count,
+                self.metadata_budget,
+                self.max_pending_tasks,
+                self.initial_queue_capacity_per_bucket,
+                self.p_park,
+                self.requires_downstream,
+            )
+        } else {
+            ExperimentExecutor::from_config_ext(
+                self.k,
+                self.w,
+                self.topology,
+                eff_policy,
+                self.worker_count,
+                self.metadata_budget,
+                self.max_pending_tasks,
+                self.initial_queue_capacity_per_bucket,
+                self.p_park,
+                self.requires_downstream,
+                self.main_style_groups,
+                self.kind_class_map,
+            )
+        }
         .map_err(|e| match e {
             TopologyConfigError::PredicateFanoutExceeded { .. } => ExperimentBuildError::PredicateFanoutRejected,
             TopologyConfigError::InvalidGeometry => ExperimentBuildError::InvalidLimiters,
